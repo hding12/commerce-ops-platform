@@ -155,6 +155,7 @@ export function ProductsListPage() {
   const [error, setError] = useState("");
   const [catalogObservedAt, setCatalogObservedAt] = useState("");
   const [taxonomyError, setTaxonomyError] = useState("");
+  const [taxonomyLoaded, setTaxonomyLoaded] = useState(false);
   const [publicationError, setPublicationError] = useState("");
   const [publicationLoaded, setPublicationLoaded] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
@@ -193,16 +194,20 @@ export function ProductsListPage() {
   const triggerElement = useRef<HTMLElement | null>(null);
   const dialogSequence = useRef(0);
   const associationController = useRef<AbortController | null>(null);
+  const loadSequence = useRef(0);
   const liveController = useRef<AbortController | null>(null);
   const historyByListing = useRef(new Map<string, { observed_at: string; values: Record<string, string | number> }>());
 
   const load = useCallback(async (signal?: AbortSignal, preserveCatalogOnError = false) => {
-    const [catalogResult, taxonomyResult, publicationResult] = await Promise.allSettled([
+    const sequence = ++loadSequence.current;
+    const taxonomyPromise = apiRequest(TAXONOMY_API, { signal, schema: z.object({ data: z.unknown() }).passthrough() })
+      .then((value) => ({ status: "fulfilled" as const, value }), (reason: unknown) => ({ status: "rejected" as const, reason }));
+    const publicationPromise = apiRequest("/api/v1/channel/catalog-publications", { signal, schema: publicationsEnvelopeSchema })
+      .then((value) => ({ status: "fulfilled" as const, value }), (reason: unknown) => ({ status: "rejected" as const, reason }));
+    const catalogResult = await Promise.allSettled([
       apiRequest(CATALOG_API, { signal, schema: z.object({ data: z.object({ items: z.array(z.unknown()) }).passthrough() }).passthrough() }),
-      apiRequest(TAXONOMY_API, { signal, schema: z.object({ data: z.unknown() }).passthrough() }),
-      apiRequest("/api/v1/channel/catalog-publications", { signal, schema: publicationsEnvelopeSchema }),
-    ]);
-    if (signal?.aborted) return;
+    ]).then(([result]) => result);
+    if (signal?.aborted || sequence !== loadSequence.current) return;
     if (catalogResult.status === "fulfilled") {
       try {
         const envelope = catalogEnvelopeSchema.parse(catalogResult.value);
@@ -211,13 +216,16 @@ export function ProductsListPage() {
         setError("");
       } catch (cause) { setError(titleError(cause)); if (!preserveCatalogOnError) setProducts([]); }
     } else { setError(titleError(catalogResult.reason)); if (!preserveCatalogOnError) setProducts([]); }
+    setLoading(false);
+    const [taxonomyResult, publicationResult] = await Promise.all([taxonomyPromise, publicationPromise]);
+    if (signal?.aborted || sequence !== loadSequence.current) return;
     if (taxonomyResult.status === "fulfilled") {
       try { const next = validateTaxonomy(taxonomyResult.value); setTaxonomy(next); setTaxonomyError(""); }
       catch (cause) { setTaxonomy(null); setTaxonomyError(titleError(cause)); }
     } else { setTaxonomy(null); setTaxonomyError(titleError(taxonomyResult.reason)); }
+    setTaxonomyLoaded(true);
     if (publicationResult.status === "fulfilled") { setPublications(publicationResult.value.data.products); setPublicationError(""); setPublicationLoaded(true); }
     else { setPublications({}); setPublicationError(titleError(publicationResult.reason)); setPublicationLoaded(false); }
-    setLoading(false);
   }, []);
   // Initial read synchronizes this view with the mounted route's APIs.
   // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -232,7 +240,7 @@ export function ProductsListPage() {
   const shown = useMemo(() => {
     const needle = route.query.trim().toLocaleLowerCase();
     return activeProducts.filter((product) => (!needle || `${product.product_key} ${product.name}`.toLocaleLowerCase().includes(needle))
-      && (taxonomy ? categoryBelongs(itemByKey.get(product.product_key), route.category) : !route.category));
+      && (!route.category || (taxonomy ? categoryBelongs(itemByKey.get(product.product_key), route.category) : false)));
   }, [activeProducts, itemByKey, route.category, route.query, taxonomy]);
   const pageCount = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
   const currentPage = Math.min(route.page, pageCount);
@@ -404,7 +412,7 @@ export function ProductsListPage() {
     <header className="pl-header"><div><h1>{route.view === "archived" ? "历史商品" : "商品库"}</h1><p>按首次入库时间从新到旧排列</p></div><Link className="pl-button pl-quiet" to={route.view === "archived" ? "/products" : "/products?view=archived"}>{route.view === "archived" ? "返回商品库" : "历史商品"}</Link></header>
     <section className="pl-tools" aria-label="商品搜索与分类操作">
       <label htmlFor="pl-search">搜索商品</label><input id="pl-search" type="search" value={route.query} placeholder="按名称或商品 key 搜索" onChange={(event) => setRouteValue({ query: event.currentTarget.value, page: 1 }, true)} />
-      <span className="pl-count" role="status" aria-live="polite">{shown.length} / {activeProducts.length} 件商品</span>
+      <span className="pl-count" role="status" aria-live="polite">{route.category && !taxonomyLoaded ? "正在读取分类筛选结果…" : `${shown.length} / ${activeProducts.length} 件商品`}</span>
       <button className="pl-button pl-quiet" type="button" disabled={loading} onClick={() => { setLoading(true); setError(""); void load(undefined, true); }}>{loading && products.length > 0 ? "正在刷新…" : "刷新商品列表"}</button>
       {taxonomy?.can_write && selected.length > 0 && <div className="pl-bulk"><strong>{selected.length} 件商品已选</strong><label htmlFor="pl-target">批量归类</label><select id="pl-target" value={targetCategory} onChange={(event) => setTargetCategory(event.target.value)}><option value="">选择类目</option><option value="__unclassified__">明确标记为待分类</option>{flatCategories.map((category) => <option key={category.category_id} value={category.category_id}>{categoryLabel(category.category_id, taxonomy.categories)}</option>)}</select><button className="pl-button pl-primary" disabled={writeLocked} onClick={applyClassification}>应用</button><button className="pl-button pl-quiet" onClick={() => setSelected([])}>清空选择</button></div>}
       {taxonomy?.can_write && !actorKey && <p className="pl-error" role="alert">当前页面缺少可信身份标识，分类写入已停用。</p>}
@@ -415,7 +423,7 @@ export function ProductsListPage() {
     </section>
     <div className="pl-layout">
       <aside className="pl-taxonomy" aria-label="商品分类"><div className="pl-taxonomy-head"><h2>商品分类</h2><button type="button" onClick={() => setRouteValue({ category: "", page: 1 })}>全部 <span>{activeProducts.length}</span></button></div>
-        {taxonomyError ? <p className="pl-error" role="alert">分类服务暂不可用：{taxonomyError}</p> : <>
+        {taxonomyError ? <p className="pl-error" role="alert">分类服务暂不可用：{taxonomyError}</p> : !taxonomyLoaded ? <p className="pl-loading" role="status">正在读取分类…</p> : <>
           <ul className="pl-tree"><li><button className={`pl-tree-select${route.category === "__unclassified__" ? " is-active" : ""}`} aria-current={route.category === "__unclassified__" ? "page" : undefined} onClick={() => setRouteValue({ category: "__unclassified__", page: 1 })}><span>待分类</span><span className="pl-tree-count">{activeProducts.filter((product) => categoryBelongs(itemByKey.get(product.product_key), "__unclassified__")).length}</span></button></li>{renderTree(null)}</ul>
           {!taxonomy?.can_write && <p className="pl-muted">当前身份可查看分类；归类操作不可用。</p>}
         </>}
@@ -425,17 +433,18 @@ export function ProductsListPage() {
         {loading && <p role="status" className="pl-loading">{products.length > 0 ? "正在刷新商品…" : "正在读取商品…"}</p>}
         {error && <div className="pl-error" role="alert"><p>商品目录读取失败：{error}{catalogObservedAt ? ` 上次成功读取：${formatTime(catalogObservedAt)}；当前仍显示该次结果。` : ""}</p><button className="pl-button pl-secondary" onClick={() => { setLoading(true); setError(""); void load(undefined, products.length > 0); }}>重新读取</button></div>}
         {!loading && !error && products.length === 0 && <section className="pl-empty"><h2>暂无商品</h2><p>请联系有商品入库权限的成员添加商品；如果你预期已有商品，请联系管理员核对当前账号范围。</p></section>}
-        {!loading && !error && products.length > 0 && shown.length === 0 && <section className="pl-empty"><h2>没有匹配商品</h2><p>调整搜索词或分类条件后再试。</p></section>}
-        <div className="pl-grid">{pageProducts.map((product) => {
+        {!loading && !error && route.category && !taxonomyLoaded && <p className="pl-loading" role="status">正在读取分类，稍后显示筛选结果…</p>}
+        {!loading && !error && products.length > 0 && shown.length === 0 && (!route.category || (taxonomyLoaded && Boolean(taxonomy) && !taxonomyError)) && <section className="pl-empty"><h2>没有匹配商品</h2><p>调整搜索词或分类条件后再试。</p></section>}
+        <div className="pl-grid">{pageProducts.map((product, index) => {
           const classification = itemByKey.get(product.product_key);
           const publication = publications[product.product_key];
-          const imageUrl = product.thumbnail_sha256 ? `/api/v1/products/${encodeURIComponent(product.product_key)}/gallery/${encodeURIComponent(product.thumbnail_sha256)}${imageFailures[product.product_key] ? `?retry=${imageFailures[product.product_key]}` : ""}` : "";
+          const imageUrl = product.thumbnail_sha256 ? `/api/v1/products/${encodeURIComponent(product.product_key)}/gallery/${encodeURIComponent(product.thumbnail_sha256)}?rendition=thumbnail${imageFailures[product.product_key] ? `&retry=${imageFailures[product.product_key]}` : ""}` : "";
           return <article className="pl-card" key={product.product_key}>
             {taxonomy?.can_write && <label className="pl-select"><input type="checkbox" checked={selected.includes(product.product_key)} disabled={!actorKey || !taxonomy || !classification || busy || Boolean(pending) || pendingInvalid} onChange={(event) => setSelected((old) => event.target.checked ? [...old, product.product_key] : old.filter((key) => key !== product.product_key))} /><span>选择商品</span></label>}
             <Link className="pl-cover" onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`} aria-label={`打开商品：${product.name}`}>
-              {imageUrl && imageFailures[product.product_key] !== -1 ? <img src={imageUrl} alt={product.name} loading="lazy" onError={() => setImageFailures((old) => ({ ...old, [product.product_key]: -1 }))} /> : <span className={imageUrl ? "pl-cover-failure" : "pl-cover-empty"} role="img" aria-label={imageUrl ? "图片加载失败" : "无可用缩略图"}>{imageUrl ? <>图片加载失败 <button type="button" onClick={(event) => { event.preventDefault(); event.stopPropagation(); setImageFailures((old) => ({ ...old, [product.product_key]: Date.now() })); }}>手动重试</button></> : "无图"}</span>}
+              {imageUrl && imageFailures[product.product_key] !== -1 ? <img src={imageUrl} alt={product.name} width={240} height={240} loading={index === 0 ? "eager" : "lazy"} fetchPriority={index === 0 ? "high" : "auto"} decoding="async" onError={() => setImageFailures((old) => ({ ...old, [product.product_key]: -1 }))} /> : <span className={imageUrl ? "pl-cover-failure" : "pl-cover-empty"} role="img" aria-label={imageUrl ? "图片加载失败" : "无可用缩略图"}>{imageUrl ? <>图片加载失败 <button type="button" onClick={(event) => { event.preventDefault(); event.stopPropagation(); setImageFailures((old) => ({ ...old, [product.product_key]: Date.now() })); }}>手动重试</button></> : "无图"}</span>}
             </Link>
-            <div className="pl-card-body"><p className="pl-type">{classification ? categoryLabel(classification.category_id, taxonomy?.categories ?? []) : productType(product.product_type_key)}</p><h2><Link onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`}>{product.name}</Link></h2><p className="pl-key">{product.product_key}</p>
+            <div className="pl-card-body">{taxonomyLoaded && <p className="pl-type">{classification ? categoryLabel(classification.category_id, taxonomy?.categories ?? []) : productType(product.product_type_key)}</p>}<h2><Link onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`}>{product.name}</Link></h2><p className="pl-key">{product.product_key}</p>
               <ul className="pl-stats"><li>款式 <strong>{product.style_count}</strong></li><li>活动 SKU <strong>{product.active_variant_count}</strong></li>{product.variant_count > product.active_variant_count && <li>历史 SKU <strong>{product.variant_count - product.active_variant_count}</strong></li>}</ul>
               <p className="pl-meta"><span className="pl-badge">{statusName[product.status] ?? `未知状态（${product.status}）`}</span><span>首次入库：{formatTime(product.intake_created_at)}</span></p>
               {classification && <p className="pl-source">{classification.classification_source === "manual" ? "人工分类" : classification.classification_source === "suggested" ? "系统建议 · 可人工调整" : "尚未分类"}{classification.needs_refinement ? " · 需要细化" : ""}</p>}

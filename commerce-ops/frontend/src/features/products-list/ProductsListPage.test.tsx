@@ -27,6 +27,113 @@ function routerSearch() { return new URL(`http://router.local${screen.getByTestI
 afterEach(() => { vi.unstubAllGlobals(); sessionStorage.clear(); document.querySelector('meta[name="app-actor"]')?.remove(); window.history.replaceState({}, "", "/products"); });
 
 describe("ProductsListPage", () => {
+  it("shows catalog cards while taxonomy and publication requests are still pending", async () => {
+    setActor("catalog-fast");
+    let releaseAuxiliary!: (response: Response) => void;
+    const auxiliary = new Promise<Response>((resolve) => { releaseAuxiliary = resolve; });
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/products/catalog")) return Promise.resolve(json({ items: [{ ...product, thumbnail_sha256: "synthetic-image" }] }));
+      return auxiliary;
+    }));
+    renderPage();
+    await screen.findByRole("heading", { name: "Alfombra" });
+    const image = screen.getByRole("img", { name: "Alfombra" });
+    expect(image).toHaveAttribute("src", "/api/v1/products/p1/gallery/synthetic-image?rendition=thumbnail");
+    expect(image).toHaveAttribute("loading", "eager");
+    expect(image).toHaveAttribute("fetchpriority", "high");
+    expect(image).toHaveAttribute("decoding", "async");
+    expect(screen.getByText("正在读取发布信息…")).toBeInTheDocument();
+    releaseAuxiliary(json({ products: {} }));
+  });
+
+  it("preserves the thumbnail rendition when retrying a failed catalog image", async () => {
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/products/catalog")) return Promise.resolve(json({ items: [{ ...product, thumbnail_sha256: "synthetic-image" }] }));
+      if (url.endsWith("/catalog/classifications")) return Promise.resolve(json(tax().data));
+      return Promise.resolve(json(publications));
+    }));
+    renderPage();
+    const image = await screen.findByRole("img", { name: "Alfombra" });
+    fireEvent.error(image);
+    fireEvent.click(await screen.findByRole("button", { name: "手动重试" }));
+    const retriedImage = await screen.findByRole("img", { name: "Alfombra" });
+    expect(retriedImage.getAttribute("src")).toMatch(/\?rendition=thumbnail&retry=\d+$/);
+  });
+
+  it("keeps category-filtered results pending until taxonomy arrives", async () => {
+    let releaseAuxiliary!: (response: Response) => void;
+    const auxiliary = new Promise<Response>((resolve) => { releaseAuxiliary = resolve; });
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => String(input).endsWith("/products/catalog")
+      ? Promise.resolve(json({ items: [{ ...product, product_type_key: "ai-unclassified" }] })) : auxiliary));
+    renderPage("/preview/products?category=leaf");
+    await screen.findByText("正在读取分类，稍后显示筛选结果…");
+    expect(screen.queryByRole("heading", { name: "没有匹配商品" })).not.toBeInTheDocument();
+    expect(screen.queryByText("未分类", { exact: true })).not.toBeInTheDocument();
+    expect(screen.getByText("正在读取分类筛选结果…")).toBeInTheDocument();
+    expect(screen.getByText("正在读取分类…")).toBeInTheDocument();
+    releaseAuxiliary(json(tax().data));
+  });
+
+  it("handles auxiliary failures while the catalog request is slow", async () => {
+    let releaseCatalog!: (response: Response) => void;
+    const catalog = new Promise<Response>((resolve) => { releaseCatalog = resolve; });
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/products/catalog")) return catalog;
+      return Promise.resolve(json({ detail: "synthetic auxiliary failure" }, 503));
+    }));
+    renderPage();
+    await screen.findByText(/正在读取商品/);
+    releaseCatalog(json({ items: [product] }));
+    await screen.findByRole("heading", { name: "Alfombra" });
+    await screen.findByText(/分类服务暂不可用/);
+    expect(screen.queryByRole("alert", { name: /synthetic auxiliary failure/ })).not.toBeInTheDocument();
+  });
+
+  it("does not treat a category filter as empty when taxonomy loading failed", async () => {
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/products/catalog")) return Promise.resolve(json({ items: [product] }));
+      if (url.endsWith("/catalog/classifications")) return Promise.resolve(json({ detail: "synthetic taxonomy failure" }, 503));
+      return Promise.resolve(json(publications));
+    }));
+    renderPage("/preview/products?category=leaf");
+    await screen.findByText(/分类服务暂不可用/);
+    expect(screen.queryByRole("heading", { name: "没有匹配商品" })).not.toBeInTheDocument();
+  });
+
+  it("does not let late auxiliary responses from an older refresh overwrite current data", async () => {
+    setActor("refresh-race");
+    let releaseOldAuxiliary!: (response: Response) => void;
+    const oldAuxiliary = new Promise<Response>((resolve) => { releaseOldAuxiliary = resolve; });
+    let catalogCalls = 0;
+    let publicationCalls = 0;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/products/catalog")) {
+        catalogCalls += 1;
+        return Promise.resolve(json({ items: [{ ...product, name: catalogCalls === 1 ? "Primero" : "Nuevo" }] }));
+      }
+      if (url.endsWith("/catalog-publications")) {
+        publicationCalls += 1;
+        if (publicationCalls === 1) return oldAuxiliary;
+        return Promise.resolve(json({ products: {} }));
+      }
+      return Promise.resolve(json(tax(null).data));
+    }));
+    renderPage();
+    await screen.findByRole("heading", { name: "Primero" });
+    fireEvent.click(screen.getByRole("button", { name: "刷新商品列表" }));
+    await screen.findByRole("heading", { name: "Nuevo" });
+    await screen.findByText("尚未发布");
+    releaseOldAuxiliary(json({ products: { p1: { state: "published", pending_count: 0, channels: [] } } }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.getByText("尚未发布")).toBeInTheDocument();
+    expect(screen.queryByText(/分类服务暂不可用/)).not.toBeInTheDocument();
+  });
+
   it("restores detail-return scroll only for the original list history entry", async () => {
     setActor("scroll-editor");
     const scroll = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
