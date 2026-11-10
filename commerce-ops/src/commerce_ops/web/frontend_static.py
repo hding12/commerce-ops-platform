@@ -14,37 +14,27 @@ _HASHED_FRONTEND_ASSET = re.compile(
     r"^/(?:static/)?frontend/assets/[A-Za-z0-9][A-Za-z0-9._-]*-[A-Za-z0-9_-]{8}\.(?:js|css)$"
 )
 _IMMUTABLE_CACHE_CONTROL = "private, max-age=31536000, immutable"
+_QUALITY_VALUE = re.compile(r"^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$")
 
 
 def _accepts_gzip(scope: dict[str, Any]) -> bool:
-    """Parse only explicit gzip/wildcard quality values; reject malformed tokens."""
+    """Accept only an explicit, lowercase gzip token with a valid q-value."""
     raw = next((value for name, value in scope.get("headers", []) if name.lower() == b"accept-encoding"), b"")
-    explicit_gzip: float | None = None
-    wildcard: float | None = None
     try:
         encodings = raw.decode("ascii")
     except UnicodeDecodeError:
         return False
     for item in encodings.split(","):
         parts = [part.strip() for part in item.split(";")]
-        coding = parts[0].lower()
-        if not coding:
+        if parts[0] != "gzip":
             continue
-        quality = 1.0
-        for parameter in parts[1:]:
-            if parameter.lower().startswith("q="):
-                try:
-                    quality = float(parameter[2:])
-                except ValueError:
-                    quality = 0.0
-                if not 0.0 <= quality <= 1.0:
-                    quality = 0.0
-                break
-        if coding == "gzip":
-            explicit_gzip = quality if explicit_gzip is None else max(explicit_gzip, quality)
-        elif coding == "*":
-            wildcard = quality if wildcard is None else max(wildcard, quality)
-    return (explicit_gzip if explicit_gzip is not None else wildcard or 0.0) > 0.0
+        if len(parts) == 1:
+            return True
+        if len(parts) != 2 or not parts[1].startswith("q="):
+            return False
+        quality = parts[1][2:]
+        return _QUALITY_VALUE.fullmatch(quality) is not None and float(quality) > 0.0
+    return False
 
 
 class FrontendStaticFiles(StaticFiles):
@@ -84,14 +74,13 @@ class FrontendStaticFiles(StaticFiles):
                 if message.get("status") in {200, 304}:
                     headers = [(name, value) for name, value in headers if name.lower() != b"cache-control"]
                     headers.append((b"cache-control", _IMMUTABLE_CACHE_CONTROL.encode("ascii")))
-                if any(name.lower() == b"content-encoding" and value.lower() == b"gzip" for name, value in headers):
-                    # Starlette's file ETag describes the identity bytes. Mark the
-                    # compressed equivalent weak so validators do not claim byte
-                    # identity across content encodings.
-                    headers = [
-                        (name, b"W/" + value if name.lower() == b"etag" and not value.startswith(b"W/") else value)
-                        for name, value in headers
-                    ]
+                # The same source file can be served as identity or gzip. Use a
+                # weak validator for either representation so conditional GETs
+                # remain equivalent without claiming byte identity across encodings.
+                headers = [
+                    (name, b"W/" + value if name.lower() == b"etag" and not value.startswith(b"W/") else value)
+                    for name, value in headers
+                ]
                 message["headers"] = headers
             await send(message)
 
