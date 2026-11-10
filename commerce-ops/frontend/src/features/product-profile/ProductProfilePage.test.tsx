@@ -31,15 +31,21 @@ describe("ProductProfilePage", () => {
       const url = String(input);
       if (url.endsWith("/management")) return managementPending;
       if (url.endsWith("/detail")) return Promise.resolve(envelope(detail));
-      if (url.endsWith("/source-description")) return new Promise<Response>(() => {});
+      if (url.endsWith("/source-description")) return Promise.resolve(envelope(source));
       if (url.endsWith("/intake-notes")) return Promise.reject(new Error("synthetic notes failure"));
       return Promise.reject(new Error(`Unexpected URL ${url}`));
     }));
     render(<MemoryRouter><ProductProfilePage productKey="p-1" /></MemoryRouter>);
     expect(await screen.findByRole("heading", { name: "Zapato" })).toBeInTheDocument();
     expect(screen.getByText("p-1")).toBeInTheDocument();
+    expect(screen.getByText("正在读取商品管理状态…")).toBeInTheDocument();
+    expect(await screen.findByText("Origen interno")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "编辑原始描述" })).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent("核对记录读取失败");
+    expect(screen.queryByRole("button", { name: "编辑商品资料" })).not.toBeInTheDocument();
     release(envelope(management));
     await waitFor(() => expect(screen.getByRole("button", { name: "编辑商品资料" })).toBeEnabled());
+    expect(screen.getByRole("alert")).toHaveTextContent("核对记录读取失败");
   });
 
   function renderNavigationFixture() {
@@ -217,16 +223,41 @@ describe("ProductProfilePage", () => {
     expect(fetchMock.mock.calls).toHaveLength(4);
   });
 
+  it("preserves an edited source draft when retrying a failed notes section", async () => {
+    document.head.innerHTML = '<meta name="app-actor" content="alice"><meta name="app-role" content="EDITOR">';
+    let notesReads = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/detail")) return envelope(detail);
+      if (url.endsWith("/management")) return envelope(management);
+      if (url.endsWith("/source-description")) return envelope(source);
+      if (url.endsWith("/intake-notes")) { notesReads++; return notesReads === 1 ? Promise.reject(new Error("synthetic notes failure")) : envelope({ product_key: "p-1", items: [note] }); }
+      throw new Error(`Unexpected URL ${url}`);
+    }));
+    render(<MemoryRouter><ProductProfilePage productKey="p-1" /></MemoryRouter>);
+    await screen.findByRole("heading", { name: "Zapato" });
+    expect(await screen.findByRole("alert")).toHaveTextContent("核对记录读取失败");
+    fireEvent.click(screen.getByRole("button", { name: "编辑原始描述" }));
+    fireEvent.change(screen.getByLabelText("原始描述"), { target: { value: "保留来源草稿" } });
+    fireEvent.change(screen.getByLabelText("修改理由"), { target: { value: "校对来源" } });
+    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    expect(await screen.findByLabelText("原始描述")).toHaveValue("保留来源草稿");
+    expect(screen.getByLabelText("修改理由")).toHaveValue("校对来源");
+    expect(notesReads).toBe(2);
+  });
+
   it("shows the completed save state after the updated Revision reloads", async () => {
     document.head.innerHTML = '<meta name="app-actor" content="alice"><meta name="app-role" content="EDITOR">';
     let saved = false;
+    let releaseNotes!: (response: Response) => void;
+    const notesPending = new Promise<Response>((resolve) => { releaseNotes = resolve; });
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
       const url = String(input);
       if (init.method === "POST") { saved = true; return envelope({ product_key: "p-1", revision_id: "rev-2", revision_number: 2 }); }
       if (url.endsWith("/detail")) return envelope(saved ? { ...detail, revision_id: "rev-2", revision_number: 2 } : detail);
       if (url.endsWith("/management")) return envelope(saved ? { ...management, revision_id: "rev-2", description: "Nueva descripción" } : management);
       if (url.endsWith("/source-description")) return envelope(source);
-      if (url.endsWith("/intake-notes")) return envelope({ product_key: "p-1", items: [note] });
+      if (url.endsWith("/intake-notes")) return saved ? notesPending : envelope({ product_key: "p-1", items: [note] });
       throw new Error(`Unexpected URL ${url}`);
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -236,6 +267,8 @@ describe("ProductProfilePage", () => {
     fireEvent.change(screen.getByLabelText("商品描述"), { target: { value: "Nueva descripción" } });
     fireEvent.change(screen.getByLabelText("变更理由"), { target: { value: "Corregir descripción" } });
     fireEvent.click(screen.getByRole("button", { name: "确认编辑商品资料" }));
+    expect(await screen.findByText("已保存。正在读取最新资料…", { selector: "span" })).toBeInTheDocument();
+    releaseNotes(envelope({ product_key: "p-1", items: [note] }));
     expect(await screen.findByText("已保存。", { selector: "span" })).toBeInTheDocument();
     expect(screen.queryByText(/正在读取最新资料/)).not.toBeInTheDocument();
     expect(screen.getByText("rev-2")).toBeInTheDocument();
@@ -283,6 +316,33 @@ describe("ProductProfilePage", () => {
     await waitFor(() => expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(2));
     const latestBody = JSON.parse(String(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")[1]?.[1]?.body)) as { expected_revision_id: string };
     expect(latestBody.expected_revision_id).toBe("rev-2");
+  });
+
+  it("keeps conflict refresh required when an auxiliary read fails", async () => {
+    document.head.innerHTML = '<meta name="app-actor" content="alice"><meta name="app-role" content="EDITOR">';
+    let postFailed = false; let managementReads = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      if (init.method === "POST") { postFailed = true; return new Response(JSON.stringify({ error: { code: "invalid_state", details: { reason: "revision_conflict" } } }), { status: 409 }); }
+      if (url.endsWith("/detail")) return envelope(detail);
+      if (url.endsWith("/management")) { managementReads++; return managementReads === 2 ? new Response("{}", { status: 503 }) : envelope(management); }
+      if (url.endsWith("/source-description")) return envelope(source);
+      if (url.endsWith("/intake-notes")) return envelope({ product_key: "p-1", items: [note] });
+      throw new Error(`Unexpected URL ${url}`);
+    }));
+    render(<MemoryRouter><ProductProfilePage productKey="p-1" /></MemoryRouter>);
+    await screen.findByRole("heading", { name: "Zapato" });
+    fireEvent.click(screen.getByRole("button", { name: "编辑商品资料" }));
+    fireEvent.change(screen.getByLabelText("商品描述"), { target: { value: "草稿保留" } });
+    fireEvent.change(screen.getByLabelText("变更理由"), { target: { value: "revision conflict" } });
+    fireEvent.click(screen.getByRole("button", { name: "确认编辑商品资料" }));
+    expect(await screen.findByText(/已被其他操作更新/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "获取最新版本" }));
+    expect(await screen.findByText(/部分资料未能读取/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "获取最新版本" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "获取最新版本" }));
+    expect(await screen.findByLabelText("商品描述")).toHaveValue("草稿保留");
+    expect(postFailed).toBe(true);
   });
 
   it("uses the source-description endpoint's own revision and cancel restores its saved value", async () => {

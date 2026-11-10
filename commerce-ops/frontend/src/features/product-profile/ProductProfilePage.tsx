@@ -92,7 +92,7 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
   const continueEditingButton = useRef<HTMLButtonElement>(null);
   const navigationAllowed = useRef(false);
   const requestSequence = useRef(0);
-  const writable = !disabled && !detail?.merged_target && Boolean(actor) && canWriteFromMeta() && !pendingState.value && !pendingState.invalid && !busy;
+  const writable = managementState === "ready" && Boolean(management) && !disabled && !detail?.merged_target && Boolean(actor) && canWriteFromMeta() && !pendingState.value && !pendingState.invalid && !busy;
   const href = useMemo(() => apiPath(productKey, "detail"), [productKey]);
   const currentHref = useHref(useLocation());
   const sourceDirty = sourceEditor && (sourceValue !== sourceSavedValue || Boolean(sourceReason.trim()));
@@ -147,36 +147,38 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
   const load = useCallback(async (signal?: AbortSignal, preserveSourceInput = false, quiet = false) => {
     const seq = ++requestSequence.current; if (!quiet) setLoading(true); setError("");
     const current = () => !signal?.aborted && seq === requestSequence.current;
+    const detailPromise = Promise.allSettled([apiRequest(href, { signal, schema: detailEnvelope })]);
     setManagement(null); setManagementState("pending"); setSourceState("pending"); setSourceLoaded(false); setNotesState("pending");
     const auxiliary = [
       apiRequest(apiPath(productKey, "management"), { signal, schema: managementEnvelope }).then((result) => { if (current()) { setManagement(result.data); setManagementState("ready"); } return true; }, () => { if (current()) { setManagement(null); setManagementState("error"); } return false; }),
       apiRequest(apiPath(productKey, "source-description"), { signal, schema: sourceEnvelope }).then((result) => {
-        if (!current()) return;
+        if (!current()) return false;
         const saved = result.data.source_description ?? "";
-      setSourceRevisionId(result.data.revision_id);
-      setSourceSavedValue(saved);
-      if (!preserveSourceInput) setSourceValue(saved);
-      setSourceLoaded(true);
+        setSourceRevisionId(result.data.revision_id);
+        setSourceSavedValue(saved);
+        if (!preserveSourceInput) setSourceValue(saved);
+        setSourceLoaded(true);
         setSourceState("ready");
         return true;
       }, () => { if (current()) { setSourceLoaded(false); setSourceState("error"); } return false; }),
       apiRequest(apiPath(productKey, "intake-notes"), { signal, schema: notesEnvelope }).then((result) => {
-        if (!current()) return;
+        if (!current()) return false;
         const items = result.data.items;
-      setNotes(items);
-      setNotesState("ready");
-      setNoteDrafts((current) => Object.fromEntries(items.map((item) => [item.note_id, current[item.note_id] ?? item.review_note ?? ""])));
+        setNotes(items);
+        setNotesState("ready");
+        setNoteDrafts((drafts) => Object.fromEntries(items.map((item) => [item.note_id, drafts[item.note_id] ?? item.review_note ?? ""])));
         return true;
       }, () => { if (current()) { setNotes([]); setNotesState("error"); } return false; }),
     ];
-    let detailOk = false;
-    try {
-      const result = await Promise.allSettled([apiRequest(href, { signal, schema: detailEnvelope })]);
-      if (!current()) return false;
-      if (result[0].status === "fulfilled") setDetail(result[0].value.data); else { setDetail(null); setError(errorText(result[0].reason)); }
-      detailOk = result[0].status === "fulfilled";
-      setLoading(false);
-    } finally { const results = await Promise.allSettled(auxiliary); return current() && detailOk && results.every((result) => result.status === "fulfilled" && result.value); }
+    const detailResult = await detailPromise;
+    if (!current()) { await Promise.allSettled(auxiliary); return false; }
+    const detailOutcome = detailResult[0];
+    const detailOk = detailOutcome.status === "fulfilled";
+    if (detailOutcome.status === "fulfilled") setDetail(detailOutcome.value.data); else { setDetail(null); setError(errorText(detailOutcome.reason)); }
+    setLoading(false);
+    const auxiliaryResults = await Promise.allSettled(auxiliary);
+    if (!current()) return false;
+    return detailOk && auxiliaryResults.every((result) => result.status === "fulfilled" && result.value);
   }, [href, productKey]);
   // Initial read synchronizes this view with the mounted route's existing APIs.
   // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -238,7 +240,7 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
   };
 
   if (loading) return <main id="main" tabIndex={-1} className="shell main product-profile"><p role="status">正在读取商品资料…</p></main>;
-  if (error || !detail) return <main id="main" tabIndex={-1} className="shell main product-profile"><section className="card"><h1>商品资料</h1><p role="alert">{error || "商品资料暂不可用。"}</p><div className="profile-actions"><button type="button" onClick={() => void load()}>重新读取</button><Link to="/products">返回商品列表</Link></div></section></main>;
+  if (error || !detail) return <main id="main" tabIndex={-1} className="shell main product-profile"><section className="card"><h1>商品资料</h1><p role="alert">{error || "商品资料暂不可用。"}</p><div className="profile-actions"><button type="button" onClick={() => void load(undefined, true)}>重新读取</button><Link to="/products">返回商品列表</Link></div></section></main>;
   return <main id="main" tabIndex={-1} className="shell main product-profile">
     <dialog ref={navigationDialog} role="alertdialog" aria-labelledby="source-unsaved-title" aria-describedby="source-unsaved-description" onCancel={(event) => { event.preventDefault(); continueEditing(); }}>
       <h2 id="source-unsaved-title">原始描述尚未保存</h2>
@@ -278,10 +280,10 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
             <div className="profile-actions"><button type="submit" disabled={!writable || (action === "archive" && !archiveConfirmed)}>确认{titleOfAction[action]}</button><button type="button" disabled={busy} onClick={() => setAction(null)}>取消</button></div>
           </form>
         )}</>}
-      </> : managementState === "pending" ? <p role="status">正在读取商品管理状态…</p> : <p role="alert">商品管理状态读取失败。<button type="button" onClick={() => void load()}>重新读取</button></p>}
+      </> : managementState === "pending" ? <p role="status">正在读取商品管理状态…</p> : <p role="alert">商品管理状态读取失败。<button type="button" onClick={() => void load(undefined, true)}>重新读取</button></p>}
     </section>
-    <section className="card"><div className="profile-section-head"><h2>原始描述</h2><p>仅供内部参考；不会自动用于 AI 文案或渠道发布。</p></div>{!sourceLoaded ? sourceState === "pending" ? <p role="status">正在读取原始描述…</p> : <p role="alert">原始描述读取失败。<button type="button" onClick={() => void load()}>重新读取</button></p> : <><pre className="profile-source">{sourceEditor ? sourceValue || "尚未保存原始描述" : sourceSavedValue || "尚未保存原始描述"}</pre>{!sourceEditor ? <button type="button" disabled={!writable} onClick={() => { setSourceValue(sourceSavedValue); setSourceEditor(true); setSourceReason(""); }}>编辑原始描述</button> : <form className="profile-form" onSubmit={submitSource}><label>原始描述<textarea value={sourceValue} onChange={(e) => setSourceValue(e.target.value)} rows={8} maxLength={200000} /></label><label>修改理由<input value={sourceReason} onChange={(e) => setSourceReason(e.target.value)} maxLength={2000} required /></label><p className="muted">保留换行；该内容只保存为内部来源备注，不会进入正式西语描述。</p><div className="profile-actions"><button type="submit" disabled={!writable}>保存内部备注</button><button type="button" disabled={busy} onClick={() => { setSourceValue(sourceSavedValue); setSourceReason(""); setSourceEditor(false); }}>取消</button></div></form>}</>}</section>
-    {(notesState !== "ready" || notes.length > 0) && <section className="card"><div className="profile-section-head"><div><p className="profile-eyebrow">入库原始提案</p><h2>待补充与核对记录</h2></div><p>原始事实只读保留；核对说明独立保存，不会改写提案或正式商品字段。</p></div>{notesState === "pending" ? <p role="status">正在读取核对记录…</p> : notesState === "error" ? <p role="alert">核对记录读取失败。<button type="button" onClick={() => void load()}>重新读取</button></p> : <div className="profile-notes">{notes.map((note) => <NoteCard key={note.note_id} note={note} value={noteDrafts[note.note_id] ?? note.review_note ?? ""} onChange={(value) => setNoteDrafts((current) => ({ ...current, [note.note_id]: value }))} disabled={!writable} saving={busy} onSave={(value) => saveNote(note, value)} />)}</div>}</section>}
+    <section className="card"><div className="profile-section-head"><h2>原始描述</h2><p>仅供内部参考；不会自动用于 AI 文案或渠道发布。</p></div>{!sourceLoaded ? sourceState === "pending" ? <p role="status">正在读取原始描述…</p> : <p role="alert">原始描述读取失败。<button type="button" onClick={() => void load(undefined, true)}>重新读取</button></p> : <><pre className="profile-source">{sourceEditor ? sourceValue || "尚未保存原始描述" : sourceSavedValue || "尚未保存原始描述"}</pre>{!sourceEditor ? <button type="button" disabled={!writable} onClick={() => { setSourceValue(sourceSavedValue); setSourceEditor(true); setSourceReason(""); }}>编辑原始描述</button> : <form className="profile-form" onSubmit={submitSource}><label>原始描述<textarea value={sourceValue} onChange={(e) => setSourceValue(e.target.value)} rows={8} maxLength={200000} /></label><label>修改理由<input value={sourceReason} onChange={(e) => setSourceReason(e.target.value)} maxLength={2000} required /></label><p className="muted">保留换行；该内容只保存为内部来源备注，不会进入正式西语描述。</p><div className="profile-actions"><button type="submit" disabled={!writable}>保存内部备注</button><button type="button" disabled={busy} onClick={() => { setSourceValue(sourceSavedValue); setSourceReason(""); setSourceEditor(false); }}>取消</button></div></form>}</>}</section>
+    {(notesState !== "ready" || notes.length > 0) && <section className="card"><div className="profile-section-head"><div><p className="profile-eyebrow">入库原始提案</p><h2>待补充与核对记录</h2></div><p>原始事实只读保留；核对说明独立保存，不会改写提案或正式商品字段。</p></div>{notesState === "pending" ? <p role="status">正在读取核对记录…</p> : notesState === "error" ? <p role="alert">核对记录读取失败。<button type="button" onClick={() => void load(undefined, true)}>重新读取</button></p> : <div className="profile-notes">{notes.map((note) => <NoteCard key={note.note_id} note={note} value={noteDrafts[note.note_id] ?? note.review_note ?? ""} onChange={(value) => setNoteDrafts((current) => ({ ...current, [note.note_id]: value }))} disabled={!writable} saving={busy} onSave={(value) => saveNote(note, value)} />)}</div>}</section>}
     {status && <div className="profile-feedback" role="status" aria-live="polite"><span>{status}</span>{needsRefresh && <button type="button" disabled={busy} onClick={refreshAfterConflict}>获取最新版本</button>}</div>}
     {measurementsSlot ? measurementsSlot(Boolean(detail.merged_target)) : <section className="profile-slot" aria-label="尺码与测量组件插槽"><h2>尺码与测量</h2><p>尺码与测量模块尚未接入此页面。</p></section>}
   </main>;
