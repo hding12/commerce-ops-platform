@@ -277,7 +277,9 @@ describe("ChannelInventoryPage", () => {
   });
 
   it("disables confirmation and asks for a fresh preview when an open preview expires", async () => {
-    const expiresAt = new Date(Date.now() + 250).toISOString();
+    const startedAt = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(startedAt);
+    const expiresAt = new Date(startedAt + 250).toISOString();
     api.previewChannelInventory.mockResolvedValueOnce({ ...preview, expires_at: expiresAt });
     renderInRouter(<ChannelInventoryPage />);
     await screen.findByText("Tienda Uno · mercado_libre");
@@ -289,6 +291,7 @@ describe("ChannelInventoryPage", () => {
     fireEvent.click(screen.getByLabelText("我已核对以上目标数量，确认修改店铺库存"));
     const confirm = screen.getByRole("button", { name: "确认同步到店铺" });
     expect(confirm).toHaveProperty("disabled", false);
+    clock.mockReturnValue(startedAt + 1000);
 
     await waitFor(() => expect(screen.getByRole("button", { name: "确认同步到店铺" })).toHaveProperty("disabled", true), { timeout: 2500, interval: 50 });
     expect(screen.getByText("此预览已过期，不能确认。请重新预览并核对最新库存。")).toBeInTheDocument();

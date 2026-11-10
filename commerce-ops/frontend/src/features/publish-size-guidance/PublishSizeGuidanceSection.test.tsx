@@ -30,7 +30,7 @@ describe("PublishSizeGuidanceSection", () => {
   it("blocks mixed measurement types because the existing service cannot combine them", async () => {
     api.mockImplementation((url: string) => url.includes("size-measurements") ? Promise.resolve({ data: { ...measurements.data, records: [...measurements.data.records, { ...measurements.data.records[0], record_key: "m2", sku_refs: ["sku-2"], measurement_type: "body" }] } }) : url.includes("/schema?") ? Promise.resolve(schema) : Promise.resolve({}));
     render(<PublishSizeGuidanceSection snapshot={snapshot} channel="mercado_libre" disabled={false} />);
-    fireEvent.click(await screen.findByRole("button", { name: "生成尺码建议" })); await screen.findByText(/测量类型不一致/);
+    fireEvent.click(await screen.findByRole("button", { name: "生成尺码建议" })); await screen.findByText("适用测量类型不一致，现有服务不支持混合建议。");
     expect(api.mock.calls.some(([url]) => String(url).includes("size-grid-guidance/suggest"))).toBe(false);
   });
   it("retains a manual candidate when the same context is regenerated", async () => {
