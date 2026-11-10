@@ -536,6 +536,15 @@ def test_media_machine_aliases_include_scoped_gallery_upload_and_binary_read() -
         )
         assert rejected.status_code == 400
         assert rejected.json()["error"]["details"]["reason"] == "unknown_field"
+        rejected_rendition = client.get(
+            "/machine/v1/products/synthetic-product/gallery/" + "a" * 64,
+            params={"rendition": "thumbnail"},
+            headers={"Host": MACHINE_HOST, TRANSPORT_HEADER: TRANSPORT_VALUE,
+                     "Authorization": f"Bearer {MACHINE_TOKEN}"},
+        )
+        assert rejected_rendition.status_code == 400
+        assert rejected_rendition.json()["error"]["details"]["reason"] == "machine_query_invalid"
     binary = mounted["media.gallery_read"]
+    assert binary.allowed_query_fields == ()
     assert binary.response_kind == "binary"
     assert binary.content_types == ("image/jpeg", "image/png", "image/webp")

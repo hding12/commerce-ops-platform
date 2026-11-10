@@ -484,9 +484,12 @@ def create_gallery_router(
     def read_gallery_media(
         product_key: str,
         sha256: str,
-        rendition: str = "original",
+        request: Request,
         ctx: ExecutionContext = Depends(web_execution_context),
     ) -> Response:
+        # Browser presentation option only. The machine alias keeps its existing
+        # empty query allowlist; MachineSecurityGate rejects rendition there.
+        rendition = request.query_params.get("rendition", "original")
         key = _require_product_key(product_key)
         asset_sha = _require_sha256(sha256)
         if rendition == "original":
