@@ -78,6 +78,7 @@ def build_media_api_services(runtime: Runtime) -> MediaApiServices:
     from commerce_ops.infrastructure.media.image_probe import (
         PillowGalleryImageProbe,
     )
+    from commerce_ops.infrastructure.media.thumbnail import PillowGalleryThumbnailRenderer
     from commerce_ops.infrastructure.sqlite.gallery_mutation_submitter import (
         SQLiteGalleryMutationSubmitter,
     )
@@ -110,6 +111,7 @@ def build_media_api_services(runtime: Runtime) -> MediaApiServices:
         products=revision_adapter,
     )
     probe = PillowGalleryImageProbe()
+    thumbnail_renderer = PillowGalleryThumbnailRenderer()
 
     # ---- 应用服务（全部最小注入 Port；结构违约构造期 fail-closed） -----------
     from commerce_ops.application.media.detail_service import DetailMediaService
@@ -153,6 +155,7 @@ def build_media_api_services(runtime: Runtime) -> MediaApiServices:
         gallery=runtime.product_gallery,
         media_blobs=runtime.media_blob_files,
         existence=context_adapter,
+        thumbnail_renderer=thumbnail_renderer,
     )
     hero_query = HeroQueryService(
         repository=runtime.hero_versions,

@@ -1340,6 +1340,110 @@ def test_read_requires_read_capability_with_zero_io() -> None:
     assert fakes["blobs"].get_calls == []
 
 
+def test_thumbnail_requires_read_before_renderer_and_checks_asset_first() -> None:
+    class Renderer:
+        def __init__(self) -> None:
+            self.calls: list[tuple[bytes, str]] = []
+
+        def render(self, content: bytes, *, sha256: str) -> bytes:
+            self.calls.append((content, sha256))
+            return b"derived-webp"
+
+    source_sha = hashlib.sha256(CONTENT).hexdigest()
+    renderer = Renderer()
+    blobs = MemoryBlobs()
+    blobs.blobs[source_sha] = CONTENT
+    repo = _list_assets(asset(sha256=source_sha, image_format="png", width=800, height=800))
+    service, fakes = build_query_ports(gallery=repo, blobs=blobs)
+    service = GalleryQueryService(
+        gallery=fakes["gallery"], media_blobs=fakes["blobs"],
+        existence=fakes["existence"], thumbnail_renderer=renderer,
+    )
+    no_read = ctx(caps=(Capability.PRODUCT_WRITE,))
+    with pytest.raises(PermissionDeniedError):
+        service.read_thumbnail(_KEY, source_sha, no_read)
+    assert renderer.calls == []
+    result = service.read_thumbnail(_KEY, source_sha, ctx())
+    assert result.image_format == "webp"
+    assert result.sha256 == hashlib.sha256(b"derived-webp").hexdigest()
+    assert renderer.calls == [(CONTENT, source_sha)]
+    assert fakes["gallery"].get_calls == [(_KEY, source_sha)]
+
+
+@pytest.mark.parametrize("failure", ["product_missing", "asset_missing", "foreign_product", "sha_drift"])
+def test_thumbnail_authorization_and_association_failures_never_call_renderer(failure: str) -> None:
+    class Renderer:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def render(self, content: bytes, *, sha256: str) -> bytes:
+            self.calls += 1
+            return b"derived"
+
+    source_sha = hashlib.sha256(CONTENT).hexdigest()
+    blobs = MemoryBlobs()
+    blobs.blobs[source_sha] = CONTENT
+    repo = _list_assets(asset(sha256=source_sha))
+    existence = RecordingExistence(present=failure != "product_missing")
+    if failure == "foreign_product":
+        repo.get_returns = asset(product_key="other-product", sha256=source_sha)
+    elif failure == "sha_drift":
+        repo.get_returns = asset(sha256=sha_tag(99))
+    elif failure == "asset_missing":
+        repo = MemoryGalleryRepository()
+    renderer = Renderer()
+    service = GalleryQueryService(
+        gallery=repo, media_blobs=blobs, existence=existence,
+        thumbnail_renderer=renderer,
+    )
+    expected = (NotFoundError if failure in {"product_missing", "asset_missing"}
+                else InvalidStateError)
+    with pytest.raises(expected):
+        service.read_thumbnail(_KEY, source_sha, ctx())
+    assert renderer.calls == 0
+
+
+def test_thumbnail_cached_bytes_do_not_bypass_read_revocation() -> None:
+    class Renderer:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def render(self, content: bytes, *, sha256: str) -> bytes:
+            self.calls += 1
+            return b"derived"
+
+    source_sha = hashlib.sha256(CONTENT).hexdigest()
+    blobs = MemoryBlobs()
+    blobs.blobs[source_sha] = CONTENT
+    renderer = Renderer()
+    service = GalleryQueryService(
+        gallery=_list_assets(asset(sha256=source_sha)), media_blobs=blobs,
+        existence=RecordingExistence(), thumbnail_renderer=renderer,
+    )
+    service.read_thumbnail(_KEY, source_sha, ctx())
+    with pytest.raises(PermissionDeniedError):
+        service.read_thumbnail(_KEY, source_sha, ctx(caps=(Capability.PRODUCT_WRITE,)))
+    assert renderer.calls == 1
+
+
+@pytest.mark.parametrize("bad_result", [None, "not-bytes", b""])
+def test_thumbnail_renderer_invalid_result_is_stable(bad_result: object) -> None:
+    class Renderer:
+        def render(self, content: bytes, *, sha256: str):
+            return bad_result
+
+    source_sha = hashlib.sha256(CONTENT).hexdigest()
+    blobs = MemoryBlobs()
+    blobs.blobs[source_sha] = CONTENT
+    service = GalleryQueryService(
+        gallery=_list_assets(asset(sha256=source_sha)), media_blobs=blobs,
+        existence=RecordingExistence(), thumbnail_renderer=Renderer(),
+    )
+    with pytest.raises(InvalidStateError) as exc:
+        service.read_thumbnail(_KEY, source_sha, ctx())
+    assert exc.value.details == {"field": "thumbnail", "reason": "renderer_invalid"}
+
+
 def test_read_allows_viewer_then_missing_association_is_not_found() -> None:
     # viewer 有 read 能力 → 通过授权与存在性检查；随后缺关联 → NotFound。
     service, fakes = build_query_ports()

@@ -441,6 +441,44 @@ def test_read_returns_bytes_mime_and_strong_etag_for_whitelist() -> None:
         assert query.read_calls[0][1] == sha
 
 
+def test_thumbnail_route_uses_thumbnail_method_and_no_store() -> None:
+    source_sha = sha_tag(17)
+    derived = b"synthetic-webp-thumbnail"
+
+    class ThumbnailQuery(RecordingQuery):
+        def __init__(self) -> None:
+            super().__init__()
+            self.thumbnail_calls: list[tuple[Any, Any, Any]] = []
+
+        def read_thumbnail(self, product_key: object, sha256: object, context: object) -> MediaContent:
+            self.thumbnail_calls.append((product_key, sha256, context))
+            return MediaContent(
+                sha256=hashlib.sha256(derived).hexdigest(),
+                image_format="webp", content=derived,
+            )
+
+    query = ThumbnailQuery()
+    app = build_app(query=query)
+    with client(app, "alice") as c:
+        response = c.get(f"{gallery_url()}/{source_sha}?rendition=thumbnail")
+    assert response.status_code == 200, response.text
+    assert response.content == derived
+    assert response.headers["content-type"] == "image/webp"
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["etag"] == f'"{hashlib.sha256(derived).hexdigest()}"'
+    assert len(query.thumbnail_calls) == 1
+    assert query.read_calls == []
+
+
+def test_unknown_thumbnail_rendition_is_rejected_without_service_call() -> None:
+    query = RecordingQuery()
+    app = build_app(query=query)
+    with client(app, "alice") as c:
+        response = c.get(f"{gallery_url()}/{sha_tag(18)}?rendition=small")
+    assert response.status_code == 400
+    assert query.read_calls == []
+
+
 def test_read_missing_association_passthroughs_application_404() -> None:
     query = RecordingQuery(
         read_fail=NotFoundError(

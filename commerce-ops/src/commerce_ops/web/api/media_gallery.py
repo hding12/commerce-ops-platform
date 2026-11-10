@@ -484,17 +484,43 @@ def create_gallery_router(
     def read_gallery_media(
         product_key: str,
         sha256: str,
+        rendition: str = "original",
         ctx: ExecutionContext = Depends(web_execution_context),
     ) -> Response:
         key = _require_product_key(product_key)
         asset_sha = _require_sha256(sha256)
-        content = _require_media_content(query_service.read(key, asset_sha, ctx))
+        if rendition == "original":
+            content = _require_media_content(query_service.read(key, asset_sha, ctx))
+        elif rendition == "thumbnail":
+            thumbnail_reader = getattr(query_service, "read_thumbnail", None)
+            if not callable(thumbnail_reader):
+                raise InvalidStateError(
+                    "gallery thumbnail rendition is unavailable",
+                    details={"field": "rendition", "reason": "unavailable"},
+                )
+            content = _require_media_content(
+                thumbnail_reader(key, asset_sha, ctx)
+            )
+        else:
+            raise InvalidArgumentError(
+                "gallery rendition is invalid",
+                details={"field": "rendition", "reason": "unsupported"},
+            )
         # 身份 fail-closed：内容寻址结果必须与请求中已清洗 sha 完全一致；漂移时
         # 在任何 bytes 访问/返回之前拒绝（不回显错误 SHA 或内容）。
-        if content.sha256 != asset_sha:
+        if rendition == "original" and content.sha256 != asset_sha:
             raise InvalidStateError(
                 _MSG_DEPENDENCY,
                 details={"field": "sha256",
+                         "reason": _REASON_SERVICE_RESULT_INVALID},
+            )
+        if rendition == "thumbnail" and (
+            content.image_format != "webp"
+            or content.sha256 != hashlib.sha256(content.content).hexdigest()
+        ):
+            raise InvalidStateError(
+                _MSG_DEPENDENCY,
+                details={"field": "thumbnail",
                          "reason": _REASON_SERVICE_RESULT_INVALID},
             )
         content_type = _CONTENT_TYPE_BY_FORMAT.get(content.image_format)
@@ -509,7 +535,8 @@ def create_gallery_router(
         return Response(
             content=content.content,
             media_type=content_type,
-            headers={"ETag": etag},
+            headers={"ETag": etag, **({"Cache-Control": "private, no-store"}
+                                      if rendition == "thumbnail" else {})},
         )
 
     return router

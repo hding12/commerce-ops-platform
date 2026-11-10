@@ -79,6 +79,7 @@ __all__ = [
     "GalleryAssetView",
     "GalleryImageFacts",
     "GalleryImageProbe",
+    "GalleryThumbnailRenderer",
     "GalleryMutationSubmitter",
     "GalleryQueryService",
     "GalleryRegistrationRequest",
@@ -266,6 +267,14 @@ class GalleryImageProbe(Protocol):
 
     def probe(self, content: bytes) -> GalleryImageFacts:
         """解码给定 bytes；返回稳定事实或抛 ``ValidationFailedError``。"""
+
+
+@runtime_checkable
+class GalleryThumbnailRenderer(Protocol):
+    """Infrastructure 的固定 Gallery 缩略图转换 Port。"""
+
+    def render(self, content: bytes, *, sha256: str) -> bytes:
+        """返回与源内容身份校验过的固定预设 WebP。"""
 
 
 @runtime_checkable
@@ -869,7 +878,7 @@ class GalleryQueryService:
     不写任何存储。
     """
 
-    __slots__ = ("_gallery", "_media_blobs", "_existence")
+    __slots__ = ("_gallery", "_media_blobs", "_existence", "_thumbnail_renderer")
 
     def __init__(
         self,
@@ -877,13 +886,19 @@ class GalleryQueryService:
         gallery: ProductGalleryRepository,
         media_blobs: MediaBlobRepository,
         existence: ProductExistenceQuery,
+        thumbnail_renderer: GalleryThumbnailRenderer | None = None,
     ) -> None:
         _require_dependency(gallery, ProductGalleryRepository, "gallery")
         _require_dependency(media_blobs, MediaBlobRepository, "media_blobs")
         _require_dependency(existence, ProductExistenceQuery, "existence")
+        if (thumbnail_renderer is not None
+                and not isinstance(thumbnail_renderer, GalleryThumbnailRenderer)):
+            raise _invalid("thumbnail_renderer", _REASON_REQUEST_INVALID,
+                           "thumbnail renderer dependency is invalid")
         self._gallery = gallery
         self._media_blobs = media_blobs
         self._existence = existence
+        self._thumbnail_renderer = thumbnail_renderer
 
     # ------------------------------------------------------------ list
 
@@ -929,6 +944,30 @@ class GalleryQueryService:
             image_format=asset.image_format,
             content=content,
         )
+
+    def read_thumbnail(
+        self, product_key: object, sha256: object, context: object,
+    ) -> MediaContent:
+        """每次重新授权并核验素材归属后读取固定的 480px WebP 衍生图。"""
+        if self._thumbnail_renderer is None:
+            raise InvalidStateError(
+                "gallery thumbnail rendition is unavailable",
+                details={"field": "rendition", "reason": "unavailable"},
+            )
+        key = clean_required_token(product_key, field="product_key")
+        asset_sha = _require_sha256(sha256)
+        self._require_read(context)
+        self._require_product_exists(key)
+        self._get_asset(key, asset_sha)
+        content = self._get_blob(asset_sha)
+        rendered = self._thumbnail_renderer.render(content, sha256=asset_sha)
+        if not isinstance(rendered, bytes) or not rendered:
+            raise InvalidStateError(
+                "gallery thumbnail renderer returned invalid content",
+                details={"field": "thumbnail", "reason": "renderer_invalid"},
+            )
+        return MediaContent(sha256=hashlib.sha256(rendered).hexdigest(),
+                            image_format="webp", content=rendered)
 
     # ------------------------------------------------------------ 校验
 
