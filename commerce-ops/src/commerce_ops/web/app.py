@@ -89,12 +89,12 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from starlette.staticfiles import StaticFiles
 
 from commerce_ops.application.contracts import ErrorCode
 from commerce_ops.application.contracts.errors import ConfigurationError
 
 from . import pages
+from .frontend_static import FrontendStaticFiles
 from .api import (
     ChannelApiServices,
     IntakeAiScheduler,
@@ -810,7 +810,7 @@ def create_app(
         from .api.machine_catalog import create_machine_catalog_router
         app.include_router(create_catalog_classification_router(catalog_classification, prefix="/machine/v1/catalog"))
         app.include_router(create_machine_catalog_router(product_catalog, catalog_classification))
-    app.mount("/static", StaticFiles(directory=str(STATIC_DIR), check_dir=False), name="static")
+    app.mount("/static", FrontendStaticFiles(directory=str(STATIC_DIR), check_dir=False), name="static")
 
     # -- S3-04D3：Intake 显式组合装配（校验已在 FastAPI 构造前完成） --------
     # 进入本段即代表组合合法：Intake 页面与 API 同时挂载（不半启用）。
