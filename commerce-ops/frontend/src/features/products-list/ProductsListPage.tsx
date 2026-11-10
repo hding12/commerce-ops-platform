@@ -200,10 +200,11 @@ export function ProductsListPage() {
 
   const load = useCallback(async (signal?: AbortSignal, preserveCatalogOnError = false) => {
     const sequence = ++loadSequence.current;
+    const current = () => !signal?.aborted && sequence === loadSequence.current;
     const taxonomyPromise = apiRequest(TAXONOMY_API, { signal, schema: z.object({ data: z.unknown() }).passthrough() })
-      .then((value) => ({ status: "fulfilled" as const, value }), (reason: unknown) => ({ status: "rejected" as const, reason }));
+      .then((value) => { if (!current()) return; try { setTaxonomy(validateTaxonomy(value)); setTaxonomyError(""); } catch (cause) { setTaxonomy(null); setTaxonomyError(titleError(cause)); } setTaxonomyLoaded(true); }, (reason: unknown) => { if (!current()) return; setTaxonomy(null); setTaxonomyError(titleError(reason)); setTaxonomyLoaded(true); });
     const publicationPromise = apiRequest("/api/v1/channel/catalog-publications", { signal, schema: publicationsEnvelopeSchema })
-      .then((value) => ({ status: "fulfilled" as const, value }), (reason: unknown) => ({ status: "rejected" as const, reason }));
+      .then((value) => { if (!current()) return; setPublications(value.data.products); setPublicationError(""); setPublicationLoaded(true); }, (reason: unknown) => { if (!current()) return; setPublications({}); setPublicationError(titleError(reason)); setPublicationLoaded(false); });
     const catalogResult = await Promise.allSettled([
       apiRequest(CATALOG_API, { signal, schema: z.object({ data: z.object({ items: z.array(z.unknown()) }).passthrough() }).passthrough() }),
     ]).then(([result]) => result);
@@ -217,15 +218,7 @@ export function ProductsListPage() {
       } catch (cause) { setError(titleError(cause)); if (!preserveCatalogOnError) setProducts([]); }
     } else { setError(titleError(catalogResult.reason)); if (!preserveCatalogOnError) setProducts([]); }
     setLoading(false);
-    const [taxonomyResult, publicationResult] = await Promise.all([taxonomyPromise, publicationPromise]);
-    if (signal?.aborted || sequence !== loadSequence.current) return;
-    if (taxonomyResult.status === "fulfilled") {
-      try { const next = validateTaxonomy(taxonomyResult.value); setTaxonomy(next); setTaxonomyError(""); }
-      catch (cause) { setTaxonomy(null); setTaxonomyError(titleError(cause)); }
-    } else { setTaxonomy(null); setTaxonomyError(titleError(taxonomyResult.reason)); }
-    setTaxonomyLoaded(true);
-    if (publicationResult.status === "fulfilled") { setPublications(publicationResult.value.data.products); setPublicationError(""); setPublicationLoaded(true); }
-    else { setPublications({}); setPublicationError(titleError(publicationResult.reason)); setPublicationLoaded(false); }
+    await Promise.allSettled([taxonomyPromise, publicationPromise]);
   }, []);
   // Initial read synchronizes this view with the mounted route's APIs.
   // eslint-disable-next-line react-hooks/set-state-in-effect

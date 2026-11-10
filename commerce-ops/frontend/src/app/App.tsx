@@ -104,7 +104,7 @@ function ProductProfileRoute() {
       navigate({ pathname: `/products/${encodeURIComponent(productKey)}/channels`, search: location.search }, { replace: true });
     }
   }, [location.hash, location.search, navigate, productKey]);
-  return <ProductProfilePage key={productKey} productKey={productKey} externalRevision={revision} measurementsSlot={(disabled) => <ProductSizeMeasurementsSection productKey={productKey} disabled={disabled} onRevisionChange={setRevision} />} />;
+  return <ProductProfilePage key={productKey} productKey={productKey} externalRevision={revision} measurementsSlot={(disabled) => <Suspense fallback={<section className="profile-slot" aria-label="尺码与测量"><p role="status">正在加载尺码与测量…</p></section>}><ProductSizeMeasurementsSection productKey={productKey} disabled={disabled} onRevisionChange={setRevision} /></Suspense>} />;
 }
 
 function ProductMediaRoute({ view }: { view: "gallery" | "hero" | "detail" }) {

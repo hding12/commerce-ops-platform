@@ -27,6 +27,22 @@ function routerSearch() { return new URL(`http://router.local${screen.getByTestI
 afterEach(() => { vi.unstubAllGlobals(); sessionStorage.clear(); document.querySelector('meta[name="app-actor"]')?.remove(); window.history.replaceState({}, "", "/products"); });
 
 describe("ProductsListPage", () => {
+  it("shows taxonomy-filtered catalog while publication data remains pending", async () => {
+    setActor("taxonomy-fast");
+    let releasePublication!: (response: Response) => void;
+    const publication = new Promise<Response>((resolve) => { releasePublication = resolve; });
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/products/catalog")) return Promise.resolve(json({ items: [product] }));
+      if (url.endsWith("/catalog/classifications")) return Promise.resolve(json(tax().data));
+      return publication;
+    }));
+    renderPage("/preview/products?category=leaf");
+    expect(await screen.findByRole("heading", { name: "Alfombra" })).toBeInTheDocument();
+    expect(screen.getByText("正在读取发布信息…")).toBeInTheDocument();
+    releasePublication(json(publications));
+  });
+
   it("shows catalog cards while taxonomy and publication requests are still pending", async () => {
     setActor("catalog-fast");
     let releaseAuxiliary!: (response: Response) => void;

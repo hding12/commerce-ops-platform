@@ -23,6 +23,25 @@ function installProfileFetch(post: (url: string, init: RequestInit) => Response 
 }
 
 describe("ProductProfilePage", () => {
+  it("renders detail while management, source and notes remain pending", async () => {
+    document.head.innerHTML = '<meta name="app-actor" content="alice"><meta name="app-role" content="EDITOR">';
+    let release!: (response: Response) => void;
+    const managementPending = new Promise<Response>((resolve) => { release = resolve; });
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/management")) return managementPending;
+      if (url.endsWith("/detail")) return Promise.resolve(envelope(detail));
+      if (url.endsWith("/source-description")) return new Promise<Response>(() => {});
+      if (url.endsWith("/intake-notes")) return Promise.reject(new Error("synthetic notes failure"));
+      return Promise.reject(new Error(`Unexpected URL ${url}`));
+    }));
+    render(<MemoryRouter><ProductProfilePage productKey="p-1" /></MemoryRouter>);
+    expect(await screen.findByRole("heading", { name: "Zapato" })).toBeInTheDocument();
+    expect(screen.getByText("p-1")).toBeInTheDocument();
+    release(envelope(management));
+    await waitFor(() => expect(screen.getByRole("button", { name: "编辑商品资料" })).toBeEnabled());
+  });
+
   function renderNavigationFixture() {
     Object.defineProperty(HTMLDialogElement.prototype, "showModal", { configurable: true, value() { this.setAttribute("open", ""); } });
     Object.defineProperty(HTMLDialogElement.prototype, "close", { configurable: true, value() { this.removeAttribute("open"); } });
