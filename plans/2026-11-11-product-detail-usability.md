@@ -1,6 +1,6 @@
 # 商品详情可用性梳理与修复
 
-用户允许React与旧版不同，要求实际可用，并明确禁止子代理。本轮全由Codex主代理在独立 `codex/product-profile-usability` 工作树完成；基线 `147b683b`。未部署。
+用户允许React与旧版不同，要求实际可用，并明确禁止子代理。本轮全由Codex主代理在独立 `codex/product-profile-usability` 工作树完成；基线 `147b683b`。已于2026-11-11部署为 `71e36362-react`；见[发布验收](evidence/2026-11-11-product-detail-usability-release.md)。
 
 采用项目Impeccable critique核对任务流程，再用ui-ux-pro-max、frontend-design约束布局与实现；brainstorming用于明确局部改进方向。保留现有浅色运营工作台、系统字体、配色、权限和业务流程，遵守“avoid unnecessary secondary labels and descriptions. let the layout do the explaining”。不安装上游引擎或额外依赖。
 
