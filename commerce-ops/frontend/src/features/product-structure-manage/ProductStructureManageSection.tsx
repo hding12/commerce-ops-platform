@@ -1,3 +1,4 @@
+import { useStructureDraft } from "../product-structure-page/structureDraftContext";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import {
@@ -61,6 +62,7 @@ function ProductStructureManageContent({ productKey, actor, disabled, refreshRev
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<PendingState>(() => readPending(actor, productKey));
+  useStructureDraft("product-structure-manage", Boolean(archiveVariantId && (reason || confirmed)) || busy);
   const requestSequence = useRef(0);
   const previousRefreshRevision = useRef(refreshRevision);
   const disabledRef = useRef(disabled);

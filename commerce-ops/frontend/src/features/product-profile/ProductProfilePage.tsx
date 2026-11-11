@@ -1,3 +1,4 @@
+import { useProductWorkspace, useProductIdentity } from "../../shared/components/productWorkspaceContext";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { z } from "zod";
@@ -96,6 +97,9 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
   const [imageAttempt, setImageAttempt] = useState(0);
   const requestSequence = useRef(0);
   const writable = !error && !needsRefresh && managementState === "ready" && Boolean(management) && !disabled && !detail?.merged_target && Boolean(actor) && canWriteFromMeta() && !pendingState.value && !pendingState.invalid && !busy;
+  const embedded = useProductWorkspace();
+  const updateIdentity = useProductIdentity();
+  useEffect(() => { if (detail) updateIdentity?.(detail); }, [detail, updateIdentity]);
   const href = useMemo(() => apiPath(productKey, "detail"), [productKey]);
   const currentHref = useHref(useLocation());
   const sourceDirty = sourceEditor && (sourceValue !== sourceSavedValue || Boolean(sourceReason.trim()));
@@ -261,7 +265,7 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
       <div className="profile-actions"><button type="button" ref={continueEditingButton} onClick={continueEditing}>继续编辑</button><button type="button" onClick={discardAndNavigate}>放弃更改</button></div>
     </dialog>
     {detail.merged_target && <section className="profile-alert" aria-label="商品已合并"><div><strong>此商品已合并</strong><p>历史记录保留在本页；后续维护请使用合并后的商品。</p></div><Link to={`/products/${encodeURIComponent(detail.merged_target)}`}>打开合并后的商品</Link></section>}
-    <Link className="profile-back" to="/products">商品列表</Link>
+    {!embedded && <><Link className="profile-back" to="/products">商品列表</Link>
     <header className="page-head profile-heading">
       <div className="profile-thumbnail" aria-label="商品主图">
         {detail.thumbnail_sha256 ? imageFailed ? <div role="status">图片加载失败<button type="button" onClick={() => { setImageFailed(false); setImageAttempt((value) => value + 1); }}>重新加载图片</button></div> : <img src={`/api/v1/products/${encodeURIComponent(productKey)}/gallery/${encodeURIComponent(detail.thumbnail_sha256)}?rendition=thumbnail${imageAttempt ? `&retry=${imageAttempt}` : ""}`} alt={detail.name} onError={() => setImageFailed(true)} /> : <span>暂无主图</span>}
@@ -271,7 +275,9 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
       </div>
       <details className="profile-revision"><summary>Revision #{detail.revision_number}</summary><small>{detail.revision_id}</small></details>
     </header>
-    {!detail.merged_target && <nav className="profile-navigation" aria-label="商品功能导航">
+    </>}
+    {embedded && <header className="profile-local-heading"><h1>商品资料</h1><a href="#profile-measurements">尺码与测量 ↓</a><details className="profile-revision"><summary>Revision #{detail.revision_number}</summary><small>{detail.revision_id}</small></details></header>}
+    {!embedded && !detail.merged_target && <nav className="profile-navigation" aria-label="商品功能导航">
       <div><a href="#profile-description" aria-current="page">商品资料</a><a href="#profile-measurements">尺码与测量</a><Link to={`/products/${encodeURIComponent(productKey)}/styles`}>款式与变体</Link><Link to={`/products/${encodeURIComponent(productKey)}/sales-packaging`}>销售包装</Link><Link to={`/products/${encodeURIComponent(productKey)}/inventory`}>库存与分配</Link></div>
       <div><Link to={`/products/${encodeURIComponent(productKey)}/hero`}>主图版本</Link><Link to={`/products/${encodeURIComponent(productKey)}/detail-media`}>详情图</Link><Link to={`/products/${encodeURIComponent(productKey)}/gallery`}>素材库</Link><Link to={`/products/${encodeURIComponent(productKey)}/media/diagnostics#diagnostics`}>媒体诊断</Link></div>
       <div><Link to={`/products/${encodeURIComponent(productKey)}/channels`}>渠道链接与状态</Link>{detail.status === "active" && canWriteFromMeta() && <Link to={`/channel/plans/new?product_key=${encodeURIComponent(productKey)}`}>去渠道发布</Link>}</div>
@@ -281,7 +287,7 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
     {document.querySelector<HTMLMetaElement>('meta[name="app-role"]')?.content.trim().toUpperCase() === "VIEWER" && <p role="note">当前为 Viewer（只读）角色：可查看商品资料，但不可编辑或归档。</p>}
     {pendingState.invalid && <section className="profile-alert" role="alert">发现无法验证的未决请求，已禁止继续写入。刷新页面并核对服务端状态；不会自动重放。</section>}
     {pendingState.value && <section className="profile-alert" role="status"><div><strong>上次请求结果未知</strong><p>请求已按当前身份与商品保存，可使用原幂等键安全重试。</p></div><button type="button" disabled={busy || disabled} onClick={retryPending}>用原请求重试</button></section>}
-    <section className="card" id="profile-description"><div className="profile-section-head"><h2>商品资料</h2></div>
+    <section className="card" id="profile-description">{!embedded && <div className="profile-section-head"><h2>商品资料</h2></div>}
       {management ? <><div className="profile-description"><h3>商品描述</h3><p>{management.description || "尚未填写商品描述"}</p></div>{(detail.merged_target || management.blockers.length > 0) && <p className="profile-status-copy">{detail.merged_target ? "此商品已合并，仅保留历史查看；请在合并后的商品上继续维护。" : `当前限制：${management.blockers.map(managementBlockerLabel).join("；")}`}</p>}{!detail.merged_target && <><div className="profile-actions">{management.actions.map((item) => <button type="button" key={item} disabled={!writable || action !== null} onClick={() => startAction(item)}>{titleOfAction[item]}</button>)}</div>
         {action && (
           <form className="profile-form" onSubmit={submitManagement}>

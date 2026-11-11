@@ -17,3 +17,7 @@
 @media (max-width: 640px) {
   .product-structure-page { width: calc(100% - 28px); padding-top: 18px; }
 }
+
+.structure-leave-dialog { max-width: min(480px,calc(100vw - 32px)); border: 1px solid var(--border); border-radius: 8px; padding: 24px; }
+.structure-leave-dialog::backdrop { background: #17252466; }
+.structure-leave-dialog > div { display: flex; justify-content: flex-end; gap: 12px; }

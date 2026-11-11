@@ -1,0 +1,82 @@
+.product-workspace { padding-top: 24px; padding-bottom: 40px; }
+.pw-heading { display: flex; align-items: center; gap: 24px; padding-bottom: 24px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.pw-back { color: var(--muted); text-decoration: none; white-space: nowrap; padding: 8px 0; }
+.pw-identity { display: flex; gap: 16px; align-items: center; flex: 1; min-width: 0; }
+.pw-image { width: 64px; height: 64px; flex-shrink: 0; border: 1px solid var(--border); background: var(--surface); border-radius: 8px; display: grid; place-items: center; overflow: hidden; }
+.pw-image img { width: 100%; height: 100%; object-fit: contain; }
+.pw-image span { font-size: 11px; color: var(--muted); }
+.pw-title { min-width: 0; }
+.pw-title strong { font-size: 20px; line-height: 1.35; overflow-wrap: anywhere; display: block; }
+.pw-title p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+.pw-publish { padding: 8px 16px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); text-decoration: none; white-space: nowrap; }
+.pw-read-error { width: 100%; color: var(--err); display: flex; gap: 12px; }
+.pw-body { display: grid; grid-template-columns: 168px minmax(0,1fr); gap: 32px; align-items: start; padding-top: 24px; }
+.pw-navigation { position: sticky; top: 16px; display: grid; gap: 16px; }
+.pw-nav-group { display: grid; gap: 4px; }
+.pw-nav-group + .pw-nav-group { border-top: 1px solid var(--border); padding-top: 16px; }
+.pw-navigation a { color: var(--muted); padding: 10px 12px; border-radius: 6px; text-decoration: none; font-size: 14px; }
+.pw-navigation a:hover { color: var(--ink); background: #eeece5; }
+.pw-navigation a[aria-current="page"] { color: var(--primary); background: var(--primary-soft); font-weight: 650; box-shadow: inset 3px 0 var(--primary); }
+.pw-content { min-width: 0; }
+.pw-content > main, .pw-content > section { width: 100%; max-width: none; margin: 0; padding: 0; }
+.pw-content h1 { font-size: 22px; }
+.pw-content .profile-local-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.pw-content .profile-local-heading h1 { margin: 0; }
+.pw-content .pm-hero-layout { grid-template-columns: minmax(240px,.85fr) minmax(0,1.15fr); }
+.pw-content .pm-hero-card:has(.pm-hero-select[aria-pressed="true"]) { border-color: var(--primary); box-shadow: inset 3px 0 var(--primary); }
+.pw-content .sales-packaging-product-key, .pw-content .sales-packaging-kicker { display: none; }
+.pw-content .pm-binding-row { flex-wrap: wrap; }
+.pw-content .pm-bind-tools { max-width: 100%; }
+.pw-content:only-child { grid-column: 1 / -1; }
+@media (max-width: 1050px) { .pw-body { grid-template-columns: 144px minmax(0,1fr); gap: 20px; } .pw-content .pm-hero-layout { grid-template-columns: 1fr; } }
+@media (max-width: 720px) {
+ .product-workspace { padding: 16px; }
+ .pw-heading { gap: 12px; padding-bottom: 16px; }
+ .pw-back { width: 100%; padding: 0; font-size: 13px; }
+ .pw-image { width: 48px; height: 48px; }
+ .pw-title strong { font-size: 17px; }
+ .pw-title p { font-size: 12px; }
+ .pw-publish { padding: 8px; font-size: 12px; }
+ .pw-body { display: block; padding-top: 0; }
+ .pw-navigation { position: sticky; top: 0; z-index: 5; display: flex; gap: 8px; padding: 12px 0; background: var(--bg); overflow-x: auto; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
+ .pw-nav-group { display: flex; gap: 4px; flex-shrink: 0; }
+ .pw-nav-group + .pw-nav-group { padding: 0 0 0 8px; border-top: 0; border-left: 1px solid var(--border); }
+ .pw-navigation a { white-space: nowrap; padding: 10px; }
+ .pw-content .profile-local-heading { flex-wrap: wrap; }
+}
+
+/* Image identification stays ahead of auxiliary controls. */
+.pw-content .pm-panel { border-radius: 8px; box-shadow: none; }
+.pw-content .pm-panel-head { align-items: center; padding-bottom: 12px; }
+.pw-content .pm-panel-head h2 { font-size: 16px; margin: 0; }
+.pw-content .pm-create-disclosure { margin-bottom: 4px; }
+.pm-create-disclosure > summary { width: fit-content; color: var(--primary); cursor: pointer; padding: 8px 0; font-size: 14px; }
+.pm-create-disclosure[open] > summary { margin-bottom: 8px; }
+.pm-version-thumbnail { width: 64px; height: 80px; object-fit: contain; background: #f7f7f3; border-radius: 4px; }
+.pm-hero-select:has(.pm-version-thumbnail) { display: grid; grid-template-columns: 64px minmax(0,1fr); column-gap: 12px; justify-content: start; }
+.pm-version-thumbnail { grid-column: 1; grid-row: 1 / 3; }
+.pm-hero-select strong, .pm-hero-select .pm-status { grid-column: 2; }
+.pm-hero-select strong { overflow-wrap: anywhere; }
+.pm-hero-select .pm-status { align-self: start; }
+.pm-shop-count { justify-self: start; }
+.pw-content .pm-hero-editor { padding: 16px; border-radius: 8px; }
+.pw-content .pm-editor-title { margin-bottom: 0; }
+.pw-content .pm-shop-usage { margin-top: 4px; padding-top: 12px; }
+.pw-content .pm-binding-row > div:first-child:has(.pm-binding-thumb) { grid-template-columns: 96px minmax(0,1fr); column-gap: 16px; align-items: start; width: 100%; }
+.pw-content .pm-binding-row > div:first-child > strong, .pw-content .pm-binding-row > div:first-child > span { grid-column: 2; }
+.pw-content .pm-binding-thumb { grid-column: 1; grid-row: 1 / 3; width: 96px; height: 120px; }
+.pw-content .pm-binding-row > div:first-child > strong { align-self: end; }
+.pw-content .pm-binding-row > div:first-child > span { align-self: start; }
+@media (max-width: 720px) {
+ .pw-content .pm-hero-list { grid-auto-flow: column; grid-auto-columns: minmax(224px,85%); overflow-x: auto; padding: 0 0 8px; scroll-snap-type: x proximity; }
+ .pw-content .pm-hero-card { scroll-snap-align: start; }
+ .pw-content .pm-page-head { flex-direction: row; }
+ .pw-content .pm-page-head .pm-button { flex-shrink: 0; }
+ .pw-content .pm-hero-layout { min-width: 0; }
+ .pw-content .pm-panel { padding: 12px; }
+ .pw-content .pm-panel-head { flex-direction: row; }
+ .pw-content .pm-binding-row > div:first-child:has(.pm-binding-thumb) { grid-template-columns: 72px minmax(0,1fr); column-gap: 12px; }
+ .pw-content .pm-binding-thumb { width: 72px; height: 96px; }
+}
+
+.pw-image-retry { border: 0; background: transparent; color: var(--primary); padding: 4px; cursor: pointer; font-size: 11px; }

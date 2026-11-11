@@ -1,3 +1,4 @@
+import { useStructureDraft } from "../product-structure-page/structureDraftContext";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { z } from "zod";
 import { ApiError, apiRequest } from "../../shared/api/client";
@@ -79,6 +80,7 @@ function ProductStructureCreateContent({ productKey, actor, disabled, refreshRev
     const stored = readStored(pendingStorageKey(actor, productKey, "upload"), (value): value is PendingUpload => isValidPendingUpload(value, actor, productKey));
     return { pending: stored.value, invalid: stored.invalid };
   });
+  useStructureDraft("product-structure-create", Boolean(kind && (name || initialVariantName || Object.values(dimensionValues).some(Boolean) || Object.keys(fieldValues).length || selectedMedia.length)) || busy || uploadBusy);
   const sequence = useRef(0);
   const suggestionSequence = useRef(0);
   const previousRefreshRevision = useRef(refreshRevision);

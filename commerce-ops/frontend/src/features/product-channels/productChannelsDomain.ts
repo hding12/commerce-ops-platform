@@ -18,6 +18,7 @@ export type ChannelListing = UnknownRecord & {
   lifecycle_status: string;
   members: ListingMember[];
   frozen_plan_members?: UnknownRecord[];
+  frozen_hero_version_refs?: string[];
   effective_members?: UnknownRecord[];
 };
 export type ChannelAccount = UnknownRecord & { channel_account_key: string; channel: string; display_name: string; status: string };
@@ -51,6 +52,7 @@ function parseListing(value: unknown): ChannelListing | null {
     || !nullableString(value.external_listing_id) || !nonEmpty(value.lifecycle_status) || !Array.isArray(value.members)) return null;
   const members = value.members.map(parseMember);
   if (members.some((item) => item === null)) return null;
+  if (value.frozen_hero_version_refs !== undefined && (!Array.isArray(value.frozen_hero_version_refs) || !value.frozen_hero_version_refs.every(nonEmpty))) return null;
   if (value.frozen_plan_members !== undefined && (!Array.isArray(value.frozen_plan_members) || !value.frozen_plan_members.every(record))) return null;
   if (value.effective_members !== undefined && (!Array.isArray(value.effective_members) || !value.effective_members.every(record))) return null;
   return { ...value, members: members as ListingMember[] } as ChannelListing;

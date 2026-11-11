@@ -2,6 +2,7 @@ import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "
 import { Link, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 import { ErrorState, LoadingState } from "../shared/components/States";
 
+import { ProductWorkspace } from "./ProductWorkspace";
 import { WorkspaceNavigation } from "./WorkspaceNavigation";
 import { WorkspaceHome } from "./WorkspaceHome";
 
@@ -150,13 +151,17 @@ export function App() {
             <Route path="/" element={<WorkspaceHome />} />
             <Route path="/info" element={<PreviewInfo />} />
             <Route path="/products" element={<ProductsListPage />} />
-            <Route path="/products/:productKey/styles" element={<ProductStructureRoute />} />
-            <Route path="/products/:productKey/sales-packaging" element={<SalesPackagingRoute />} />
-            <Route path="/products/:productKey/gallery" element={<ProductMediaRoute view="gallery" />} />
-            <Route path="/products/:productKey/media/diagnostics" element={<ProductMediaDiagnosticsRoute />} />
-            <Route path="/products/:productKey/hero" element={<ProductMediaRoute view="hero" />} />
-            <Route path="/products/:productKey/detail-media" element={<ProductMediaRoute view="detail" />} />
-            <Route path="/products/:productKey/inventory" element={<ProductInventoryRoute />} />
+            <Route path="/products/:productKey" element={<ProductWorkspace />}>
+              <Route index element={<ProductProfileRoute />} />
+              <Route path="styles" element={<ProductStructureRoute />} />
+              <Route path="sales-packaging" element={<SalesPackagingRoute />} />
+              <Route path="gallery" element={<ProductMediaRoute view="gallery" />} />
+              <Route path="media/diagnostics" element={<ProductMediaDiagnosticsRoute />} />
+              <Route path="hero" element={<ProductMediaRoute view="hero" />} />
+              <Route path="detail-media" element={<ProductMediaRoute view="detail" />} />
+              <Route path="inventory" element={<ProductInventoryRoute />} />
+              <Route path="channels" element={<ProductChannelsRoute />} />
+            </Route>
             <Route path="/channel" element={<ChannelOverviewPage />} />
             <Route path="/channel/accounts/:channelAccountKey" element={<ChannelAccountRoute />} />
             <Route path="/channel/listings/:channelAccountKey/:listingKey" element={<ChannelListingRoute />} />
@@ -165,7 +170,6 @@ export function App() {
             <Route path="/channel/content" element={<PublishedContentPage />} />
             <Route path="/channel/costing" element={<ChannelCostingPage />} />
             <Route path="/channel/inventory" element={<ChannelInventoryPage />} />
-            <Route path="/products/:productKey/channels" element={<ProductChannelsRoute />} />
             <Route path="/channel/plans/:planId/recovery" element={<PublishRecoveryRoute />} />
             <Route path="/intake" element={<IntakePage />} />
             <Route path="/intake/:sessionId" element={<IntakeSessionRoute />} />
@@ -174,7 +178,6 @@ export function App() {
             <Route path="/sales/aftersales" element={<SalesPage view="aftersales" />} />
             <Route path="/promotions" element={<PromotionsPage />} />
             <Route path="/ads" element={<AdsAnalyticsPage />} />
-            <Route path="/products/:productKey" element={<ProductProfileRoute />} />
             <Route path="/channel/plans/new" element={<PublishDraftPage key={draftScope} />} />
             <Route path="/channel/plans/:planId" element={<ChannelPlanResultPage />} />
             <Route path="*" element={<NotFound />} />

@@ -1,0 +1,39 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, expect, it, vi } from "vitest";
+import { HeroShopUsage } from "./HeroShopUsage";
+import { useHeroShopUsage } from "./useHeroShopUsage";
+import { parseProductChannelIndex } from "../product-channels/productChannelsDomain";
+const accounts = [{ channel_account_key: "a", channel: "paris", display_name: "合成店铺 A", status: "active" }, { channel_account_key: "b", channel: "mercado_libre", display_name: "合成店铺 B", status: "active" }];
+const listing = (key: string, account: string, state: string, refs?: string[]) => ({ listing_key: key, product_key: "p", channel: account === "a" ? "paris" : "mercado_libre", channel_account_key: account, external_listing_id: `EXT-${key}`, lifecycle_status: state, members: [], frozen_hero_version_refs: refs });
+const payload = { data: { product_key: "p", accounts, visible_accounts: accounts, listings: [listing("1", "a", "active", ["h1"]), listing("2", "a", "active", ["h1"]), listing("3", "b", "stopped", ["h1"]), listing("4", "b", "stopping", ["h1"]), listing("5", "b", "active"), listing("6", "a", "active", ["h2"])] } };
+afterEach(() => vi.unstubAllGlobals());
+it("groups current shops once, separates history and uncertainty, and never guesses unknown images", () => {
+ const index = parseProductChannelIndex(payload, "p")!;
+ const { rerender } = render(<MemoryRouter><HeroShopUsage heroId="h1" usage={{ productKey: "p", index, retry: vi.fn() }} /></MemoryRouter>);
+ expect(screen.getAllByText("合成店铺 A")).toHaveLength(1);
+ expect(screen.getByText("历史关联 · 1")).toBeVisible();
+ expect(screen.getByText("待核对的关联 · 1")).toBeVisible();
+ expect(screen.getByText(/另有 1 条渠道链接/)).toBeVisible();
+ expect(screen.getByRole("link", { name: "EXT-1" })).toHaveAttribute("href", "/channel/listings/a/1");
+ expect(screen.queryByRole("link", { name: "EXT-6" })).not.toBeInTheDocument();
+ rerender(<MemoryRouter><HeroShopUsage heroId="unused" usage={{ productKey: "p", index, retry: vi.fn() }} /></MemoryRouter>);
+ expect(screen.getByText("暂无可确认的有效店铺关联")).toBeVisible();
+ expect(screen.queryByText("合成店铺 A")).not.toBeInTheDocument();
+});
+it("rejects malformed hero references and cross-product payloads", () => {
+ expect(parseProductChannelIndex({data:{...payload.data, listings:[{...payload.data.listings[0],frozen_hero_version_refs:[42]}]}},"p")).toBeNull();
+ expect(parseProductChannelIndex(payload,"other")).toBeNull();
+});
+function Harness() { const usage = useHeroShopUsage("p", true); return <HeroShopUsage heroId="h1" usage={usage} />; }
+it("does not turn failed or denied queries into zero usage and retries read-only", async () => {
+ let denied = true;
+ const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => { expect(init?.method ?? "GET").toBe("GET"); return denied ? new Response(JSON.stringify({ error: { code: "forbidden" } }), {status:403}) : new Response(JSON.stringify(payload)); });
+ vi.stubGlobal("fetch", fetchMock);
+ render(<MemoryRouter><Harness /></MemoryRouter>);
+ await screen.findByText("没有查看店铺关联的权限");
+ expect(screen.queryByText("暂无可确认的有效店铺关联")).not.toBeInTheDocument();
+ denied = false; fireEvent.click(screen.getByRole("button",{name:"重试店铺查询"}));
+ await screen.findByText("合成店铺 A");
+ await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+});

@@ -1,3 +1,4 @@
+import { useProductWorkspace } from "../../shared/components/productWorkspaceContext";
 import { Link } from "react-router-dom";
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
 import {
@@ -97,6 +98,7 @@ function SkuScopeFilter({ value, onChange }: { value: "active" | "all"; onChange
 }
 
 export function ProductInventoryPage({ productKey }: { productKey: string }) {
+  const embedded = useProductWorkspace();
   const identity = roleMeta();
   const [workspaceData, setWorkspaceData] = useState<JsonRecord | null>(null);
   const [workspaceProductKey, setWorkspaceProductKey] = useState("");
@@ -587,10 +589,10 @@ export function ProductInventoryPage({ productKey }: { productKey: string }) {
   const editorError = operationError;
 
   return <main id="main" tabIndex={-1} className="product-inventory-page">
-    <nav className="pi-crumb" aria-label="面包屑"><Link to="/products">返回商品列表</Link><span>/</span><Link to={`/products/${encodeURIComponent(productKey)}`}>商品资料</Link><span>/</span><span aria-current="page">库存与分配</span></nav>
+    {!embedded && <nav className="pi-crumb" aria-label="面包屑"><Link to="/products">返回商品列表</Link><span>/</span><Link to={`/products/${encodeURIComponent(productKey)}`}>商品资料</Link><span>/</span><span aria-current="page">库存与分配</span></nav>}
     <header className="pi-identity" aria-busy={loading}>
-      <div className="pi-cover">{typeof workspace?.cover_sha256 === "string" ? <img src={`/api/v1/products/${encodeURIComponent(productKey)}/gallery/${encodeURIComponent(workspace.cover_sha256)}`} alt="商品缩略图" /> : <span>识别封面</span>}</div>
-      <div className="pi-identity-main"><p className="pi-kicker">库存与分配</p><h1>{text(workspace?.product_name, loading ? "正在载入商品名称…" : "商品库存")}</h1><p className="pi-key">{productKey}</p>
+      {!embedded && <div className="pi-cover">{typeof workspace?.cover_sha256 === "string" ? <img src={`/api/v1/products/${encodeURIComponent(productKey)}/gallery/${encodeURIComponent(workspace.cover_sha256)}`} alt="商品缩略图" /> : <span>识别封面</span>}</div>}
+      <div className="pi-identity-main"><h1>{embedded ? "库存与分配" : text(workspace?.product_name, loading ? "正在载入商品名称…" : "商品库存")}</h1>{!embedded && <p className="pi-key">{productKey}</p>}
         <dl className="pi-meta"><div><dt>状态</dt><dd>{text(workspace?.product_status)}</dd></div><div><dt>类型</dt><dd>{text(workspace?.product_type_key)}</dd></div><div><dt>当前 Revision</dt><dd>{numberText(workspace?.revision_number)}</dd></div><div><dt>活动 SKU</dt><dd>{summary.active}</dd></div></dl>
         <p className="pi-live" role="status" aria-live="polite">{loading ? "正在载入商品库存与占用…" : error || notice}</p>
       </div>

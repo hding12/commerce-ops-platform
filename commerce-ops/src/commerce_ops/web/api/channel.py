@@ -1882,6 +1882,10 @@ def _execute_product_listings(
                         frozen_members.append(member.to_public())
                     if len(frozen_members) == len(listing.members):
                         projected["frozen_plan_members"] = frozen_members
+                        # Publish-time evidence, never a claim about live remote pictures.
+                        # Rebound listings keep their original product's media provenance.
+                        if listing.product_key == product_key:
+                            projected["frozen_hero_version_refs"] = list(plan.hero_version_refs)
                         if frozen_packaging is not None:
                             projected["frozen_packaging"] = frozen_packaging
         bindings = bindings_by_listing.get((listing.channel_account_key, listing.listing_key), [])

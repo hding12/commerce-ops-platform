@@ -101,6 +101,7 @@ def test_product_api_keeps_associated_accounts_and_projects_visible_account_dire
     assert all("credential_ref" not in item for item in body["data"]["visible_accounts"])
     assert all(item["product_key"] == "prod-1" for item in body["data"]["listings"])
     listing = body["data"]["listings"][0]
+    assert listing["frozen_hero_version_refs"] == ["hero-v1"]
     assert len(listing["frozen_plan_members"]) == len(listing["members"])
     assert listing["frozen_plan_members"][0]["internal_sku"] == listing["members"][0]["internal_sku"]
 
@@ -425,3 +426,25 @@ def test_product_api_keeps_origin_identity_and_adds_effective_packaging():
     with pytest.raises(Exception) as exc:
         _execute_product_listings(BoundQuery(), product_key="merged-target", ctx=ctx_for(Role.VIEWER))
     assert getattr(exc.value, "code", None) is not None
+
+
+def test_missing_plan_does_not_invent_hero_usage() -> None:
+    store = FakeChannelStore().seed(make_account())
+    confirm_scenario(store, ctx_for(Role.VIEWER), plan_id="missing-hero-plan")
+    store._plans.clear()
+    response = _execute_product_listings(ChannelQueryService(store=store), product_key="prod-1", ctx=ctx_with_capabilities(Capability.READ))
+    rows = json.loads(response.body)["data"]["listings"]
+    assert rows and all("frozen_hero_version_refs" not in row for row in rows)
+
+
+def test_hero_usage_projection_requires_read_and_retains_identity_validation() -> None:
+    from commerce_ops.application.contracts import PermissionDeniedError, InvalidStateError
+    store = FakeChannelStore().seed(make_account())
+    confirm_scenario(store, ctx_for(Role.VIEWER), plan_id="hero-evidence")
+    query = ChannelQueryService(store=store)
+    with pytest.raises(PermissionDeniedError):
+        _execute_product_listings(query, product_key="prod-1", ctx=ctx_with_capabilities())
+    original = store._plans["hero-evidence"]
+    store._plans["hero-evidence"] = replace(original, source_revision_id="different-revision")
+    with pytest.raises(InvalidStateError):
+        _execute_product_listings(query, product_key="prod-1", ctx=ctx_with_capabilities(Capability.READ))

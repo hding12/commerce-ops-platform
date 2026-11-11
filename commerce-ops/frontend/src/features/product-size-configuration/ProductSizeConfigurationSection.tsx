@@ -1,3 +1,4 @@
+import { useStructureDraft } from "../product-structure-page/structureDraftContext";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useInRouterContext } from "react-router-dom";
 import { ApiError, apiRequest } from "../../shared/api/client";
@@ -99,6 +100,7 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
   const [heroes, setHeroes] = useState<SizeHero[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [sizeText, setSizeText] = useState("");
+  const [draftBaseline, setDraftBaseline] = useState(JSON.stringify([[], "", "", []]));
   const [heroId, setHeroId] = useState("");
   const [retireIds, setRetireIds] = useState<string[]>([]);
   const [pending, setPending] = useState<PendingSizeConfiguration | null>(null);
@@ -117,6 +119,7 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
   const callbackRef = useRef(onRevisionChange);
   const configuredCallbackRef = useRef(onConfigured);
   const pendingRef = useRef(pending);
+  useStructureDraft("product-size-configuration", (!loading && JSON.stringify([selectedIds, sizeText, heroId, retireIds]) !== draftBaseline) || busy);
   const busyRef = useRef(false);
   const invalidPendingRef = useRef(invalidPending);
   const previousContextRef = useRef<string | null>(null);
@@ -162,6 +165,7 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
         if (!nextWorkspace || !nextHeroes) throw new Error("商品工作区或主图版本返回格式无法识别，请重新读取。");
         setWorkspace(nextWorkspace); setHeroes(nextHeroes);
         if (stored) {
+          setDraftBaseline(JSON.stringify([stored.body.source_variant_ids, stored.body.sizes.join(", "), stored.body.hero_version_id, stored.body.retire_variant_ids]));
           setSelectedIds(stored.body.source_variant_ids);
           setSizeText(stored.body.sizes.join(", "));
           setHeroId(stored.body.hero_version_id);
@@ -172,6 +176,7 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
           const sources = [...nextWorkspace.options].sort((a, b) =>
             Number(Boolean(b.detail_media.length && covered.has(b.variant_id)))
             - Number(Boolean(a.detail_media.length && covered.has(a.variant_id))));
+          setDraftBaseline(JSON.stringify([groupSizeSources(sources).map((source) => source.variant_id), defaultSizes(nextWorkspace.options).join(", "), nextHeroes.length === 1 ? nextHeroes[0]!.hero_version_id : "", []]));
           setSelectedIds(groupSizeSources(sources).map((source) => source.variant_id));
           setSizeText(defaultSizes(nextWorkspace.options).join(", "));
           setHeroId(nextHeroes.length === 1 ? nextHeroes[0]!.hero_version_id : "");
@@ -246,6 +251,7 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
       if (!current()) return;
       setWorkspace(latest); setPending(null); pendingRef.current = null; setInvalidPending(false); setNeedsRefresh(false);
       setSelectedIds([]); setConfirmation(null); setRetireIds([]);
+      setDraftBaseline(JSON.stringify([[], sizeText, heroId, []]));
       setStatus(`配置完成：新增 ${result.created_count} 个，复用 ${result.reused_count} 个，归档 ${result.retired_count} 个。`);
       callbackRef.current?.(result.revision_id);
       configuredCallbackRef.current?.({ result, request, workspace: latest });

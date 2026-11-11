@@ -160,7 +160,9 @@ describe("React application shell", () => {
       const { App: AppWithDelayedMeasurements } = await import("./App");
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/products/p-d16"]}><AppWithDelayedMeasurements /></MemoryRouter></QueryClientProvider>);
-      expect(await screen.findByRole("heading", { name: "Synthetic D16 Product" })).toBeInTheDocument();
+      expect(await screen.findByText("Synthetic D16 Product")).toBeInTheDocument();
+      expect(await screen.findByRole("heading", { level: 1, name: "商品资料" })).toBeInTheDocument();
+      expect(screen.getByRole("navigation", { name: "商品功能导航" })).toBeInTheDocument();
       expect(screen.getByText("正在加载尺码与测量…")).toBeInTheDocument();
       releaseChunk({ ProductSizeMeasurementsSection: () => <section>测量模块已载入</section> });
       expect(await screen.findByText("测量模块已载入")).toBeInTheDocument();
