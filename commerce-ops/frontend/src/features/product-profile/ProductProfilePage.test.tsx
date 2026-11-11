@@ -23,6 +23,113 @@ function installProfileFetch(post: (url: string, init: RequestInit) => Response 
 }
 
 describe("ProductProfilePage", () => {
+  it("shows the saved description and the existing channel entry without entering edit", async () => {
+    document.head.innerHTML = '<meta name="app-actor" content="alice"><meta name="app-role" content="EDITOR">';
+    sessionStorage.clear(); installProfileFetch();
+    render(<MemoryRouter><ProductProfilePage productKey="p-1" /></MemoryRouter>);
+    expect(await screen.findByText("Formal")).toBeVisible();
+    expect(screen.getByRole("link", { name: "渠道链接与状态" })).toHaveAttribute("href", "/products/p-1/channels");
+  });
+
+  it("protects management and note drafts when leaving through a page link", async () => {
+    document.head.innerHTML = '<meta name="app-actor" content="alice"><meta name="app-role" content="EDITOR">';
+    sessionStorage.clear(); installProfileFetch(); renderNavigationFixture();
+    await screen.findByRole("button", { name: "编辑商品资料" });
+    fireEvent.click(screen.getByRole("button", { name: "编辑商品资料" }));
+    fireEvent.change(screen.getByLabelText("商品名称（es-CL）"), { target: { value: "Nuevo nombre" } });
+    fireEvent.change(screen.getByLabelText("内部核对说明"), { target: { value: "待保存核对" } });
+    fireEvent.click(screen.getByRole("link", { name: "商品列表" }));
+    expect(screen.getByRole("alertdialog", { name: "有未保存的更改" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "继续编辑" }));
+    expect(screen.getByLabelText("商品名称（es-CL）")).toHaveValue("Nuevo nombre");
+    expect(screen.getByLabelText("内部核对说明")).toHaveValue("待保存核对");
+    expect(screen.getByRole("button", { name: "移除到历史区" })).toBeDisabled();
+  });
+
+  it("preserves another section's draft after saving an intake note", async () => {
+    document.head.innerHTML = '<meta name="app-actor" content="alice"><meta name="app-role" content="EDITOR">';
+    sessionStorage.clear(); installProfileFetch();
+    render(<MemoryRouter><ProductProfilePage productKey="p-1" /></MemoryRouter>);
+    await screen.findByRole("button", { name: "编辑商品资料" });
+    fireEvent.click(screen.getByRole("button", { name: "编辑商品资料" }));
+    fireEvent.change(screen.getByLabelText("商品名称（es-CL）"), { target: { value: "Conservar nombre" } });
+    fireEvent.click(screen.getByRole("button", { name: "编辑原始描述" }));
+    fireEvent.change(screen.getByLabelText("原始描述"), { target: { value: "保留来源输入" } });
+    fireEvent.change(screen.getByLabelText("内部核对说明"), { target: { value: "已核对" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存核对说明" }));
+    await screen.findByText("已保存。", { selector: "span" });
+    expect(screen.getByLabelText("商品名称（es-CL）")).toHaveValue("Conservar nombre");
+    expect(screen.getByLabelText("原始描述")).toHaveValue("保留来源输入");
+  });
+
+  it("loads an authorized thumbnail and offers a retry after image failure", async () => {
+    document.head.innerHTML = '<meta name="app-actor" content="alice"><meta name="app-role" content="EDITOR">';
+    sessionStorage.clear();
+    const original = installProfileFetch();
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith("/detail") ? Promise.resolve(envelope({ ...detail, thumbnail_sha256: "a".repeat(64) })) : original(input, init)));
+    render(<MemoryRouter><ProductProfilePage productKey="p-1" /></MemoryRouter>);
+    const image = await screen.findByRole("img", { name: "Zapato" });
+    expect(image).toHaveAttribute("src", `/api/v1/products/p-1/gallery/${"a".repeat(64)}?rendition=thumbnail`);
+    fireEvent.error(image);
+    fireEvent.click(screen.getByRole("button", { name: "重新加载图片" }));
+    expect(screen.getByRole("img", { name: "Zapato" })).toHaveAttribute("src", expect.stringContaining("retry=1"));
+  });
+
+  it("distinguishes a successful save from a failed auxiliary refresh", async () => {
+    document.head.innerHTML = '<meta name="app-actor" content="alice"><meta name="app-role" content="EDITOR">';
+    sessionStorage.clear(); let saved = false;
+    const original = installProfileFetch(() => { saved = true; return envelope({ ok: true }); });
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => saved && String(input).endsWith("/source-description") ? Promise.resolve(new Response("{}", { status: 503 })) : original(input, init)));
+    render(<MemoryRouter><ProductProfilePage productKey="p-1" /></MemoryRouter>);
+    await screen.findByRole("button", { name: "编辑商品资料" });
+    fireEvent.click(screen.getByRole("button", { name: "编辑商品资料" }));
+    fireEvent.change(screen.getByLabelText("变更理由"), { target: { value: "校正" } });
+    fireEvent.click(screen.getByRole("button", { name: "确认编辑商品资料" }));
+    expect(await screen.findByText(/已保存，但部分最新资料读取失败/)).toBeVisible();
+    expect(original.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
+  it("keeps drafts visible and guarded when a background detail refresh fails", async () => {
+    document.head.innerHTML = '<meta name="app-actor" content="alice"><meta name="app-role" content="EDITOR">';
+    sessionStorage.clear(); let detailReads = 0;
+    const original = installProfileFetch();
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/detail") && ++detailReads > 1) return Promise.resolve(new Response("{}", { status: 503 }));
+      if (url.endsWith("/source-description")) return Promise.resolve(new Response("{}", { status: 503 }));
+      return original(input, init);
+    }));
+    renderNavigationFixture();
+    await screen.findByRole("button", { name: "编辑商品资料" });
+    fireEvent.click(screen.getByRole("button", { name: "编辑商品资料" }));
+    fireEvent.change(screen.getByLabelText("商品名称（es-CL）"), { target: { value: "Conservar borrador" } });
+    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    await screen.findByRole("button", { name: "重新读取商品资料" });
+    expect(screen.getByLabelText("商品名称（es-CL）")).toHaveValue("Conservar borrador");
+    expect(screen.getByRole("button", { name: "确认编辑商品资料" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("link", { name: "商品列表" }));
+    expect(screen.getByRole("alertdialog", { name: "有未保存的更改" })).toBeInTheDocument();
+  });
+
+  it("retains the note-only dirty guard when notes fail to refresh", async () => {
+    document.head.innerHTML = '<meta name="app-actor" content="alice"><meta name="app-role" content="EDITOR">';
+    sessionStorage.clear(); let noteReads = 0;
+    const original = installProfileFetch();
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/intake-notes") && ++noteReads > 1) return Promise.resolve(new Response("{}", { status: 503 }));
+      if (url.endsWith("/source-description")) return Promise.resolve(new Response("{}", { status: 503 }));
+      return original(input, init);
+    }));
+    renderNavigationFixture();
+    await screen.findByLabelText("内部核对说明");
+    fireEvent.change(screen.getByLabelText("内部核对说明"), { target: { value: "保留核对草稿" } });
+    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    await screen.findByText("核对记录读取失败。");
+    fireEvent.click(screen.getByRole("link", { name: "商品列表" }));
+    expect(screen.getByRole("alertdialog", { name: "有未保存的更改" })).toBeInTheDocument();
+  });
+
   it("renders detail while management, source and notes remain pending", async () => {
     document.head.innerHTML = '<meta name="app-actor" content="alice"><meta name="app-role" content="EDITOR">';
     let release!: (response: Response) => void;
@@ -307,6 +414,7 @@ describe("ProductProfilePage", () => {
     fireEvent.change(screen.getByLabelText("变更理由"), { target: { value: "校正文案" } });
     fireEvent.click(screen.getByRole("button", { name: "确认编辑商品资料" }));
     expect(await screen.findByText(/已被其他操作更新/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "确认编辑商品资料" })).toBeDisabled();
     expect(screen.getByLabelText("商品描述")).toHaveValue("人工修订内容");
     expect(screen.getByLabelText("变更理由")).toHaveValue("校正文案");
     fireEvent.click(screen.getByRole("button", { name: "获取最新版本" }));
@@ -337,6 +445,7 @@ describe("ProductProfilePage", () => {
     fireEvent.change(screen.getByLabelText("变更理由"), { target: { value: "revision conflict" } });
     fireEvent.click(screen.getByRole("button", { name: "确认编辑商品资料" }));
     expect(await screen.findByText(/已被其他操作更新/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "确认编辑商品资料" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "获取最新版本" }));
     expect(await screen.findByText(/部分资料未能读取/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "获取最新版本" })).toBeInTheDocument();

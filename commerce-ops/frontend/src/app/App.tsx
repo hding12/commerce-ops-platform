@@ -96,6 +96,7 @@ function ProductProfileRoute() {
   const location = useLocation();
   const navigate = useNavigate();
   const [revision, setRevision] = useState<string>();
+  const [measurementDirty, setMeasurementDirty] = useState(false);
   useEffect(() => {
     if (!productKey) return;
     if (location.hash === "#detail-styles") {
@@ -104,7 +105,7 @@ function ProductProfileRoute() {
       navigate({ pathname: `/products/${encodeURIComponent(productKey)}/channels`, search: location.search }, { replace: true });
     }
   }, [location.hash, location.search, navigate, productKey]);
-  return <ProductProfilePage key={productKey} productKey={productKey} externalRevision={revision} measurementsSlot={(disabled) => <Suspense fallback={<section className="profile-slot" aria-label="尺码与测量"><p role="status">正在加载尺码与测量…</p></section>}><ProductSizeMeasurementsSection productKey={productKey} disabled={disabled} onRevisionChange={setRevision} /></Suspense>} />;
+  return <ProductProfilePage key={productKey} productKey={productKey} externalRevision={revision} externalDirty={measurementDirty} measurementsSlot={(disabled) => <Suspense fallback={<section className="profile-slot" aria-label="尺码与测量"><p role="status">正在加载尺码与测量…</p></section>}><ProductSizeMeasurementsSection productKey={productKey} disabled={disabled} onRevisionChange={setRevision} onDirtyChange={setMeasurementDirty} /></Suspense>} />;
 }
 
 function ProductMediaRoute({ view }: { view: "gallery" | "hero" | "detail" }) {

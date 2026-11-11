@@ -29,7 +29,7 @@
 .profile-form textarea,.profile-note textarea { resize:vertical; }
 .profile-confirm { display:flex!important; align-items:flex-start; gap:9px!important; color:var(--warn); }
 .profile-confirm input { margin-top:5px; }
-.profile-source { max-height:360px; overflow:auto; padding:14px; border:1px solid var(--border); border-radius:var(--radius); background:#fbfaf7; white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; }
+.profile-source { max-height:200px; overflow:auto; padding:14px; border:1px solid var(--border); border-radius:var(--radius); background:#fbfaf7; white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; }
 .profile-notes { display:grid; gap:12px; }
 .profile-note { padding:16px; border:1px solid var(--border); border-radius:var(--radius); background:#fbfaf7; }
 .profile-note header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
@@ -43,3 +43,36 @@
 .profile-slot { padding:18px; margin:16px 0; border:1px dashed var(--border); border-radius:var(--radius); color:var(--muted); }
 .profile-slot h2 { margin:0; color:var(--ink); font-size:1rem; }
 @media (max-width:760px) { .profile-heading,.profile-section-head { align-items:flex-start; flex-direction:column; } .profile-identity { grid-template-columns:1fr; } .profile-revision { justify-items:start; } .profile-alert { align-items:flex-start; flex-direction:column; } }
+
+/* 商品识别、任务入口、正式资料优先；沿用工作台字体与配色。 */
+.product-profile { max-width: 1280px; }
+.profile-back { display:inline-flex; padding:8px 0; margin-bottom:12px; }
+.profile-heading { align-items:center; gap:20px; }
+.profile-heading-copy { flex:1; }
+.profile-thumbnail { flex:0 0 144px; width:144px; height:144px; display:grid; place-items:center; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); overflow:hidden; color:var(--muted); }
+.profile-thumbnail img { width:100%; height:100%; object-fit:contain; }
+.profile-thumbnail > div { display:grid; gap:8px; padding:8px; text-align:center; font-size:.85rem; }
+.profile-navigation { display:flex; flex-wrap:wrap; gap:8px 20px; margin:24px 0; padding:12px; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); }
+.profile-navigation > div { display:flex; flex-wrap:wrap; gap:4px; }
+.profile-navigation a { display:inline-flex; align-items:center; min-height:40px; padding:8px 10px; border-radius:6px; text-decoration:none; }
+.profile-navigation a:hover,.profile-navigation a[aria-current] { background:var(--primary-soft); }
+.profile-description h3 { margin:0 0 8px; font-size:.95rem; color:var(--muted); font-weight:500; }
+.profile-description p { margin:0 0 16px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.profile-feedback { position:sticky; top:8px; z-index:2; display:flex; flex-wrap:wrap; align-items:center; gap:12px; border:1px solid var(--primary); }
+.profile-form { max-width:none; }
+.product-profile button:disabled { opacity:.5; cursor:not-allowed; }
+.product-profile dialog { max-width:min(480px,calc(100vw - 32px)); border:1px solid var(--border); border-radius:var(--radius); padding:24px; }
+.product-profile dialog::backdrop { background:rgb(0 0 0 / 35%); }
+#profile-description { scroll-margin-top:80px; }
+@media(max-width:760px) {
+  .profile-heading { display:grid; grid-template-columns:88px minmax(0,1fr); gap:12px; }
+  .profile-thumbnail { width:88px; height:88px; }
+  .profile-revision { grid-column:2; }
+  .profile-navigation { gap:8px; }
+  .profile-navigation > div { width:100%; }
+  .product-profile .card { padding:16px; }
+  .profile-note header { flex-wrap:wrap; }
+}
+
+.profile-measurements-card > .size-measurements { margin:0; }
+#profile-measurements { scroll-margin-top:80px; }

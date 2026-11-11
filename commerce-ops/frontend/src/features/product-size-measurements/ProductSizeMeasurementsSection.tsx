@@ -10,6 +10,7 @@ export type ProductSizeMeasurementsSectionProps = {
   productKey: string;
   disabled?: boolean;
   onRevisionChange?: (revision: string) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 };
 
 const common = [
@@ -70,7 +71,7 @@ function clearPersistedPending(request: Pending) {
   try { window.sessionStorage.removeItem(storageKeyFor(request.productKey, request.actor)); } catch { /* keep unknown durable intent */ }
 }
 
-export function ProductSizeMeasurementsSection({ productKey, disabled = false, onRevisionChange }: ProductSizeMeasurementsSectionProps) {
+export function ProductSizeMeasurementsSection({ productKey, disabled = false, onRevisionChange, onDirtyChange }: ProductSizeMeasurementsSectionProps) {
   const context = `${productKey}\u001f${actorKey()}`;
   const [data, setData] = useState<SizeMeasurementsData | null>(null);
   const [drafts, setDrafts] = useState<MeasurementRecord[]>([]);
@@ -95,6 +96,9 @@ export function ProductSizeMeasurementsSection({ productKey, disabled = false, o
   const pendingRef = useRef<Pending | null>(pending);
   const disabledRef = useRef(disabled);
   const revisionCallbackRef = useRef(onRevisionChange);
+  const hasUnsavedChanges = editing && !pending && (Boolean(reason.trim()) || JSON.stringify(drafts) !== JSON.stringify(data?.records ?? []));
+  useEffect(() => { onDirtyChange?.(hasUnsavedChanges); }, [hasUnsavedChanges, onDirtyChange]);
+  useEffect(() => () => { onDirtyChange?.(false); }, [onDirtyChange]);
   useLayoutEffect(() => {
     contextRef.current = context;
     actorRef.current = actorKey();
@@ -144,7 +148,7 @@ export function ProductSizeMeasurementsSection({ productKey, disabled = false, o
             const restored = rawIntent ? parsePendingSizeMeasurementIntent(rawIntent, productKey, actor) : null;
             if (!restored) setDrafts(structuredClone(parsed.records));
             baseRef.current = structuredClone(parsed.records);
-            if (!restored && !rawIntent) setStatus(parsed.records.length ? `已读取 ${parsed.records.length} 条记录。` : "尚无尺码测量记录。");
+            if (!restored && !rawIntent) setStatus(parsed.records.length ? `已读取 ${parsed.records.length} 条记录。` : "");
             else if (restored) { setPending(restored); pendingRef.current = restored; setDrafts(structuredClone(restored.body.records)); setReason(restored.body.change_reason); }
             setLoadError(false);
           }).catch((error: unknown) => {

@@ -56,12 +56,12 @@ const titleOfAction: Record<Action, string> = { edit: "编辑商品资料", arch
 const isRevisionConflict = (error: unknown) => error instanceof ApiError && (error.code === "version_conflict" || ["revision_conflict", "revision_chain_mismatch"].includes(error.reason ?? ""));
 const errorText = (error: unknown) => isRevisionConflict(error) ? "商品已被其他操作更新。你输入的内容仍保留，请获取最新版本后再核对并提交。" : error instanceof Error ? error.message : "请求未完成，请核对当前状态后再继续。";
 
-export function ProductProfilePage(props: { productKey: string; disabled?: boolean; measurementsSlot?: (disabled: boolean) => ReactNode; externalRevision?: string }) {
+export function ProductProfilePage(props: { productKey: string; disabled?: boolean; measurementsSlot?: (disabled: boolean) => ReactNode; externalRevision?: string; externalDirty?: boolean }) {
   const actor = actorFromMeta();
   return <ProductProfileContent key={`${actor ?? "missing"}:${props.productKey}`} {...props} />;
 }
 
-function ProductProfileContent({ productKey, disabled = false, measurementsSlot, externalRevision }: { productKey: string; disabled?: boolean; measurementsSlot?: (disabled: boolean) => ReactNode; externalRevision?: string }) {
+function ProductProfileContent({ productKey, disabled = false, measurementsSlot, externalRevision, externalDirty = false }: { productKey: string; disabled?: boolean; measurementsSlot?: (disabled: boolean) => ReactNode; externalRevision?: string; externalDirty?: boolean }) {
   const actor = actorFromMeta();
   const [detail, setDetail] = useState<ProductDetail | null>(null);
   const [management, setManagement] = useState<Management | null>(null);
@@ -91,14 +91,22 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
   const navigationDialog = useRef<HTMLDialogElement>(null);
   const continueEditingButton = useRef<HTMLButtonElement>(null);
   const navigationAllowed = useRef(false);
+  const [editBaseline, setEditBaseline] = useState({ name: "", description: "" });
+  const [imageFailed, setImageFailed] = useState(false);
+  const [imageAttempt, setImageAttempt] = useState(0);
   const requestSequence = useRef(0);
-  const writable = managementState === "ready" && Boolean(management) && !disabled && !detail?.merged_target && Boolean(actor) && canWriteFromMeta() && !pendingState.value && !pendingState.invalid && !busy;
+  const writable = !error && !needsRefresh && managementState === "ready" && Boolean(management) && !disabled && !detail?.merged_target && Boolean(actor) && canWriteFromMeta() && !pendingState.value && !pendingState.invalid && !busy;
   const href = useMemo(() => apiPath(productKey, "detail"), [productKey]);
   const currentHref = useHref(useLocation());
   const sourceDirty = sourceEditor && (sourceValue !== sourceSavedValue || Boolean(sourceReason.trim()));
 
+  const managementDirty = Boolean(action && (reason.trim() || archiveConfirmed || (action === "edit" && (name !== editBaseline.name || description !== editBaseline.description))));
+  const notesDirty = notes.some((note) => (noteDrafts[note.note_id] ?? note.review_note ?? "") !== (note.review_note ?? ""));
+  const hasDrafts = sourceDirty || managementDirty || notesDirty || externalDirty;
+  const unsavedTitle = sourceDirty && !managementDirty && !notesDirty && !externalDirty ? "原始描述尚未保存" : "有未保存的更改";
+
   useEffect(() => {
-    if (!sourceDirty) return;
+    if (!hasDrafts) return;
     // Capture before React Router handles either page links or shell navigation.
     const guardLink = (event: MouseEvent) => {
       if (navigationAllowed.current || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -120,7 +128,7 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
       document.removeEventListener("click", guardLink, true);
       window.removeEventListener("beforeunload", guardUnload);
     };
-  }, [sourceDirty, currentHref]);
+  }, [hasDrafts, currentHref]);
 
   useEffect(() => {
     const dialog = navigationDialog.current;
@@ -139,6 +147,7 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
     if (!target) return;
     navigationDialog.current?.close();
     setNavigationTarget(null); setSourceValue(sourceSavedValue); setSourceReason(""); setSourceEditor(false);
+    setAction(null); setReason(""); setNoteDrafts(Object.fromEntries(notes.map((note) => [note.note_id, note.review_note ?? ""])));
     // Replay the chosen link once so Router basename and native link semantics remain intact.
     navigationAllowed.current = true;
     try { target.click(); } finally { navigationAllowed.current = false; }
@@ -168,13 +177,13 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
         setNotesState("ready");
         setNoteDrafts((drafts) => Object.fromEntries(items.map((item) => [item.note_id, drafts[item.note_id] ?? item.review_note ?? ""])));
         return true;
-      }, () => { if (current()) { setNotes([]); setNotesState("error"); } return false; }),
+      }, () => { if (current()) { if (!quiet) setNotes([]); setNotesState("error"); } return false; }),
     ];
     const detailResult = await detailPromise;
     if (!current()) { await Promise.allSettled(auxiliary); return false; }
     const detailOutcome = detailResult[0];
     const detailOk = detailOutcome.status === "fulfilled";
-    if (detailOutcome.status === "fulfilled") setDetail(detailOutcome.value.data); else { setDetail(null); setError(errorText(detailOutcome.reason)); }
+    if (detailOutcome.status === "fulfilled") setDetail(detailOutcome.value.data); else { if (!quiet) setDetail(null); setError(errorText(detailOutcome.reason)); }
     setLoading(false);
     const auxiliaryResults = await Promise.allSettled(auxiliary);
     if (!current()) return false;
@@ -195,7 +204,8 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
   }, [externalRevision, load]);
 
   const startAction = (next: Action) => {
-    if (!writable || !management?.actions.includes(next)) return;
+    if (!writable || action || !management?.actions.includes(next)) return;
+    setEditBaseline({ name: management.name, description: management.description ?? "" });
     setAction(next); setName(management.name); setDescription(management.description ?? ""); setReason(""); setArchiveConfirmed(false); setStatus("");
   };
   const freezePending = async (pending: Pending) => {
@@ -205,10 +215,13 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
     try {
       await apiRequest(pending.endpoint, { method: "POST", body: pending.body, idempotencyKey: pending.key, schema: z.object({ data: z.unknown() }).passthrough() });
       if (pending.action === "intake-note" && typeof pending.body.note_id === "string" && typeof pending.body.review_note === "string") setNoteDrafts((current) => ({ ...current, [pending.body.note_id as string]: pending.body.review_note as string }));
-      clearPending(pending.actor, productKey); setPendingState({ value: null, invalid: false }); setAction(null); setSourceEditor(false); setStatus("已保存。正在读取最新资料…");
+      clearPending(pending.actor, productKey); setPendingState({ value: null, invalid: false });
+      if (pending.action === "management") { setAction(null); setReason(""); }
+      if (pending.action === "source-description") { setSourceEditor(false); setSourceReason(""); }
+      setStatus("已保存。正在读取最新资料…");
       setNeedsRefresh(false);
-      await load();
-      setStatus("已保存。");
+      const refreshed = await load(undefined, pending.action !== "source-description", true);
+      setStatus(refreshed ? "已保存。" : "已保存，但部分最新资料读取失败，请重新读取；不要重复提交。");
     } catch (cause) {
       const known = cause instanceof ApiError && cause.status !== undefined && cause.status >= 400 && cause.status < 500;
       if (known) { clearPending(pending.actor, productKey); setPendingState({ value: null, invalid: false }); }
@@ -233,41 +246,43 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
     void freezePending({ actor: actor!, productKey, endpoint: apiPath(productKey, "source-description"), action: "source-description", key: requestKey(), body: { expected_revision_id: sourceRevisionId, source_description: sourceValue, change_reason: sourceReason.trim() } });
   };
   const retryPending = () => { if (pendingState.value && pendingState.value.actor === actorFromMeta()) void freezePending(pendingState.value); };
-  const refreshAfterConflict = () => { void load(undefined, true).then((refreshed) => { if (refreshed) { setNeedsRefresh(false); setStatus("已读取最新 Revision；所有输入仍保留，请核对版本后再提交。"); } else setStatus("部分资料未能读取；保留所有输入，请重新读取后再提交。"); }); };
+  const refreshAfterConflict = () => { void load(undefined, true, true).then((refreshed) => { if (refreshed) { setNeedsRefresh(false); setStatus("已读取最新 Revision；所有输入仍保留，请核对版本后再提交。"); } else setStatus("部分资料未能读取；保留所有输入，请重新读取后再提交。"); }); };
   const saveNote = (note: IntakeNote, value: string) => {
     if (!actor || !writable) return;
     void freezePending({ actor, productKey, endpoint: apiPath(productKey, "intake-notes"), action: "intake-note", key: requestKey(), body: { note_id: note.note_id, expected_version: note.version, review_note: value.trim() } });
   };
 
   if (loading) return <main id="main" tabIndex={-1} className="shell main product-profile"><p role="status">正在读取商品资料…</p></main>;
-  if (error || !detail) return <main id="main" tabIndex={-1} className="shell main product-profile"><section className="card"><h1>商品资料</h1><p role="alert">{error || "商品资料暂不可用。"}</p><div className="profile-actions"><button type="button" onClick={() => void load(undefined, true)}>重新读取</button><Link to="/products">返回商品列表</Link></div></section></main>;
+  if (!detail) return <main id="main" tabIndex={-1} className="shell main product-profile"><section className="card"><h1>商品资料</h1><p role="alert">{error || "商品资料暂不可用。"}</p><div className="profile-actions"><button type="button" onClick={() => void load(undefined, true, true)}>重新读取</button><Link to="/products">返回商品列表</Link></div></section></main>;
   return <main id="main" tabIndex={-1} className="shell main product-profile">
     <dialog ref={navigationDialog} role="alertdialog" aria-labelledby="source-unsaved-title" aria-describedby="source-unsaved-description" onCancel={(event) => { event.preventDefault(); continueEditing(); }}>
-      <h2 id="source-unsaved-title">原始描述尚未保存</h2>
-      <p id="source-unsaved-description">离开此页会丢失原始描述和修改理由中的未保存更改。</p>
+      <h2 id="source-unsaved-title">{unsavedTitle}</h2>
+      <p id="source-unsaved-description">离开此页会丢失尚未保存的输入。</p>
       <div className="profile-actions"><button type="button" ref={continueEditingButton} onClick={continueEditing}>继续编辑</button><button type="button" onClick={discardAndNavigate}>放弃更改</button></div>
     </dialog>
     {detail.merged_target && <section className="profile-alert" aria-label="商品已合并"><div><strong>此商品已合并</strong><p>历史记录保留在本页；后续维护请使用合并后的商品。</p></div><Link to={`/products/${encodeURIComponent(detail.merged_target)}`}>打开合并后的商品</Link></section>}
-    <header className="page-head profile-heading"><div><h1>{detail.name}</h1><p>{detail.product_type_key} <span className="profile-dot">·</span> {statusLabel(detail.status)}</p><p className="profile-key">{detail.product_key}</p></div><details className="profile-revision"><summary>Revision #{detail.revision_number}</summary><small>{detail.revision_id}</small></details></header>
-    <nav className="profile-actions" aria-label="商品功能导航">
-      <Link to="/products">商品列表</Link>
-      {!detail.merged_target && <>
-      <Link to={`/products/${encodeURIComponent(productKey)}/styles`}>款式与变体</Link>
-      <Link to={`/products/${encodeURIComponent(productKey)}/sales-packaging`}>销售包装</Link>
-      <Link to={`/products/${encodeURIComponent(productKey)}/inventory`}>库存与分配</Link>
-      <Link to={`/products/${encodeURIComponent(productKey)}/gallery`}>素材库</Link>
-      <Link to={`/products/${encodeURIComponent(productKey)}/hero`}>主图版本</Link>
-      <Link to={`/products/${encodeURIComponent(productKey)}/detail-media`}>详情图</Link>
-      <Link to={`/products/${encodeURIComponent(productKey)}/media/diagnostics#diagnostics`}>媒体诊断</Link>
-      {detail.status === "active" && canWriteFromMeta() && <Link to={`/channel/plans/new?product_key=${encodeURIComponent(productKey)}`}>去渠道发布</Link>}
-      </>}
-    </nav>
+    <Link className="profile-back" to="/products">商品列表</Link>
+    <header className="page-head profile-heading">
+      <div className="profile-thumbnail" aria-label="商品主图">
+        {detail.thumbnail_sha256 ? imageFailed ? <div role="status">图片加载失败<button type="button" onClick={() => { setImageFailed(false); setImageAttempt((value) => value + 1); }}>重新加载图片</button></div> : <img src={`/api/v1/products/${encodeURIComponent(productKey)}/gallery/${encodeURIComponent(detail.thumbnail_sha256)}?rendition=thumbnail${imageAttempt ? `&retry=${imageAttempt}` : ""}`} alt={detail.name} onError={() => setImageFailed(true)} /> : <span>暂无主图</span>}
+      </div>
+      <div className="profile-heading-copy"><h1>{detail.name}</h1><p>{detail.product_type_key} <span className="profile-dot">·</span> {statusLabel(detail.status)}</p><p className="profile-key">{detail.product_key}</p>
+        <div className="profile-counts" aria-label="款式与 SKU 数量"><span>{detail.style_count} 款式</span><span>{detail.active_variant_count} 活动 SKU</span>{detail.variant_count > detail.active_variant_count && <span>{detail.variant_count - detail.active_variant_count} 历史 SKU</span>}</div>
+      </div>
+      <details className="profile-revision"><summary>Revision #{detail.revision_number}</summary><small>{detail.revision_id}</small></details>
+    </header>
+    {!detail.merged_target && <nav className="profile-navigation" aria-label="商品功能导航">
+      <div><a href="#profile-description" aria-current="page">商品资料</a><a href="#profile-measurements">尺码与测量</a><Link to={`/products/${encodeURIComponent(productKey)}/styles`}>款式与变体</Link><Link to={`/products/${encodeURIComponent(productKey)}/sales-packaging`}>销售包装</Link><Link to={`/products/${encodeURIComponent(productKey)}/inventory`}>库存与分配</Link></div>
+      <div><Link to={`/products/${encodeURIComponent(productKey)}/hero`}>主图版本</Link><Link to={`/products/${encodeURIComponent(productKey)}/detail-media`}>详情图</Link><Link to={`/products/${encodeURIComponent(productKey)}/gallery`}>素材库</Link><Link to={`/products/${encodeURIComponent(productKey)}/media/diagnostics#diagnostics`}>媒体诊断</Link></div>
+      <div><Link to={`/products/${encodeURIComponent(productKey)}/channels`}>渠道链接与状态</Link>{detail.status === "active" && canWriteFromMeta() && <Link to={`/channel/plans/new?product_key=${encodeURIComponent(productKey)}`}>去渠道发布</Link>}</div>
+    </nav>}
+    {status && <div className="profile-feedback" role="status" aria-live="polite"><span>{status}</span>{needsRefresh && <button type="button" disabled={busy} onClick={refreshAfterConflict}>获取最新版本</button>}</div>}
+    {error && <section className="profile-alert" role="alert"><span>商品资料未能刷新：{error}</span><button type="button" disabled={busy} onClick={() => void load(undefined, true, true)}>重新读取商品资料</button></section>}
     {document.querySelector<HTMLMetaElement>('meta[name="app-role"]')?.content.trim().toUpperCase() === "VIEWER" && <p role="note">当前为 Viewer（只读）角色：可查看商品资料，但不可编辑或归档。</p>}
     {pendingState.invalid && <section className="profile-alert" role="alert">发现无法验证的未决请求，已禁止继续写入。刷新页面并核对服务端状态；不会自动重放。</section>}
     {pendingState.value && <section className="profile-alert" role="status"><div><strong>上次请求结果未知</strong><p>请求已按当前身份与商品保存，可使用原幂等键安全重试。</p></div><button type="button" disabled={busy || disabled} onClick={retryPending}>用原请求重试</button></section>}
-    <div className="profile-counts" aria-label="款式与 SKU 数量"><span>{detail.style_count} 款式</span><span>{detail.active_variant_count} 活动 SKU</span>{detail.variant_count > detail.active_variant_count && <span>{detail.variant_count - detail.active_variant_count} 历史 SKU</span>}</div>
-    <section className="card"><div className="profile-section-head"><h2>商品管理</h2></div>
-      {management ? <>{(detail.merged_target || management.blockers.length > 0) && <p className="profile-status-copy">{detail.merged_target ? "此商品已合并，仅保留历史查看；请在合并后的商品上继续维护。" : `当前限制：${management.blockers.map(managementBlockerLabel).join("；")}`}</p>}{!detail.merged_target && <><div className="profile-actions">{management.actions.map((item) => <button type="button" key={item} disabled={!writable} onClick={() => startAction(item)}>{titleOfAction[item]}</button>)}</div>
+    <section className="card" id="profile-description"><div className="profile-section-head"><h2>商品资料</h2></div>
+      {management ? <><div className="profile-description"><h3>商品描述</h3><p>{management.description || "尚未填写商品描述"}</p></div>{(detail.merged_target || management.blockers.length > 0) && <p className="profile-status-copy">{detail.merged_target ? "此商品已合并，仅保留历史查看；请在合并后的商品上继续维护。" : `当前限制：${management.blockers.map(managementBlockerLabel).join("；")}`}</p>}{!detail.merged_target && <><div className="profile-actions">{management.actions.map((item) => <button type="button" key={item} disabled={!writable || action !== null} onClick={() => startAction(item)}>{titleOfAction[item]}</button>)}</div>
         {action && (
           <form className="profile-form" onSubmit={submitManagement}>
             <h3>{titleOfAction[action]}</h3><p>{managementDescription(action)}</p>
@@ -280,12 +295,14 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
             <div className="profile-actions"><button type="submit" disabled={!writable || (action === "archive" && !archiveConfirmed)}>确认{titleOfAction[action]}</button><button type="button" disabled={busy} onClick={() => setAction(null)}>取消</button></div>
           </form>
         )}</>}
-      </> : managementState === "pending" ? <p role="status">正在读取商品管理状态…</p> : <p role="alert">商品管理状态读取失败。<button type="button" onClick={() => void load(undefined, true)}>重新读取</button></p>}
+      </> : managementState === "pending" ? <p role="status">正在读取商品管理状态…</p> : <p role="alert">商品管理状态读取失败。<button type="button" onClick={() => void load(undefined, true, true)}>重新读取</button></p>}
     </section>
-    <section className="card"><div className="profile-section-head"><h2>原始描述</h2><p>仅供内部参考；不会自动用于 AI 文案或渠道发布。</p></div>{!sourceLoaded ? sourceState === "pending" ? <p role="status">正在读取原始描述…</p> : <p role="alert">原始描述读取失败。<button type="button" onClick={() => void load(undefined, true)}>重新读取</button></p> : <><pre className="profile-source">{sourceEditor ? sourceValue || "尚未保存原始描述" : sourceSavedValue || "尚未保存原始描述"}</pre>{!sourceEditor ? <button type="button" disabled={!writable} onClick={() => { setSourceValue(sourceSavedValue); setSourceEditor(true); setSourceReason(""); }}>编辑原始描述</button> : <form className="profile-form" onSubmit={submitSource}><label>原始描述<textarea value={sourceValue} onChange={(e) => setSourceValue(e.target.value)} rows={8} maxLength={200000} /></label><label>修改理由<input value={sourceReason} onChange={(e) => setSourceReason(e.target.value)} maxLength={2000} required /></label><p className="muted">保留换行；该内容只保存为内部来源备注，不会进入正式西语描述。</p><div className="profile-actions"><button type="submit" disabled={!writable}>保存内部备注</button><button type="button" disabled={busy} onClick={() => { setSourceValue(sourceSavedValue); setSourceReason(""); setSourceEditor(false); }}>取消</button></div></form>}</>}</section>
-    {(notesState !== "ready" || notes.length > 0) && <section className="card"><div className="profile-section-head"><div><p className="profile-eyebrow">入库原始提案</p><h2>待补充与核对记录</h2></div><p>原始事实只读保留；核对说明独立保存，不会改写提案或正式商品字段。</p></div>{notesState === "pending" ? <p role="status">正在读取核对记录…</p> : notesState === "error" ? <p role="alert">核对记录读取失败。<button type="button" onClick={() => void load(undefined, true)}>重新读取</button></p> : <div className="profile-notes">{notes.map((note) => <NoteCard key={note.note_id} note={note} value={noteDrafts[note.note_id] ?? note.review_note ?? ""} onChange={(value) => setNoteDrafts((current) => ({ ...current, [note.note_id]: value }))} disabled={!writable} saving={busy} onSave={(value) => saveNote(note, value)} />)}</div>}</section>}
-    {status && <div className="profile-feedback" role="status" aria-live="polite"><span>{status}</span>{needsRefresh && <button type="button" disabled={busy} onClick={refreshAfterConflict}>获取最新版本</button>}</div>}
-    {measurementsSlot ? measurementsSlot(Boolean(detail.merged_target)) : <section className="profile-slot" aria-label="尺码与测量组件插槽"><h2>尺码与测量</h2><p>尺码与测量模块尚未接入此页面。</p></section>}
+    <section className="card profile-measurements-card" id="profile-measurements">
+    {measurementsSlot ? measurementsSlot(disabled || Boolean(detail.merged_target) || busy || Boolean(pendingState.value) || pendingState.invalid) : <section className="profile-slot" aria-label="尺码与测量组件插槽"><h2>尺码与测量</h2><p>尺码与测量模块尚未接入此页面。</p></section>}
+    </section>
+    <section className="card"><div className="profile-section-head"><h2>原始描述</h2><p>仅供内部参考；不会自动用于 AI 文案或渠道发布。</p></div>{!sourceLoaded ? sourceState === "pending" ? <p role="status">正在读取原始描述…</p> : <p role="alert">原始描述读取失败。<button type="button" onClick={() => void load(undefined, true, true)}>重新读取</button></p> : <>{!sourceEditor && <pre className="profile-source">{sourceSavedValue || "尚未保存原始描述"}</pre>}{!sourceEditor ? <button type="button" disabled={!writable} onClick={() => { setSourceValue(sourceSavedValue); setSourceEditor(true); setSourceReason(""); }}>编辑原始描述</button> : <form className="profile-form" onSubmit={submitSource}><label>原始描述<textarea value={sourceValue} onChange={(e) => setSourceValue(e.target.value)} rows={8} maxLength={200000} /></label><label>修改理由<input value={sourceReason} onChange={(e) => setSourceReason(e.target.value)} maxLength={2000} required /></label><p className="muted">保留换行；该内容只保存为内部来源备注，不会进入正式西语描述。</p><div className="profile-actions"><button type="submit" disabled={!writable}>保存内部备注</button><button type="button" disabled={busy} onClick={() => { setSourceValue(sourceSavedValue); setSourceReason(""); setSourceEditor(false); }}>取消</button></div></form>}</>}</section>
+    {(notesState !== "ready" || notes.length > 0) && <section className="card"><div className="profile-section-head"><div><h2>待补充与核对记录</h2></div><p>原始事实只读保留；核对说明独立保存，不会改写提案或正式商品字段。</p></div>{notesState === "pending" ? <p role="status">正在读取核对记录…</p> : notesState === "error" ? <p role="alert">核对记录读取失败。<button type="button" onClick={() => void load(undefined, true, true)}>重新读取</button></p> : <div className="profile-notes">{notes.map((note) => <NoteCard key={note.note_id} note={note} value={noteDrafts[note.note_id] ?? note.review_note ?? ""} onChange={(value) => setNoteDrafts((current) => ({ ...current, [note.note_id]: value }))} disabled={!writable} saving={busy} onSave={(value) => saveNote(note, value)} />)}</div>}</section>}
+
   </main>;
 }
 

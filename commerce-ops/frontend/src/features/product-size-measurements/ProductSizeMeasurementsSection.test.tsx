@@ -28,6 +28,20 @@ function deferred<T>() {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); document.head.innerHTML = ""; window.sessionStorage.clear(); });
 
 describe("ProductSizeMeasurementsSection", () => {
+  it("reports unsaved measurement changes for the parent navigation guard", async () => {
+    setupMeta(); fetchMock(() => response([record]));
+    const onDirtyChange = vi.fn();
+    render(<ProductSizeMeasurementsSection productKey="product-d06" onDirtyChange={onDirtyChange} />);
+    await screen.findByRole("button", { name: "编辑" });
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    fireEvent.change(screen.getByLabelText("尺码名称"), { target: { value: "M actualizado" } });
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "取消编辑" }));
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+  });
+
   it("shows a compact summary, then confirms discarding unsaved edits on cancel", async () => {
     setupMeta();
     fetchMock(() => response());
