@@ -72,7 +72,7 @@ function readPending(actor: string | null, productKey: string): Pending {
 }
 
 const selectionKey = (actor: string, productKey: string) =>
-  `commerce-ops.product-media.selection.v1.${encodeURIComponent(actor)}.${encodeURIComponent(productKey)}`;
+  `commerce-ops.product-media.selection.v1:${encodeURIComponent(actor)}:${encodeURIComponent(productKey)}`;
 function rememberedVariant(actor: string | null, productKey: string): string | null {
   if (!actor) return null;
   try {

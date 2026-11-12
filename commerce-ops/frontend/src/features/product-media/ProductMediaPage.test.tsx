@@ -490,6 +490,17 @@ describe("ProductMediaPage", () => {
 
 
 describe("media selection continuity", () => {
+  it("does not collide when actor and product identifiers contain separators", async () => {
+    identity("editor.part");
+    vi.stubGlobal("fetch", fixtureFetch());
+    const first = renderMediaPage("detail");
+    fireEvent.click(await screen.findByRole("button", { name: /Azul S/ }));
+    first.unmount();
+    identity("editor");
+    vi.stubGlobal("fetch", fixtureFetch({ currentWorkspace: () => ({ ...workspace, product_key: "part.p-media" }), heroes: () => [] }));
+    renderMediaPage("detail", "part.p-media");
+    expect(await screen.findByRole("button", { name: /Azul M/ })).toHaveAttribute("aria-pressed", "true");
+  });
   it("remembers a detail SKU across sibling pages and remounts, without refetching when selecting", async () => {
     identity(); const fetcher = fixtureFetch(); vi.stubGlobal("fetch", fetcher);
     const mounted = renderMediaPage("detail");
