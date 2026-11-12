@@ -422,7 +422,7 @@ export function SalesPackagingPage({ productKey }: SalesPackagingPageProps) {
   };
 
   if (loading) return <section className="sales-packaging-page"><LoadingState>正在读取销售包装、活动 SKU 与商品图片</LoadingState></section>;
-  if (loadError && loadErrorContext === context) return <section className="sales-packaging-page">{leaveDialog}<header><p className="sales-packaging-kicker">实物 SKU 不变 · 库存按基础件数核算</p><h1>销售包装</h1><p className="sales-packaging-product-key">商品标识：{productKey}</p></header><ErrorState>{loadError}</ErrorState><button type="button" onClick={() => confirmDiscard(refresh)}>重新读取</button></section>;
+  if (loadError && loadErrorContext === context) return <section className="sales-packaging-page">{leaveDialog}<header><p className="sales-packaging-kicker">实物 SKU 不变 · 库存按基础件数核算</p><h1>销售方式</h1><p className="sales-packaging-product-key">商品标识：{productKey}</p></header><ErrorState>{loadError}</ErrorState><button type="button" onClick={() => confirmDiscard(refresh)}>刷新状态</button></section>;
   if (!packaging || loadedContext !== context) return null;
   const showBasisWarning = basisBlocked || Boolean(editor && needsUnitConfirmation) || Boolean(unitConfirmationFor);
   const itemCards = packaging.items;
@@ -431,9 +431,9 @@ export function SalesPackagingPage({ productKey }: SalesPackagingPageProps) {
     {leaveDialog}
     <ProductBackLink productKey={productKey} />
     <header className="sales-packaging-header">
-      <div><p className="sales-packaging-kicker">实物 SKU 不变 · 库存按基础件数核算</p><h1>销售包装</h1><p className="sales-packaging-product-key">商品标识：{productKey}</p>
-        <p>同规格多件装与固定组合共享实物库存。这里不创建组合 SKU，售价仍在渠道发布计划中手工填写。</p></div>
-      <button type="button" className="sales-packaging-secondary" onClick={() => confirmDiscard(refresh)} disabled={loading || refreshing || busy}>重新读取</button>
+      <div><p className="sales-packaging-kicker">实物 SKU 不变 · 库存按基础件数核算</p><h1>销售方式</h1><p className="sales-packaging-product-key">商品标识：{productKey}</p>
+        </div>
+      <button type="button" className="sales-packaging-secondary" onClick={() => confirmDiscard(refresh)} disabled={loading || refreshing || busy}>刷新状态</button>
     </header>
     {showBasisWarning && <section className={basisBlocked ? "sales-packaging-alert is-error" : "sales-packaging-alert"} role="status">
       <strong>{basisBlocked ? "不能按单件库存单位保存" : "需要核对基础库存单位"}</strong>
@@ -447,27 +447,28 @@ export function SalesPackagingPage({ productKey }: SalesPackagingPageProps) {
     {pending && <section className="sales-packaging-alert" role="status"><strong>有一项保存结果待确认</strong><p>原请求正文与幂等键已保留。请先重新读取列表；确认状态后，只能用同一请求重试。</p>
       <button type="button" onClick={() => confirmDiscard(refresh)} disabled={loading}>重新读取当前状态</button><button type="button" onClick={retryPending} disabled={!roleWrite || busy}>用同一请求重试</button></section>}
     {writeError && <p className="sales-packaging-error" role="alert">{writeError}</p>}
+    <section className="sales-packaging-single"><h2>单件销售</h2><p>{basisBlocked ? "当前基础单位存在冲突，请先核对上方提示。" : packaging.unit_basis_confirmation_required ? "库存基础单位尚待确认；请按上方提示核对。" : "按现有实物规格销售；发布时选择对应规格。"}</p><Link to={`/products/${encodeURIComponent(productKey)}/styles`}>查看颜色与尺码</Link></section>
     <section className="sales-packaging-layout">
       <div className="sales-packaging-list-panel">
-        <div className="sales-packaging-list-head"><div><p className="sales-packaging-eyebrow">当前配置</p><h2>已配置包装 <span>{itemCards.length}</span></h2></div>
-          <div className="sales-packaging-actions"><button className="sales-packaging-secondary" type="button" onClick={() => confirmDiscard(openNewUniform)} disabled={!mayWrite}>新建同规格包装</button>
-            <button className="sales-packaging-primary" type="button" onClick={() => confirmDiscard(openNewBundle)} disabled={!mayWrite}>新建固定组合</button></div></div>
-        {!itemCards.length ? <p className="sales-packaging-empty">还没有销售包装。新建后可选择适用 SKU。</p> : <div className="sales-packaging-cards">
+        <div className="sales-packaging-list-head"><div><h2>多件装与组合 <span>{itemCards.length}</span></h2></div>
+          <div className="sales-packaging-actions"><button className="sales-packaging-secondary" type="button" onClick={() => confirmDiscard(openNewUniform)} disabled={!mayWrite}>新建同款多件装</button>
+            <button className="sales-packaging-primary" type="button" onClick={() => confirmDiscard(openNewBundle)} disabled={!mayWrite}>新建组合装</button></div></div>
+        {!itemCards.length ? <p className="sales-packaging-empty">需要多件一起出售时，在这里添加销售方式。</p> : <div className="sales-packaging-cards">
           {itemCards.map((item) => <article className={`sales-packaging-card${item.active ? "" : " is-inactive"}`} key={item.packaging_id}>
-            <div className="sales-packaging-card-head"><div><span className="sales-packaging-kind">{item.kind === "fixed_bundle" ? "固定组合" : `${item.units_per_sale} 件装`}</span>
+            {item.kind === "fixed_bundle" && item.hero_sha256 && <img className="sales-packaging-cover" src={`${productPath(productKey, `gallery/${encodeURIComponent(item.hero_sha256)}`)}?rendition=thumbnail`} alt={item.name || "组合主图"} loading="lazy" />}<div className="sales-packaging-card-head"><div><span className="sales-packaging-kind">{item.kind === "fixed_bundle" ? "固定组合" : `${item.units_per_sale} 件装`}</span>
               <h3>{item.kind === "fixed_bundle" ? item.name : `${item.units_per_sale} 件装`}</h3></div><span className={`sales-packaging-state ${item.active ? "is-active" : ""}`}>{item.active ? "启用中" : "已停用"}</span></div>
             {item.kind === "uniform" ? <>
-              <p className="sales-packaging-card-copy">适用 SKU：{item.internal_skus?.join("、") || "无"}</p>
+              <p className="sales-packaging-card-copy">适用规格：{item.internal_skus?.map(sku => componentLabel(sku, skus)).join("、") || "无"}</p>
               <p className="sales-packaging-card-copy">主图版本：{item.hero_version_id ? heroes.find((hero) => hero.id === item.hero_version_id)?.name ?? `${item.hero_version_id}（原值待核对）` : "未配置"}</p>
             </> : <>
               <ul className="sales-packaging-components">{(item.components ?? []).map((part) => <li key={part.internal_sku}><span>{componentLabel(part.internal_sku, skus)}</span><strong>× {part.quantity}</strong></li>)}</ul>
-              <p className="sales-packaging-card-copy">每套合计 {item.components?.reduce((sum, part) => sum + part.quantity, 0) ?? 0} 件 · 独立整套身份</p>
+              <p className="sales-packaging-card-copy">每套合计 {item.components?.reduce((sum, part) => sum + part.quantity, 0) ?? 0} 件</p>
               <p className={`sales-packaging-readiness ${item.publish_readiness?.ready ? "is-ready" : "is-pending"}`}>
                 {item.publish_readiness?.ready ? "发布资料检查通过（不代表已发布）" : `发布资料待核对：${item.publish_readiness?.issues?.map((issue) => issue.message).filter(Boolean).join("；") || "缺少整套主图或详情图"}`}</p>
               <p className="sales-packaging-card-copy">整套主图：{item.hero_sha256 ? gallery.find((asset) => asset.sha256 === item.hero_sha256)?.basename ?? `${item.hero_sha256.slice(0, 12)}…（原值待核对）` : "未配置"}</p>
               <p className="sales-packaging-card-copy">整套详情图：{item.detail_sha256s?.map((sha) => gallery.find((asset) => asset.sha256 === sha)?.basename ?? `${sha.slice(0, 12)}…（原值待核对）`).join("、") || "未配置"}</p>
             </>}
-            <div className="sales-packaging-publish"><strong>渠道发布状态</strong>
+            <div className="sales-packaging-publish"><strong>店铺发布记录</strong>
               {!channel || channel.unknown ? <p className="is-unknown">账号目录或链接记录暂时未知，不能据此确认未发布。</p> : <ul>{channel.accounts.map((account) => {
                 const links = channel.byPackaging.get(item.packaging_id)?.get(account.key) ?? [];
                 const unattributed = channel.unattributed.has(account.key);
@@ -487,7 +488,7 @@ export function SalesPackagingPage({ productKey }: SalesPackagingPageProps) {
       </div>
       {editor && <section className="sales-packaging-editor" aria-labelledby="sales-packaging-editor-title">
         <header><p className="sales-packaging-eyebrow">{editing ? `版本 v${editing.version}` : "新配置"}</p>
-          <h2 id="sales-packaging-editor-title">{editor === "fixed_bundle" ? editing ? "编辑固定组合" : "新建固定组合" : editing ? `编辑 ${editing.units_per_sale} 件装` : "新建同规格包装"}</h2>
+          <h2 id="sales-packaging-editor-title">{editor === "fixed_bundle" ? editing ? "编辑组合装" : "新建组合装" : editing ? `编辑 ${editing.units_per_sale} 件装` : "新建同款多件装"}</h2>
           <p>{editor === "fixed_bundle" ? "逐个选择具体实物 SKU 和每套数量，再选择专属的整套主图与详情图。" : "每个包装固定一个件数，可选择部分活动 SKU 并绑定已有主图版本。"}</p></header>
         {editor === "uniform" ? <>
           <label className="sales-packaging-field"><span>每套包含几件</span><input type="number" min="2" max="2147483647" step="1" value={units} disabled={Boolean(editing) || !mayWrite} onChange={(event) => { setUnits(event.target.value); setConfirmationBody(null); }} /></label>

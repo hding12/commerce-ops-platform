@@ -45,13 +45,13 @@ describe("ProductStructureCreateSection", () => {
   it("keeps API schema options, previews the explicit suggestion, and creates with complete selected media under CAS", async () => {
     setIdentity(); const { fetchMock, onRevisionChange } = setup();
     expect(await screen.findByText("Revision revision-7")).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "当前款式概览" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "新增款式与首个变体" }));
+    expect(screen.getByText("查看已有款式")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "添加新款式" }));
     fireEvent.change(screen.getByLabelText("款式名称（西语） *"), { target: { value: "Lino nuevo" } });
-    fireEvent.change(screen.getByLabelText("首个变体名称（西语） *"), { target: { value: "Lino crudo" } });
+    fireEvent.change(screen.getByLabelText("首个规格名称（西语） *"), { target: { value: "Lino crudo" } });
     fireEvent.click(screen.getByRole("button", { name: /synthetic-a.webp/ }));
     fireEvent.click(screen.getByRole("button", { name: /synthetic-b.webp/ }));
-    fireEvent.change(screen.getByLabelText("color *"), { target: { value: "natural" } });
+    fireEvent.change(screen.getByLabelText("颜色 *"), { target: { value: "natural" } });
     fireEvent.change(screen.getByLabelText("Material"), { target: { value: "cotton" } });
     fireEvent.click(screen.getByRole("button", { name: "根据图片推荐名称" }));
     expect(await screen.findByText("名称建议预览")).toBeInTheDocument();
@@ -67,7 +67,7 @@ describe("ProductStructureCreateSection", () => {
     const nativeConfirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(screen.getByRole("button", { name: "确认新增并分配 SKU" }));
     expect(nativeConfirm).not.toHaveBeenCalled();
-    await screen.findByText("结构已新增，正在读取最新 Revision…");
+    await screen.findByText("规格已新增，可继续配置主图或添加尺码。");
     const createCall = fetchMock.mock.calls.find(([url, init]) => String(url).endsWith("/structure") && init?.method === "POST");
     expect(new Headers(createCall?.[1]?.headers).get("Idempotency-Key")).toBeTruthy();
     expect(JSON.parse(String(createCall?.[1]?.body))).toEqual({ expected_revision_id: "revision-7", kind: "style", name_es: "Lino editado", variant_name_es: "Lino crudo", dimensions: { color: "natural", size: null }, fields: { "variant:material": "cotton" }, media_sha256: [hash1, hash2] });
@@ -77,12 +77,12 @@ describe("ProductStructureCreateSection", () => {
   it("requires correct style, required dynamic fields and media before showing review", async () => {
     setIdentity(); setup();
     await screen.findByText("Revision revision-7");
-    fireEvent.click(screen.getByRole("button", { name: "在已有款式下新增变体" }));
-    fireEvent.change(screen.getByLabelText(/变体名称（西语）/), { target: { value: "Verde" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加颜色 / 规格" }));
+    fireEvent.change(screen.getByLabelText(/规格名称（西语）/), { target: { value: "Verde" } });
     fireEvent.click(screen.getByRole("button", { name: "预览本次新增内容" }));
     expect(screen.getByRole("alert")).toHaveTextContent("请至少选择一张图片");
     fireEvent.click(screen.getByRole("button", { name: /synthetic-a.webp/ }));
-    fireEvent.change(screen.getByLabelText("color *"), { target: { value: "verde" } });
+    fireEvent.change(screen.getByLabelText("颜色 *"), { target: { value: "verde" } });
     fireEvent.click(screen.getByRole("button", { name: "预览本次新增内容" }));
     expect(screen.getByRole("alert")).toHaveTextContent("请填写必填字段：Material");
   });
@@ -99,11 +99,11 @@ describe("ProductStructureCreateSection", () => {
     vi.stubGlobal("fetch", fetchMock);
     const view = render(<ProductStructureCreateSection productKey="p1" />);
     await screen.findByText("Revision revision-7");
-    fireEvent.click(screen.getByRole("button", { name: "新增款式与首个变体" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加新款式" }));
     fireEvent.change(screen.getByLabelText("款式名称（西语） *"), { target: { value: "Borrador conservado" } });
     fireEvent.click(screen.getByRole("button", { name: /synthetic-a.webp/ }));
-    fireEvent.change(screen.getByLabelText("首个变体名称（西语） *"), { target: { value: "Variante conservada" } });
-    fireEvent.change(screen.getByLabelText("color *"), { target: { value: "natural" } });
+    fireEvent.change(screen.getByLabelText("首个规格名称（西语） *"), { target: { value: "Variante conservada" } });
+    fireEvent.change(screen.getByLabelText("颜色 *"), { target: { value: "natural" } });
     fireEvent.change(screen.getByLabelText("Material"), { target: { value: "cotton" } });
     fireEvent.click(screen.getByRole("button", { name: "预览本次新增内容" }));
     expect(screen.getByText("Borrador conservado")).toBeInTheDocument();
@@ -112,7 +112,7 @@ describe("ProductStructureCreateSection", () => {
     view.rerender(<ProductStructureCreateSection productKey="p1" refreshRevision="2:revision-8" />);
     await screen.findByText("Revision revision-8");
     expect((screen.getByLabelText("款式名称（西语） *") as HTMLInputElement).value).toBe("Borrador conservado");
-    expect((screen.getByLabelText("首个变体名称（西语） *") as HTMLInputElement).value).toBe("Variante conservada");
+    expect((screen.getByLabelText("首个规格名称（西语） *") as HTMLInputElement).value).toBe("Variante conservada");
     expect(screen.queryByText("Borrador conservado")).not.toBeInTheDocument();
     expect(screen.getByText(/当前输入已保留；请重新预览/)).toBeInTheDocument();
     expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/structure/options"))).toHaveLength(2);
@@ -131,18 +131,18 @@ describe("ProductStructureCreateSection", () => {
     vi.stubGlobal("fetch", fetchMock);
     render(<ProductStructureCreateSection productKey="p1" />);
     await screen.findByText("Revision revision-7");
-    fireEvent.click(screen.getByRole("button", { name: "新增款式与首个变体" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加新款式" }));
     fireEvent.click(screen.getByRole("button", { name: /synthetic-a.webp/ }));
     fireEvent.change(screen.getByLabelText("款式名称（西语） *"), { target: { value: "初始编辑" } });
-    fireEvent.change(screen.getByLabelText("首个变体名称（西语） *"), { target: { value: "初始变体" } });
+    fireEvent.change(screen.getByLabelText("首个规格名称（西语） *"), { target: { value: "初始变体" } });
     fireEvent.click(screen.getByRole("button", { name: "根据图片推荐名称" }));
     await waitFor(() => expect(resolveSuggestion).toBeDefined());
     fireEvent.change(screen.getByLabelText("款式名称（西语） *"), { target: { value: "手工更新款式" } });
-    fireEvent.change(screen.getByLabelText("首个变体名称（西语） *"), { target: { value: "手工更新变体" } });
+    fireEvent.change(screen.getByLabelText("首个规格名称（西语） *"), { target: { value: "手工更新变体" } });
     resolveSuggestion?.(json({ name_es: "建议款式", variant_name_es: "建议变体", explanation_zh: "仅供预览", conflict: null }));
     expect(await screen.findByText("名称建议预览")).toBeInTheDocument();
     expect((screen.getByLabelText("款式名称（西语） *") as HTMLInputElement).value).toBe("手工更新款式");
-    expect((screen.getByLabelText("首个变体名称（西语） *") as HTMLInputElement).value).toBe("手工更新变体");
+    expect((screen.getByLabelText("首个规格名称（西语） *") as HTMLInputElement).value).toBe("手工更新变体");
   });
 
   it("freezes unknown create request and retries the exact body and idempotency key after remount", async () => {
@@ -162,11 +162,11 @@ describe("ProductStructureCreateSection", () => {
     vi.stubGlobal("fetch", fetchMock);
     const view = render(<ProductStructureCreateSection productKey="p1" />);
     await screen.findByText("Revision revision-7");
-    fireEvent.click(screen.getByRole("button", { name: "新增款式与首个变体" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加新款式" }));
     fireEvent.change(screen.getByLabelText("款式名称（西语） *"), { target: { value: "Lino" } });
-    fireEvent.change(screen.getByLabelText("首个变体名称（西语） *"), { target: { value: "Crudo" } });
+    fireEvent.change(screen.getByLabelText("首个规格名称（西语） *"), { target: { value: "Crudo" } });
     fireEvent.click(screen.getByRole("button", { name: /synthetic-a.webp/ }));
-    fireEvent.change(screen.getByLabelText("color *"), { target: { value: "natural" } });
+    fireEvent.change(screen.getByLabelText("颜色 *"), { target: { value: "natural" } });
     fireEvent.change(screen.getByLabelText("Material"), { target: { value: "cotton" } });
     fireEvent.click(screen.getByRole("button", { name: "预览本次新增内容" }));
     vi.spyOn(window, "confirm").mockReturnValue(true);
@@ -179,7 +179,7 @@ describe("ProductStructureCreateSection", () => {
     render(<ProductStructureCreateSection productKey="p1" />);
     expect(await screen.findByRole("button", { name: "重试原新增请求" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "重试原新增请求" }));
-    await screen.findByText("结构已新增，正在读取最新 Revision…");
+    await screen.findByText("规格已新增，可继续配置主图或添加尺码。");
     const posts = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
     expect(posts).toHaveLength(2);
     expect(String(posts[1]?.[1]?.body)).toBe(firstBody);
@@ -205,7 +205,7 @@ describe("ProductStructureCreateSection", () => {
     vi.stubGlobal("fetch", fetchMock);
     render(<ProductStructureCreateSection productKey="p1" />);
     await screen.findByText("Revision revision-7");
-    fireEvent.click(screen.getByRole("button", { name: "新增款式与首个变体" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加新款式" }));
     const file = new File([new Uint8Array([1, 2, 3])], "synthetic-upload.webp", { type: "image/webp", lastModified: 10 });
     fireEvent.change(screen.getByLabelText("上传图片"), { target: { files: [file] } });
     expect(await screen.findByText(/已加入图库并选中/)).toBeInTheDocument();
@@ -233,13 +233,13 @@ describe("ProductStructureCreateSection", () => {
     const file = new File([new Uint8Array([9, 8, 7])], "recoverable.webp", { type: "image/webp", lastModified: 42 });
     const firstView = render(<ProductStructureCreateSection productKey="p1" />);
     await screen.findByText("Revision revision-7");
-    fireEvent.click(screen.getByRole("button", { name: "新增款式与首个变体" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加新款式" }));
     fireEvent.change(screen.getByLabelText("上传图片"), { target: { files: [file] } });
     expect(await screen.findByRole("alert")).toHaveTextContent("上传结果未知");
     firstView.unmount();
     render(<ProductStructureCreateSection productKey="p1" />);
     await screen.findByText("Revision revision-7");
-    fireEvent.click(screen.getByRole("button", { name: "新增款式与首个变体" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加新款式" }));
     const retryPicker = screen.getByLabelText("选择原图片以恢复上传");
     fireEvent.change(retryPicker, { target: { files: [file] } });
     expect(await screen.findByText(/已加入图库并选中/)).toBeInTheDocument();
@@ -270,6 +270,6 @@ describe("ProductStructureCreateSection", () => {
   it("does not write as a viewer or when disabled", async () => {
     setIdentity("viewer-1", "VIEWER"); setup();
     expect(await screen.findByText("Revision revision-7")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "新增款式与首个变体" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "添加新款式" })).toBeDisabled();
   });
 });

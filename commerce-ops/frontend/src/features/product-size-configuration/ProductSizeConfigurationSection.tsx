@@ -12,6 +12,7 @@ import "./productSizeConfiguration.css";
 
 export type ProductSizeConfigurationSectionProps = {
   productKey: string;
+  sourceSelection?: { variantId: string; version: number };
   disabled?: boolean;
   refreshRevision?: string | null;
   onRevisionChange?: (revision: string) => void;
@@ -93,7 +94,7 @@ function messageFor(error: unknown) {
   return known[error.reason ?? ""] ?? error.message;
 }
 
-export function ProductSizeConfigurationSection({ productKey, disabled = false, refreshRevision = null, onRevisionChange, onConfigured }: ProductSizeConfigurationSectionProps) {
+export function ProductSizeConfigurationSection({ productKey, sourceSelection, disabled = false, refreshRevision = null, onRevisionChange, onConfigured }: ProductSizeConfigurationSectionProps) {
   const actor = actorKey();
   const context = `${productKey}\u001f${actor}`;
   const [workspace, setWorkspace] = useState<SizeWorkspace | null>(null);
@@ -119,7 +120,7 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
   const callbackRef = useRef(onRevisionChange);
   const configuredCallbackRef = useRef(onConfigured);
   const pendingRef = useRef(pending);
-  useStructureDraft("product-size-configuration", (!loading && JSON.stringify([selectedIds, sizeText, heroId, retireIds]) !== draftBaseline) || busy);
+  useStructureDraft("product-size-configuration", (!loading && JSON.stringify([selectedIds, sizeText, heroId, retireIds]) !== draftBaseline) || busy || Boolean(pending || invalidPending));
   const busyRef = useRef(false);
   const invalidPendingRef = useRef(invalidPending);
   const previousContextRef = useRef<string | null>(null);
@@ -212,11 +213,25 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
   } catch (reason) { previewError = reason instanceof Error ? reason.message : "尺码配置无效。"; }
   const selectedHero = heroes.find((hero) => hero.hero_version_id === heroId);
   const coverage = new Set(selectedHero?.bindings.map((binding) => binding.variant_id) ?? []);
-  const heroError = !pending && sources.some((source) => !source.detail_media.length || !coverage.has(source.variant_id))
-    ? "所选颜色缺少详情图或未被该 READY 主图版本覆盖，请先管理图片或选择其他主图版本。" : "";
+  const missingDetails = sources.filter(source => !source.detail_media.length);
+  const missingHero = sources.filter(source => !coverage.has(source.variant_id));
+  const heroError = !pending && missingDetails.length ? `所选 ${missingDetails.length} 个来源规格缺少详情图，请先添加详情图。`
+    : !pending && heroId && missingHero.length ? `当前主图未覆盖 ${missingHero.length} 个来源规格，请更换主图版本或补齐图片。` : "";
   const canWrite = !disabled && roleCanWrite() && actor === actorKey();
   const editable = canWrite && !loading && !loadError && !busy && !pending && !invalidPending && !needsRefresh && Boolean(workspace);
   const blockedBySchema = Boolean(workspace && !heroes.length && !pending);
+
+  const appliedSource = useRef("");
+  useEffect(() => {
+    if (!sourceSelection || !workspace) return;
+    const key = `${context}:${sourceSelection.version}`;
+    if (appliedSource.current === key) return;
+    appliedSource.current = key;
+    if (pending || invalidPending || busy || !workspace.options.some(option => option.variant_id === sourceSelection.variantId)) return;
+    // A user's explicit source choice in the sibling spec list opens this editor.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setSelectedIds([sourceSelection.variantId]); setConfirmation(null); setError("");
+  }, [sourceSelection, workspace, context, pending, invalidPending, busy]);
 
   const submit = async (request: PendingSizeConfiguration) => {
     const requestContext = `${request.productKey}\u001f${request.actor}`;
@@ -301,7 +316,7 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
   return (
     <section className="size-configuration" aria-labelledby="size-configuration-title">
       <header className="size-configuration-heading"><div><h3 id="size-configuration-title">批量配置尺码</h3>
-        <p>按款式与颜色扩展销售尺码，复用已有 SKU；需选择覆盖来源变体的 READY 主图。</p></div><span className="size-configuration-revision">商品版本 {workspace.revision_id}</span></header>
+        <p>按款式与颜色扩展销售尺码，复用已有 SKU；选择可用主图，沿用来源规格图片。</p></div><span className="size-configuration-revision">商品版本 {workspace.revision_id}</span></header>
       {!canWrite && <p className="size-configuration-notice">当前身份只读。需要编辑者及以上角色并提供有效账号身份。</p>}
       {invalidPending && <p className="size-configuration-warning" role="alert">发现无法识别的待处理请求。为避免重复创建 SKU，当前禁止编辑或提交；请保留本页签状态并联系管理员核对。</p>}
       {pending && <p className="size-configuration-warning" role="status">原请求已恢复，字段保持冻结。请使用“重试原请求”完成核对，不要重新配置。</p>}
@@ -309,7 +324,7 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
       {status && <p className="size-configuration-status" role="status">{status}</p>}
       {loadError && <p className="size-configuration-alert" role="alert">{loadError} 当前输入仍保留。</p>}
       {error && <p className="size-configuration-alert" role="alert">{error}</p>}
-      {blockedBySchema && <p className="size-configuration-warning" role="alert">尚无可用 READY 主图版本，请先在管理图片中完成主图，再添加尺码。</p>}
+      {blockedBySchema && <p className="size-configuration-warning" role="alert">尚无可用主图版本，请先在管理图片中完成主图，再添加尺码。</p>}
       <fieldset className="size-configuration-sources" disabled={!editable}>
         <legend>应用到款式与颜色 <span>默认全选</span></legend>
         <p className="size-configuration-sources-hint">仅显示当前活动款式与变体；每组选择一个来源 SKU。</p>
@@ -325,12 +340,12 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
         <label>尺码（逗号、空格或换行分隔）<textarea rows={3} maxLength={1600} value={sizeText} disabled={!editable}
           placeholder="S M L XL 2XL" onChange={(event) => { setSizeText(event.target.value); setConfirmation(null); setError(""); }} /></label>
         <label>沿用主图版本<select value={heroId} disabled={!editable} onChange={(event) => { setHeroId(event.target.value); setConfirmation(null); setError(""); }}>
-          <option value="">请选择 READY 主图版本</option>{heroes.map((hero) => <option key={hero.hero_version_id} value={hero.hero_version_id}>{hero.version_name}</option>)}
+          <option value="">请选择可用主图版本</option>{heroes.map((hero) => <option key={hero.hero_version_id} value={hero.hero_version_id}>{hero.version_name}</option>)}
           {pending && !heroes.some((hero) => hero.hero_version_id === pending.body.hero_version_id) && <option value={pending.body.hero_version_id}>原请求的主图版本</option>}
         </select></label>
       </div>
-      <HeroManagementLink productKey={productKey} />
-      {(previewError || heroError) && !pending && <p className="size-configuration-alert" role="alert">{previewError || heroError}</p>}
+      {!heroId && !blockedBySchema && <p className="size-configuration-notice">选择要沿用的主图版本后可预览配置。</p>}<HeroManagementLink productKey={productKey} />
+      {((sizeText.trim() && previewError) || heroError) && !pending && <p className="size-configuration-alert" role="alert">{heroError || previewError}</p>}
       {preview && <div className="size-configuration-preview" aria-live="polite"><h4>配置预览</h4>
         <strong>{sources.length} 组款式与颜色 × {sizes.length} 个尺码 = {preview.target} 个目标 SKU</strong>
         <p>将复用 {preview.reused} 个已有组合，新增 {preview.created} 个，归档 {preview.retired} 个；预计最终活动 SKU {preview.final} 个。</p>

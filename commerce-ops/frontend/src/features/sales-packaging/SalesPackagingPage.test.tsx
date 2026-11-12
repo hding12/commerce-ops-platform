@@ -62,8 +62,8 @@ describe("sales packaging domain", () => {
     metadata();
     apiFixture(async (url) => payloadFor([])(url));
     render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
-    await screen.findByText("还没有销售包装。新建后可选择适用 SKU。");
-    fireEvent.click(screen.getByRole("button", { name: "新建固定组合" }));
+    await screen.findByText("需要多件一起出售时，在这里添加销售方式。");
+    fireEvent.click(screen.getByRole("button", { name: "新建组合装" }));
     fireEvent.change(screen.getByLabelText("组合名称"), { target: { value: "Synthetic" } });
     fireEvent.click(screen.getByRole("checkbox", { name: /SKU-BLUE-S/ }));
     const input = screen.getByLabelText("SKU-BLUE-S 每套数量");
@@ -136,7 +136,7 @@ describe("SalesPackagingPage", () => {
     metadata();
     apiFixture(async (url) => payloadFor([])(url));
     render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
-    await screen.findByText("还没有销售包装。新建后可选择适用 SKU。");
+    await screen.findByText("需要多件一起出售时，在这里添加销售方式。");
     expect(screen.getByText(`商品标识：${PRODUCT}`)).toBeInTheDocument();
   });
 
@@ -170,8 +170,8 @@ describe("SalesPackagingPage", () => {
       return payloadFor([])(url);
     });
     render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
-    await screen.findByText("还没有销售包装。新建后可选择适用 SKU。");
-    fireEvent.click(screen.getByRole("button", { name: "新建固定组合" }));
+    await screen.findByText("需要多件一起出售时，在这里添加销售方式。");
+    fireEvent.click(screen.getByRole("button", { name: "新建组合装" }));
     fireEvent.change(screen.getByLabelText("组合名称"), { target: { value: "Synthetic mixed set" } });
     fireEvent.click(screen.getByRole("checkbox", { name: /SKU-BLUE-S/ }));
     fireEvent.click(screen.getByRole("checkbox", { name: /SKU-RED-M/ }));
@@ -222,8 +222,8 @@ describe("SalesPackagingPage", () => {
       return payloadFor([])(url);
     });
     render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
-    await screen.findByText("还没有销售包装。新建后可选择适用 SKU。");
-    fireEvent.click(screen.getByRole("button", { name: "新建固定组合" }));
+    await screen.findByText("需要多件一起出售时，在这里添加销售方式。");
+    fireEvent.click(screen.getByRole("button", { name: "新建组合装" }));
     fireEvent.change(screen.getByLabelText("组合名称"), { target: { value: "Upload fixture bundle" } });
     fireEvent.click(screen.getAllByRole("checkbox")[0]!);
     fireEvent.change(screen.getByLabelText("SKU-BLUE-S 每套数量"), { target: { value: "2" } });
@@ -248,8 +248,8 @@ describe("SalesPackagingPage", () => {
       return payloadFor([])(url);
     });
     render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
-    await screen.findByText("还没有销售包装。新建后可选择适用 SKU。");
-    fireEvent.click(screen.getByRole("button", { name: "新建固定组合" }));
+    await screen.findByText("需要多件一起出售时，在这里添加销售方式。");
+    fireEvent.click(screen.getByRole("button", { name: "新建组合装" }));
     fireEvent.change(screen.getByLabelText("组合名称"), { target: { value: "Invalid upload bundle" } });
     fireEvent.click(screen.getAllByRole("checkbox")[0]!);
     fireEvent.change(screen.getByLabelText("SKU-BLUE-S 每套数量"), { target: { value: "2" } });
@@ -277,8 +277,8 @@ describe("SalesPackagingPage", () => {
       return payloadFor([])(url);
     });
     render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
-    await screen.findByText("还没有销售包装。新建后可选择适用 SKU。");
-    fireEvent.click(screen.getByRole("button", { name: "新建同规格包装" }));
+    await screen.findByText("需要多件一起出售时，在这里添加销售方式。");
+    fireEvent.click(screen.getByRole("button", { name: "新建同款多件装" }));
     fireEvent.click(screen.getByRole("button", { name: "核对后保存" }));
     fireEvent.click(screen.getByRole("button", { name: "确认并保存" }));
     await screen.findByText("保存结果待确认");
@@ -333,7 +333,7 @@ describe("SalesPackagingPage", () => {
     apiFixture((url) => payloadFor([uniformItem])(url));
     render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
     await screen.findByRole("heading", { name: "2 件装" });
-    expect(screen.getByRole("button", { name: "新建同规格包装" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "新建同款多件装" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "编辑适用 SKU 与图片" })).toBeDisabled();
   });
 });
@@ -352,7 +352,7 @@ describe("packaging unsaved input protection", () => {
   }
   it("guards route navigation and browser back, keeping inputs on stay and Escape", async () => {
     const { router, fetcher } = mount();
-    fireEvent.click(await screen.findByRole("button", { name: "新建固定组合" }));
+    fireEvent.click(await screen.findByRole("button", { name: "新建组合装" }));
     fireEvent.change(screen.getByLabelText("组合名称"), { target: { value: "Draft bundle" } });
     fireEvent.click(screen.getByRole("link", { name: "商品资料" }));
     const dialog = await screen.findByRole("dialog", { name: "放弃未保存的包装修改？" });
@@ -369,12 +369,12 @@ describe("packaging unsaved input protection", () => {
   });
   it("guards editor replacement, reread and cancel; clean defaults and reverted values do not block", async () => {
     const { router } = mount();
-    fireEvent.click(await screen.findByRole("button", { name: "新建同规格包装" }));
+    fireEvent.click(await screen.findByRole("button", { name: "新建同款多件装" }));
     const count = screen.getByLabelText("每套包含几件");
     fireEvent.change(count, { target: { value: "3" } });
     const event = new Event("beforeunload", { cancelable: true });
     window.dispatchEvent(event); expect(event.defaultPrevented).toBe(true);
-    for (const name of ["新建固定组合", "重新读取", "取消"]) {
+    for (const name of ["新建组合装", "刷新状态", "取消"]) {
       fireEvent.click(screen.getByRole("button", { name }));
       expect(await screen.findByRole("dialog", { name: "放弃未保存的包装修改？" })).toBeVisible();
       fireEvent.click(screen.getByRole("button", { name: "继续编辑" }));
@@ -392,7 +392,7 @@ describe("packaging unsaved input protection", () => {
     const clean = new Event("beforeunload", { cancelable: true });
     window.dispatchEvent(clean); expect(clean.defaultPrevented).toBe(false);
     fireEvent.change(screen.getByLabelText("SKU-BLUE-S 每套数量"), { target: { value: "4" } });
-    fireEvent.click(screen.getByRole("button", { name: "新建同规格包装" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建同款多件装" }));
     fireEvent.click(await screen.findByRole("button", { name: "放弃修改" }));
     expect(screen.getByLabelText("每套包含几件")).toHaveValue(2);
     await router.navigate("/profile");

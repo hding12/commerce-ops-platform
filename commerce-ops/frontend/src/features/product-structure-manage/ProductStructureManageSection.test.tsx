@@ -46,8 +46,8 @@ describe("ProductStructureManageSection", () => {
     expect(screen.getByText("SKU：暂未分配 SKU")).toBeInTheDocument();
     expect(screen.getByText(/详情图（共 4 张）/)).toBeInTheDocument();
     expect(screen.getByText("仅展示前 3 张")).toBeInTheDocument();
-    expect(screen.getAllByText("主图预览 · 非业务默认").length).toBe(2);
-    expect(screen.getByText(/READY · Listo actual/)).toBeInTheDocument();
+    expect(screen.getAllByText("主图").length).toBe(2);
+    expect(screen.getByText(/已定稿 · Listo actual/)).toBeInTheDocument();
     expect(screen.getByText("历史 SKU（1）")).toBeInTheDocument();
     expect(fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname)).toEqual(expect.arrayContaining([
       "/api/v1/products/p1/structure/options", "/api/v1/products/p1/media-workspace", "/api/v1/products/p1/hero-versions",
@@ -58,12 +58,12 @@ describe("ProductStructureManageSection", () => {
   it("requires reason and explicit confirmation then posts the exact CAS body with idempotency key", async () => {
     identity(); const onRevisionChange = vi.fn(); const fetchMock = apiFetch(); vi.stubGlobal("fetch", fetchMock);
     render(<ProductStructureManageSection productKey="p1" onRevisionChange={onRevisionChange} />);
-    await screen.findByText("Revision rev-4"); fireEvent.click(screen.getByRole("button", { name: "归档变体" }));
-    expect(screen.getByRole("button", { name: "确认归档变体" })).toBeDisabled();
+    await screen.findByText("Revision rev-4"); fireEvent.click(screen.getByText("更多操作")); fireEvent.click(screen.getByRole("button", { name: "归档规格" }));
+    expect(screen.getByRole("button", { name: "确认归档规格" })).toBeDisabled();
     fireEvent.change(screen.getByLabelText("归档理由（必填）"), { target: { value: "SKU no longer sold" } });
-    fireEvent.click(screen.getByLabelText("我已核对商品、变体和 Revision，并确认请求归档。"));
-    fireEvent.click(screen.getByRole("button", { name: "确认归档变体" }));
-    await screen.findByText("变体已归档；历史 SKU、库存和渠道记录仍保留。正在读取最新 Revision…");
+    fireEvent.click(screen.getByLabelText("我已核对商品、规格和 Revision，并确认请求归档。"));
+    fireEvent.click(screen.getByRole("button", { name: "确认归档规格" }));
+    await screen.findByText("规格已归档；历史 SKU、库存和渠道记录仍保留。正在读取最新 Revision…");
     const post = fetchMock.mock.calls.find(([, init]) => init?.method === "POST");
     expect(JSON.parse(String(post?.[1]?.body))).toEqual({ expected_revision_id: "rev-4", variant_id: "v1", change_reason: "SKU no longer sold" });
     expect(new Headers(post?.[1]?.headers).get("Idempotency-Key")).toMatch(/^[0-9a-f-]{36}$/i);
@@ -85,9 +85,9 @@ describe("ProductStructureManageSection", () => {
     vi.stubGlobal("fetch", fetchMock);
     const view = render(<ProductStructureManageSection productKey="p1" />);
     await screen.findByText("Revision rev-4");
-    fireEvent.click(screen.getByRole("button", { name: "归档变体" }));
+    fireEvent.click(screen.getByText("更多操作")); fireEvent.click(screen.getByRole("button", { name: "归档规格" }));
     fireEvent.change(screen.getByLabelText("归档理由（必填）"), { target: { value: "保留的审核理由" } });
-    const checkbox = screen.getByLabelText("我已核对商品、变体和 Revision，并确认请求归档。") as HTMLInputElement;
+    const checkbox = screen.getByLabelText("我已核对商品、规格和 Revision，并确认请求归档。") as HTMLInputElement;
     fireEvent.click(checkbox);
     expect(checkbox.checked).toBe(true);
 
@@ -95,7 +95,7 @@ describe("ProductStructureManageSection", () => {
     view.rerender(<ProductStructureManageSection productKey="p1" refreshRevision="2:rev-5" />);
     await screen.findByText("Revision rev-5");
     expect((screen.getByLabelText("归档理由（必填）") as HTMLInputElement).value).toBe("保留的审核理由");
-    expect((screen.getByLabelText("我已核对商品、变体和 Revision，并确认请求归档。") as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByLabelText("我已核对商品、规格和 Revision，并确认请求归档。") as HTMLInputElement).checked).toBe(false);
     expect(screen.getByText(/当前 SKU 和归档影响/)).toBeInTheDocument();
     expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/structure/options"))).toHaveLength(2);
     expect(fetchMock.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
@@ -104,11 +104,11 @@ describe("ProductStructureManageSection", () => {
   it("reports server-side inventory guard rejection without retaining an uncertain request", async () => {
     identity(); const fetchMock = apiFetch(() => new Response(JSON.stringify({ error: { code: "invalid_state", details: { reason: "inventory_not_zero" } } }), { status: 409 })); vi.stubGlobal("fetch", fetchMock);
     render(<ProductStructureManageSection productKey="p1" />);
-    await screen.findByText("Revision rev-4"); fireEvent.click(screen.getByRole("button", { name: "归档变体" }));
+    await screen.findByText("Revision rev-4"); fireEvent.click(screen.getByText("更多操作")); fireEvent.click(screen.getByRole("button", { name: "归档规格" }));
     fireEvent.change(screen.getByLabelText("归档理由（必填）"), { target: { value: "retire" } });
-    fireEvent.click(screen.getByLabelText("我已核对商品、变体和 Revision，并确认请求归档。"));
-    fireEvent.click(screen.getByRole("button", { name: "确认归档变体" }));
-    expect((await screen.findAllByText("该变体仍有库存，请先处理库存后再移除。")).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByLabelText("我已核对商品、规格和 Revision，并确认请求归档。"));
+    fireEvent.click(screen.getByRole("button", { name: "确认归档规格" }));
+    expect((await screen.findAllByText("该规格仍有库存，请先处理库存后再移除。")).length).toBeGreaterThan(0);
     expect(sessionStorage.getItem("commerce-ops.product-structure-manage.archive.v1.editor-1.p1")).toBeNull();
     expect(screen.getByText("SKU：SKU-1")).toBeInTheDocument();
   });
@@ -118,17 +118,17 @@ describe("ProductStructureManageSection", () => {
     const fetchMock = apiFetch(() => { posts += 1; if (posts === 1) throw new TypeError("network down"); return ok({ revision_id: "rev-5", variant_id: "v1", status: "archived", replayed: true }); });
     vi.stubGlobal("fetch", fetchMock);
     const first = render(<ProductStructureManageSection productKey="p1" />);
-    await screen.findByText("Revision rev-4"); fireEvent.click(screen.getByRole("button", { name: "归档变体" }));
+    await screen.findByText("Revision rev-4"); fireEvent.click(screen.getByText("更多操作")); fireEvent.click(screen.getByRole("button", { name: "归档规格" }));
     fireEvent.change(screen.getByLabelText("归档理由（必填）"), { target: { value: "retire" } });
-    fireEvent.click(screen.getByLabelText("我已核对商品、变体和 Revision，并确认请求归档。"));
-    fireEvent.click(screen.getByRole("button", { name: "确认归档变体" }));
+    fireEvent.click(screen.getByLabelText("我已核对商品、规格和 Revision，并确认请求归档。"));
+    fireEvent.click(screen.getByRole("button", { name: "确认归档规格" }));
     expect((await screen.findAllByText(/请求结果未知/)).length).toBeGreaterThan(0);
     const firstPost = fetchMock.mock.calls.find(([, init]) => init?.method === "POST");
     const body = String(firstPost?.[1]?.body); const key = new Headers(firstPost?.[1]?.headers).get("Idempotency-Key");
     expect(sessionStorage.getItem("commerce-ops.product-structure-manage.archive.v1.editor-1.p1")).toContain("rev-4");
     first.unmount(); render(<ProductStructureManageSection productKey="p1" />);
     fireEvent.click(await screen.findByRole("button", { name: "重试原归档请求" }));
-    await screen.findByText("变体已归档；历史 SKU、库存和渠道记录仍保留。正在读取最新 Revision…");
+    await screen.findByText("规格已归档；历史 SKU、库存和渠道记录仍保留。正在读取最新 Revision…");
     const posts2 = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
     expect(posts2).toHaveLength(2); expect(String(posts2[1]?.[1]?.body)).toBe(body);
     expect(new Headers(posts2[1]?.[1]?.headers).get("Idempotency-Key")).toBe(key);
@@ -138,10 +138,10 @@ describe("ProductStructureManageSection", () => {
     identity("viewer-1", "VIEWER"); const fetchMock = apiFetch(); vi.stubGlobal("fetch", fetchMock);
     const { rerender } = render(<ProductStructureManageSection productKey="p1" disabled />);
     expect(await screen.findByText("SKU：SKU-1")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "归档变体" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "归档规格" })).not.toBeInTheDocument();
     rerender(<ProductStructureManageSection productKey="p1" />);
     expect(await screen.findByText("SKU：SKU-1")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "归档变体" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "归档规格" })).not.toBeInTheDocument();
     document.querySelector('meta[name="app-actor"]')?.remove();
     rerender(<ProductStructureManageSection productKey="p1" />);
     expect(await screen.findByText(/无法验证当前操作者身份/)).toBeInTheDocument();
@@ -160,7 +160,7 @@ describe("ProductStructureManageSection", () => {
     }); vi.stubGlobal("fetch", fetchMock);
     render(<ProductStructureManageSection productKey="p1" />);
     expect(await screen.findByText(/Revision 不一致/)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "归档变体" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "归档规格" })).not.toBeInTheDocument();
     await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/structure/options"))).toHaveLength(2));
   });
 

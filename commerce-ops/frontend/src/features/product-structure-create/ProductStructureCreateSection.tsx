@@ -1,3 +1,4 @@
+import { TaskLink } from "../../shared/components/TaskLink";
 import { useStructureDraft } from "../product-structure-page/structureDraftContext";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { z } from "zod";
@@ -73,6 +74,7 @@ function ProductStructureCreateContent({ productKey, actor, disabled, refreshRev
   const [busy, setBusy] = useState(false);
   const [uploadBusy, setUploadBusy] = useState(false);
   const [notice, setNotice] = useState("");
+  const [createdVariant, setCreatedVariant] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(() => actor ? readStored(pendingStorageKey(actor, productKey, "create"), (value): value is PendingCreate => isValidPendingCreate(value, actor, productKey)) : { value: null, invalid: false });
   const [uploadIntent, setUploadIntent] = useState<UploadIntentState>(() => {
@@ -80,7 +82,7 @@ function ProductStructureCreateContent({ productKey, actor, disabled, refreshRev
     const stored = readStored(pendingStorageKey(actor, productKey, "upload"), (value): value is PendingUpload => isValidPendingUpload(value, actor, productKey));
     return { pending: stored.value, invalid: stored.invalid };
   });
-  useStructureDraft("product-structure-create", Boolean(kind && (name || initialVariantName || Object.values(dimensionValues).some(Boolean) || Object.keys(fieldValues).length || selectedMedia.length)) || busy || uploadBusy);
+  useStructureDraft("product-structure-create", Boolean(kind && (name || initialVariantName || Object.values(dimensionValues).some(Boolean) || Object.keys(fieldValues).length || selectedMedia.length)) || busy || uploadBusy || Boolean(pending.value || pending.invalid || uploadIntent.pending || uploadIntent.invalid));
   const sequence = useRef(0);
   const suggestionSequence = useRef(0);
   const previousRefreshRevision = useRef(refreshRevision);
@@ -254,9 +256,9 @@ function ProductStructureCreateContent({ productKey, actor, disabled, refreshRev
   };
   const validate = (body: CreateBody | null) => {
     if (!body) return "请先选择新增类型并读取商品选项。";
-    if (!body.name_es) return kind === "style" ? "请填写款式名称（西语）。" : "请填写变体名称（西语）。";
+    if (!body.name_es) return kind === "style" ? "请填写款式名称（西语）。" : "请填写规格名称（西语）。";
     if (duplicate) return "该商品或款式已有同名项目；归档项请先恢复使用。";
-    if (kind === "style" && !body.variant_name_es?.trim()) return "请填写首个变体名称（西语）。";
+    if (kind === "style" && !body.variant_name_es?.trim()) return "请填写首个规格名称（西语）。";
     if (kind === "variant" && !activeStyles.some((item) => item.style_id === styleId)) return "请选择一个仍在使用的款式。";
     if (kind === "variant" && duplicateIdentity) return "相同款式、颜色和尺码的活动变体已存在；请改用已有变体，避免重复身份或 SKU。";
     if (selectedMedia.length === 0) return "请至少选择一张图片作为新变体详情图。";
@@ -288,7 +290,7 @@ function ProductStructureCreateContent({ productKey, actor, disabled, refreshRev
     try {
       const response = await apiRequest(intent.endpoint, { method: "POST", body: intent.body, idempotencyKey: intent.key, schema: createEnvelopeSchema });
       sessionStorage.removeItem(pendingStorageKey(actor, productKey, "create")); setPending({ value: null, invalid: false });
-      setNotice("结构已新增，正在读取最新 Revision…"); setKind(null); setStage("edit");
+      setCreatedVariant(response.data.variant_id); setNotice("规格已新增，可继续配置主图或添加尺码。"); setKind(null); setStage("edit");
       await load();
       onRevisionChange?.(response.data.revision_id);
     } catch (cause) {
@@ -348,31 +350,31 @@ function ProductStructureCreateContent({ productKey, actor, disabled, refreshRev
     return <input {...common} type={inputType} step={field.type === "integer" ? "1" : undefined} value={typeof value === "string" ? value : ""} />;
   };
 
-  if (!actor) return <section className="card psc-card"><h2>新增款式与变体</h2><p className="psc-note">无法验证当前操作者身份，新增入口保持只读。</p></section>;
+  if (!actor) return <section className="card psc-card"><h2>添加颜色或款式</h2><p className="psc-note">无法验证当前操作者身份，新增入口保持只读。</p></section>;
   return <section className="card psc-card" aria-busy={loading || busy || uploadBusy}>
-    <header className="psc-head"><div><h2>新增款式与变体</h2><p>按当前商品类型填写字段，系统会为新增变体分配独立 SKU。</p></div><span className="psc-revision">{options ? `Revision ${options.revision_id}` : loading ? "正在读取…" : "未读取"}</span></header>
+    <header className="psc-head"><div><h2>添加颜色或款式</h2><p>按当前商品类型填写字段，系统会为新增变体分配独立 SKU。</p></div><span className="psc-revision">{options ? `Revision ${options.revision_id}` : loading ? "正在读取…" : "未读取"}</span></header>
     {loadError && <div className="psc-alert psc-alert-error" role="alert"><span>{loadError}</span><button type="button" disabled={loading} onClick={() => void load()}>重新读取</button></div>}
     {pending.invalid && <div className="psc-alert psc-alert-error" role="alert"><span>发现无法验证的新增请求记录。为避免重复分配 SKU，暂不允许建立新请求；请保留此会话并联系管理员核对。</span></div>}
     {pending.value && <div className="psc-alert psc-alert-warning" role="status"><div><strong>新增请求结果待核对</strong><p>已保存操作者、商品、Revision、全部字段、图片引用和原幂等键。重试只发送这份冻结请求。</p></div><button type="button" disabled={disabled || busy || !mayWrite()} onClick={() => void submitPending(pending.value!)}>重试原新增请求</button></div>}
     {uploadIntent.invalid && <div className="psc-alert psc-alert-error" role="alert">发现无法验证的图片上传记录。请核对会话后再上传。</div>}
     {uploadIntent.pending && <div className="psc-alert psc-alert-warning" role="status"><div><strong>图片上传结果待核对</strong><p>重新选择同一原文件后，组件会校验 SHA-256 并沿用原幂等键。</p></div><span>{uploadIntent.pending.filename}</span></div>}
-    {!loading && options && <div className="psc-entry-actions"><span>选择要新增的结构</span><div><button type="button" disabled={!canStart} onClick={() => openEditor("style")}>新增款式与首个变体</button><button type="button" className="psc-primary" disabled={!canStart || !activeStyles.length} onClick={() => openEditor("variant")}>在已有款式下新增变体</button></div></div>}
-    {notice && <p className="psc-status" role="status">{notice}</p>}
+    {!loading && options && <div className="psc-entry-actions"><span></span><div><button type="button" disabled={!canStart} onClick={() => openEditor("style")}>添加新款式</button><button type="button" className="psc-primary" disabled={!canStart || !activeStyles.length} onClick={() => openEditor("variant")}>添加颜色 / 规格</button></div></div>}
+    {notice && <p className="psc-status" role="status">{notice}</p>}{createdVariant && <div className="psc-next"><TaskLink href={`/products/${encodeURIComponent(productKey)}/hero?variant_id=${encodeURIComponent(createdVariant)}`}>为新规格配置主图 →</TaskLink><TaskLink href="#structure-sizes" onClick={() => { const panel = document.getElementById("structure-sizes"); if (panel instanceof HTMLDetailsElement) panel.open = true; }}>继续添加尺码 →</TaskLink></div>}
     {kind && <div className="psc-editor">
       <div className="psc-steps" aria-label="新增流程"><span className={stage === "edit" ? "is-current" : "is-done"}>1 · 填写与选图</span><span className={stage === "review" ? "is-current" : ""}>2 · 核对并确认</span></div>
       {stage === "edit" ? <>
         {kind === "variant" && <label className="psc-field"><span>所属款式 *</span><select value={styleId} disabled={!canWrite} onChange={(event) => { setStyleId(event.target.value); setSuggestion(null); }}><option value="">请选择仍在使用的款式</option>{activeStyles.map((style) => <option key={style.style_id} value={style.style_id}>{style.name}</option>)}</select></label>}
-        <label className="psc-field"><span>{kind === "style" ? "款式名称（西语） *" : "变体名称（西语） *"}</span><input aria-label={kind === "style" ? "款式名称（西语） *" : "变体名称（西语） *"} maxLength={120} autoComplete="off" value={name} disabled={!canWrite} onChange={(event) => setName(event.target.value)} aria-invalid={duplicate} /><small>{duplicate ? "同名项目已存在；归档项目应恢复使用。" : "名称可手动输入，也可先查看建议再决定是否采纳。"}</small></label>
-        {kind === "style" && <label className="psc-field"><span>首个变体名称（西语） *</span><input aria-label="首个变体名称（西语） *" maxLength={120} autoComplete="off" value={initialVariantName} disabled={!canWrite} onChange={(event) => setInitialVariantName(event.target.value)} /><small>新款式和首个变体会在同一次结构请求中创建。</small></label>}
-        <section className="psc-media"><header><div><h3>选择参考图片</h3><p>至少选一张；所选图片用于新变体详情图，后续需在主图页面补齐主图版本。</p></div><label className="psc-upload">{uploadBusy ? "正在上传…" : uploadIntent.pending ? "选择原图片以恢复上传" : "上传图片"}<input type="file" accept="image/jpeg,image/png,image/webp" multiple disabled={!canEdit || uploadBusy || uploadIntent.invalid} onChange={(event) => { if (event.target.files) void uploadFiles(event.target.files); event.target.value = ""; }} /></label></header>
+        <label className="psc-field"><span>{kind === "style" ? "款式名称（西语） *" : "规格名称（西语） *"}</span><input aria-label={kind === "style" ? "款式名称（西语） *" : "规格名称（西语） *"} maxLength={120} autoComplete="off" value={name} disabled={!canWrite} onChange={(event) => setName(event.target.value)} aria-invalid={duplicate} /><small>{duplicate ? "同名项目已存在；归档项目应恢复使用。" : "名称可手动输入，也可先查看建议再决定是否采纳。"}</small></label>
+        {kind === "style" && <label className="psc-field"><span>首个规格名称（西语） *</span><input aria-label="首个规格名称（西语） *" maxLength={120} autoComplete="off" value={initialVariantName} disabled={!canWrite} onChange={(event) => setInitialVariantName(event.target.value)} /><small>新款式和首个变体会在同一次结构请求中创建。</small></label>}
+        <section className="psc-media"><header><div><h3>选择参考图片</h3><p>至少选一张；所选图片用于新变体详情图，后续需在主图页面配置主图。</p></div><label className="psc-upload">{uploadBusy ? "正在上传…" : uploadIntent.pending ? "选择原图片以恢复上传" : "上传图片"}<input type="file" accept="image/jpeg,image/png,image/webp" multiple disabled={!canEdit || uploadBusy || uploadIntent.invalid} onChange={(event) => { if (event.target.files) void uploadFiles(event.target.files); event.target.value = ""; }} /></label></header>
           {media.length ? <div className="psc-media-grid">{media.map((item) => {
             const selectedIndex = selectedMedia.indexOf(item.sha256);
             return <button key={item.sha256} type="button" className={`psc-media-tile${selectedIndex >= 0 ? " is-selected" : ""}`} aria-pressed={selectedIndex >= 0} disabled={!canWrite || uploadBusy} onClick={() => toggleMedia(item.sha256)}><img loading="lazy" src={`${apiPath(productKey, "gallery")}/${encodeURIComponent(item.sha256)}`} alt={item.basename} /><span>{selectedIndex < 0 ? item.basename : `${selectedIndex === 0 ? "首图" : `详情图 ${selectedIndex + 1}`} · ${item.basename}`}</span></button>;
-          })}</div> : <p className="psc-empty">图库暂无图片，可上传合成图片后继续。</p>}
+          })}</div> : <p className="psc-empty">素材库暂无图片，请先上传商品图片。</p>}
           <p className="psc-count">已选 {selectedMedia.length} 张。图片加入图库后仍须单独确认创建结构。</p>
         </section>
         <div className="psc-form-grid">
-          {applicableDimensions.map((dimension) => <label className="psc-field" key={dimension.key}><span>{dimension.key}{dimension.required ? " *" : ""}</span><input aria-label={`${dimension.key}${dimension.required ? " *" : ""}`} list={`psc-options-${dimension.key}`} value={dimensionValues[dimension.key] ?? ""} disabled={!canWrite} onChange={(event) => setDimensionValues((current) => ({ ...current, [dimension.key]: event.target.value }))} /><datalist id={`psc-options-${dimension.key}`}>{dimension.options.map((value) => <option key={value} value={value} />)}</datalist><small>{dimension.required ? "该维度为商品类型要求的必填项。" : "参考现有值；输入新值会创建新的身份维度。"}</small></label>)}
+          {applicableDimensions.map((dimension) => <label className="psc-field" key={dimension.key}><span>{dimension.key === "color" ? "颜色" : dimension.key === "size" ? "尺码" : dimension.key}{dimension.required ? " *" : ""}</span><input aria-label={`${dimension.key === "color" ? "颜色" : dimension.key === "size" ? "尺码" : dimension.key}${dimension.required ? " *" : ""}`} list={`psc-options-${dimension.key}`} value={dimensionValues[dimension.key] ?? ""} disabled={!canWrite} onChange={(event) => setDimensionValues((current) => ({ ...current, [dimension.key]: event.target.value }))} /><datalist id={`psc-options-${dimension.key}`}>{dimension.options.map((value) => <option key={value} value={value} />)}</datalist><small>{dimension.required ? "该维度为商品类型要求的必填项。" : "参考现有值；输入新值会创建新的身份维度。"}</small></label>)}
           {applicableFields.map((field) => <label className="psc-field" key={field.key}><span>{field.label}{field.required ? " *" : ""}</span>{fieldControl(field)}<small>{field.hint || `范围：${field.scope}；类型：${field.type}`}</small></label>)}
         </div>
         <div className="psc-action-row"><button type="button" disabled={!canWrite || !selectedMedia.length || suggestionBusy} onClick={() => void requestSuggestion()}>{suggestionBusy ? "正在生成建议…" : "根据图片推荐名称"}</button><span aria-live="polite">{suggestionNote || "建议只预览，不会自动覆盖输入或创建结构。"}</span></div>
@@ -381,12 +383,12 @@ function ProductStructureCreateContent({ productKey, actor, disabled, refreshRev
         <footer className="psc-footer"><button type="button" disabled={busy || uploadBusy} onClick={closeEditor}>取消</button><button type="button" className="psc-primary" disabled={!canWrite || uploadBusy} onClick={preview}>预览本次新增内容</button></footer>
       </> : <>
         <h3 className="psc-review-title">确认新增内容</h3><p className="psc-warning">确认后将新增结构并分配新 SKU，初始库存为 0。已有 SKU、库存、媒体引用和渠道记录不会被替换。</p>
-        <dl className="psc-review-list"><div><dt>新增类型</dt><dd>{kind === "style" ? "款式和首个变体" : "已有款式下的变体"}</dd></div>{kind === "variant" && <div><dt>所属款式</dt><dd>{selectedStyle?.name}</dd></div>}<div><dt>{kind === "style" ? "款式名称" : "变体名称"}</dt><dd>{name.trim()}</dd></div>{kind === "style" && <div><dt>首个变体</dt><dd>{initialVariantName.trim()}</dd></div>}{applicableDimensions.map((item) => <div key={item.key}><dt>{item.key}</dt><dd>{dimensionValues[item.key]?.trim() || "未填写"}</dd></div>)}{applicableFields.map((item) => <div key={item.key}><dt>{item.label}</dt><dd>{formatFieldValue(fieldValues[item.key])}</dd></div>)}<div><dt>已选图片</dt><dd>{selectedMedia.map((id) => media.find((item) => item.sha256 === id)?.basename ?? id).join("、")}</dd></div><div><dt>Revision</dt><dd><code>{options?.revision_id}</code></dd></div></dl>
+        <dl className="psc-review-list"><div><dt>新增类型</dt><dd>{kind === "style" ? "款式和首个变体" : "已有款式下的变体"}</dd></div>{kind === "variant" && <div><dt>所属款式</dt><dd>{selectedStyle?.name}</dd></div>}<div><dt>{kind === "style" ? "款式名称" : "变体名称"}</dt><dd>{name.trim()}</dd></div>{kind === "style" && <div><dt>首个变体</dt><dd>{initialVariantName.trim()}</dd></div>}{applicableDimensions.map((item) => <div key={item.key}><dt>{item.key === "color" ? "颜色" : item.key === "size" ? "尺码" : item.key}</dt><dd>{dimensionValues[item.key]?.trim() || "未填写"}</dd></div>)}{applicableFields.map((item) => <div key={item.key}><dt>{item.label}</dt><dd>{formatFieldValue(fieldValues[item.key])}</dd></div>)}<div><dt>已选图片</dt><dd>{selectedMedia.map((id) => media.find((item) => item.sha256 === id)?.basename ?? id).join("、")}</dd></div><div><dt>Revision</dt><dd><code>{options?.revision_id}</code></dd></div></dl>
         {error && <p className="psc-inline-error" role="alert">{error}</p>}
         <footer className="psc-footer"><button type="button" disabled={busy} onClick={() => { setError(""); setStage("edit"); }}>返回修改</button><button type="button" className="psc-primary" disabled={!canWrite || busy || uploadBusy} onClick={confirmCreate}>{busy ? "正在新增…" : "确认新增并分配 SKU"}</button></footer>
       </>}
     </div>}
-    {options && options.styles.length > 0 && <div className="psc-existing"><h3>当前款式概览</h3><ul>{options.styles.map((style) => <li key={style.style_id}><span>{style.name}{style.status === "archived" ? "（已归档）" : ""}</span><small>{style.variants.length} 个变体 · {style.variants.map((variant) => variant.name || variant.variant_key).join("、") || "暂无变体"}</small></li>)}</ul></div>}
+    {options && options.styles.length > 0 && <details className="psc-existing"><summary>查看已有款式</summary><ul>{options.styles.map((style) => <li key={style.style_id}><span>{style.name}{style.status === "archived" ? "（已归档）" : ""}</span><small>{style.variants.length} 个变体 · {style.variants.map((variant) => variant.name || variant.variant_key).join("、") || "暂无变体"}</small></li>)}</ul></details>}
   </section>;
 }
 

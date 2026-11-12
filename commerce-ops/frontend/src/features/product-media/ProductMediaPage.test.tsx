@@ -162,7 +162,7 @@ describe("ProductMediaPage", () => {
     const fetchMock = fixtureFetch({ heroes: () => heroes, hero: () => new Promise((resolve) => { finishClone = resolve; }) });
     vi.stubGlobal("fetch", fetchMock);
     renderMediaPage("hero");
-    fireEvent.click(await screen.findByRole("button", { name: "修改主图（克隆草稿）" }));
+    fireEvent.click(await screen.findByRole("button", { name: "修改主图" }));
     await waitFor(() => expect(finishClone).toBeTypeOf("function"));
     fireEvent.click(screen.getAllByRole("link", { name: linkName })[0]!);
     expect(screen.getByTestId("media-route")).toHaveTextContent("/products/p-media/hero");
@@ -171,7 +171,7 @@ describe("ProductMediaPage", () => {
     heroes = [...initialHeroes, { ...heroDraft, hero_version_id: "hero-cloned", version_name: "Cloned-synthetic" }];
     finishClone(response({ product_key: "p-media", action: "clone_draft", status: "applied", hero_version_id: "hero-cloned", mutation_id: "clone-1", replayed: false }));
     await screen.findByText("已保存并重新读取当前媒体状态。");
-    expect(screen.getByText("Cloned-synthetic")).toBeInTheDocument();
+    expect(screen.getAllByText("Cloned-synthetic")[0]).toBeInTheDocument();
     expect(screen.queryByText(/媒体写入正在处理中/)).not.toBeInTheDocument();
     const writes = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
     expect(writes).toHaveLength(1);
@@ -282,15 +282,16 @@ describe("ProductMediaPage", () => {
     identity(); const fetchMock = fixtureFetch(); vi.stubGlobal("fetch", fetchMock);
     renderMediaPage("hero");
     expect(await screen.findByRole("heading", { name: "主图版本" })).toBeInTheDocument();
-    expect(screen.getByText("可用（READY）")).toBeInTheDocument();
+    expect(screen.getAllByText("已定稿")[0]).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Draft primavera/ }));
+    screen.getAllByText("从素材库选择").forEach(node => fireEvent.click(node));
     expect(screen.getAllByRole("button", { name: /绑定：synthetic-a.webp/ }).length).toBeGreaterThan(0);
     fireEvent.click(screen.getAllByRole("button", { name: /绑定：synthetic-a.webp/ })[0]!);
     await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(true));
     const call = fetchMock.mock.calls.find(([input, init]) => readPath(String(input)).endsWith("/hero-versions/actions") && init?.method === "POST");
     expect(JSON.parse(String(call?.[1]?.body))).toEqual({ action: "set_binding", hero_version_id: "hero-draft", variant_id: "v1", sha256: a });
     expect(new Headers(call?.[1]?.headers).get("Idempotency-Key")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "保存为可用主图" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "定稿主图" })).toBeDisabled();
   });
 
   it("matches the backend name rule for Unicode code points and rejects whitespace without sending", async () => {
@@ -344,7 +345,7 @@ describe("ProductMediaPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "刷新状态" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent(/请求未完成/);
-    expect(screen.getByText(/Revision\s*7/)).toBeInTheDocument();
+    expect(screen.getByText(/版本\s*7/)).toBeInTheDocument();
     expect(screen.getByText("synthetic-a.webp")).toBeInTheDocument();
     expect(screen.getByText("synthetic-b.webp")).toBeInTheDocument();
     expect(screen.getByText(/最近成功读取时间：/).textContent).toBe(lastObserved);
@@ -375,16 +376,17 @@ describe("ProductMediaPage", () => {
     renderMediaPage("hero");
     await screen.findByRole("heading", { name: "主图版本" });
     fireEvent.click(screen.getByRole("button", { name: /Draft primavera/ }));
-    const promote = screen.getByRole("button", { name: "保存为可用主图" }); promote.focus(); fireEvent.click(promote);
-    expect(screen.getByRole("dialog", { name: "发布此草稿为 READY 可用版本？" })).toBeInTheDocument();
+    const promote = screen.getByRole("button", { name: "定稿主图" }); promote.focus(); fireEvent.click(promote);
+    expect(screen.getByRole("dialog", { name: "定稿当前主图？" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(promote).toHaveFocus();
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
     fireEvent.click(promote);
-    fireEvent.click(screen.getByRole("button", { name: "发布为 READY" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "定稿主图" }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) => readPath(String(url)).endsWith("/hero-versions/actions") && init?.method === "POST")).toBe(true));
     const promoteCall = fetchMock.mock.calls.find(([url, init]) => readPath(String(url)).endsWith("/hero-versions/actions") && init?.method === "POST");
     expect(JSON.parse(String(promoteCall?.[1]?.body))).toEqual({ action: "promote", hero_version_id: "hero-draft" });
+    fireEvent.click(screen.getByText("更多操作"));
     const removeDraft = screen.getByRole("button", { name: "删除草稿" }); fireEvent.click(removeDraft);
     expect(screen.getByRole("dialog", { name: "删除草稿「Draft primavera」？" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
@@ -446,8 +448,8 @@ describe("ProductMediaPage", () => {
     const fetchMock = fixtureFetch({ currentWorkspace: () => multiStyle }); vi.stubGlobal("fetch", fetchMock);
     renderMediaPage("detail");
     await screen.findByRole("heading", { name: "详情图" });
-    const trigger = screen.getByRole("button", { name: "应用到全部启用中变体" }); trigger.focus(); fireEvent.click(trigger);
-    expect(screen.getByRole("dialog", { name: "应用到同款式的全部活动变体？" })).toHaveTextContent("2 个启用中变体");
+    const trigger = screen.getByRole("button", { name: "应用到当前款式全部规格" }); trigger.focus(); fireEvent.click(trigger);
+    expect(screen.getByRole("dialog", { name: "覆盖当前款式全部规格的详情图？" })).toHaveTextContent("2 个启用规格");
     expect(screen.getByRole("dialog")).toHaveTextContent("其他款式不受影响");
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(trigger).toHaveFocus();
@@ -466,6 +468,7 @@ describe("ProductMediaPage", () => {
     } }); vi.stubGlobal("fetch", fetchMock);
     renderMediaPage("hero");
     await screen.findByRole("heading", { name: "主图版本" });
+    fireEvent.click(screen.getByText("更多操作"));
     fireEvent.click(screen.getByRole("button", { name: "归档版本" }));
     expect(screen.getByRole("dialog", { name: "归档版本「Ready invierno」？" })).toHaveTextContent("历史记录和素材");
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
@@ -529,7 +532,7 @@ describe("media selection continuity", () => {
     current = { ...current, styles: current.styles.map(style => ({ ...style, variants: style.variants.map(v => v.variant_id === "v2" ? { ...v, status: "archived" } : v) })) };
     fireEvent.click(screen.getByRole("button", { name: "刷新状态" }));
     expect(await screen.findByText("之前选择的规格已不存在或已停用，请重新选择。" )).toBeVisible();
-    expect(screen.getByRole("button", { name: "应用到全部启用中变体" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "应用到当前款式全部规格" })).toBeDisabled();
     expect(document.querySelector(".pm-detail-pickers [aria-pressed=true]")).toBeNull();
   });
   it("keeps remembered targets separate for actors and treats unavailable storage as an optional preference", async () => {
@@ -566,4 +569,30 @@ describe("media selection continuity", () => {
     expect(await screen.findByRole("button", { name: /Azul M/ })).toHaveAttribute("aria-pressed", "true");
   });
 
+});
+
+describe("hero browsing continuity", () => {
+  it("remembers an explicitly selected version without choosing a different one on return", async () => {
+    identity(); vi.stubGlobal("fetch", fixtureFetch());
+    const first = renderMediaPage("hero");
+    fireEvent.click(await screen.findByRole("button", { name: /Draft primavera/ }));
+    expect(first.router.state.location.search).toBe("?hero_version_id=hero-draft");
+    first.unmount(); renderMediaPage("hero");
+    expect(await screen.findByRole("button", { name: /Draft primavera/ })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "定稿主图" })).toBeDisabled();
+  });
+  it("shows a missing explicit selection without silently substituting another version", async () => {
+    identity(); vi.stubGlobal("fetch", fixtureFetch());
+    renderMediaPage("hero", "p-media", ["/preview/react/products/p-media/hero?hero_version_id=gone"]);
+    expect(await screen.findByText("请选择主图版本；此前选择的版本可能已不存在。")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "修改主图" })).not.toBeInTheDocument();
+  });
+  it("groups identical ready images but retains every exact specification", async () => {
+    identity(); vi.stubGlobal("fetch", fixtureFetch({ heroes: () => [{ ...heroReady, bindings: [{ variant_id: "v1", sha256: a }, { variant_id: "v2", sha256: a }] }] }));
+    renderMediaPage("hero");
+    expect(await screen.findByRole("button", { name: "预览Ready invierno，适用 2 个规格" })).toBeInTheDocument();
+    expect(document.querySelectorAll(".pm-image-group")).toHaveLength(1);
+    expect(screen.getByText("azul · M")).toBeInTheDocument();
+    expect(screen.getByText("azul · S")).toBeInTheDocument();
+  });
 });

@@ -21,3 +21,14 @@
 .structure-leave-dialog { max-width: min(480px,calc(100vw - 32px)); border: 1px solid var(--border); border-radius: 8px; padding: 24px; }
 .structure-leave-dialog::backdrop { background: #17252466; }
 .structure-leave-dialog > div { display: flex; justify-content: flex-end; gap: 12px; }
+.structure-task { border: 1px solid var(--border); border-radius: var(--radius); margin: 16px 0; background: var(--surface); }
+.structure-task > summary { cursor: pointer; color: var(--primary); padding: 16px 20px; font-weight: 600; }
+.structure-task > .card,.structure-task > .size-configuration { border: 0; margin: 0; box-shadow: none; padding: 0 20px 20px; }
+.psc-next,.psm-object-links { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 12px; }
+.pw-content .psm-archive-trigger { width: auto; min-height: 32px; background: transparent; color: var(--muted); border-color: var(--border); padding: 4px 8px; }
+.pw-content .psm-variant-row { border: 0; border-top: 1px solid var(--border); border-radius: 0; box-shadow: none; padding: 16px 0; }
+.pw-content .psm-style-card { padding: 16px; border-radius: var(--radius); box-shadow: none; }
+.pw-content .psm-variant-facts details { font-size: 12px; color: var(--muted); }
+.pw-content .psm-media-slots img { object-fit: contain; }
+.psm-object-links { grid-column: 1 / -1; }
+.pw-content .psc-revision,.pw-content .size-configuration-revision { font-size: 12px; color: var(--muted); max-width: 180px; overflow-wrap: anywhere; }

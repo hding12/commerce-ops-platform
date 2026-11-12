@@ -1,6 +1,6 @@
 import { useBlocker } from "react-router-dom";
 import { useProductWorkspace } from "../../shared/components/productWorkspaceContext";
-import { StructureDraftContext } from "./structureDraftContext";
+import { StructureDraftContext, StructureSourceContext } from "./structureDraftContext";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ProductSizeConfigurationSection } from "../product-size-configuration/ProductSizeConfigurationSection";
 import { ProductBackLink } from "../../shared/components/ProductBackLink";
@@ -23,6 +23,8 @@ function ProductStructurePageContent({ productKey, disabled }: ProductStructureP
   const embedded = useProductWorkspace();
   const [drafts, setDrafts] = useState<Record<string, boolean>>({});
   const reportDraft = useCallback((key: string, dirty: boolean) => setDrafts(rows => rows[key] === dirty ? rows : { ...rows, [key]: dirty }), []);
+  const [sourceSelection, setSourceSelection] = useState<{ variantId: string; version: number }>();
+  const selectSource = useCallback((variantId: string) => setSourceSelection(old => ({ variantId, version: (old?.version ?? 0) + 1 })), []);
   const [revision, setRevision] = useState<string | null>(null);
   const [refreshSequence, setRefreshSequence] = useState(0);
   const refreshRevision = revision === null ? null : `${refreshSequence}:${revision}`;
@@ -36,12 +38,12 @@ function ProductStructurePageContent({ productKey, disabled }: ProductStructureP
       {embedded && <StructureLeaveGuard dirty={Object.values(drafts).some(Boolean)} />}
       <ProductBackLink productKey={productKey} />
       <header className="product-structure-page-heading">
-        <h1>款式、SKU 与尺码</h1>
-        {revision && <span role="status">最近保存版本：{revision}</span>}
+        <h1>颜色与尺码</h1>
+        {revision && <span role="status">已保存</span>}
       </header>
-      <ProductStructureCreateSection productKey={productKey} disabled={disabled} refreshRevision={refreshRevision} onRevisionChange={handleRevisionChange} />
-      <ProductStructureManageSection productKey={productKey} disabled={disabled} refreshRevision={refreshRevision} onRevisionChange={handleRevisionChange} />
-      <ProductSizeConfigurationSection productKey={productKey} disabled={disabled} refreshRevision={refreshRevision} onRevisionChange={handleRevisionChange} />
+      <StructureSourceContext value={selectSource}><ProductStructureManageSection productKey={productKey} disabled={disabled} refreshRevision={refreshRevision} onRevisionChange={handleRevisionChange} /></StructureSourceContext>
+      <details id="structure-create" className="structure-task" open={drafts["product-structure-create"] || undefined}><summary>添加颜色或款式</summary><ProductStructureCreateSection productKey={productKey} disabled={disabled} refreshRevision={refreshRevision} onRevisionChange={handleRevisionChange} /></details>
+      <details id="structure-sizes" className="structure-task" open={drafts["product-size-configuration"] || undefined}><summary>为已有颜色添加尺码</summary><ProductSizeConfigurationSection sourceSelection={sourceSelection} productKey={productKey} disabled={disabled} refreshRevision={refreshRevision} onRevisionChange={handleRevisionChange} /></details>
     </main></StructureDraftContext>
   );
 }

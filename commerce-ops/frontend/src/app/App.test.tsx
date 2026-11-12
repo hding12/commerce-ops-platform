@@ -161,7 +161,7 @@ describe("React application shell", () => {
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/products/p-d16"]}><AppWithDelayedMeasurements /></MemoryRouter></QueryClientProvider>);
       expect(await screen.findByText("Synthetic D16 Product")).toBeInTheDocument();
-      expect(await screen.findByRole("heading", { level: 1, name: "商品资料" })).toBeInTheDocument();
+      expect(await screen.findByRole("heading", { level: 1, name: "商品概况" })).toBeInTheDocument();
       expect(screen.getByRole("navigation", { name: "商品功能导航" })).toBeInTheDocument();
       expect(screen.getByText("正在加载尺码与测量…")).toBeInTheDocument();
       releaseChunk({ ProductSizeMeasurementsSection: () => <section>测量模块已载入</section> });
@@ -182,7 +182,7 @@ describe("legacy product navigation", () => {
   it("routes the old styles anchor and browser back skips the replaced legacy URL", async () => {
     renderLegacyRoute(["/info", "/products/p-d16?source=legacy#detail-styles"], 1);
 
-    expect(await screen.findByRole("heading", { level: 1, name: "款式、SKU 与尺码" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { level: 1, name: "颜色与尺码" })).toBeInTheDocument();
     expect(screen.getByTestId("current-route")).toHaveTextContent(/^\/products\/p-d16\/styles\?source=legacy$/);
     fireEvent.click(screen.getByRole("button", { name: "浏览器返回" }));
     await waitFor(() => expect(screen.getByTestId("current-route")).toHaveTextContent(/^\/info$/));
@@ -192,7 +192,7 @@ describe("legacy product navigation", () => {
   it("routes the old channels anchor to the React channel-link page", async () => {
     renderLegacyRoute(["/info", "/products/p-d16?source=legacy#detail-channels"], 1);
 
-    expect(await screen.findByRole("heading", { level: 1, name: "渠道链接与状态" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { level: 1, name: "店铺" })).toBeInTheDocument();
     expect(screen.getByTestId("current-route")).toHaveTextContent(/^\/products\/p-d16\/channels\?source=legacy$/);
     fireEvent.click(screen.getByRole("button", { name: "浏览器返回" }));
     await waitFor(() => expect(screen.getByTestId("current-route")).toHaveTextContent(/^\/info$/));

@@ -106,6 +106,7 @@ describe("ProductInventoryPage", () => {
     api.fetchInventoryWorkspace.mockResolvedValue({ ...workspace, skus: [{ ...workspace.skus[0], cost_history: hasHistory ? records : [], cost_current: hasHistory ? records[2] : null }] });
     render(<MemoryRouter><ProductInventoryPage productKey="prod-1" /></MemoryRouter>);
     await screen.findByText("Chaqueta sintética");
+    fireEvent.click(screen.getByText("更多操作"));
     fireEvent.click(screen.getByRole("button", { name: "流水" }));
     const region = screen.getByRole("region", { name: "成本历史" });
     if (hasHistory) {
@@ -221,6 +222,7 @@ describe("ProductInventoryPage", () => {
     api.confirmDistribution.mockRejectedValueOnce(new InventoryApiError("unknown", { unknown: true }));
     render(<MemoryRouter><ProductInventoryPage productKey="prod-1" /></MemoryRouter>);
     await screen.findByText("Chaqueta sintética");
+    fireEvent.click(screen.getByText("更多操作"));
     fireEvent.click(screen.getByRole("button", { name: "分配" }));
     fireEvent.change(screen.getByLabelText(/当前 4 套/), { target: { value: "5" } });
     fireEvent.change(screen.getByLabelText("分配原因（必填）"), { target: { value: "recount" } });

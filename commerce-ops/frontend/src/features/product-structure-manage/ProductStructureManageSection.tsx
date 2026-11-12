@@ -1,5 +1,6 @@
-import { useStructureDraft } from "../product-structure-page/structureDraftContext";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { TaskLink } from "../../shared/components/TaskLink";
+import { useStructureDraft, StructureSourceContext } from "../product-structure-page/structureDraftContext";
+import { useCallback, useContext, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import {
   apiPath, archiveResultEnvelopeSchema, chooseHero, heroEnvelopeSchema, isValidArchiveBody,
@@ -33,12 +34,12 @@ const readPending = (actor: string | null, productKey: string): PendingState => 
 const revisionConflict = (error: unknown) => error instanceof ApiError && (error.code === "version_conflict" || ["revision_conflict", "revision_chain_mismatch"].includes(error.reason ?? ""));
 const statusLabel = (status: string) => status === "active" ? "启用中" : status === "archived" ? "已归档" : `未知状态（${status || "缺失"}）`;
 const errorCopy: Record<string, string> = {
-  change_reason: "请填写归档理由。", required: "请填写归档理由。", last_active_variant: "至少保留一个活动变体，无法移除最后一个。",
-  inventory_not_zero: "该变体仍有库存，请先处理库存后再移除。", channel_allocation_active: "该变体仍有渠道占用，请先解除占用后再移除。",
-  channel_listing_active: "该变体仍有活动渠道刊登，请先停止刊登后再移除。", channel_plan_active: "该变体仍有关联渠道计划，请先完成或取消计划后再移除。",
-  channel_submission_active: "该变体仍有进行中的渠道提交，请等待完成后再移除。", channel_job_active: "该变体仍有进行中的渠道任务，请等待完成后再移除。",
-  variant_missing: "找不到这个变体，商品资料可能已经更新。", variant_inactive: "这个变体已经归档，请刷新后核对。",
-  maintenance_read_only: "系统暂为只读，当前不能归档变体。", product_write_required: "当前身份未获准归档变体。",
+  change_reason: "请填写归档理由。", required: "请填写归档理由。", last_active_variant: "至少保留一个活动规格，无法移除最后一个。",
+  inventory_not_zero: "该规格仍有库存，请先处理库存后再移除。", channel_allocation_active: "该规格仍有渠道占用，请先解除占用后再移除。",
+  channel_listing_active: "该规格仍有活动渠道刊登，请先停止刊登后再移除。", channel_plan_active: "该规格仍有关联渠道计划，请先完成或取消计划后再移除。",
+  channel_submission_active: "该规格仍有进行中的渠道提交，请等待完成后再移除。", channel_job_active: "该规格仍有进行中的渠道任务，请等待完成后再移除。",
+  variant_missing: "找不到这个规格，商品资料可能已经更新。", variant_inactive: "这个规格已经归档，请刷新后核对。",
+  maintenance_read_only: "系统暂为只读，当前不能归档规格。", product_write_required: "当前身份未获准归档规格。",
 };
 function errorText(error: unknown): string {
   if (error instanceof ApiError) return errorCopy[error.reason ?? ""] ?? error.message;
@@ -148,7 +149,7 @@ function ProductStructureManageContent({ productKey, actor, disabled, refreshRev
       const result = await apiRequest(intent.endpoint, { method: "POST", body: intent.body, idempotencyKey: intent.key, schema: archiveResultEnvelopeSchema });
       if (result.data.variant_id !== intent.body.variant_id) throw new Error("归档结果身份不匹配，请核对原请求状态。");
       sessionStorage.removeItem(pendingStorageKey(actor, productKey)); setPending({ value: null, invalid: false });
-      setArchiveVariantId(""); setReason(""); setConfirmed(false); setNotice("变体已归档；历史 SKU、库存和渠道记录仍保留。正在读取最新 Revision…");
+      setArchiveVariantId(""); setReason(""); setConfirmed(false); setNotice("规格已归档；历史 SKU、库存和渠道记录仍保留。正在读取最新 Revision…");
       await load(); onRevisionChange?.(result.data.revision_id);
     } catch (cause) {
       if (knownRejection(cause)) {
@@ -159,7 +160,7 @@ function ProductStructureManageContent({ productKey, actor, disabled, refreshRev
         } else setError(errorText(cause));
       } else {
         setPending({ value: intent, invalid: false });
-        setError("请求结果未知。操作者、商品、Revision、变体、理由和原幂等键已冻结；请只重试原请求。");
+        setError("请求结果未知。操作者、商品、Revision、规格、理由和原幂等键已冻结；请只重试原请求。");
       }
     } finally { busyRef.current = false; setBusy(false); }
   };
@@ -177,15 +178,15 @@ function ProductStructureManageContent({ productKey, actor, disabled, refreshRev
   };
 
   return <section className="card psm-card" aria-busy={loading || busy}>
-    <header className="psm-heading"><div><h2>现有款式与变体</h2><p>活动 SKU 与历史记录按当前已应用 Revision 展示。主图仅作 READY 绑定预览。</p></div><span className="psm-revision">{view ? `Revision ${view.options.revision_id}` : loading ? "正在读取…" : "未读取"}</span></header>
+    <header className="psm-heading"><div><h2>已有颜色与尺码</h2></div><details className="psm-revision"><summary>版本记录</summary>{view ? `Revision ${view.options.revision_id}` : "正在读取…"}</details></header>
     {error && <div className="psm-alert psm-alert-error" role="alert"><span>{error}</span>{!pending.value && <button type="button" disabled={loading || busy} onClick={() => void load()}>重新读取</button>}</div>}
     {mediaWarning && <p className="psm-warning" role="status">{mediaWarning}</p>}
     {!actor && <p className="psm-warning" role="status">无法验证当前操作者身份；仍可只读查看，归档操作不可用。</p>}
     {pending.invalid && <p className="psm-alert psm-alert-error" role="alert">发现无法验证的归档请求记录。为避免重复操作，归档入口已停用；请保留会话并联系管理员核对。</p>}
-    {pending.value && <div className="psm-alert psm-alert-warning" role="status"><div><strong>归档请求结果待核对</strong><p>归档可能已经完成。重试会发送完全相同的 Revision、变体、理由与幂等键。</p></div><button type="button" disabled={disabled || busy || !canWriteFromMeta()} onClick={() => void submitFrozen(pending.value!)}>重试原归档请求</button></div>}
+    {pending.value && <div className="psm-alert psm-alert-warning" role="status"><div><strong>归档请求结果待核对</strong><p>归档可能已经完成。重试会发送完全相同的 Revision、规格、理由与幂等键。</p></div><button type="button" disabled={disabled || busy || !canWriteFromMeta()} onClick={() => void submitFrozen(pending.value!)}>重试原归档请求</button></div>}
     {notice && <p className="psm-notice" role="status">{notice}</p>}
     {loading && !view && <p className="psm-muted">正在读取款式、SKU 和媒体…</p>}
-    {!loading && view && view.options.styles.length === 0 && <p className="psm-empty">当前 Revision 尚无款式或变体。</p>}
+    {!loading && view && view.options.styles.length === 0 && <p className="psm-empty">当前 Revision 尚无款式或规格。</p>}
     {view && <div className="psm-style-list">{view.options.styles.map((style) => {
       const workspaceStyle = view.workspace.styles.find((item) => item.style_id === style.style_id)!;
       const variants = style.variants.map((variant) => ({ ...variant, workspace: workspaceStyle.variants.find((item) => item.variant_id === variant.variant_id)! }));
@@ -199,18 +200,18 @@ function ProductStructureManageContent({ productKey, actor, disabled, refreshRev
         colorGroups.set(key, [...(colorGroups.get(key) ?? []), variant]);
       }
       return <article className={`psm-style-card${!isStyleActive ? " is-history" : ""}`} key={style.style_id}>
-        <header className="psm-style-head"><div><code>{style.style_key}</code><h3>{style.name || "未命名款式"}</h3></div><div className="psm-style-meta"><span className={`psm-status${isStyleActive ? " is-active" : ""}`}>{statusLabel(style.status)}</span><span>{variants.length} 个变体 · {activeVariants.length} 个活动 SKU</span></div></header>
+        <header className="psm-style-head"><div><code>{style.style_key}</code><h3>{style.name || "未命名款式"}</h3></div><div className="psm-style-meta"><span className={`psm-status${isStyleActive ? " is-active" : ""}`}>{statusLabel(style.status)}</span><span>{activeVariants.length} 个启用规格</span></div></header>
         {Array.from(colorGroups.entries()).map(([color, group]) => <section className="psm-color-group" key={color}><h4>颜色：{color === "__unfilled__" ? "未填写颜色" : color} <small>{group.length} 个尺码 SKU</small></h4><ul>{group.map((variant) => <li key={variant.variant_id}><VariantRow productKey={productKey} variant={variant} heroes={view.heroes} canArchive={writable} onArchive={() => beginArchive(variant.variant_id)} /></li>)}</ul></section>)}
         {historicalVariants.length > 0 && <details className="psm-history" open={!isStyleActive}><summary>历史 SKU（{historicalVariants.length}）</summary><ul>{historicalVariants.map((variant) => <li key={variant.variant_id}><VariantRow productKey={productKey} variant={variant} heroes={view.heroes} canArchive={false} onArchive={() => undefined} /></li>)}</ul></details>}
-        {variants.length === 0 && <p className="psm-empty">该款式暂无变体。</p>}
+        {variants.length === 0 && <p className="psm-empty">该款式暂无规格。</p>}
       </article>;
     })}</div>}
     {archiveVariantId && <form className="psm-archive-form" onSubmit={submitArchive}>
-      <div><p className="psm-eyebrow">受控归档</p><h3>归档变体</h3><p>将从活动结构中移出该变体，保留历史 SKU、库存、媒体与渠道记录；不会物理删除，也不会操作渠道商品。</p></div>
+      <div><p className="psm-eyebrow">受控归档</p><h3>归档规格</h3><p>将从活动结构中移出该规格，保留历史 SKU、库存、媒体与渠道记录；不会物理删除，也不会操作渠道商品。</p></div>
       <label className="psm-field"><span>归档理由（必填）</span><textarea maxLength={2000} rows={3} value={reason} disabled={busy || disabled} onChange={(event) => setReason(event.target.value)} /></label>
-      <label className="psm-confirm"><input type="checkbox" checked={confirmed} disabled={busy || disabled} onChange={(event) => setConfirmed(event.target.checked)} /><span>我已核对商品、变体和 Revision，并确认请求归档。</span></label>
+      <label className="psm-confirm"><input type="checkbox" checked={confirmed} disabled={busy || disabled} onChange={(event) => setConfirmed(event.target.checked)} /><span>我已核对商品、规格和 Revision，并确认请求归档。</span></label>
       {error && <p className="psm-inline-error" role="alert">{error}</p>}
-      <footer><button type="button" disabled={busy} onClick={cancelArchive}>取消</button><button className="psm-danger" type="submit" disabled={!writable || !confirmed || !reason.trim()}>{busy ? "正在归档…" : "确认归档变体"}</button></footer>
+      <footer><button type="button" disabled={busy} onClick={cancelArchive}>取消</button><button className="psm-danger" type="submit" disabled={!writable || !confirmed || !reason.trim()}>{busy ? "正在归档…" : "确认归档规格"}</button></footer>
     </form>}
   </section>;
 }
@@ -222,16 +223,18 @@ function VariantRow({ productKey, variant, heroes, canArchive, onArchive }: {
   canArchive: boolean;
   onArchive: () => void;
 }) {
+  const selectSource = useContext(StructureSourceContext);
   const color = variant.color ?? variant.workspace.dimensions.color ?? "未填写";
   const size = variant.size ?? variant.workspace.dimensions.size ?? "未填写";
   const hero = chooseHero(heroes, variant.variant_id);
   const details = variant.workspace.detail_media;
   return <article className="psm-variant-row">
-    <div className="psm-variant-facts"><strong>{variant.name || variant.variant_key}</strong><code>{variant.variant_key}</code><span>颜色：{color} · 尺码：{size}</span><span>SKU：{variant.workspace.internal_sku ?? "暂未分配 SKU"}</span><span className={`psm-status${variant.status === "active" ? " is-active" : ""}`}>{statusLabel(variant.status)}</span>{canArchive && <button type="button" className="psm-archive-trigger" onClick={onArchive}>归档变体</button>}</div>
+    <div className="psm-variant-facts"><strong>{variant.name || variant.variant_key}</strong><details><summary>SKU 信息</summary><code>{variant.variant_key}</code><span>SKU：{variant.workspace.internal_sku ?? "暂未分配 SKU"}</span></details><span>颜色：{color} · 尺码：{size}</span><span className={`psm-status${variant.status === "active" ? " is-active" : ""}`}>{statusLabel(variant.status)}</span>{canArchive && <details className="object-actions"><summary>更多操作</summary><button type="button" className="psm-archive-trigger" onClick={onArchive}>归档规格</button></details>}</div>
     <div className="psm-media-slots">
-      <div><span>主图预览 · 非业务默认</span>{hero ? <figure><img loading="lazy" src={`${apiPath(productKey, "gallery")}/${encodeURIComponent(hero.sha256)}`} alt={`${variant.variant_key} 主图预览`} /><figcaption>READY · {hero.versionName || "未命名版本"}</figcaption></figure> : <p>暂无此变体的 READY 主图绑定</p>}</div>
-      <div><span>详情图（共 {details.length} 张）</span>{details.length > 0 ? <div className="psm-detail-media">{details.slice(0, 3).map((item, index) => <figure key={`${item.sha256}-${index}`}><img loading="lazy" src={`${apiPath(productKey, "gallery")}/${encodeURIComponent(item.sha256)}`} alt={`${variant.variant_key} 详情图 ${index + 1}`} /><figcaption>{item.filename || `第 ${index + 1} 张`}</figcaption></figure>)}</div> : <p>无详情图</p>}{details.length > 3 && <small>仅展示前 3 张</small>}</div>
+      <div><span>主图</span>{hero ? <figure><img loading="lazy" src={`${apiPath(productKey, "gallery")}/${encodeURIComponent(hero.sha256)}?rendition=thumbnail`} alt={`${variant.variant_key} 主图预览`} /><figcaption>已定稿 · {hero.versionName || "未命名版本"}</figcaption></figure> : <p>尚未配置主图</p>}</div>
+      <div><span>详情图（共 {details.length} 张）</span>{details.length > 0 ? <div className="psm-detail-media">{details.slice(0, 3).map((item, index) => <figure key={`${item.sha256}-${index}`}><img loading="lazy" src={`${apiPath(productKey, "gallery")}/${encodeURIComponent(item.sha256)}?rendition=thumbnail`} alt={`${variant.variant_key} 详情图 ${index + 1}`} /><figcaption>{item.filename || `第 ${index + 1} 张`}</figcaption></figure>)}</div> : <p>无详情图</p>}{details.length > 3 && <small>仅展示前 3 张</small>}</div>
     </div>
+    {variant.status === "active" && <div className="psm-object-links"><TaskLink href={`/products/${encodeURIComponent(productKey)}/hero?variant_id=${encodeURIComponent(variant.variant_id)}`}>{hero ? "更换主图" : "配置主图"}</TaskLink><TaskLink href={`/products/${encodeURIComponent(productKey)}/detail-media?variant_id=${encodeURIComponent(variant.variant_id)}`}>{details.length ? "管理详情图" : "添加详情图"}</TaskLink><TaskLink href="#structure-sizes" onClick={() => { selectSource?.(variant.variant_id); const panel = document.getElementById("structure-sizes"); if (panel instanceof HTMLDetailsElement) panel.open = true; }}>扩展尺码</TaskLink></div>}
   </article>;
 }
 

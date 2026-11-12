@@ -60,7 +60,7 @@ describe("ProductStructurePage Revision coordination", () => {
     fireEvent.click(screen.getByRole("button", { name: "预览并确认配置" }));
     fireEvent.click(screen.getByRole("button", { name: "确认保存尺码配置" }));
 
-    await screen.findByText("最近保存版本：rev-2");
+    await screen.findByText("已保存");
     await screen.findAllByText("Revision rev-2");
     await screen.findByText(/商品版本 rev-2/);
     await waitFor(() => {

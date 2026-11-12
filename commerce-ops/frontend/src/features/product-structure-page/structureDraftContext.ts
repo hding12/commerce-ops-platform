@@ -4,3 +4,5 @@ export function useStructureDraft(key: string, dirty: boolean) {
   const report = useContext(StructureDraftContext);
   useEffect(() => { report?.(key, dirty); return () => report?.(key, false); }, [report, key, dirty]);
 }
+
+export const StructureSourceContext = createContext<((variantId: string) => void) | null>(null);

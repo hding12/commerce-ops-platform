@@ -202,7 +202,7 @@ describe("ProductSizeConfigurationSection", () => {
     const mock = mockApi((url) => url.endsWith("/media-workspace") ? response(workspace()) : response(heroes([])));
     render(<ProductSizeConfigurationSection productKey={KEY} />);
     await screen.findByText(/商品版本 rev-0001/);
-    expect(screen.getByRole("alert")).toHaveTextContent(/缺少详情图或未被该 READY 主图版本覆盖/);
+    expect(screen.getByRole("alert")).toHaveTextContent(/当前主图未覆盖 1 个来源规格/);
     expect(screen.getByRole("button", { name: "预览并确认配置" })).toBeDisabled();
     expect(mock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
   });
