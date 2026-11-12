@@ -27,7 +27,7 @@
 
 ## 时间
 
-时间取实际 UTC+8 起止，包含该步检查与修复；最终部署后补记。
+时间取实际 UTC+8 起止，包含该步检查与修复。
 
 | 步骤 | 用时 |
 |---|---|
@@ -36,7 +36,22 @@
 | 5 图片工作区与店铺证据 | 6分21秒；剩余文案断言在下一步收尾 |
 | 6 库存与销售方式 | 2分38秒 |
 | 7 集成与浏览器验收 | 11分55秒 |
+| 8 冻结候选、发布及收尾 | 42分55秒 |
 
 补充复核发现创建动作名为 `create_draft`，已修正新建后自动选择条件；媒体34项、typecheck/build及新建→自动选中→刷新真实浏览器通过。另验证资料保存刷新、精确来源尺码选择。此修复只影响前端，当前一致备份/隔离恢复继续使用，最终仍只切换一次。
 
 详细本地日志、截图、计时：`/private/tmp/product-ux-complete/`。部署采用冻结候选、一次构建和一次切换；复用有原绑定且本轮未触及的后端测试证据，仍执行正式备份/验证/隔离恢复、13维绑定和 enable-writes。
+
+
+## 上线结果（2026-11-12）
+
+- 正式版本 `cf49e67c-react`，前端标记 `64c4c93e5272b564`；当前代码与本地验收构建哈希一致。
+- React / legacy 各13维报告通过，正式 `enable-writes` 后重启复验成功，`write_enabled`；deploy doctor及system status通过。公网与本机入口匿名401，认证视觉体验由用户验收。
+- 本次只切换线上一次。源码最终修复后进行了第二次双包构建，未重做数据备份恢复；未改后端全量证据保留原绑定而非改写历史结果。
+- 服务器阶段精确用时：首次双包构建97秒；备份/verify/隔离restore及首次恢复检查1577秒；最终双包构建95秒；最终恢复doctor与dry-run97秒；报告组装1秒；部署及重启授权复验156秒；上线读验2秒；临时清理6秒。发布总时间还包含本地补充修复、传输、证据核验与收尾，不将阶段时间简单相加冒充总耗时。
+- 新备份 `ui-ux-e0827739`：4333/4333文件，5850459306字节，verify与restore一致；隔离恢复根未启动Worker。
+- 保留最近3份备份：`ui-ux-e0827739`、`ui-ux-d6041514`、`ui-ux-866d6b62`；已清除旧`ui-ux-71e36362`、本次临时恢复根、8GB交换文件及未使用中间包。磁盘96GB中剩36GB（64%使用），恢复原2.5GB swap配置。
+- 线上完整回退包：`/opt/commerce-ops-ui-releases/cf49e67c/legacy`；受控重部署入口同目录上一级的`redeploy-legacy.sh --execute`，只重部署代码，不恢复正式业务数据。当前仍仅提供React。
+- 服务器报告：`/var/lib/commerce-ops-release-evidence/cf49e67c/`；本地最终日志与计时：`/private/tmp/react-ux-deploy-e0827739/final-output/`和`/private/tmp/product-ux-complete/timings.json`。
+
+发布缩时优先项是现有backup/restore的整块文件读取：`application/backup/service.py::_assemble_manifest`、`restore.py::_copy_payload_verified`和`verify.py::_read_regular_bytes`。可在保持O_NOFOLLOW、inode/size复核、增量hash、fsync及fail-closed合同的前提下设计流式实现。本轮未临时改动备份安全逻辑，也未削弱13维发布门禁。
