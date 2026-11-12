@@ -572,6 +572,19 @@ describe("media selection continuity", () => {
 });
 
 describe("hero browsing continuity", () => {
+  it("selects a newly created draft by its returned identity", async () => {
+    identity(); let created = false;
+    vi.stubGlobal("fetch", fixtureFetch({ heroes: () => created ? [...initialHeroes, { ...heroDraft, hero_version_id: "hero-new", version_name: "Nueva" }] : initialHeroes, hero: (init) => {
+      created = true;
+      return response({ product_key: "p-media", action: JSON.parse(String(init.body)).action, status: "created", hero_version_id: "hero-new", mutation_id: "new", replayed: false });
+    } }));
+    const { router } = renderMediaPage("hero");
+    await screen.findByRole("heading", { name: "主图版本" });
+    fireEvent.change(screen.getByLabelText("新草稿名称"), { target: { value: "Nueva" } });
+    fireEvent.click(screen.getByRole("button", { name: "创建空白草稿" }));
+    await waitFor(() => expect(router.state.location.search).toBe("?hero_version_id=hero-new"));
+    expect(screen.getByRole("button", { name: /Nueva/ })).toHaveAttribute("aria-pressed", "true");
+  });
   it("remembers an explicitly selected version without choosing a different one on return", async () => {
     identity(); vi.stubGlobal("fetch", fixtureFetch());
     const first = renderMediaPage("hero");

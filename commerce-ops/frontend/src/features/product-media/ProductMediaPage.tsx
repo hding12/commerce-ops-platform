@@ -253,7 +253,7 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
       if (kind === "detail" && result.data.revision_id) setNotice(`详情图已保存至 Revision ${result.data.revision_id}，正在刷新媒体状态…`);
       else setNotice("媒体更改已保存，正在刷新…");
       await load();
-      if (kind === "hero" && ["create", "clone_draft"].includes(intent.action) && typeof result.data.hero_version_id === "string") selectHero(result.data.hero_version_id);
+      if (kind === "hero" && ["create_draft", "clone_draft"].includes(intent.action) && typeof result.data.hero_version_id === "string") selectHero(result.data.hero_version_id);
       if (kind === "detail" && result.data.revision_id) window.dispatchEvent(new CustomEvent("commerce-ops:media-revision", { detail: { productKey, revisionId: result.data.revision_id } }));
       setNotice("已保存并重新读取当前媒体状态。");
     } catch (cause) {
