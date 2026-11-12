@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Link } from "react-router-dom";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import { ErrorState, LoadingState } from "../../shared/components/States";
+import { useUnsavedChanges } from "../../shared/hooks/useUnsavedChanges";
 import { ProductBackLink } from "../../shared/components/ProductBackLink";
 import {
   dataOf, exactJsonFingerprint, fixedBundleMedia, normalizeChannelListings, normalizeFixedComponents,
@@ -98,6 +99,11 @@ function makePending(productKey: string, actor: string, body: Record<string, unk
   return existing?.fingerprint === fingerprint ? existing : { version: 1, productKey, actor, key: requestKey(), body, fingerprint };
 }
 
+const uniformDraft = (units: string, skus: string[], hero: string, confirmed = false) =>
+  exactJsonFingerprint({ units, skus: [...skus].sort(), hero, confirmed });
+const bundleDraft = (name: string, quantities: Record<string, string>, hero: string | null, details: string[], confirmed = false) =>
+  exactJsonFingerprint({ name, quantities, hero, details, confirmed });
+
 export function SalesPackagingPage({ productKey }: SalesPackagingPageProps) {
   const actor = actorNow();
   const context = `${productKey}\u001f${actor}`;
@@ -113,6 +119,7 @@ export function SalesPackagingPage({ productKey }: SalesPackagingPageProps) {
   const [refreshing, setRefreshing] = useState(false);
   const [refreshSeq, setRefreshSeq] = useState(0);
   const [editor, setEditor] = useState<"uniform" | "fixed_bundle" | null>(null);
+  const [draftBaseline, setDraftBaseline] = useState("");
   const [editing, setEditing] = useState<PackagingItem | null>(null);
   const [units, setUnits] = useState("2");
   const [selectedSkus, setSelectedSkus] = useState<string[]>([]);
@@ -140,6 +147,13 @@ export function SalesPackagingPage({ productKey }: SalesPackagingPageProps) {
   const pendingRef = useRef(pending);
   const busyRef = useRef(false);
   const statusQueriedGenerationRef = useRef(0);
+
+  const draft = editor === "uniform" ? uniformDraft(units, selectedSkus, heroId, unitConfirmed)
+    : bundleDraft(bundleName, bundleQuantities, bundleHero, bundleDetails, unitConfirmed);
+  const { confirmDiscard, dialog: leaveDialog } = useUnsavedChanges({
+    dirty: Boolean(editor && loadedContext === context && draft !== draftBaseline), busy,
+    uncertain: Boolean(pending || uploadPending), title: "放弃未保存的包装修改？",
+  });
 
   useLayoutEffect(() => {
     if (contextRef.current !== context) busyRef.current = false;
@@ -250,21 +264,25 @@ export function SalesPackagingPage({ productKey }: SalesPackagingPageProps) {
 
   const openNewUniform = () => {
     if (!mayWrite) return;
+    setDraftBaseline(uniformDraft("2", skus.map(item => item.sku), ""));
     setEditor("uniform"); setEditing(null); setUnits("2"); setSelectedSkus(skus.map((item) => item.sku)); setHeroId("");
     setUnitConfirmed(false); setUnitConfirmationFor("new"); setWriteError(""); setConfirmationBody(null);
   };
   const openUniform = (item: PackagingItem) => {
     if (!mayWrite || item.kind !== "uniform") return;
+    setDraftBaseline(uniformDraft(String(item.units_per_sale), item.internal_skus ?? [], item.hero_version_id ?? ""));
     setEditor("uniform"); setEditing(item); setUnits(String(item.units_per_sale)); setSelectedSkus(item.internal_skus ?? []);
     setHeroId(item.hero_version_id ?? ""); setUnitConfirmed(false); setUnitConfirmationFor(item.packaging_id); setWriteError(""); setConfirmationBody(null);
   };
   const openNewBundle = () => {
     if (!mayWrite) return;
+    setDraftBaseline(bundleDraft("", {}, null, []));
     setEditor("fixed_bundle"); setFixedStep(1); setEditing(null); setBundleName(""); setBundleQuantities({}); setBundleHero(null); setBundleDetails([]);
     setUnitConfirmed(false); setUnitConfirmationFor("new"); setWriteError(""); setConfirmationBody(null);
   };
   const openBundle = (item: PackagingItem) => {
     if (!mayWrite || item.kind !== "fixed_bundle") return;
+    setDraftBaseline(bundleDraft(item.name ?? "", Object.fromEntries((item.components ?? []).map(part => [part.internal_sku, String(part.quantity)])), item.hero_sha256 ?? null, item.detail_sha256s ?? []));
     setEditor("fixed_bundle"); setFixedStep(1); setEditing(item); setBundleName(item.name ?? "");
     setBundleQuantities(Object.fromEntries((item.components ?? []).map((part) => [part.internal_sku, String(part.quantity)])));
     setBundleHero(item.hero_sha256 ?? null); setBundleDetails(item.detail_sha256s ?? []);
@@ -404,17 +422,18 @@ export function SalesPackagingPage({ productKey }: SalesPackagingPageProps) {
   };
 
   if (loading) return <section className="sales-packaging-page"><LoadingState>正在读取销售包装、活动 SKU 与商品图片</LoadingState></section>;
-  if (loadError && loadErrorContext === context) return <section className="sales-packaging-page"><header><p className="sales-packaging-kicker">实物 SKU 不变 · 库存按基础件数核算</p><h1>销售包装</h1><p className="sales-packaging-product-key">商品标识：{productKey}</p></header><ErrorState>{loadError}</ErrorState><button type="button" onClick={refresh}>重新读取</button></section>;
+  if (loadError && loadErrorContext === context) return <section className="sales-packaging-page">{leaveDialog}<header><p className="sales-packaging-kicker">实物 SKU 不变 · 库存按基础件数核算</p><h1>销售包装</h1><p className="sales-packaging-product-key">商品标识：{productKey}</p></header><ErrorState>{loadError}</ErrorState><button type="button" onClick={() => confirmDiscard(refresh)}>重新读取</button></section>;
   if (!packaging || loadedContext !== context) return null;
   const showBasisWarning = basisBlocked || Boolean(editor && needsUnitConfirmation) || Boolean(unitConfirmationFor);
   const itemCards = packaging.items;
 
   return <main id="main" tabIndex={-1} className="sales-packaging-page">
+    {leaveDialog}
     <ProductBackLink productKey={productKey} />
     <header className="sales-packaging-header">
       <div><p className="sales-packaging-kicker">实物 SKU 不变 · 库存按基础件数核算</p><h1>销售包装</h1><p className="sales-packaging-product-key">商品标识：{productKey}</p>
         <p>同规格多件装与固定组合共享实物库存。这里不创建组合 SKU，售价仍在渠道发布计划中手工填写。</p></div>
-      <button type="button" className="sales-packaging-secondary" onClick={refresh} disabled={loading || refreshing || busy}>重新读取</button>
+      <button type="button" className="sales-packaging-secondary" onClick={() => confirmDiscard(refresh)} disabled={loading || refreshing || busy}>重新读取</button>
     </header>
     {showBasisWarning && <section className={basisBlocked ? "sales-packaging-alert is-error" : "sales-packaging-alert"} role="status">
       <strong>{basisBlocked ? "不能按单件库存单位保存" : "需要核对基础库存单位"}</strong>
@@ -426,13 +445,13 @@ export function SalesPackagingPage({ productKey }: SalesPackagingPageProps) {
     {mediaReadNote && <p className="sales-packaging-note" role="status">{mediaReadNote}</p>}
     {invalidPending && <p className="sales-packaging-alert is-error" role="alert">发现无法识别的待处理请求记录，已停止写入。请先核对当前包装状态，再清理此页签损坏的请求记录。</p>}
     {pending && <section className="sales-packaging-alert" role="status"><strong>有一项保存结果待确认</strong><p>原请求正文与幂等键已保留。请先重新读取列表；确认状态后，只能用同一请求重试。</p>
-      <button type="button" onClick={refresh} disabled={loading}>重新读取当前状态</button><button type="button" onClick={retryPending} disabled={!roleWrite || busy}>用同一请求重试</button></section>}
+      <button type="button" onClick={() => confirmDiscard(refresh)} disabled={loading}>重新读取当前状态</button><button type="button" onClick={retryPending} disabled={!roleWrite || busy}>用同一请求重试</button></section>}
     {writeError && <p className="sales-packaging-error" role="alert">{writeError}</p>}
     <section className="sales-packaging-layout">
       <div className="sales-packaging-list-panel">
         <div className="sales-packaging-list-head"><div><p className="sales-packaging-eyebrow">当前配置</p><h2>已配置包装 <span>{itemCards.length}</span></h2></div>
-          <div className="sales-packaging-actions"><button className="sales-packaging-secondary" type="button" onClick={openNewUniform} disabled={!mayWrite}>新建同规格包装</button>
-            <button className="sales-packaging-primary" type="button" onClick={openNewBundle} disabled={!mayWrite}>新建固定组合</button></div></div>
+          <div className="sales-packaging-actions"><button className="sales-packaging-secondary" type="button" onClick={() => confirmDiscard(openNewUniform)} disabled={!mayWrite}>新建同规格包装</button>
+            <button className="sales-packaging-primary" type="button" onClick={() => confirmDiscard(openNewBundle)} disabled={!mayWrite}>新建固定组合</button></div></div>
         {!itemCards.length ? <p className="sales-packaging-empty">还没有销售包装。新建后可选择适用 SKU。</p> : <div className="sales-packaging-cards">
           {itemCards.map((item) => <article className={`sales-packaging-card${item.active ? "" : " is-inactive"}`} key={item.packaging_id}>
             <div className="sales-packaging-card-head"><div><span className="sales-packaging-kind">{item.kind === "fixed_bundle" ? "固定组合" : `${item.units_per_sale} 件装`}</span>
@@ -460,9 +479,9 @@ export function SalesPackagingPage({ productKey }: SalesPackagingPageProps) {
             </div>
             {channel?.unattributed.size ? <p className="sales-packaging-stale">另有发布记录缺少包装证据，账号归属未知。</p> : null}
             {channel?.byPackaging.get(item.packaging_id)?.size ? <p className="sales-packaging-stale">链接实时状态过期或未知时请以渠道记录页核对；本页不会据此自动重发。</p> : null}
-            <footer><button className="sales-packaging-secondary" type="button" onClick={() => item.kind === "fixed_bundle" ? openBundle(item) : openUniform(item)} disabled={!mayWrite}>
+            <footer><button className="sales-packaging-secondary" type="button" onClick={() => confirmDiscard(() => item.kind === "fixed_bundle" ? openBundle(item) : openUniform(item))} disabled={!mayWrite}>
               {item.kind === "fixed_bundle" ? "编辑组合" : "编辑适用 SKU 与图片"}</button>
-              <button className="sales-packaging-secondary" type="button" onClick={() => changeActive(item)} disabled={!mayWrite}>{item.active ? "停用" : "恢复"}</button></footer>
+              <button className="sales-packaging-secondary" type="button" onClick={() => changeActive(item)} disabled={!mayWrite || Boolean(editor && draft !== draftBaseline)} title={editor && draft !== draftBaseline ? "请先保存或取消当前编辑" : undefined}>{item.active ? "停用" : "恢复"}</button></footer>
           </article>)}
         </div>}
       </div>
@@ -522,7 +541,7 @@ export function SalesPackagingPage({ productKey }: SalesPackagingPageProps) {
         {confirmationBody && <p className="sales-packaging-confirm">请核对上方字段；确认内容不变后再次点击保存。</p>}
         <footer>{editor === "fixed_bundle" && fixedStep > 1 && <button className="sales-packaging-secondary" type="button" onClick={() => { setFixedStep((step) => Math.max(1, step - 1)); setConfirmationBody(null); }} disabled={busy}>上一步</button>}
           <button className="sales-packaging-primary" type="button" onClick={saveEditor} disabled={!mayWrite || (needsUnitConfirmation && !unitConfirmed)}>{editor === "fixed_bundle" && fixedStep < 3 ? "继续" : confirmationBody ? "确认并保存" : "核对后保存"}</button>
-          <button className="sales-packaging-secondary" type="button" onClick={cancelEditor} disabled={busy}>取消</button></footer>
+          <button className="sales-packaging-secondary" type="button" onClick={() => confirmDiscard(cancelEditor)} disabled={busy}>取消</button></footer>
       </section>}
     </section>
     <p className="sales-packaging-footnote">当前 Product Revision：<code>{revision}</code></p>

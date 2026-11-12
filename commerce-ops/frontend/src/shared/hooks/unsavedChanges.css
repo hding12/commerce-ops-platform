@@ -1,0 +1,9 @@
+.unsaved-changes-dialog { width: min(460px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: auto; box-sizing: border-box; padding: 24px; color: var(--ink); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+.unsaved-changes-dialog::backdrop { background: #17252466; }
+.unsaved-changes-dialog h2 { margin: 0 0 12px; font-size: 20px; }
+.unsaved-changes-dialog p { margin: 0 0 24px; line-height: 1.6; }
+.unsaved-changes-dialog > div { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 12px; }
+.unsaved-changes-dialog button { padding: 10px 14px; min-height: 44px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--ink); font: inherit; cursor: pointer; }
+.unsaved-changes-dialog button:first-child { background: var(--primary); border-color: var(--primary); color: white; }
+.unsaved-changes-dialog button:hover { filter: brightness(.95); }
+.unsaved-changes-dialog button:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }

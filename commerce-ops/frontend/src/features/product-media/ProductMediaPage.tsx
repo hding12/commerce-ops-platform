@@ -2,7 +2,7 @@ import { HeroShopUsage } from "./HeroShopUsage";
 import { useHeroShopUsage } from "./useHeroShopUsage";
 import { useProductWorkspace } from "../../shared/components/productWorkspaceContext";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from "react";
-import { Link, useLocation, useBlocker } from "react-router-dom";
+import { Link, useSearchParams, useBlocker } from "react-router-dom";
 import { ProductBackLink } from "../../shared/components/ProductBackLink";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import {
@@ -71,6 +71,16 @@ function readPending(actor: string | null, productKey: string): Pending {
   } catch { return { upload: null, write: null, invalid: true }; }
 }
 
+const selectionKey = (actor: string, productKey: string) =>
+  `commerce-ops.product-media.selection.v1.${encodeURIComponent(actor)}.${encodeURIComponent(productKey)}`;
+function rememberedVariant(actor: string | null, productKey: string): string | null {
+  if (!actor) return null;
+  try {
+    const value = sessionStorage.getItem(selectionKey(actor, productKey));
+    return value && value.length <= 512 ? value : null;
+  } catch { return null; } // A browsing preference must not disable the page.
+}
+
 export function ProductMediaPage({ productKey, view }: Props) {
   const actor = actorMeta();
   return <ProductMediaContent key={`${actor ?? "missing"}:${productKey}:${view}`} productKey={productKey} initialView={view} actor={actor} />;
@@ -80,8 +90,9 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
   const embedded = useProductWorkspace();
   const activeView = initialView;
   const heroUsage = useHeroShopUsage(productKey, activeView === "hero");
-  const location = useLocation();
-  const requestedVariantId = new URLSearchParams(location.search).get("variant_id");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedVariantId = searchParams.get("variant_id");
+  const [lastVariantId, setLastVariantId] = useState(() => rememberedVariant(actor, productKey));
   const [data, setData] = useState<Data | null>(null);
   const [lastObservedAt, setLastObservedAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -91,8 +102,6 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
   const [filter, setFilter] = useState<"all" | "used" | "unused">("all");
   const [preview, setPreview] = useState<Preview>(null);
   const [selectedHeroId, setSelectedHeroId] = useState<string | null>(null);
-  const [selectedStyleId, setSelectedStyleId] = useState<string | null>(null);
-  const [selectedVariantId, setSelectedVariantId] = useState<string | null>(requestedVariantId);
   const [pending, setPending] = useState<Pending>(() => readPending(actor, productKey));
   const [uploadResults, setUploadResults] = useState<Array<{ name: string; ok: boolean; message: string }>>([]);
   const [heroName, setHeroName] = useState("");
@@ -100,7 +109,7 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
   const [renaming, setRenaming] = useState(false);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const shouldBlockLeave = busy || Boolean(pending.write || pending.upload);
-  const blocker = useBlocker(shouldBlockLeave);
+  const blocker = useBlocker(({ currentLocation, nextLocation }) => shouldBlockLeave && currentLocation.pathname !== nextLocation.pathname);
   const leaveDialogRef = useRef<HTMLElement>(null);
   const leaveStayRef = useRef<HTMLButtonElement>(null);
   const leaveFocusRef = useRef<HTMLElement | null>(null);
@@ -140,14 +149,11 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
       setData(next);
       setLastObservedAt(new Date().toLocaleString("zh-CN"));
       setSelectedHeroId((current) => current && heroes.some((item) => item.hero_version_id === current) ? current : chooseHero(heroes));
-      const active = activeVariants(next.workspace);
-      const requestedVariant = active.find((entry) => entry.variant.variant_id === requestedVariantId);
-      setSelectedStyleId((current) => requestedVariant?.style.style_id ?? (current && active.some((entry) => entry.style.style_id === current) ? current : active[0]?.style.style_id ?? null));
-      setSelectedVariantId((current) => requestedVariant?.variant.variant_id ?? (current && active.some((entry) => entry.variant.variant_id === current) ? current : active[0]?.variant.variant_id ?? null));
+
     } catch (cause) {
       if (sequence === requestSeq.current) { setError(errorMessage(cause)); }
     } finally { if (sequence === requestSeq.current) setLoading(false); }
-  }, [api, productKey, requestedVariantId]);
+  }, [api, productKey]);
   useEffect(() => { mountedRef.current = true;
     // Synchronize this mounted product's three authoritative API projections.
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -326,7 +332,27 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
   const issues = useMemo(() => data ? mediaDiagnostics(data.workspace, data.heroes, data.gallery) : [], [data]);
   const actives = data ? activeVariants(data.workspace) : [];
   const selectedVersion = data?.heroes.find((item) => item.hero_version_id === selectedHeroId) ?? null;
-  const selectedVariantRecord = actives.find((entry) => entry.variant.variant_id === selectedVariantId) ?? null;
+  const targetVariantId = requestedVariantId ?? lastVariantId;
+  const selectedVariantRecord = targetVariantId === null ? actives[0] ?? null
+    : actives.find((entry) => entry.variant.variant_id === targetVariantId) ?? null;
+  const selectedVariantId = selectedVariantRecord?.variant.variant_id ?? null;
+  const selectedStyleId = selectedVariantRecord?.style.style_id ?? null;
+  const missingSelection = Boolean(targetVariantId && data && !selectedVariantRecord);
+  useEffect(() => {
+    if (activeView !== "detail" || !selectedVariantId) return;
+    // Remember valid deep links as well as clicks for return from sibling pages.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setLastVariantId(selectedVariantId);
+    if (actor) {
+      try { sessionStorage.setItem(selectionKey(actor, productKey), selectedVariantId); }
+      catch { /* URL still preserves selection when browser storage is unavailable. */ }
+    }
+  }, [activeView, actor, productKey, selectedVariantId]);
+  const selectVariant = (id: string) => {
+    const next = new URLSearchParams(searchParams);
+    next.set("variant_id", id);
+    setSearchParams(next, { replace: true, preventScrollReset: true });
+  };
   const detailList = selectedVariantRecord?.variant.detail_media ?? [];
   const viewerRole = roleMeta()?.toUpperCase() === "VIEWER" || !canWriteRole(roleMeta());
 
@@ -426,10 +452,11 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
     </section>}
     {renaming && <div className="pm-modal-backdrop" role="presentation"><form className="pm-modal" aria-labelledby="pm-rename-title" onSubmit={(event) => { event.preventDefault(); const invalid = validateHeroName(heroName); if (invalid) { setError(invalid); return; } if (selectedVersion) heroAction("rename_draft", { hero_version_id: selectedVersion.hero_version_id, version_name: heroName }); setRenaming(false); }}><h2 id="pm-rename-title">重命名主图草稿</h2><label>版本名称<input autoFocus value={heroName} maxLength={120} onChange={(event) => setHeroName(event.target.value)} /></label><footer><button type="button" onClick={() => setRenaming(false)}>取消</button><button className="pm-primary" type="submit">保存名称</button></footer></form></div>}
     {data && activeView === "detail" && <section className="pm-panel"><div className="pm-panel-head"><div><p className="pm-eyebrow">逐变体维护</p><h2>详情图</h2><p>编辑当前所选活动变体的有序列表；移除只解除绑定，不删除素材。</p></div><span className="pm-revision">Revision {data.workspace.revision_number}</span></div>
-      <div className="pm-detail-pickers"><label>款式<select value={selectedStyleId ?? ""} onChange={(event) => { const nextStyle = event.target.value; const first = actives.find((entry) => entry.style.style_id === nextStyle); setSelectedStyleId(nextStyle || null); setSelectedVariantId(first?.variant.variant_id ?? null); }}><option value="">选择款式</option>{data.workspace.styles.filter((styleItem) => styleItem.status === "active" && styleItem.variants.some((item) => item.status === "active")).map((styleItem) => <option key={styleItem.style_id} value={styleItem.style_id}>{styleItem.name}（{styleItem.variants.filter((item) => item.status === "active").length} 个活动变体）</option>)}</select></label><div role="group" aria-label="变体选择"><span>变体</span>{actives.filter((entry) => entry.style.style_id === selectedStyleId).map(({ variant }) => <button key={variant.variant_id} type="button" className={selectedVariantId === variant.variant_id ? "is-selected" : ""} aria-pressed={selectedVariantId === variant.variant_id} onClick={() => setSelectedVariantId(variant.variant_id)}>{variant.name || variant.variant_key}<small>{variant.dimensions.color ?? "—"} · {variant.dimensions.size ?? "—"} · {variant.internal_sku ?? "无 SKU"}</small></button>)}</div></div>
+      {missingSelection && <p className="pm-alert pm-alert-warning" role="status">之前选择的规格已不存在或已停用，请重新选择。</p>}
+      <div className="pm-detail-pickers"><label>款式<select value={selectedStyleId ?? ""} onChange={(event) => { const nextStyle = event.target.value; const first = actives.find((entry) => entry.style.style_id === nextStyle); selectVariant(first?.variant.variant_id ?? ""); }}><option value="">选择款式</option>{data.workspace.styles.filter((styleItem) => styleItem.status === "active" && styleItem.variants.some((item) => item.status === "active")).map((styleItem) => <option key={styleItem.style_id} value={styleItem.style_id}>{styleItem.name}（{styleItem.variants.filter((item) => item.status === "active").length} 个活动变体）</option>)}</select></label><div role="group" aria-label="变体选择"><span>变体</span>{actives.filter((entry) => entry.style.style_id === selectedStyleId).map(({ variant }) => <button key={variant.variant_id} type="button" className={selectedVariantId === variant.variant_id ? "is-selected" : ""} aria-pressed={selectedVariantId === variant.variant_id} onClick={() => selectVariant(variant.variant_id)}>{variant.name || variant.variant_key}<small>{variant.dimensions.color ?? "—"} · {variant.dimensions.size ?? "—"} · {variant.internal_sku ?? "无 SKU"}</small></button>)}</div></div>
       <div className="pm-detail-actions"><label className="pm-button pm-primary">添加图片<input className="pm-visually-hidden" type="file" multiple accept="image/jpeg,image/png,image/webp" disabled={!canWrite || !selectedVariantRecord} onChange={addDetailFiles} /></label><button type="button" disabled={!canWrite || !selectedVariantRecord} onClick={applyToAll}>应用到全部启用中变体</button><p>应用范围仅为当前款式，完整覆盖其他启用中变体的详情图顺序；执行前会再次确认。</p></div>
       {!selectedVariantRecord ? <p className="pm-empty">当前没有可编辑的活动变体。</p> : detailList.length === 0 ? <p className="pm-empty">该变体暂无详情图，可上传或从素材库添加。</p> : <div className="pm-detail-list" aria-label={`${selectedVariantRecord.variant.variant_key} 当前详情图`} onDragOver={(event) => event.preventDefault()}>{detailList.map((ref, index) => { const asset = assetsBySha.get(ref.sha256); return <DetailCard key={`${index}:${ref.sha256}`} index={index} total={detailList.length} sha={ref.sha256} label={asset?.basename ?? ref.filename ?? `媒体 ${ref.sha256.slice(0, 10)}…`} src={imageUrl(ref.sha256)} canWrite={canWrite} onPreview={() => openPreview(ref.sha256, asset?.basename ?? `详情图 ${index + 1}`)} onMove={(to) => moveDetail(index, to)} onRemove={() => removeDetail(index)} onReplace={(event) => replaceDetail(index, event)} />; })}</div>}
-      {canWrite && <details className="pm-gallery-picker"><summary>从素材库添加已有图片</summary><div className="pm-choice-grid">{data.gallery.map((asset) => <button key={asset.sha256} type="button" disabled={detailList.some((item) => item.sha256 === asset.sha256)} onClick={() => addExistingDetail(asset.sha256)}><img src={imageUrl(asset.sha256)} alt="" /><span>{asset.basename}</span><small>{detailList.some((item) => item.sha256 === asset.sha256) ? "已在当前列表" : "添加到末尾"}</small></button>)}</div></details>}
+      {canWrite && selectedVariantRecord && <details className="pm-gallery-picker"><summary>从素材库添加已有图片</summary><div className="pm-choice-grid">{data.gallery.map((asset) => <button key={asset.sha256} type="button" disabled={detailList.some((item) => item.sha256 === asset.sha256)} onClick={() => addExistingDetail(asset.sha256)}><img src={imageUrl(asset.sha256)} alt="" /><span>{asset.basename}</span><small>{detailList.some((item) => item.sha256 === asset.sha256) ? "已在当前列表" : "添加到末尾"}</small></button>)}</div></details>}
     </section>}
     {data && (!embedded || activeView === "diagnostics") && <section id="diagnostics" className="pm-diagnostics" aria-labelledby="pm-diagnostics-title"><header><div><p className="pm-eyebrow">只读检查</p><h2 id="pm-diagnostics-title">媒体诊断</h2></div><button type="button" onClick={() => void load()} disabled={loading || busy}>重新检查</button></header><p>{issues.length ? `发现 ${issues.length} 项媒体就绪问题 · 检查时间 ${new Date().toLocaleString("zh-CN")}` : `全部检查通过：${actives.length} 个活动变体都有 READY 主图绑定和详情图。`}</p>{issues.map((issue) => <article key={issue.key} className={`pm-issue severity-${issue.severity}`}><span>{issue.severity}优先</span><strong>{issue.impact}</strong><p>{issue.fact}</p><p>建议：{issue.suggestion}</p><Link to={`/products/${encodeURIComponent(productKey)}/${issue.view === "detail" ? "detail-media" : issue.view}?variant_id=${encodeURIComponent(issue.variantId)}`}>前往{issue.view === "hero" ? "主图版本" : issue.view === "detail" ? "详情图" : "素材库"}</Link></article>)}</section>}
     {blocker.state === "blocked" && <div className="pm-confirm-backdrop" role="presentation"><section ref={leaveDialogRef} className="pm-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="pm-leave-title" aria-describedby="pm-leave-description"><p className="pm-eyebrow">操作仍在进行</p><h2 id="pm-leave-title">确定离开媒体工作区？</h2><p id="pm-leave-description">当前上传或写入尚未确认完成。继续留在此页可等待结果；离开后，原请求会保留，可返回此商品核对或恢复，不会自动重发。</p><footer><button ref={leaveStayRef} type="button" onClick={() => blocker.reset()}>继续留在页面</button><button type="button" className="pm-primary" onClick={() => blocker.proceed()}>离开媒体工作区</button></footer></section></div>}

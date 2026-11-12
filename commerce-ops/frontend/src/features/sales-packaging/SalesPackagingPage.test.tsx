@@ -1,12 +1,18 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createMemoryRouter, RouterProvider, Link, Route, Routes } from "react-router-dom";
+import type { ReactNode } from "react";
 import { SalesPackagingPage } from "./SalesPackagingPage";
 import {
   fixedBundleMedia, normalizeChannelListings, normalizeFixedComponents, normalizeHeroes, normalizePackagingList,
   normalizeSkuOptions, parsePendingWrite,
 } from "./salesPackagingDomain";
 import type { PackagingItem } from "./salesPackagingDomain";
+
+function MemoryRouter({ children, basename, initialEntries }: { children: ReactNode; basename?: string; initialEntries?: string[] }) {
+  const router = createMemoryRouter([{ path: "*", element: children }], { basename, initialEntries });
+  return <RouterProvider router={router} />;
+}
 
 const PRODUCT = "synthetic-product";
 const REVISION = "revision-synthetic-1";
@@ -45,6 +51,10 @@ function payloadFor(items: PackagingItem[] = []) {
     throw new Error(`unexpected GET ${url}`);
   };
 }
+beforeEach(() => {
+  Object.defineProperty(HTMLDialogElement.prototype, "showModal", { configurable: true, value(this: HTMLDialogElement) { this.setAttribute("open", ""); } });
+  Object.defineProperty(HTMLDialogElement.prototype, "close", { configurable: true, value(this: HTMLDialogElement) { this.removeAttribute("open"); } });
+});
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); document.head.innerHTML = ""; window.sessionStorage.clear(); });
 
 describe("sales packaging domain", () => {
@@ -326,4 +336,67 @@ describe("SalesPackagingPage", () => {
     expect(screen.getByRole("button", { name: "新建同规格包装" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "编辑适用 SKU 与图片" })).toBeDisabled();
   });
+});
+
+
+describe("packaging unsaved input protection", () => {
+  function mount() {
+    metadata();
+    const fetcher = apiFixture(async (url) => payloadFor([uniformItem, bundleItem])(url));
+    const router = createMemoryRouter([
+      { path: "/packaging", element: <><Link to="/profile">商品资料</Link><SalesPackagingPage productKey={PRODUCT} /></> },
+      { path: "/profile", element: <h1>商品资料目的页</h1> },
+    ], { initialEntries: ["/profile", "/packaging"] });
+    render(<RouterProvider router={router} />);
+    return { router, fetcher };
+  }
+  it("guards route navigation and browser back, keeping inputs on stay and Escape", async () => {
+    const { router, fetcher } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "新建固定组合" }));
+    fireEvent.change(screen.getByLabelText("组合名称"), { target: { value: "Draft bundle" } });
+    fireEvent.click(screen.getByRole("link", { name: "商品资料" }));
+    const dialog = await screen.findByRole("dialog", { name: "放弃未保存的包装修改？" });
+    fireEvent.click(screen.getByRole("button", { name: "继续编辑" }));
+    expect(screen.getByLabelText("组合名称")).toHaveValue("Draft bundle");
+    await router.navigate(-1);
+    await waitFor(() => expect(dialog).toHaveAttribute("open"));
+    fireEvent(dialog, new Event("cancel", { cancelable: true }));
+    expect(screen.getByLabelText("组合名称")).toHaveValue("Draft bundle");
+    fireEvent.click(screen.getByRole("link", { name: "商品资料" }));
+    fireEvent.click(screen.getByRole("button", { name: "放弃修改" }));
+    expect(await screen.findByRole("heading", { name: "商品资料目的页" })).toBeVisible();
+    expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
+  });
+  it("guards editor replacement, reread and cancel; clean defaults and reverted values do not block", async () => {
+    const { router } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "新建同规格包装" }));
+    const count = screen.getByLabelText("每套包含几件");
+    fireEvent.change(count, { target: { value: "3" } });
+    const event = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(event); expect(event.defaultPrevented).toBe(true);
+    for (const name of ["新建固定组合", "重新读取", "取消"]) {
+      fireEvent.click(screen.getByRole("button", { name }));
+      expect(await screen.findByRole("dialog", { name: "放弃未保存的包装修改？" })).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "继续编辑" }));
+      expect(count).toHaveValue(3);
+    }
+    fireEvent.change(count, { target: { value: "2" } });
+    const clean = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(clean); expect(clean.defaultPrevented).toBe(false);
+    await router.navigate("/profile");
+    expect(await screen.findByRole("heading", { name: "商品资料目的页" })).toBeVisible();
+  });
+  it("does not warn for an unchanged existing bundle and guards component edits", async () => {
+    const { router } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "编辑组合" }));
+    const clean = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(clean); expect(clean.defaultPrevented).toBe(false);
+    fireEvent.change(screen.getByLabelText("SKU-BLUE-S 每套数量"), { target: { value: "4" } });
+    fireEvent.click(screen.getByRole("button", { name: "新建同规格包装" }));
+    fireEvent.click(await screen.findByRole("button", { name: "放弃修改" }));
+    expect(screen.getByLabelText("每套包含几件")).toHaveValue(2);
+    await router.navigate("/profile");
+    expect(await screen.findByRole("heading", { name: "商品资料目的页" })).toBeVisible();
+  });
+
 });

@@ -487,3 +487,72 @@ describe("ProductMediaPage", () => {
     expect(fetchMock.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
   });
 });
+
+
+describe("media selection continuity", () => {
+  it("remembers a detail SKU across sibling pages and remounts, without refetching when selecting", async () => {
+    identity(); const fetcher = fixtureFetch(); vi.stubGlobal("fetch", fetcher);
+    const mounted = renderMediaPage("detail");
+    await screen.findByRole("button", { name: /Azul S/ });
+    const reads = fetcher.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: /Azul S/ }));
+    expect(mounted.router.state.location.search).toBe("?variant_id=v2");
+    expect(fetcher.mock.calls.length).toBe(reads);
+    fireEvent.click(screen.getByRole("link", { name: "素材库" }));
+    await screen.findByRole("heading", { name: "素材库" });
+    fireEvent.click(screen.getByRole("link", { name: "详情图" }));
+    expect(await screen.findByRole("button", { name: /Azul S/ })).toHaveAttribute("aria-pressed", "true");
+    mounted.unmount(); renderMediaPage("detail");
+    expect(await screen.findByRole("button", { name: /Azul S/ })).toHaveAttribute("aria-pressed", "true");
+  });
+  it("honors explicit diagnostic links, keeps choices on refresh, and does not silently select an archived target", async () => {
+    identity(); let current = structuredClone(workspace);
+    vi.stubGlobal("fetch", fixtureFetch({ currentWorkspace: () => current }));
+    const mounted = renderMediaPage("detail", "p-media", ["/preview/react/products/p-media/detail-media?variant_id=v2"]);
+    expect(await screen.findByRole("button", { name: /Azul S/ })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: /Azul M/ }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新状态" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "刷新状态" })).not.toBeDisabled());
+    expect(screen.getByRole("button", { name: /Azul M/ })).toHaveAttribute("aria-pressed", "true");
+    await act(async () => { await mounted.router.navigate("/products/p-media/detail-media?variant_id=v2"); });
+    current = { ...current, styles: current.styles.map(style => ({ ...style, variants: style.variants.map(v => v.variant_id === "v2" ? { ...v, status: "archived" } : v) })) };
+    fireEvent.click(screen.getByRole("button", { name: "刷新状态" }));
+    expect(await screen.findByText("之前选择的规格已不存在或已停用，请重新选择。" )).toBeVisible();
+    expect(screen.getByRole("button", { name: "应用到全部启用中变体" })).toBeDisabled();
+    expect(document.querySelector(".pm-detail-pickers [aria-pressed=true]")).toBeNull();
+  });
+  it("keeps remembered targets separate for actors and treats unavailable storage as an optional preference", async () => {
+    identity(); vi.stubGlobal("fetch", fixtureFetch());
+    const mounted = renderMediaPage("detail");
+    fireEvent.click(await screen.findByRole("button", { name: /Azul S/ }));
+    mounted.unmount(); identity("other-editor");
+    const other = renderMediaPage("detail");
+    expect(await screen.findByRole("button", { name: /Azul M/ })).toHaveAttribute("aria-pressed", "true");
+    other.unmount();
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("blocked storage"); });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked storage"); });
+    const unavailable = renderMediaPage("detail");
+    fireEvent.click(await screen.findByRole("button", { name: /Azul S/ }));
+    expect(unavailable.router.state.location.search).toBe("?variant_id=v2");
+    expect(screen.getByRole("button", { name: /Azul S/ })).toHaveAttribute("aria-pressed", "true");
+  });
+  it("restores the owning style and never carries a selection into another product", async () => {
+    identity();
+    const otherStyle = { ...workspace.styles[0]!, style_id: "s2", style_key: "ST-2", name: "Liso", variants: [{ ...workspace.styles[0]!.variants[0]!, variant_id: "v3", name: "Rojo L" }] };
+    vi.stubGlobal("fetch", fixtureFetch({ currentWorkspace: () => ({ ...workspace, styles: [...workspace.styles, otherStyle] }) }));
+    const mounted = renderMediaPage("detail");
+    await screen.findByRole("button", { name: /Azul S/ });
+    fireEvent.change(document.querySelector(".pm-detail-pickers select")!, { target: { value: "s2" } });
+    expect(screen.getByRole("button", { name: /Rojo L/ })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("link", { name: "素材库" }));
+    await screen.findByRole("heading", { name: "素材库" });
+    fireEvent.click(screen.getByRole("link", { name: "详情图" }));
+    expect(await screen.findByRole("button", { name: /Rojo L/ })).toHaveAttribute("aria-pressed", "true");
+    expect(document.querySelector(".pm-detail-pickers select")).toHaveValue("s2");
+    mounted.unmount();
+    vi.stubGlobal("fetch", fixtureFetch({ currentWorkspace: () => ({ ...workspace, product_key: "other-product" }), heroes: () => [] }));
+    renderMediaPage("detail", "other-product");
+    expect(await screen.findByRole("button", { name: /Azul M/ })).toHaveAttribute("aria-pressed", "true");
+  });
+
+});
