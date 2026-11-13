@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Mapping, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from .metric_calculations import click_cost
 
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount, ChannelAccountStatus
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
@@ -558,6 +559,7 @@ def _aggregate_rows(records: list[dict[str, Any]], start: date, end: date) -> li
                 metrics[metric] = values[-1] if len(facts) == 1 and present else None
             elif values:
                 metrics[metric] = values[-1]
+        metrics["cpc"] = click_cost(metrics)
         rows.append({**entity, "key": key, "metrics": metrics})
     return sorted(rows, key=lambda r: (str(r.get("name") or "").casefold(), str(r.get("id") or "")))
 
@@ -611,6 +613,7 @@ def _aggregate_daily(records: list[dict[str, Any]], start: date, end: date, scop
                     metrics[key] = (None if scope_key == "store" else vals[-1]) if len(facts) == 1 and available else None
                 elif vals:
                     metrics[key] = vals[-1]
+            metrics["cpc"] = click_cost(metrics)
         result.append({"date": day, "metrics": metrics})
     return result
 

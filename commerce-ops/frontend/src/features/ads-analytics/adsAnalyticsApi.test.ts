@@ -41,13 +41,18 @@ describe("Ads analytics API contracts", () => {
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test");
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
-    await exportAnalytics({ accountKey: "ml-1", dateFrom: "2026-10-01", dateTo: "2026-10-07", scopeKey: "campaign:c1", version: 9, view: "groups", kind: "table", format: "csv", search: "bag", sort: "spend", ascending: false });
+    await exportAnalytics({ accountKey: "ml-1", dateFrom: "2026-10-01", dateTo: "2026-10-07", scopeKey: "campaign:c1", version: 9, view: "groups", kind: "table", format: "csv", search: "bag", sort: "spend", ascending: false, statusFilter: "active", performanceFilter: "roas_below", roasBelow: 2 });
     expect(String(fetch.mock.calls[0]?.[0])).toContain("/api/ads/analytics/export?");
     expect(String(fetch.mock.calls[0]?.[0])).toContain("version=9");
     expect(String(fetch.mock.calls[0]?.[0])).toContain("kind=table");
+    expect(String(fetch.mock.calls[0]?.[0])).toContain("status_filter=active");
+    expect(String(fetch.mock.calls[0]?.[0])).toContain("performance_filter=roas_below");
+    expect(String(fetch.mock.calls[0]?.[0])).toContain("roas_below=2");
     await exportLegacyCsv({ accountKey: "ml-1", dateFrom: "2026-10-01", dateTo: "2026-10-07", campaignId: "c1", kind: "items" });
     expect(String(fetch.mock.calls[1]?.[0])).toContain("/api/ads/export?");
     expect(String(fetch.mock.calls[1]?.[0])).toContain("campaign_id=c1");
+    await exportAnalytics({ accountKey: "ml-1", dateFrom: "2026-10-01", dateTo: "2026-10-07", scopeKey: "store", version: 9, view: "groups", kind: "table", format: "json", entityKeys: ["campaign:c2", "campaign:c1"] });
+    expect(new URL(String(fetch.mock.calls[2]?.[0]), "https://example.invalid").searchParams.getAll("entity_key")).toEqual(["campaign:c2", "campaign:c1"]);
   });
 
   it("consumes the original snapshot stream and does not claim completion without its complete frame", async () => {

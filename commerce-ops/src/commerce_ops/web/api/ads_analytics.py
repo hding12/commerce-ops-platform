@@ -40,12 +40,17 @@ def add_analytics_routes(router, services):
                kind: Literal["table", "daily"] = "table",
                format: Literal["csv", "json"] = "csv", search: str = Query("", max_length=200),
                sort: str = "spend", ascending: bool = False,
+               status_filter: Literal["all", "active", "paused"] = "all",
+               performance_filter: Literal["all", "spend_no_revenue", "roas_below"] = "all",
+               roas_below: float = Query(1, gt=0, le=1_000_000),
+               entity_key: list[str] | None = Query(None),
                context: ExecutionContext = Depends(web_execution_context)):
         report = analytics.report(context, account_key, date_from=date_from, date_to=date_to,
                                   scope_key=scope_key, version=version, view=view)
         if kind == "daily":
             report = {**report, "daily": [row for row in report.get("daily", []) if date_from <= row["date"] <= date_to]}
         content = export_analytics(report, kind=kind, format=format, search=search,
-                                   sort=sort, ascending=ascending)
+                                   sort=sort, ascending=ascending, status_filter=status_filter,
+                                   performance_filter=performance_filter, roas_below=roas_below, entity_keys=entity_key)
         return Response(content, media_type="application/json" if format == "json" else "text/csv; charset=utf-8",
                         headers={"Cache-Control": "private, no-store", "Content-Disposition": f'attachment; filename="ads-{kind}-v{version}.{format}"'})

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { apiRequest } from "../../shared/api/client";
-import type { AdsAccount, AnalyticsReport } from "./adsAnalyticsModel";
+import type { AdsAccount, AnalyticsReport, ObjectFilters } from "./adsAnalyticsModel";
 
 const accountSchema = z.object({ channel_account_key: z.string(), display_name: z.string() }).passthrough();
 const accountsEnvelope = z.object({ data: z.array(accountSchema) }).passthrough();
@@ -60,12 +60,13 @@ export async function enqueueAnalyticsRefresh(input: Pick<AnalyticsQuery, "accou
   return response.data;
 }
 
-export type AnalyticsExport = Pick<AnalyticsQuery, "accountKey" | "dateFrom" | "dateTo" | "scopeKey" | "view" | "version"> & {
+export type AnalyticsExport = Pick<AnalyticsQuery, "accountKey" | "dateFrom" | "dateTo" | "scopeKey" | "view" | "version"> & Partial<ObjectFilters> & {
   kind: "table" | "daily";
   format: "csv" | "json";
   search?: string;
   sort?: string;
   ascending?: boolean;
+  entityKeys?: string[];
 };
 
 async function downloadResponse(path: string, filename: string, accept: string): Promise<void> {
@@ -95,8 +96,11 @@ export function exportAnalytics(input: AnalyticsExport): Promise<void> {
     account_key: input.accountKey, date_from: input.dateFrom, date_to: input.dateTo, scope_key: input.scopeKey,
     view: input.view, version: input.version ?? undefined, kind: input.kind, format: input.format,
     search: input.search, sort: input.sort, ascending: input.ascending === undefined ? undefined : String(input.ascending),
+    status_filter: input.statusFilter, performance_filter: input.performanceFilter, roas_below: input.roasBelow,
   });
-  return downloadResponse(`/api/ads/analytics/export?${search}`, `ads-${input.kind}-${input.dateFrom}-${input.dateTo}-v${input.version}.${input.format}`, input.format === "csv" ? "text/csv" : "application/json");
+  const query = new URLSearchParams(search);
+  input.entityKeys?.forEach((key) => query.append("entity_key", key));
+  return downloadResponse(`/api/ads/analytics/export?${query}`, `ads-${input.entityKeys?.length ? "comparison" : input.kind}-${input.dateFrom}-${input.dateTo}-v${input.version}.${input.format}`, input.format === "csv" ? "text/csv" : "application/json");
 }
 
 export function exportLegacyCsv(input: {

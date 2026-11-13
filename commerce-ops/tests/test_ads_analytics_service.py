@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pytest
 
@@ -7,11 +7,30 @@ from commerce_ops.application.channel.accounts import Channel, ChannelAccount, C
 from commerce_ops.application.contracts import Capability, ExecutionContext, Role, Source, capabilities_for_role
 from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError, NotFoundError, PermissionDeniedError
 from commerce_ops.application.ads.analytics_service import _normalize_segment
+from commerce_ops.application.ads.analytics_service import _aggregate_rows, _aggregate_daily
+from commerce_ops.application.ads.metric_calculations import click_cost
 from commerce_ops.infrastructure.sqlite.ads_analytics_repository import SQLiteAdsAnalyticsRepository
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
 
 
 ACCOUNT = ChannelAccount(Channel.MERCADO_LIBRE, "ml-test", "Test", "synthetic-reference", ChannelAccountStatus.ENABLED)
+
+
+def test_query_derives_click_cost_from_aggregated_facts():
+    entity = {"key":"campaign:c1", "level":"campaign", "id":"c1", "name":"Synthetic"}
+    records = [{"key":"campaign:c1", "entity":entity, "date":day, "metrics":{"spend":spend, "clicks":clicks, "cpc":999}}
+               for day, spend, clicks in [("2026-10-01", "10", 1), ("2026-10-02", "20", 10), ("2026-10-03", "30", 30)]]
+    start, end = date(2026, 10, 1), date(2026, 10, 3)
+    rows = _aggregate_rows(records, start, end)
+    assert rows[0]["metrics"]["cpc"] == pytest.approx(60 / 41)
+    daily = _aggregate_daily(records, start, end, "store")
+    assert [d["metrics"]["cpc"] for d in daily if d["metrics"]] == [10, 2, 1]
+    assert records[0]["metrics"]["cpc"] == 999  # query does not mutate saved facts
+
+@pytest.mark.parametrize("spend,clicks,expected", [(0, 10, 0), (10, 0, None), (None, 10, None),
+    (10, True, None), (-1, 1, None), ("NaN", 10, None), ("0.00325", 1, 0.00325)])
+def test_click_cost_missing_zero_and_invalid_facts(spend, clicks, expected):
+    assert click_cost({"spend":spend, "clicks":clicks}) == expected
 
 
 class Accounts:
