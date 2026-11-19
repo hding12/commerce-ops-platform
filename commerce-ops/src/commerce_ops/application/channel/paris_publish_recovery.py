@@ -350,10 +350,12 @@ class ParisPublishRecoveryService:
 
     def validate_confirmation(self, context: object, recovery_plan_id: str,
                               confirmation: object) -> Mapping[str, Any]:
-        ctx = _require_web_editor(context)
         metadata = self._store.get_publish_recovery(recovery_plan_id)
         if metadata is None:
+            # 普通确认已由共享入口检查 READ / CHANNEL_PUBLISH；恢复专用网页
+            # 身份门禁仅适用于真实恢复计划，不能误拦原有机器发布。
             return {}
+        ctx = _require_web_editor(context)
         if not isinstance(confirmation, Mapping):
             raise InvalidArgumentError("recovery confirmation is required",
                                        details={"field": "recovery_confirmation", "reason": "required"})
