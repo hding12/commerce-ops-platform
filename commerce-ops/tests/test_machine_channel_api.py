@@ -548,3 +548,26 @@ def test_media_machine_aliases_include_scoped_gallery_upload_and_binary_read() -
     assert binary.allowed_query_fields == ()
     assert binary.response_kind == "binary"
     assert binary.content_types == ("image/jpeg", "image/png", "image/webp")
+
+
+@pytest.mark.parametrize("name,path,source,query", [
+    ("channel.paris_family_categories", "/channel/paris/families/{family_id}/categories", "channel:paris_family_categories", ("channel_account_key",)),
+    ("channel.paris_variant_attributes", "/channel/paris/families/{family_id}/variant-attributes", "channel:paris_variant_attributes", ("channel_account_key",)),
+    ("channel.paris_pricing_options", "/channel/paris/pricing-options", "channel:paris_pricing_options", ("channel_account_key", "category_id")),
+])
+def test_paris_publish_queries_are_registered_read_only_with_existing_sync_scope(name, path, source, query):
+    template = "/machine/v1" + path
+    operation = get_machine_operation("GET", template)
+    assert operation is not None
+    assert (operation.name, operation.source_route_name) == (name, source)
+    assert operation.required_scopes == frozenset({"channel.sync"})
+    assert operation.allowed_query_fields == query
+    assert operation.effect == "external_read"
+    request_path = template.replace("{family_id}", "synthetic-family")
+    for scopes, allowed in [(frozenset({"channel.sync"}), True), (frozenset({"channel.read"}), False)]:
+        gate = MachineSecurityGate(_Identity(Role.VIEWER, scopes), frozenset({"testclient"}))
+        gate.register_operations(MACHINE_OPERATIONS)
+        context, error = gate.inspect(_scope("GET", request_path))
+        assert (context is not None and error is None) is allowed
+        _, write_error = gate.inspect(_scope("POST", request_path, key="synthetic-write-1"))
+        assert write_error is not None

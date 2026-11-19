@@ -64,3 +64,9 @@
 - 包装发布数按可查看的店铺账号去重统计；暂停另标记，删除链接不计入发布数。包装身份来自发布时冻结记录，无法核实的归属显示未知，不用标题或件数猜测。
 
 验收与部署状态见本轮证据；本节描述合同，不代表已上线。
+
+## 2026-11-19 Paris 发布只读查询补齐
+
+机器入口补齐已有网页查询：`channel.paris_family_categories`、`channel.paris_variant_attributes`、`channel.paris_pricing_options`。三者仅 GET，沿用 `channel.sync`、现有账号授权及原 Application handler，不新增 scope，不改变发布/库存/UNKNOWN 保护。前两项路径参数为 `family_id`，查询参数为 `channel_account_key`；定价选项查询另允许 `category_id`。不允许任意路径或其它方法透传。
+
+依据：[官方 OpenAPI](https://back-dev-portal.ecomm.cencosud.cl/documentations)，2026-11-19 查阅版本 1.0.11；建品需事先核对 family、category、商品/变体属性与价格类型。此补丁仅恢复界面/机器查询对等，测试及部署状态单独记录。
