@@ -1025,22 +1025,26 @@ def test_category_read_fails_closed_when_public_auth_is_rejected_or_incomplete(a
 def test_category_pricing_options_typed_not_configured_404_defaults_to_exact_marketplace():
     category_id = "leaf-1"
     public = _authenticated_public()
-    public.enqueue("get_store_prices", _ok([]))
+    public.enqueue("get_store_prices", _ok([
+        {"id": "store-paris", "name": "Paris", "channel": {"id": "channel-paris", "name": "Marketplace"}},
+        {"id": "store-easy", "name": "Easy", "channel": {"id": "channel-easy", "name": "Marketplace_Easy"}},
+    ]))
     public.enqueue("get_price_types", _ok({"results": []}))
     bff = FakeBff()
     bff.enqueue("get_category_sale_channels", _http(404, {
         "message": f'No hay configuración para la categoría "{category_id}".',
         "error": "Not Found", "statusCode": 404,
     }))
-    bff.enqueue("get_channels", _ok({"results": [
-        {"id": "channel-paris", "name": "Marketplace"},
-        {"id": "channel-easy", "name": "Easy"},
-    ]}))
+    # The private directory is unavailable to this API identity; the official
+    # account price API supplies channel identity, never category eligibility.
+    bff.enqueue("get_channels", _http(401))
 
     result = make_adapter(public, bff).get_pricing_options(make_account(), category_id)
 
     assert result.eligible_channel_ids == ("channel-paris",)
     assert result.eligibility_source == "official_default_paris"
+    assert bff.calls_named("get_channels") == []
+    assert len(public.calls_named("get_store_prices")) == 1
 
 
 @pytest.mark.parametrize("status,data", [
@@ -1099,9 +1103,50 @@ def test_category_pricing_options_default_rejects_missing_or_ambiguous_marketpla
             "message": 'No hay configuración para la categoría "leaf-1".',
             "error": "Not Found", "statusCode": 404,
         }))
-        bff.enqueue("get_channels", _ok({"results": results}))
-        with pytest.raises(ParisChannelFailure):
-            make_adapter(_authenticated_public(), bff).get_pricing_options(make_account(), "leaf-1")
+        public = _authenticated_public()
+        public.enqueue("get_store_prices", _ok([
+            {"id": f"store-{index}", "name": "Store", "channel": row}
+            for index, row in enumerate(results)
+        ]))
+        with pytest.raises(ParisChannelFailure) as excinfo:
+            make_adapter(public, bff).get_pricing_options(make_account(), "leaf-1")
+        assert excinfo.value.code == "invalid_default_channel"
+        assert bff.calls_named("get_channels") == []
+
+
+@pytest.mark.parametrize("stores", [
+    [], {}, [{"id": "store", "name": "Store"}],
+    [{"id": "store", "name": "Store", "channel": {"id": "bad id", "name": "Marketplace"}}],
+    [{"id": "store", "name": "Store", "channel": {"id": "paris", "name": "Marketplace"}}] * 2,
+    [{"id": "one", "name": "Store", "channel": {"id": "same", "name": "Marketplace"}},
+     {"id": "two", "name": "Store", "channel": {"id": "same", "name": "Easy"}}],
+])
+def test_default_category_rejects_invalid_public_channel_identity(stores):
+    public = _authenticated_public()
+    public.enqueue("get_store_prices", _ok(stores))
+    bff = FakeBff()
+    bff.enqueue("get_category_sale_channels", _http(404, {
+        "message": 'No hay configuración para la categoría "leaf-1".',
+        "error": "Not Found", "statusCode": 404,
+    }))
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public, bff).get_pricing_options(make_account(), "leaf-1")
+    assert excinfo.value.code == "invalid_default_channel"
+    assert bff.calls_named("get_channels") == []
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 503])
+def test_default_category_cannot_bypass_public_price_read_failure(status):
+    public = _authenticated_public()
+    public.enqueue("get_store_prices", _http(status))
+    bff = FakeBff()
+    bff.enqueue("get_category_sale_channels", _http(404, {
+        "message": 'No hay configuración para la categoría "leaf-1".',
+        "error": "Not Found", "statusCode": 404,
+    }))
+    with pytest.raises(ParisChannelFailure):
+        make_adapter(public, bff).get_pricing_options(make_account(), "leaf-1")
+    assert bff.calls_named("get_channels") == []
 
 
 def test_get_attribute_schema_empty_blocks_confirm():

@@ -1024,7 +1024,7 @@ class ParisV2Adapter:
             value_max_length=item.get("value_max_length"),
         )
 
-    def _category_eligible_channel_ids(self, category_id: str) -> tuple[tuple[str, ...], str]:
+    def _category_eligible_channel_ids(self, category_id: str) -> tuple[tuple[str, ...], str, list[Any] | None]:
         """Read and verify the Seller Center category channel config and directory."""
         category_id = clean_identity_token(category_id, field="category_id")
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", category_id):
@@ -1104,6 +1104,40 @@ class ParisV2Adapter:
                 self._channel_failure(config, not_found_allowed=False)
                 raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris category channel eligibility could not be verified", code="category_channel_eligibility_unavailable")
 
+        if fallback:
+            # Eligibility is established ONLY by the exact category-bound 404
+            # above. The documented account price API supplies the identity of
+            # the default Marketplace, not permission to publish a category.
+            # Do not require the unrelated private channel directory for this
+            # default-only branch, or infer eligibility from an auth failure.
+            stores = self._call(self._public().get_store_prices, method="GET", path="/v2/store-prices")
+            self._channel_failure(stores, not_found_allowed=False)
+            try:
+                if not isinstance(stores.data, list) or not stores.data:
+                    raise ValueError("missing stores")
+                identities: dict[str, str] = {}
+                store_ids: set[str] = set()
+                for store in stores.data:
+                    if not isinstance(store, dict) or not isinstance(store.get("channel"), dict):
+                        raise ValueError("missing channel")
+                    store_id = clean_identity_token(store.get("id"), field="store_id")
+                    channel = store["channel"]
+                    channel_id = clean_identity_token(channel.get("id"), field="channel_id")
+                    channel_name = clean_identity_token(channel.get("name"), field="channel_name")
+                    if (store_id != store["id"] or channel_id != channel["id"]
+                            or channel_name != channel["name"]):
+                        raise ValueError("noncanonical channel identity")
+                    if store_id in store_ids or (channel_id in identities and identities[channel_id] != channel_name):
+                        raise ValueError("conflicting channel identity")
+                    store_ids.add(store_id)
+                    identities[channel_id] = channel_name
+                defaults = [identity for identity, name in identities.items() if name == "Marketplace"]
+                if len(defaults) != 1:
+                    raise ValueError("ambiguous default")
+            except (InvalidArgumentError, TypeError, ValueError) as exc:
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris default Marketplace channel could not be identified", code="invalid_default_channel") from exc
+            return (defaults[0],), "official_default_paris", stores.data
+
         directory = self._call(
             channels_get, method="GET", path="/api/channels/",
         )
@@ -1113,7 +1147,6 @@ class ParisV2Adapter:
         if not isinstance(results, list) or not results:
             raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris official channel directory is invalid", code="invalid_channel_directory")
         channel_ids: set[str] = set()
-        marketplace_ids: list[str] = []
         for item in results:
             if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not isinstance(item.get("name"), str):
                 raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris official channel directory is invalid", code="invalid_channel_directory")
@@ -1125,13 +1158,6 @@ class ParisV2Adapter:
             if channel_id in channel_ids:
                 raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris official channel directory is invalid", code="invalid_channel_directory")
             channel_ids.add(channel_id)
-            if channel_name == "Marketplace":
-                marketplace_ids.append(channel_id)
-
-        if fallback:
-            if len(marketplace_ids) != 1:
-                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris default Marketplace channel could not be identified", code="invalid_default_channel")
-            return (marketplace_ids[0],), "official_default_paris"
 
         body = config.data
         if not isinstance(body, dict) or body.get("categoryId") != category_id:
@@ -1150,20 +1176,22 @@ class ParisV2Adapter:
             if parsed_id in parsed_ids or parsed_id not in channel_ids:
                 raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris category channel eligibility response contains an unknown or duplicate channel", code="invalid_category_channel_eligibility")
             parsed_ids.append(parsed_id)
-        return tuple(parsed_ids), "category_config"
+        return tuple(parsed_ids), "category_config", None
 
     def get_pricing_options(self, account: ChannelAccount, category_id: str | None = None) -> ParisPricingOptionsResult:
         """Read the official store-price and price-type choices used by new Paris plans."""
         self._guard_identity(account)
         eligibility: tuple[str, ...] | None = None
         eligibility_source: str | None = None
+        store_data = None
         if category_id is not None:
-            eligibility, eligibility_source = self._category_eligible_channel_ids(category_id)
-        stores_result = self._call(lambda: self._public().get_store_prices(), method="GET", path="/v2/store-prices")
-        self._channel_failure(stores_result, not_found_allowed=False)
+            eligibility, eligibility_source, store_data = self._category_eligible_channel_ids(category_id)
+        if store_data is None:
+            stores_result = self._call(lambda: self._public().get_store_prices(), method="GET", path="/v2/store-prices")
+            self._channel_failure(stores_result, not_found_allowed=False)
+            store_data = stores_result.data
         prices_result = self._call(lambda: self._public().get_price_types(), method="GET", path="/v2/price-types")
         self._channel_failure(prices_result, not_found_allowed=False)
-        store_data = stores_result.data
         price_data = prices_result.data
         if not isinstance(store_data, list) or not isinstance(price_data, dict) or not isinstance(price_data.get("results"), list):
             raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["invalid_category_tree"], code="invalid_pricing_options")
