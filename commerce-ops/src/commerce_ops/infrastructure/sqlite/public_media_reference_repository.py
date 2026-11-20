@@ -25,6 +25,35 @@ def _current_upload(conn, account, sha):
     return _decode_row(row).to_public() if row is not None else None
 
 
+def validate_repair_evidence(conn, envelope, published):
+    """The append-only repair claim rechecks source/target evidence in its transaction."""
+    doc = envelope.get('evidence', {})
+    target, source = _plan(conn, published.plan_id), _plan(conn, doc.get('source_plan_id'))
+    if (target is None or source is None or target.status.value != 'confirmed' or target.stale
+            or _plan_fingerprint(target) != doc.get('target_plan_fingerprint')
+            or _plan_fingerprint(source) != doc.get('source_plan_fingerprint')
+            or envelope.get('publish_submission_id') != published.submission_id):
+        raise ConflictError('the repair plan evidence changed')
+    previous = conn.execute('SELECT reference_id,evidence_json FROM channel_public_media_references WHERE plan_id=? AND binding_hash=? ORDER BY rowid DESC LIMIT 1', (target.plan_id, media_binding(target))).fetchone()
+    if previous is None or previous['reference_id'] != doc.get('previous_reference_id'):
+        raise ConflictError('the original image reference changed')
+    original = json.loads(previous['evidence_json'])['rows']
+    rows = doc.get('rows', [])
+    if {(r['media_id'], r['sha256']) for r in original} != {(r['media_id'], r['sha256']) for r in rows}:
+        raise ConflictError('the original image selection changed')
+    for key in (target.channel_account_key, source.channel_account_key):
+        account = conn.execute('SELECT status FROM channel_accounts WHERE channel_account_key=?', (key,)).fetchone()
+        if account is None or account['status'] != 'enabled':
+            raise ConflictError('a bound account was disabled')
+    for row in rows:
+        linked = conn.execute('SELECT external_listing_id,created_from_plan_id FROM channel_listings WHERE channel_account_key=? AND listing_key=?', (source.channel_account_key, row['source_listing_key'])).fetchone()
+        if (linked is None or linked['external_listing_id'] != row['source_external_listing_id']
+                or linked['created_from_plan_id'] != source.plan_id
+                or _current_upload(conn, source.channel_account_key, row['sha256']) != row['source_upload']
+                or _current_upload(conn, target.channel_account_key, row['sha256']) != row['target_upload']):
+            raise ConflictError('the repair media provenance changed')
+
+
 class SQLitePublicMediaReferenceRepository:
     def __init__(self, database, *, clock=utc_now):
         self.db, self.clock = database, clock

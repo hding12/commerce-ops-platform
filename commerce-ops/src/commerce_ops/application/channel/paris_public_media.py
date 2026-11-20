@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import re
 from commerce_ops.application.audit import AuditEvent, AuditResult
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
 from commerce_ops.application.contracts.dto import utc_now
@@ -11,6 +12,35 @@ from .media_preparation_service import _plan_fingerprint
 from .public_media_reference import fingerprint, media_binding, validate_public_url
 
 OPERATION = 'channel.paris_public_media.confirm'
+
+
+def select_compatible_picture(document, picture_id):
+    """Choose an official JPEG/PNG derivative of the same immutable ML picture."""
+    if not isinstance(document, dict) or document.get('id') != picture_id:
+        raise InvalidStateError('the official picture identity does not match')
+    variants = document.get('variations')
+    if not isinstance(variants, list) or not 1 <= len(variants) <= 100:
+        raise InvalidStateError('official picture variations are unavailable')
+    candidates = []
+    for row in variants:
+        if not isinstance(row, dict):
+            continue
+        size = re.fullmatch(r'([1-9][0-9]{0,4})x([1-9][0-9]{0,4})', str(row.get('size', '')))
+        url = row.get('secure_url')
+        if not size or not isinstance(url, str) or not url.lower().endswith(('.jpg', '.jpeg', '.png')):
+            continue
+        validate_public_url(url)
+        # The official derivative must name the same picture, not an arbitrary CDN asset.
+        if f'_{picture_id}-' not in url:
+            raise InvalidStateError('the derivative URL does not match the picture identity')
+        width, height = map(int, size.groups())
+        if min(width, height) < 500:
+            continue
+        candidates.append((width * height, url, row['size']))
+    if not candidates:
+        raise InvalidStateError('no compatible official JPG/PNG image is available')
+    _, url, size = max(candidates)
+    return {'public_url': url, 'size': size}
 
 
 def _require_admin(ctx):
@@ -26,10 +56,13 @@ class ParisPublicMediaService:
         self.references, self.probe, self.gate, self.clock = references, probe, write_gate, clock
 
     def preview(self, ctx, *, target_plan_id, source_plan_id):
+        return self._preview(ctx, target_plan_id=target_plan_id, source_plan_id=source_plan_id)
+
+    def _preview(self, ctx, *, target_plan_id, source_plan_id, repair=False):
         _require_admin(ctx)
         target = self.query.get_plan(ctx, target_plan_id)
         source = self.query.get_plan(ctx, source_plan_id)
-        if (target.channel.value != 'paris' or target.status.value != 'draft' or target.stale
+        if (target.channel.value != 'paris' or target.status.value != ('confirmed' if repair else 'draft') or target.stale
                 or source.channel.value != 'mercado_libre' or source.status.value != 'confirmed'
                 or source.product_key != target.product_key
                 or any(m.units_per_sale != 1 or not m.internal_sku for m in (*target.members, *source.members))):
@@ -83,10 +116,14 @@ class ParisPublicMediaService:
             picture_id = uploaded.external_picture_id
             if picture_id not in str(values.get('picture_ids', '')).split(','):
                 raise InvalidStateError('the source picture is no longer attached to the listing')
-            url = validate_public_url(values.get(f'picture.{picture_id}.url'))
+            listing_url = validate_public_url(values.get(f'picture.{picture_id}.url'))
+            derivative = select_compatible_picture(
+                self.live.public_picture_variants(source_account, listing, picture_id), picture_id)
+            url = derivative['public_url']
             self.probe(url)
             rows.append({
                 'media_id': asset.media_id, 'sha256': asset.sha256, 'public_url': url,
+                'source_listing_url': listing_url, 'source_derivative_size': derivative['size'],
                 'source_picture_id': picture_id, 'source_upload': uploaded.to_public(),
                 'source_listing_key': listing.listing_key,
                 'source_external_listing_id': listing.external_listing_id,

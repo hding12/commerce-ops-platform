@@ -68,7 +68,11 @@ def setup(tmp_path):
         upload_id_factory=lambda now:'unused',clock=lambda:t(20),public_references=references)
     query=SimpleNamespace(get_plan=lambda c,p:store.get_plan(p), get_account=lambda c,a:store.get_account(a),
         list_listings_for_product=lambda c,p:(listing,),list_submissions_for_listing=lambda *args:(SimpleNamespace(plan_id='source',status=ch.SubmissionStatus.SUCCEEDED),))
-    live=SimpleNamespace(query=lambda *args:SimpleNamespace(is_current=True,snapshot=SimpleNamespace(values=values)))
+    variants = {f'picture-{i}': {'id': f'picture-{i}', 'variations': [
+        {'size': '1200x1200', 'secure_url': values[f'picture.picture-{i}.url']}]}
+        for i in range(2)}
+    live=SimpleNamespace(query=lambda *args:SimpleNamespace(is_current=True,snapshot=SimpleNamespace(values=values)),
+                         public_picture_variants=lambda a,l,p:variants[p])
     gate=Gate();probes=[]
     service=ParisPublicMediaService(query=query,media=media,live_queries=live,references=references,
         probe=lambda u:probes.append(u),write_gate=gate,clock=lambda:t(20))
@@ -218,7 +222,7 @@ def test_transaction_rechecks_source_and_target_bindings(tmp_path,kind):
 
 @pytest.mark.parametrize('mime,prefix,ok',[
     ('image/jpeg',b'\xff\xd8\xffrest',True),
-    ('image/webp',b'RIFF1234WEBPdata',True),
+    ('image/webp',b'RIFF1234WEBPdata',False),
     ('image/png',b'\x89PNG\r\n\x1a\n',True),
     ('text/html',b'not an image',False),
     ('image/jpeg',b'not an image',False),

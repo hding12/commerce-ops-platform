@@ -568,6 +568,18 @@ class MeliClient:
             )
         return doc
 
+    def get_picture(self, picture_id: str, *, credential_ref: str) -> dict[str, Any]:
+        """Read official derivatives for one already-bound picture; never construct URLs."""
+        import re
+        if not isinstance(picture_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,150}", picture_id):
+            raise ValueError("invalid picture identity")
+        doc = self._request_json("GET", f"/pictures/{picture_id}",
+                                 auth_required=True, credential_ref=credential_ref)
+        if not isinstance(doc, dict) or doc.get("id") != picture_id:
+            raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE,
+                "picture identity mismatch", method="GET", endpoint="pictures/{id}")
+        return doc
+
     def get_inventory_user_product_items(self, seller_id: int, user_product_id: str, *, credential_ref: str) -> dict[str, Any]:
         """Read only the links sharing this UP; callers require complete singleton evidence."""
         import re

@@ -34,7 +34,15 @@
 
 - 实现增加 schema 54 的独立追加式来源表；原上传表/尝试表不改。来源表与审计在同一事务保存，复核两端计划、账号、上传记录、源链接及前次引用版本。草稿引用有效期一小时；已确认计划保留历史引用。
 - CLI：`python -m commerce_ops.cli.paris_public_media preview --target-plan-id <目标> --source-plan-id <来源>`；确认追加 `confirm --expected-fingerprint <预览指纹> --idempotency-key <唯一键> --apply`。只读源查询和图片 GET 均走受控服务/固定 CDN 校验；没有任意 URL 入参。
-- 图片实际 GET 只读取 128 字节，验证 JPEG/PNG/WebP 特征、MIME 与不跳转；CDN 不支持 HEAD 不能据此认定图片不存在。
+- 图片实际 GET 只读取 128 字节，验证 JPEG/PNG 特征、MIME 与不跳转；WebP 不符合 Paris 图片格式要求，历史记录保持可读但不得作为新来源。CDN 不支持 HEAD 不能据此认定图片不存在。
 - 本次是有新增表的发布，不能套用“schema 不变”的证据复用。先验证正式备份与隔离恢复，再在停服务和全局写锁内用现有 SQLite 迁移器只应用 `(54,)`；完成当前版本完整性、外键、相关测试与 13 维绑定后再 enable-writes。
 - 另保留旧业务代码加 schema 54 登记/目标表清单的兼容回滚包；旧代码不消费新引用表。恢复业务写入后不得靠覆盖旧数据库回退。
 - 本地直接相关屏障最初 505 通过、6 个迁移表清单断言失败；登记新表后相关 70 项通过，迁移目标/机器恢复边界 191 项通过，最后补丁媒体/来源检查 115 项通过；安全扫描 49 项通过。各轮有重叠，不相加冒充独立测试数量。最终 Linux 构建/验证及正式发布状态另记。
+
+## 同日格式兼容修复
+
+- 官方图片专题 <https://ayuda.marketplace.paris.cl/por-que-no-se-ven-mis-imagenes/> 于 2026-11-20 全文核对：JPG/不透明 PNG，方图至少 500×500。首条实际创建后仅 JPG 到达，WebP 未到达；此前只核对 API URL 参数而遗漏格式专题，不能宣称所有 URL 都可用。
+- ML 官方专题 <https://developers.mercadolibre.cl/es_cl/trabajar-con-imagenes> 当前访问受阻，不能冒充已阅读全文。受控只读验证发现 `/pictures/{id}` 返回同一图片 ID 的官方 JPEG derivatives。实现只接受实时返回的同 ID URL，选择符合尺寸的最大 JPG/PNG，保存原 listing URL 与选择尺寸；不猜 URL，不改原图。
+- 已创建的单 SKU 来源刊登允许一次补图：必须已有成功 publish、原始公开来源记录、精确相同媒体 ID/SHA 集合和实时远端指纹。Admin 预览/确认，经既有追加式 Submission/Job、事务 CAS/审计、Worker 发送官方 `PATCH /v2/products/{id}`；只含该 SKU medias，不改价格、库存或其它字段，不重建 listing，不改原失败/来源历史。
+- 同一 listing 永久只允许一个该补图 claim；超时/断线保持 UNKNOWN，普通状态/图片数量不足以自动确认特定 PATCH 成功，不允许普通 resubmit 绕过。明确接收与图片实际到达分开显示。
+- 修复不再增加表、依赖或 UI；复用同日已完成正式备份、隔离恢复和 schema54 证据，补做代码、渠道写保护及当前安装绑定验收。

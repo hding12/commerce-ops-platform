@@ -6313,13 +6313,20 @@ class SQLiteChannelStore:
         self, submission: Submission, job: Job, audit_event: object,
         context: object, write_gate: object,
     ) -> bool:
+        return self._create_paris_repair_step(submission, job, audit_event, context, write_gate,
+                                             schema="paris.review_resubmit.v1")
+
+    def create_paris_public_media_repair_step(self, submission, job, audit_event, context, write_gate):
+        return self._create_paris_repair_step(submission, job, audit_event, context, write_gate,
+                                             schema="paris.public_media_repair.v1")
+
+    def _create_paris_repair_step(self, submission, job, audit_event, context, write_gate, *, schema):
         """Atomically claim one Paris review repair using existing append-only tables.
 
         The unique submission row is the durable one-shot claim. It is linked to a
         successful publish, and the audit append shares the same SQLite transaction.
         """
         from commerce_ops.application.audit import AuditEvent
-        from commerce_ops.application.channel.paris_review_repair import PARIS_REVIEW_REPAIR_SCHEMA
         from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
 
         if (not isinstance(submission, Submission) or not isinstance(job, Job)
@@ -6327,7 +6334,7 @@ class SQLiteChannelStore:
             raise TypeError("submission, job and audit event are required")
         if (submission.channel is not Channel.PARIS
                 or submission.operation is not SubmissionOperation.UPDATE
-                or submission.payload.payload_schema_version != PARIS_REVIEW_REPAIR_SCHEMA
+                or submission.payload.payload_schema_version != schema
                 or submission.status is not SubmissionStatus.QUEUED
                 or submission.resubmits_submission_id is None
                 or job.submission_id != submission.submission_id
@@ -6371,7 +6378,7 @@ class SQLiteChannelStore:
                     "SELECT 1 FROM submissions WHERE channel_account_key = ?"
                     " AND listing_key = ? AND payload_schema = ? LIMIT 1",
                     (submission.channel_account_key, submission.listing_key,
-                     PARIS_REVIEW_REPAIR_SCHEMA),
+                     schema),
                 ).fetchone()
                 if prior is not None:
                     raise _conflict("paris_review_repair_already_claimed")
@@ -6403,6 +6410,10 @@ class SQLiteChannelStore:
                     if isinstance(frozen_envelope, dict)
                     and isinstance(frozen_envelope.get("document"), dict) else None
                 )
+                if schema == "paris.public_media_repair.v1":
+                    from .public_media_reference_repository import validate_repair_evidence
+                    validate_repair_evidence(conn, frozen_envelope, source)
+                    frozen_product = {"id": frozen_envelope.get("external_listing_id")}
                 if (not isinstance(frozen_product, dict)
                         or frozen_product.get("id") != bound_listing.external_listing_id):
                     raise _conflict("paris_review_repair_remote_identity_mismatch")

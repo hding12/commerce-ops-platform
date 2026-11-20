@@ -103,7 +103,7 @@ _SCHEMA_PAGE_SIZE = 100
 _MAX_SCHEMA_PAGES = 100
 _MAX_SCHEMA_ITEMS = _SCHEMA_PAGE_SIZE * _MAX_SCHEMA_PAGES
 
-_SUPPORTED_SCHEMAS = frozenset({SCHEMA_PUBLISH, SCHEMA_PUBLISH_V2, SCHEMA_PUBLIC_UPDATE, SCHEMA_BFF_PATCH, "paris.review_resubmit.v1"})
+_SUPPORTED_SCHEMAS = frozenset({SCHEMA_PUBLISH, SCHEMA_PUBLISH_V2, SCHEMA_PUBLIC_UPDATE, SCHEMA_BFF_PATCH, "paris.review_resubmit.v1", "paris.public_media_repair.v1"})
 
 # 渠道状态/审核 token 集（与 parse 模块一致）。
 _APPROVAL_TOKENS = frozenset({"approved", "pending", "rejected"})
@@ -1550,6 +1550,10 @@ class ParisV2Adapter:
         envelope = parse_frozen_payload_document(repair_payload)
         return reconcile(self, account, listing, envelope)
 
+    def public_media_repair_snapshot(self, account, listing):
+        from .public_media_repair import snapshot
+        return snapshot(self, account, listing)
+
     def description_update_read(self, account, listing):
         """Read the exact Paris product currently bound to a local listing."""
         self._guard_identity(account, listing)
@@ -1945,6 +1949,9 @@ class ParisV2Adapter:
         doc = self._parse_doc(payload)
         member_skus = self._member_skus(listing)
 
+        if schema == "paris.public_media_repair.v1":
+            from .public_media_repair import update
+            return update(self, account, listing, doc)
         if schema == "paris.review_resubmit.v1":
             from .review_repair import update
             return update(self, account, listing, doc)

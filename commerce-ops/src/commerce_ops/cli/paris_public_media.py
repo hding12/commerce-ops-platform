@@ -24,14 +24,15 @@ def build_service(runtime):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['preview', 'confirm'])
-    parser.add_argument('--target-plan-id', required=True)
+    parser.add_argument('action', choices=['preview', 'confirm', 'repair-preview', 'repair-confirm'])
+    parser.add_argument('--target-plan-id')
+    parser.add_argument('--publish-submission-id')
     parser.add_argument('--source-plan-id', required=True)
     parser.add_argument('--expected-fingerprint')
     parser.add_argument('--idempotency-key')
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
-    if args.action == 'confirm' and not (args.apply and args.idempotency_key and args.expected_fingerprint):
+    if args.action.endswith('confirm') and not (args.apply and args.idempotency_key and args.expected_fingerprint):
         parser.error('confirm requires --apply, --expected-fingerprint and --idempotency-key')
     from commerce_ops.application.contracts import ExecutionContext, Role, Source, capabilities_for_role
     from commerce_ops.application.contracts.errors import CommerceOpsError
@@ -42,7 +43,17 @@ def main(argv=None):
         operator.authorization.require_system_operator()
         ctx = ExecutionContext(actor=operator.actor(), source=Source.CLI,
                                capabilities=capabilities_for_role(Role.ADMIN), idempotency_key=args.idempotency_key)
-        service = build_service(open_runtime(resolve_config()))
+        runtime = open_runtime(resolve_config())
+        service = build_service(runtime)
+        if args.action.startswith('repair-'):
+            from commerce_ops.application.channel.paris_public_media_repair import ParisPublicMediaRepairService
+            from commerce_ops.infrastructure.sqlite import SQLiteChannelStore
+            repair = ParisPublicMediaRepairService(media_service=service, store=SQLiteChannelStore(runtime.database))
+            kw = dict(publish_submission_id=args.publish_submission_id, source_plan_id=args.source_plan_id)
+            result = repair.preview(ctx, **kw) if args.action == 'repair-preview' else repair.confirm(
+                ctx, expected_fingerprint=args.expected_fingerprint, **kw)
+            print(json.dumps({'data': result}, ensure_ascii=False))
+            return 0
         kw = dict(target_plan_id=args.target_plan_id, source_plan_id=args.source_plan_id)
         if args.action == 'preview':
             result = service.preview(ctx, **kw)

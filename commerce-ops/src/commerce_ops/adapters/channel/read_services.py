@@ -304,6 +304,14 @@ class ChannelReadServices:
 
     # -- 官方类目查询（成功返回冻结 DTO；失败抛稳定 CommerceOpsError） ------
 
+    def public_picture_variants(self, account, listing, picture_id):
+        self._require_same_identity(account, listing)
+        return self._bridge_for(account.channel).public_picture_variants(account, listing, picture_id)
+
+    def public_media_repair_snapshot(self, account, listing):
+        self._require_same_identity(account, listing)
+        return self._bridge_for(account.channel).public_media_repair_snapshot(account, listing)
+
     def search_categories(
         self, account: ChannelAccount, search_term: str
     ) -> CategorySearchResult:

@@ -21,7 +21,6 @@ def verify_public_image(url):
             signatures = {
                 'image/jpeg': prefix.startswith(b'\xff\xd8\xff'),
                 'image/png': prefix.startswith(b'\x89PNG\r\n\x1a\n'),
-                'image/webp': prefix.startswith(b'RIFF') and prefix[8:12] == b'WEBP',
             }
             if not signatures.get(mime, False):
                 raise InvalidStateError('the public source is not a supported image')

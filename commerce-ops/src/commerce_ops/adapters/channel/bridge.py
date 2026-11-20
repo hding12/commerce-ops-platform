@@ -647,6 +647,23 @@ class ChannelAdapterBridge:
         """Paris diagnostics-only GET passthrough; result is a sanitized mapping."""
         return self._adapter.search_products_by_seller_sku(seller_sku)
 
+    def public_picture_variants(self, account, listing, picture_id):
+        return self._mapping_read("public_picture_variants", account, listing, picture_id)
+
+    def public_media_repair_snapshot(self, account, listing):
+        return self._mapping_read("public_media_repair_snapshot", account, listing)
+
+    def _mapping_read(self, method_name, *args):
+        try:
+            result = getattr(self._adapter, method_name)(*args)
+        except self._failure_types as exc:
+            raise ChannelBridgeError(_channel_error_from_doc(_doc(exc))) from exc
+        except self._transport_types as exc:
+            raise ChannelBridgeTransportError(_uncertain_reason_from_doc(_doc(exc))) from exc
+        if not isinstance(result, Mapping):
+            raise _invalid("invalid read result", field="adapter", reason="invalid_result")
+        return dict(result)
+
     # -- 描述独立写步骤（可选方法面；2026-09-14 紧急修复） ------------------
 
     @property

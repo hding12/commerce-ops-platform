@@ -1018,6 +1018,22 @@ class MercadoChannelAdapter:
         self._require_mercado_account(account)
         return self._read_listing_internal(account, listing)
 
+    def public_picture_variants(self, account, listing, picture_id):
+        """Read derivatives only while the exact picture remains on this listing."""
+        self._require_mercado_account(account)
+        if not self._account_enabled(account) or account.channel_account_key != listing.channel_account_key:
+            raise ValueError("picture account binding mismatch")
+        current = self._read_listing_internal(account, listing)
+        if not current.found or picture_id not in str(current.values.get("picture_ids", "")).split(","):
+            raise ValueError("picture is no longer attached to the source listing")
+        doc = self._client.get_picture(picture_id, credential_ref=account.credential_ref)
+        variants = doc.get("variations")
+        if not isinstance(variants, list) or not 1 <= len(variants) <= 100:
+            raise ValueError("invalid picture variations")
+        return {"id": doc["id"], "variations": [
+            {"size": row.get("size"), "secure_url": row.get("secure_url")}
+            for row in variants if isinstance(row, dict)]}
+
     # ------------------------------------------------------------------
     # 9/10. 描述资源（独立写步骤；2026-09-14 紧急修复）
     # ------------------------------------------------------------------

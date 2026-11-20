@@ -3438,6 +3438,9 @@ class ChannelCommandService:
         if submission.payload.payload_schema_version == FORBIDDEN_DELETE_PAYLOAD_SCHEMA:
             raise _state("submission", "forbidden_delete_requires_admin_workflow",
                          "forbidden deletion cannot use generic requeue")
+        if submission.payload.payload_schema_version == 'paris.public_media_repair.v1':
+            raise _state('submission', 'public_media_repair_already_claimed',
+                         'public media repair cannot use generic requeue')
         if submission.status is SubmissionStatus.BLOCKED:
             requeued = submission.requeue(at=at)
             self._store.save_submission(requeued, expected_status=SubmissionStatus.BLOCKED)
@@ -3499,6 +3502,9 @@ class ChannelCommandService:
         if original.payload.payload_schema_version == PARIS_REVIEW_REPAIR_SCHEMA:
             raise _state("submission", "paris_review_repair_requires_admin_workflow",
                          "Paris review repair cannot use generic resubmit")
+        if original.payload.payload_schema_version == 'paris.public_media_repair.v1':
+            raise _state('submission', 'public_media_repair_already_claimed',
+                         'public media repair cannot use generic resubmit')
         if original.status not in (SubmissionStatus.FAILED, SubmissionStatus.NEEDS_REVIEW):
             raise _state("submission", _REASON_SUBMISSION_NOT_RESUBMITTABLE,
                          "resubmit requires a terminal failed or needs_review submission")
