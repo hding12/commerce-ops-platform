@@ -3,21 +3,22 @@ import argparse
 import json
 
 
-def build_service(runtime, public_base_url):
+def build_service(runtime, public_base_url, prepared_images_dir=None):
     from commerce_ops.application.channel.paris_derived_media import ParisDerivedMediaService
-    from commerce_ops.infrastructure.media.paris_portrait import PillowParisPortraitRenderer
+    from commerce_ops.infrastructure.media.paris_outpaint import PreparedParisOutpaintRenderer
     from commerce_ops.infrastructure.sqlite import SQLiteChannelStore
     from .media_composition import build_media_api_services
     from .paris_public_media import build_service as build_channel_media
     return ParisDerivedMediaService(channel_media=build_channel_media(runtime),
         store=SQLiteChannelStore(runtime.database), media_services=build_media_api_services(runtime),
-        renderer=PillowParisPortraitRenderer(), public_base_url=public_base_url)
+        renderer=PreparedParisOutpaintRenderer(prepared_images_dir), public_base_url=public_base_url)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['prepare', 'preview', 'confirm', 'stock-preview', 'stock-confirm'])
     parser.add_argument('--plan-id')
+    parser.add_argument('--prepared-images-dir')
     parser.add_argument('--publish-submission-id')
     parser.add_argument('--public-base-url')
     parser.add_argument('--expected-fingerprint')
@@ -25,8 +26,8 @@ def main(argv=None):
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
     if args.action == 'prepare':
-        if not (args.plan_id and args.apply and args.idempotency_key):
-            parser.error('prepare requires --plan-id, --apply and --idempotency-key')
+        if not (args.plan_id and args.apply and args.idempotency_key and args.prepared_images_dir):
+            parser.error('prepare requires --plan-id, --prepared-images-dir, --apply and --idempotency-key')
     elif not args.publish_submission_id:
         parser.error('a publish submission is required')
     if args.action.endswith('confirm') and not (args.apply and args.idempotency_key and args.expected_fingerprint):
@@ -51,7 +52,7 @@ def main(argv=None):
             service = ParisStockRepairService(query=channel.query, live=channel.live,
                 store=SQLiteChannelStore(runtime.database), write_gate=runtime.maintenance_gate)
         else:
-            service = build_service(runtime, args.public_base_url)
+            service = build_service(runtime, args.public_base_url, args.prepared_images_dir)
         if args.action == 'prepare':
             result = service.prepare(ctx, plan_id=args.plan_id)
         elif args.action.endswith('confirm'):

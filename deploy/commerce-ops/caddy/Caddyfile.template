@@ -8,7 +8,7 @@
 __CADDY_PUBLIC_ADDR__ {
 	@derived {
 		method GET HEAD
-		path_regexp derived ^/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\.jpg$
+		path_regexp derived ^/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\.png$
 	}
 	handle @derived {
 		reverse_proxy __CADDY_UPSTREAM__ {

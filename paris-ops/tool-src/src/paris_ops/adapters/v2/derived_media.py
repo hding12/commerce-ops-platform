@@ -8,7 +8,7 @@ from copy import deepcopy
 from urllib.parse import urlsplit
 
 SCHEMA = "paris.derived_media_replace.v1"
-PROFILE = "paris-portrait-v1"
+PROFILE = "paris-outpaint-v1"
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 _SID = re.compile(r"^dmr-[0-9a-f]{24}$")
 
@@ -51,12 +51,12 @@ def validate(envelope, listing):
             targets.add(target); sources.add(source)
             url = row["public_url"]
             parsed = urlsplit(url)
-            expected_url_path = f"/public/channel-media/{sid}/{target}.jpg"
+            expected_url_path = f"/public/channel-media/{sid}/{target}.png"
             if (parsed.scheme != "https" or parsed.netloc != parsed_origin.netloc
                     or parsed.path != expected_url_path or parsed.query or parsed.fragment
                     or parsed.username or parsed.password):
                 raise ValueError
-            expected.append({"position": pos, "src": url, "name": target + ".jpg"})
+            expected.append({"position": pos, "src": url, "name": target + ".png"})
         if sorted(r["position"] for r in rows) != list(range(1, len(rows) + 1)):
             raise ValueError
         doc, base = envelope["document"], deepcopy(envelope["base_document"])

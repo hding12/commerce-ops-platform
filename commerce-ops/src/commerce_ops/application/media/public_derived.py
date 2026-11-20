@@ -12,7 +12,7 @@ from commerce_ops.application.channel.accounts import Channel
 from commerce_ops.application.media.gallery_service import MediaContent
 
 _SCHEMA = "paris.derived_media_replace.v1"
-_PROFILE = "paris-portrait-v1"
+_PROFILE = "paris-outpaint-v1"
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 _SID = re.compile(r"^dmr-[0-9a-f]{24}$")
 
@@ -97,12 +97,15 @@ class PublicDerivedMediaService:
             if hero.product_key != plan.product_key or hero.status.value != "ready":
                 raise _not_found()
             asset = next((a for a in self._gallery.list(plan.product_key, ctx) if a.sha256 == sha256), None)
-            if asset is None or asset.image_format != "jpeg" or asset.width != 1000 or asset.height != 1400:
+            frozen = next(r for r in rows if r.get('sha256') == sha256)
+            if (asset is None or asset.image_format != 'png' or asset.width < 1000
+                    or asset.height != (asset.width*7+4)//5
+                    or (asset.width,asset.height) != (frozen.get('width'),frozen.get('height'))):
                 raise _not_found()
             media = self._gallery.read(plan.product_key, sha256, ctx)
             if (not isinstance(media, MediaContent) or media.sha256 != sha256
                     or hashlib.sha256(media.content).hexdigest() != sha256
-                    or media.image_format != "jpeg"):
+                    or media.image_format != "png"):
                 raise _not_found()
             return media
         except NotFoundError:

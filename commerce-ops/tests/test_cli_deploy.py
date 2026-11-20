@@ -51,7 +51,7 @@ CADDY_TEMPLATE = (
     "__CADDY_PUBLIC_ADDR__ {\n"
     "\t@derived {\n"
     "\t\tmethod GET HEAD\n"
-    "\t\tpath_regexp derived ^/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.jpg$\n"
+    "\t\tpath_regexp derived ^/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.png$\n"
     "\t}\n"
     "\thandle @derived {\n"
     "\t\treverse_proxy __CADDY_UPSTREAM__ {\n"

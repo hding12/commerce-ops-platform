@@ -19,11 +19,11 @@ from .jobs import Job
 from .services import CHANNEL_WRITE_OPERATION, JOB_TYPE_UPDATE
 
 SCHEMA = 'paris.derived_media_replace.v1'
-PROFILE = 'paris-portrait-v1'
+PROFILE = 'paris-outpaint-v1'
 
 
 def derived_basename(source_sha):
-    return f'{PROFILE}-{source_sha}.jpg'
+    return f'{PROFILE}-{source_sha}.png'
 
 
 class ParisDerivedMediaService:
@@ -88,7 +88,7 @@ class ParisDerivedMediaService:
         except NotFoundError:
             source_name = ''.join(c if c.isalnum() or c in '-_' else '-' for c in original.version_name)
             mutate(HeroMutationAction.CLONE_DRAFT, 'clone', source_version_id=original.hero_version_id,
-                   version_name='Paris竖版-1000x1400-'+source_name[:30])
+                   version_name='Paris扩图-原像素保留-'+source_name[:30])
             hero = self.media.hero_query.get(product, hero_id, ctx)
         if hero.status.value == 'draft':
             for variant, sha in bindings.items():
@@ -114,6 +114,7 @@ class ParisDerivedMediaService:
         hero = self.media.hero_query.get(plan.product_key, hero_id, ctx)
         if hero.status.value != 'ready':
             raise InvalidStateError('the Paris derivative hero must first be ready')
+        source_hero = self.media.hero_query.get(plan.product_key, plan.hero_version_refs[0], ctx)
         gallery = self.media.gallery_query.list(plan.product_key, ctx)
         selected, _ = self.channel.media.reference_inputs(plan)
         assets = sorted(selected.assets, key=lambda a:(a.role.value != 'hero', a.ordinal))
@@ -126,20 +127,31 @@ class ParisDerivedMediaService:
             if len(matches)!=1:
                 raise InvalidStateError('the source image has no unique stored derivative')
             derived=matches[0]
-            if (derived.image_format!='jpeg' or (derived.width,derived.height)!=(1000,1400)
+            if (derived.image_format!='png' or derived.width < 1000 or derived.height < 1400
                     or derived.sha256==asset.sha256 or asset.internal_sku!=listing.members[0].internal_sku):
                 raise InvalidStateError('invalid stored derivative facts')
-            if asset.role.value=='hero' and not any(b.variant_id==listing.members[0].variant_key and b.sha256==derived.sha256 for b in hero.bindings):
-                raise ConflictError('the hero binding differs from the selected derivative')
+            dimensions = self.renderer.verify(
+                self.media.gallery_query.read(plan.product_key, asset.sha256, ctx).content,
+                self.media.gallery_query.read(plan.product_key, derived.sha256, ctx).content)
+            if dimensions != (derived.width, derived.height):
+                raise ConflictError('stored outpaint dimensions changed')
+            if asset.role.value=='hero':
+                # reference_inputs resolves the source Revision's variant_key to
+                # its immutable variant_id. Hero bindings use that ID, not the key.
+                source_ids = {b.variant_id for b in source_hero.bindings if b.sha256 == asset.sha256}
+                derived_bindings = {b.variant_id: b.sha256 for b in hero.bindings}
+                if not source_ids or any(derived_bindings.get(v) != derived.sha256 for v in source_ids):
+                    raise ConflictError('the hero binding differs from the selected derivative')
             rows.append({'source_sha256':asset.sha256,'sha256':derived.sha256,
                 'internal_sku':asset.internal_sku,'role':asset.role.value,'position':position,
-                'public_url':f'{self.origin}/public/channel-media/{sid}/{derived.sha256}.jpg'})
+                'width':derived.width,'height':derived.height,
+                'public_url':f'{self.origin}/public/channel-media/{sid}/{derived.sha256}.png'})
         live=self.channel.live.query(account,listing)
         if not live.is_current or live.snapshot.values.get('paris.product.approval')!='rejected':
             raise InvalidStateError('only a currently rejected listing can be repaired')
         snapshot=self.channel.live.public_media_repair_snapshot(account,listing)
         document=deepcopy(snapshot['document'])
-        document['variants'][0]['medias']=[{'position':r['position'],'src':r['public_url'],'name':r['sha256']+'.jpg'} for r in rows]
+        document['variants'][0]['medias']=[{'position':r['position'],'src':r['public_url'],'name':r['sha256']+'.png'} for r in rows]
         envelope={'profile':PROFILE,'product_key':plan.product_key,'hero_version_id':hero_id,
             'source_hero_version_id':plan.hero_version_refs[0], 'source_revision_id':plan.source_revision_id,
             'publish_submission_id':source.submission_id,'external_listing_id':listing.external_listing_id,

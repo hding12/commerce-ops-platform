@@ -156,7 +156,7 @@ class SecurityGate:
         """Validate the intentionally identity-free derived-media GET/HEAD surface."""
         path = scope.get("path", "")
         if not isinstance(path, str) or re.fullmatch(
-            r"/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\.jpg", path
+            r"/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\.png", path
         ) is None:
             return _error(404, ErrorCode.NOT_FOUND, "not_found")
         if scope.get("method") not in {"GET", "HEAD"}:

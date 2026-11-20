@@ -77,15 +77,15 @@ def build(monkeypatch, *, approval="rejected", rows=None, hero_matches=True):
         hero_version_refs=("hero-original",),members=(SimpleNamespace(internal_sku="sku-a",units_per_sale=1,variant_key="variant-a"),),
         product_key="product-a",source_revision_id="revision-a",plan_id="plan-a",channel_account_key="account-a")
     original=SimpleNamespace(hero_version_id="hero-original",status=SimpleNamespace(value="ready"),
-        bindings=(SimpleNamespace(variant_id="variant-a",sha256=source_asset.sha256),),version_name="Source")
+        bindings=(SimpleNamespace(variant_id="variant-id-a",sha256=source_asset.sha256),),version_name="Source")
     # The deterministic renderer output is used to compute the exact stored derivative facts.
     renderer=lambda content:b"jpeg-"+content
     derived={sha:__import__('hashlib').sha256(renderer(b"synthetic-media-"+sha.encode())).hexdigest() for sha in (source_asset.sha256,detail.sha256)}
     media=Media(original,[])
     hero_id='paris-'+module.fingerprint([PROFILE,plan.product_key,plan.hero_version_refs[0]])[:32]
-    bindings=(SimpleNamespace(variant_id="variant-a",sha256=derived[source_asset.sha256]),) if hero_matches else ()
+    bindings=(SimpleNamespace(variant_id="variant-id-a",sha256=derived[source_asset.sha256]),) if hero_matches else ()
     media.heroes[hero_id]=media.hero(hero_id,bindings)
-    gallery=[SimpleNamespace(basename=module.derived_basename(a.sha256),image_format="jpeg",width=1000,height=1400,sha256=derived[a.sha256]) for a in assets]
+    gallery=[SimpleNamespace(basename=module.derived_basename(a.sha256),image_format="png",width=1254,height=1756,sha256=derived[a.sha256]) for a in assets]
     media.derivative_assets=gallery; media.gallery_query.list=lambda *_:gallery
     document={"product":{"name":"Product"},"variants":[{"skuSeller":"sku-a","medias":[]}]}
     snapshot={"fingerprint":"c"*64,"document":document,"external_listing_id":"external-a"}
@@ -95,7 +95,7 @@ def build(monkeypatch, *, approval="rejected", rows=None, hero_matches=True):
     account=SimpleNamespace(channel_account_key="account-a")
     monkeypatch.setattr(module,"_source_submission",lambda *_:(source,account,listing,()))
     channel.live.query=lambda *_:SimpleNamespace(is_current=True,snapshot=SimpleNamespace(values={"paris.product.approval":approval}))
-    svc=ParisDerivedMediaService(channel_media=channel,store=store,media_services=media,renderer=SimpleNamespace(render=renderer),public_base_url="https://media.example.test")
+    svc=ParisDerivedMediaService(channel_media=channel,store=store,media_services=media,renderer=SimpleNamespace(render=renderer,verify=lambda *_:(1254,1756)),public_base_url="https://media.example.test")
     return svc,channel,store,plan,media
 
 
@@ -146,7 +146,7 @@ def test_prepare_and_preview_reject_non_admin(monkeypatch):
     with pytest.raises(PermissionDeniedError):svc.preview(ctx(admin=False),publish_submission_id="publish-a")
 
 
-def test_prepare_with_real_gallery_probe_and_hero_state_machine():
+def test_prepare_with_real_gallery_probe_and_hero_state_machine(tmp_path):
     from dataclasses import replace
     from io import BytesIO
     from PIL import Image
@@ -155,7 +155,7 @@ def test_prepare_with_real_gallery_probe_and_hero_state_machine():
     from commerce_ops.application.media.hero_service import HeroMutationCommand, HeroMutationAction
     from commerce_ops.application.product.hero import HeroVersionBinding
     from commerce_ops.infrastructure.media import PillowGalleryImageProbe
-    from commerce_ops.infrastructure.media.paris_portrait import PillowParisPortraitRenderer
+    from commerce_ops.infrastructure.media.paris_outpaint import PreparedParisOutpaintRenderer
     media = fixture.build_fixture_composition()
     media.gallery_upload = GalleryUploadService(image_probe=PillowGalleryImageProbe(), existence=media.state.existence,
         media_blobs=media.state.blob_repo, submitter=fixture.FixtureGallerySubmitter(media.state), maintenance_gate=fixture.FixtureWriteGate())
@@ -167,6 +167,8 @@ def test_prepare_with_real_gallery_probe_and_hero_state_machine():
         uploaded=media.gallery_upload.upload(GalleryUploadCommand(context=replace(context,idempotency_key=f'source-{index}'),
             mutation_id=f'source-{index}',product_key=product,basename=f'synthetic-source-{index}.png',content=buffer.getvalue()))
         sources.append(uploaded.sha256)
+        out=Image.new('RGB',(1254,1756),'gray');out.paste(Image.open(BytesIO(buffer.getvalue())),(0,0))
+        out.save(tmp_path/(uploaded.sha256+'.png'))
     original='synthetic-source-version'
     def mutate(action,key,**kw):
         return media.hero_mutation.execute(HeroMutationCommand(context=replace(context,idempotency_key=key),mutation_id=key,
@@ -180,13 +182,13 @@ def test_prepare_with_real_gallery_probe_and_hero_state_machine():
         product_key=product,source_revision_id='rev-test',plan_id='plan-test',channel_account_key='account-test')
     channel=Channel(plan,[asset(sources[0]),asset(sources[1],'detail',1)],{})
     svc=ParisDerivedMediaService(channel_media=channel,store=Store(),media_services=media.bundle(),
-        renderer=PillowParisPortraitRenderer(),public_base_url='https://example.test')
+        renderer=PreparedParisOutpaintRenderer(tmp_path),public_base_url='https://example.test')
     before=media.hero_query.get(product,original,context)
     result=svc.prepare(context,plan_id=plan.plan_id)
     hero=media.hero_query.get(product,result['hero_version_id'],context)
     assert hero.status.value=='ready' and len(hero.bindings)==3
-    assert hero.version_name.startswith('Paris竖版-1000x1400-')
+    assert hero.version_name.startswith('Paris扩图-原像素保留-')
     assert media.hero_query.get(product,original,context)==before
     derivatives=[g for g in media.gallery_query.list(product,context) if g.basename.startswith(PROFILE)]
-    assert len(derivatives)==2 and all((g.width,g.height,g.image_format)==(1000,1400,'jpeg') for g in derivatives)
+    assert len(derivatives)==2 and all((g.width,g.height,g.image_format)==(1254,1756,'png') for g in derivatives)
     assert svc.prepare(context,plan_id=plan.plan_id)==result

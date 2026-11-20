@@ -26,10 +26,10 @@ class FakeStore:
         self.source = SimpleNamespace(submission_id="src", status=SimpleNamespace(value="succeeded"),
             operation=SimpleNamespace(value="publish"), channel=Channel.PARIS, channel_account_key="acct", listing_key="listing",
             plan_id="plan", source_revision_id="rev")
-        payload = {"schema": schema, "profile": "paris-portrait-v1", "product_key": "prod",
+        payload = {"schema": schema, "profile": "paris-outpaint-v1", "product_key": "prod",
             "hero_version_id": "hero", "source_hero_version_id": "source-hero",
             "publish_submission_id": "src", "submission_id": SID, "source_revision_id": "rev", "external_listing_id": "external", "rows": [
-                {"source_sha256": SOURCE_SHA, "sha256": SHA, "internal_sku": "sku", "position": 0}]}
+                {"source_sha256": SOURCE_SHA, "sha256": SHA, "internal_sku": "sku", "position": 1,"width":1254,"height":1756}]}
         self.sub = SimpleNamespace(submission_id=SID, canceled_at=None, created_at=NOW-timedelta(days=age),
             operation=SimpleNamespace(value="update"), channel=Channel.PARIS, status=SimpleNamespace(value="queued"), resubmits_submission_id="src", plan_id="plan",
             source_revision_id="rev", channel_account_key="acct", listing_key="listing",
@@ -48,10 +48,10 @@ class FakeStore:
 class FakeGallery:
     def __init__(self): self.reads = []
     def list(self, product, context):
-        return [SimpleNamespace(sha256=SHA, image_format="jpeg", width=1000, height=1400)]
+        return [SimpleNamespace(sha256=SHA, image_format="png", width=1254, height=1756)]
     def read(self, product, sha, context):
         self.reads.append((product, sha, context))
-        return MediaContent(sha256=sha, image_format="jpeg", content=BODY)
+        return MediaContent(sha256=sha, image_format="png", content=BODY)
 
 
 class FakeHero:
@@ -100,20 +100,20 @@ def test_route_has_no_listing_and_sends_cache_and_security_headers():
     svc, _ = service()
     app = FastAPI(); app.include_router(create_public_derived_router(svc))
     client = TestClient(app)
-    response = client.get(f"/public/channel-media/{SID}/{SHA}.jpg")
+    response = client.get(f"/public/channel-media/{SID}/{SHA}.png")
     assert response.status_code == 200 and response.content == BODY
     assert response.headers["cache-control"] == "public, max-age=3600"
     assert response.headers["x-content-type-options"] == "nosniff"
-    head = client.head(f"/public/channel-media/{SID}/{SHA}.jpg")
+    head = client.head(f"/public/channel-media/{SID}/{SHA}.png")
     assert head.status_code == 200 and head.content == b""
     assert head.headers["content-length"] == str(len(BODY))
     assert client.get("/public/channel-media/").status_code == 404
-    assert client.post(f"/public/channel-media/{SID}/{SHA}.jpg").status_code == 405
+    assert client.post(f"/public/channel-media/{SID}/{SHA}.png").status_code == 405
 
 
 def test_public_gate_requires_exact_path_method_host_peer_and_no_query():
     gate = SecurityGate(allowed_hosts={"example.test"}, trusted_proxy_hosts={"127.0.0.1"})
-    path=f"/public/channel-media/{SID}/{SHA}.jpg"
+    path=f"/public/channel-media/{SID}/{SHA}.png"
     good={"type":"http", "path":path, "method":"GET", "query_string":b"",
           "headers":[(b"host",b"example.test")], "client":("127.0.0.1",123)}
     assert gate.inspect_public_media(good) is None
@@ -143,7 +143,7 @@ def test_real_security_middleware_only_exempts_exact_derived_read():
     app = create_app(allowed_hosts={'testserver'}, trusted_proxy_hosts={'testclient'},
                      public_derived_media_service=svc)
     client = TestClient(app)
-    path = f'/public/channel-media/{SID}/{SHA}.jpg'
+    path = f'/public/channel-media/{SID}/{SHA}.png'
     assert client.get(path).status_code == 200
     assert client.head(path).content == b''
     for method, url in [('GET', path+'?original=1'), ('POST', path), ('GET', '/public/channel-media/')]:

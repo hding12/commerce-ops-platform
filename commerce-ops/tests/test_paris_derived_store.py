@@ -15,8 +15,12 @@ from commerce_ops.infrastructure.sqlite.paris_derived_evidence import _fingerpri
 from test_paris_review_repair_sqlite import _admin, _prepare, Gate
 
 
-def _case(tmp_path, kind):
-    db,store,_,audit,source,listing=_prepare(tmp_path)
+def _case(tmp_path, kind, *, wrong_binding=None):
+    import test_paris_review_repair_sqlite as fixture
+    make_member=fixture.make_member
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fixture,'make_member',lambda sku,**kw:replace(make_member(sku,**kw),variant_key='vk-'+sku))
+        db,store,_,audit,source,listing=_prepare(tmp_path)
     plan=store.get_plan(source.plan_id);member=listing.members[0];now=source.created_at
     sid=('dmr-' if kind=='derived' else 'psr-')+'a'*24
     env={'publish_submission_id':source.submission_id,'external_listing_id':listing.external_listing_id}
@@ -36,25 +40,29 @@ def _case(tmp_path, kind):
         from commerce_ops.application.product.hero import HeroVersionBinding
         from test_sqlite_hero_repository import _seed_mutation
         gallery=SQLiteProductGalleryRepository(db);heroes=SQLiteHeroVersionRepository(db)
+        # Real identities are distinct: plan variant_key versus immutable Hero variant_id.
+        variant_id='var-'+member.internal_sku
         for sha,basename,width,height in [('a'*64,'source-a.png',1254,1254),('b'*64,'source-b.png',1254,1254),
-                ('c'*64,'paris-portrait-v1-'+('a'*64)+'.jpg',1000,1400),('d'*64,'paris-portrait-v1-'+('b'*64)+'.jpg',1000,1400)]:
+                ('c'*64,'paris-outpaint-v1-'+('a'*64)+'.png',1254,1756),('d'*64,'paris-outpaint-v1-'+('b'*64)+'.png',1254,1756)]:
             gallery.register(ProductGalleryAsset(product_key=plan.product_key,sha256=sha,basename=basename,
-                image_format='jpeg' if basename.endswith('.jpg') else 'png',width=width,height=height,byte_size=1000,
+                image_format='png' if basename.endswith('.png') else 'png',width=width,height=height,byte_size=1000,
                 created_by='admin:test',created_at=now))
         for hero_id,sha in [(plan.hero_version_refs[0],'a'*64),('paris-derived','c'*64)]:
             mid='hero-'+hero_id;_seed_mutation(db,mid)
+            side='source' if hero_id==plan.hero_version_refs[0] else 'derived'
+            binding_id='other-immutable-id' if side==wrong_binding else variant_id
             draft=HeroVersion(hero_version_id=hero_id,product_key=plan.product_key,version_name=hero_id,
-                created_by='admin:test',created_at=now,bindings=(HeroVersionBinding(variant_id=member.variant_key,sha256=sha),))
+                created_by='admin:test',created_at=now,bindings=(HeroVersionBinding(variant_id=binding_id,sha256=sha),))
             heroes.create_draft(draft,source_mutation_id=mid)
-            heroes.save(draft,draft.promote(active_variant_ids=[member.variant_key],at=now+timedelta(seconds=1)))
+            heroes.save(draft,draft.promote(active_variant_ids=[binding_id],at=now+timedelta(seconds=1)))
         origin='https://example.test';rows=[]
         for i,(src,target) in enumerate([('a'*64,'c'*64),('b'*64,'d'*64)],1):
             rows.append(dict(source_sha256=src,sha256=target,internal_sku=member.internal_sku,position=i,
-                role='hero' if i==1 else 'detail',public_url=f'{origin}/public/channel-media/{sid}/{target}.jpg'))
+                role='hero' if i==1 else 'detail',width=1254,height=1756,public_url=f'{origin}/public/channel-media/{sid}/{target}.png'))
         base={'product':{'name':'Synthetic','sellerSku':'seller-parent','category':'cat','familyId':'fam','attributes':[]},
               'variants':[{'skuSeller':member.effective_seller_sku,'status':'DISABLED','attributes':[],'medias':[]}]}
-        doc=deepcopy(base);doc['variants'][0]['medias']=[{'position':r['position'],'src':r['public_url'],'name':r['sha256']+'.jpg'} for r in rows]
-        env.update(profile='paris-portrait-v1',product_key=plan.product_key,hero_version_id='paris-derived',
+        doc=deepcopy(base);doc['variants'][0]['medias']=[{'position':r['position'],'src':r['public_url'],'name':r['sha256']+'.png'} for r in rows]
+        env.update(profile='paris-outpaint-v1',product_key=plan.product_key,hero_version_id='paris-derived',
             source_hero_version_id=plan.hero_version_refs[0],source_revision_id=source.source_revision_id,
             submission_id=sid,delivery_origin=origin,rows=rows,base_document=base,document=doc,expected_remote_fingerprint='e'*64)
         schema='paris.derived_media_replace.v1';method=store.create_paris_derived_media_step
@@ -149,3 +157,10 @@ def test_worker_sends_once_and_generic_retry_stays_blocked(tmp_path,kind,ambiguo
         assert records==({'hero_version_id':'paris-derived','submission_id':sub.submission_id,'status':saved.status.value},)
     commands=ChannelCommandService(store=store,write_gate=Gate())
     with pytest.raises(InvalidStateError):commands.requeue_submission(ctx,submission_id=sub.submission_id)
+
+
+@pytest.mark.parametrize('wrong_binding',['source','derived'])
+def test_claim_uses_authoritative_sku_variant_id(tmp_path,wrong_binding):
+    db,store,audit,method,sub,job,event,ctx,env=_case(tmp_path,'derived',wrong_binding=wrong_binding)
+    with pytest.raises(ConflictError):method(sub,job,event,ctx,Gate())
+    assert store.get_submission(sub.submission_id) is None and not audit.list(limit=20)

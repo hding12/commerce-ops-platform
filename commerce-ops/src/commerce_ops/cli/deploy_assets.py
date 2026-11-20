@@ -855,7 +855,7 @@ def _remove_frozen_derived_route(text: str) -> tuple[str, bool]:
     pattern = re.compile(
         r"^\t@derived \{\n"
         r"\t\tmethod GET HEAD\n"
-        r"\t\tpath_regexp derived \^/public/channel-media/dmr-\[0-9a-f\]\{24\}/\[0-9a-f\]\{64\}\\\.jpg\$\n"
+        r"\t\tpath_regexp derived \^/public/channel-media/dmr-\[0-9a-f\]\{24\}/\[0-9a-f\]\{64\}\\\.(?:png|jpg)\$\n"
         r"\t\}\n"
         r"\thandle @derived \{\n"
         r"\t\treverse_proxy (?:__CADDY_UPSTREAM__|(?:127\.0\.0\.1|\[::1\]):[0-9]+) \{\n"

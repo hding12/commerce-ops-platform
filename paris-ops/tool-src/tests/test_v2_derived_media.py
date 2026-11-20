@@ -20,13 +20,13 @@ def fixture():
                          "category": "category", "attributes": [{"id": "a", "value": "v"}]},
             "variants": [{"skuSeller": "SELL-1", "status": "ENABLED",
                            "attributes": [{"id": "color", "value": "blue"}],
-                           "medias": [{"position": 1, "src": "https://old.example/1.jpg"}]}]}
+                           "medias": [{"position": 1, "src": "https://old.example/1.png"}]}]}
     rows=[]
     for pos, source, target in ((1,SOURCE1,SHA1),(2,SOURCE2,SHA2)):
         rows.append({"source_sha256":source,"sha256":target,"internal_sku":"SKU-1","position":pos,
-                     "public_url":f"https://delivery.example/public/channel-media/{SID}/{target}.jpg"})
+                     "public_url":f"https://delivery.example/public/channel-media/{SID}/{target}.png"})
     document=copy.deepcopy(base)
-    document["variants"][0]["medias"]=[{"position":r["position"],"src":r["public_url"],"name":r["sha256"]+".jpg"} for r in rows]
+    document["variants"][0]["medias"]=[{"position":r["position"],"src":r["public_url"],"name":r["sha256"]+".png"} for r in rows]
     envelope={"profile":derived_media.PROFILE,"external_listing_id":"external-1","submission_id":SID,
         "delivery_origin":"https://delivery.example","expected_remote_fingerprint":"a"*64,
         "base_document":base,"document":document,"rows":rows}
@@ -67,7 +67,7 @@ def test_valid_replacement_issues_exactly_one_full_context_patch():
 
 
 @pytest.mark.parametrize("mutate", [
-    lambda e,l: e["rows"][0].update(public_url="https://evil.example/public/channel-media/"+SID+"/"+SHA1+".jpg"),
+    lambda e,l: e["rows"][0].update(public_url="https://evil.example/public/channel-media/"+SID+"/"+SHA1+".png"),
     lambda e,l: e["rows"][1].update(position=1),
     lambda e,l: e.update(external_listing_id="other"),
     lambda e,l: e["document"]["product"].update(name="tampered"),

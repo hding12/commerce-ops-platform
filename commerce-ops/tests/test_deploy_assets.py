@@ -102,7 +102,7 @@ def test_caddy_render_snapshot_matches_frozen_layout() -> None:
         ":8080 {\n"
         "\t@derived {\n"
         "\t\tmethod GET HEAD\n"
-        "\t\tpath_regexp derived ^/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.jpg$\n"
+        "\t\tpath_regexp derived ^/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.png$\n"
         "\t}\n"
         "\thandle @derived {\n"
         "\t\treverse_proxy 127.0.0.1:8000 {\n"
@@ -853,13 +853,13 @@ def test_forged_header_override_structures_are_detected() -> None:
 def test_public_derived_route_is_exact_and_identity_isolation_is_frozen() -> None:
     rendered = _rendered_caddy()
     assert "method GET HEAD" in rendered
-    assert "path_regexp derived ^/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.jpg$" in rendered
+    assert "path_regexp derived ^/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.png$" in rendered
     assert "header_up -X-Authenticated-User" in rendered
     assert "header_up -X-Commerce-Machine-Transport" in rendered
     assert "respond 404" in rendered
     mutations = (
         ("method GET HEAD", "method GET POST"),
-        ("/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.jpg", "/public/*"),
+        ("/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.png", "/public/*"),
         ("header_up -X-Authenticated-User\n", ""),
         ("handle @derived {", "handle {"),
         ("header_up -X-Commerce-Machine-Transport\n", "header_up X-Commerce-Machine-Transport forged\n"),
@@ -1380,3 +1380,8 @@ def test_install_sh_rejects_symlink_args(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert str(real_env) in result.stdout
+
+
+def test_legacy_frozen_jpeg_route_remains_valid_for_update_and_rollback():
+    rendered=_rendered_caddy().replace('\\.png$', '\\.jpg$')
+    assert m.check_caddyfile_structure(rendered)==()
