@@ -54,6 +54,28 @@ def validate_repair_evidence(conn, envelope, published):
             raise ConflictError('the repair media provenance changed')
 
 
+def validate_recovery_claim(conn, submission, published):
+    """A separately approved recovery is bound to one immutable unresolved attempt."""
+    from .channel_repository import _load_submission
+    doc = json.loads(submission.payload.payload_bytes)
+    meta = doc.get('recovery', {})
+    if meta.get('accept_uncertain_outcome') is not True or not isinstance(meta.get('approval_reason'), str) or not meta['approval_reason'].strip():
+        raise ConflictError('explicit recovery approval is missing')
+    prior = _load_submission(conn, meta.get('previous_submission_id'))
+    if (prior is None or prior.payload.payload_schema_version != 'paris.public_media_repair.v1'
+            or prior.resubmits_submission_id != published.submission_id
+            or prior.listing_key != submission.listing_key or prior.channel_account_key != submission.channel_account_key
+            or prior.payload.payload_sha256 != meta.get('previous_payload_sha256')
+            or prior.status.value not in ('failed', 'unknown', 'needs_review')
+            or fingerprint(prior.to_public()) != meta.get('previous_state_fingerprint')
+            or len([a for a in prior.attempts if a.kind.value == 'send']) != 1):
+        raise ConflictError('the unresolved attempt binding changed')
+    jobs = conn.execute('SELECT status FROM channel_jobs WHERE submission_id=?', (prior.submission_id,)).fetchall()
+    if not jobs or any(row['status'] in ('pending', 'running') for row in jobs):
+        raise ConflictError('the previous attempt has an active job')
+    return prior.submission_id
+
+
 class SQLitePublicMediaReferenceRepository:
     def __init__(self, database, *, clock=utc_now):
         self.db, self.clock = database, clock

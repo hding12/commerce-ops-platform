@@ -1,5 +1,6 @@
 """One-shot repair of the same images on an already-created public-reference listing."""
 import json
+from copy import deepcopy
 from commerce_ops.application.audit import AuditEvent, AuditResult
 from commerce_ops.application.contracts.errors import ConflictError, InvalidStateError
 from .paris_public_media import _require_admin
@@ -11,6 +12,7 @@ from .jobs import Job
 from .services import CHANNEL_WRITE_OPERATION, JOB_TYPE_UPDATE
 
 SCHEMA = 'paris.public_media_repair.v1'
+RECOVERY_SCHEMA = 'paris.public_media_recovery.v1'
 
 
 class ParisPublicMediaRepairService:
@@ -38,36 +40,72 @@ class ParisPublicMediaRepairService:
         if snapshot.get('media_count', 100) >= len(rows):
             raise InvalidStateError('the existing listing does not need missing-image repair')
         sku = listing.members[0].seller_sku or listing.members[0].internal_sku
-        document = {'variants': [{'skuSeller': sku, 'medias': [
+        document = deepcopy(snapshot.get('document'))
+        if (not isinstance(document, dict) or not isinstance(document.get('product'), dict)
+                or len(document.get('variants', [])) != 1
+                or document['variants'][0].get('skuSeller') != sku):
+            raise InvalidStateError('a complete current product and variant context is required')
+        document['variants'][0]['medias'] = [
             {'position': i, 'src': row['public_url'], 'name': row['public_url'].rsplit('/', 1)[-1]}
-            for i, row in enumerate(rows, 1)]}]}
+            for i, row in enumerate(rows, 1)]
         envelope = {'document': document, 'external_listing_id': listing.external_listing_id,
+                    'base_document': snapshot['document'],
                     'expected_remote_fingerprint': snapshot['fingerprint'],
                     'publish_submission_id': source.submission_id, 'source_plan_id': source_plan_id,
                     'evidence': selected['evidence']}
         return {'fingerprint': fingerprint(envelope), 'envelope': envelope}
 
-    def confirm(self, ctx, *, publish_submission_id, source_plan_id, expected_fingerprint):
+    def recovery_preview(self, ctx, *, publish_submission_id, source_plan_id, previous_submission_id):
         _require_admin(ctx)
+        prior = self.store.get_submission(previous_submission_id)
+        if (prior is None or prior.payload.payload_schema_version != SCHEMA
+                or prior.resubmits_submission_id != publish_submission_id
+                or prior.status.value not in ('failed', 'unknown', 'needs_review')
+                or len([a for a in prior.attempts if a.kind.value == 'send']) != 1
+                or not prior.to_public()['recovery']['can_reconcile'] and prior.status.value != 'needs_review'):
+            raise InvalidStateError('recovery requires the original one-shot unresolved media attempt')
+        if any(j.status.value in ('pending', 'running') for j in self.store.list_jobs_for_submission(prior.submission_id)):
+            raise InvalidStateError('the previous attempt still has an active job')
+        preview = self.preview(ctx, publish_submission_id=publish_submission_id, source_plan_id=source_plan_id)
+        doc = preview['envelope']
+        doc['recovery'] = {'previous_submission_id': prior.submission_id,
+                           'previous_payload_sha256': prior.payload.payload_sha256,
+                           'previous_state_fingerprint': fingerprint(prior.to_public())}
+        return {'fingerprint': fingerprint(doc), 'envelope': doc}
+
+    def confirm(self, ctx, *, publish_submission_id, source_plan_id, expected_fingerprint,
+                previous_submission_id=None, accept_uncertain_outcome=False, approval_reason=None):
+        _require_admin(ctx)
+        recovery = previous_submission_id is not None
+        if recovery and (accept_uncertain_outcome is not True or not isinstance(approval_reason, str) or not approval_reason.strip()):
+            raise InvalidStateError('recovery requires explicit uncertainty acceptance and approval reason')
+        schema = RECOVERY_SCHEMA if recovery else SCHEMA
         if not ctx.idempotency_key:
             raise InvalidStateError('an idempotency key is required')
         source, account, listing, _ = _source_submission(self.store, publish_submission_id)
         for prior in self.store.list_submissions_for_listing(account.channel_account_key, listing.listing_key):
-            if prior.payload.payload_schema_version != SCHEMA:
+            if prior.payload.payload_schema_version != schema:
                 continue
             previous = json.loads(prior.payload.payload_bytes)
             if (prior.idempotency_key != ctx.idempotency_key or prior.created_by != ctx.actor
                     or previous.get('preview_fingerprint') != expected_fingerprint
-                    or previous.get('source_plan_id') != source_plan_id):
+                    or previous.get('source_plan_id') != source_plan_id
+                    or (recovery and (previous.get('recovery', {}).get('previous_submission_id') != previous_submission_id
+                                     or previous.get('recovery', {}).get('approval_reason') != approval_reason.strip()))):
                 raise ConflictError('this listing already has a claimed media repair')
             return {'submission_id': prior.submission_id, 'replayed': True}
         self.media.gate.require_write_allowed(ctx, CHANNEL_WRITE_OPERATION)
-        preview = self.preview(ctx, publish_submission_id=publish_submission_id, source_plan_id=source_plan_id)
+        preview = (self.recovery_preview(ctx, publish_submission_id=publish_submission_id, source_plan_id=source_plan_id,
+                                        previous_submission_id=previous_submission_id) if recovery else
+                   self.preview(ctx, publish_submission_id=publish_submission_id, source_plan_id=source_plan_id))
         if preview['fingerprint'] != expected_fingerprint:
             raise ConflictError('the image source or remote listing changed after preview')
         envelope = {**preview['envelope'], 'preview_fingerprint': expected_fingerprint}
+        if recovery:
+            envelope['recovery'] = {**envelope['recovery'], 'accept_uncertain_outcome': True,
+                                    'approval_reason': approval_reason.strip()}
         now = self.media.clock()
-        frozen = FrozenPayload(canonical_json_bytes(envelope), SCHEMA, frozen_at=now)
+        frozen = FrozenPayload(canonical_json_bytes(envelope), schema, frozen_at=now)
         sid = 'pmr-' + fingerprint([source.submission_id, expected_fingerprint])[:24]
         submission = Submission(submission_id=sid, channel=source.channel,
             channel_account_key=source.channel_account_key, operation=SubmissionOperation.UPDATE,
@@ -77,10 +115,11 @@ class ParisPublicMediaRepairService:
         job = Job(job_id=sid+'.job.1', job_type=JOB_TYPE_UPDATE, submission_id=sid,
                   created_by=ctx.actor, created_at=now)
         event = AuditEvent.from_context(ctx, event_id='audit-'+sid,
-            action='channel.paris_public_media.repair', object_type='channel.listing',
+            action='channel.paris_public_media.recovery' if recovery else 'channel.paris_public_media.repair', object_type='channel.listing',
             object_id=source.listing_key, result=AuditResult.SUCCESS, occurred_at=now,
-            reason='Repair the same original images using verified official compatible derivatives',
+            reason=approval_reason.strip() if recovery else 'Repair the same original images using verified official compatible derivatives',
             change_summary={'submission_id': sid, 'publish_submission_id': source.submission_id,
                             'preview_fingerprint': expected_fingerprint, 'payload_sha256': frozen.payload_sha256})
-        self.store.create_paris_public_media_repair_step(submission, job, event, ctx, self.media.gate)
+        method = self.store.create_paris_public_media_recovery_step if recovery else self.store.create_paris_public_media_repair_step
+        method(submission, job, event, ctx, self.media.gate)
         return {'submission_id': sid, 'replayed': False}

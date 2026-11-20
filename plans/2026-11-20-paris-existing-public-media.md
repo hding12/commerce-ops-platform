@@ -43,6 +43,15 @@
 
 - 官方图片专题 <https://ayuda.marketplace.paris.cl/por-que-no-se-ven-mis-imagenes/> 于 2026-11-20 全文核对：JPG/不透明 PNG，方图至少 500×500。首条实际创建后仅 JPG 到达，WebP 未到达；此前只核对 API URL 参数而遗漏格式专题，不能宣称所有 URL 都可用。
 - ML 官方专题 <https://developers.mercadolibre.cl/es_cl/trabajar-con-imagenes> 当前访问受阻，不能冒充已阅读全文。受控只读验证发现 `/pictures/{id}` 返回同一图片 ID 的官方 JPEG derivatives。实现只接受实时返回的同 ID URL，选择符合尺寸的最大 JPG/PNG，保存原 listing URL 与选择尺寸；不猜 URL，不改原图。
-- 已创建的单 SKU 来源刊登允许一次补图：必须已有成功 publish、原始公开来源记录、精确相同媒体 ID/SHA 集合和实时远端指纹。Admin 预览/确认，经既有追加式 Submission/Job、事务 CAS/审计、Worker 发送官方 `PATCH /v2/products/{id}`；只含该 SKU medias，不改价格、库存或其它字段，不重建 listing，不改原失败/来源历史。
+- 已创建的单 SKU 来源刊登允许一次补图：必须已有成功 publish、原始公开来源记录、精确相同媒体 ID/SHA 集合和实时远端指纹。Admin 预览/确认，经既有追加式 Submission/Job、事务 CAS/审计、Worker 发送官方 `PATCH /v2/products/{id}`；官方 PATCH 要求携带完整商品和变体上下文，实际差异仅为该 SKU medias，不改价格、库存或其它字段，不重建 listing，不改原失败/来源历史。
 - 同一 listing 永久只允许一个该补图 claim；超时/断线保持 UNKNOWN，普通状态/图片数量不足以自动确认特定 PATCH 成功，不允许普通 resubmit 绕过。明确接收与图片实际到达分开显示。
 - 修复不再增加表、依赖或 UI；复用同日已完成正式备份、隔离恢复和 schema54 证据，补做代码、渠道写保护及当前安装绑定验收。
+
+## 完整上下文更正与一次人工恢复（执行待用户批准）
+
+- 2026-11-20 重新核对官方 OpenAPI 1.0.11：<https://back-dev-portal.ecomm.cencosud.cl/documentations> 的 `PATCH /v2/products/{id}` 完整说明明确要求全部商品上下文，不能只传变化字段。此前实现只传 medias，属于实现遗漏；本地一条补图返回 500，但不能据此断言无副作用或认定遗漏为 500 的唯一原因。旧尝试和永久 claim 保持不变。
+- 正常修复预览读取当前完整商品、全部变体及官方 schema；保留 name、sellerSku、family/category、全部属性、variant status/SKU/属性。枚举按实时 optionId 与 schema domain 核对，无法明确映射即拒绝。冻结完整 base/document 及远端/schema 指纹；Worker 发送前再次 GET，只有媒体允许变化，任何漂移在 PATCH 前终止。5xx 一律进入 UNKNOWN，不自动重试。
+- 原标准 BFF 全上下文路径本次仍返回 401。上述公开 PATCH 是官方已定义的接口，但未提供幂等或异步完成时限保证；不能以一次查询无变化解除不确定性。
+- 拟增加 `paris.public_media_recovery.v1`：仅 Admin CLI 显式指定原首次补图 submission、接受旧结果不确定风险并写明批准理由后创建。必须绑定原成功刊登、原精确媒体 ID/SHA、原尝试 payload/state 指纹和最新远端完整上下文；独立追加 Submission/Job/audit，同一刊登仅一次人工恢复。原 claim 不改，普通 resubmit/requeue 禁止；新恢复异常仍锁定，不能对恢复再恢复。
+- 事务只豁免明确指定并冻结的旧不确定尝试，任何其他未决写入仍阻断；原尝试/账号/计划/来源变更、写门禁或审计失败全部回滚。审批理由、旧 submission 与新 payload 均可追溯。不增加机器 scope、不改 schema、不释放库存、不重建刊登。
+- 只读实测预览已取得完整 15 项商品属性、2 项变体属性；只有图片由 1 张改为原授权的 2 张 JPG，所有非图片字段相等。执行前仍重新预览并核验；该读取不代表旧请求不会延迟完成。

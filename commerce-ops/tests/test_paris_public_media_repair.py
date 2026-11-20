@@ -5,7 +5,7 @@ import json
 import pytest
 import commerce_ops.application.channel as ch
 from commerce_ops.application.channel.paris_public_media import select_compatible_picture
-from commerce_ops.application.channel.paris_public_media_repair import ParisPublicMediaRepairService, SCHEMA
+from commerce_ops.application.channel.paris_public_media_repair import ParisPublicMediaRepairService, SCHEMA, RECOVERY_SCHEMA
 from commerce_ops.application.contracts.errors import InvalidStateError, ConflictError, PermissionDeniedError
 from test_paris_public_media import setup, ctx, confirm, t
 
@@ -18,6 +18,28 @@ def test_official_derivative_selection_rejects_webp_and_does_not_guess():
     for invalid in [dict(doc,id='other'),dict(doc,variations=doc['variations'][:1]),
                     dict(doc,variations=[{'size':'1200x1200','secure_url':'https://http2.mlstatic.com/D_other-F.jpg'}])]:
         with pytest.raises(InvalidStateError):select_compatible_picture(invalid,'picture-0')
+
+
+
+def schemas():
+    return {'product':[{'attribute_id':'description','value_type':'text'},
+                       {'attribute_id':'brand','value_type':'list','domain':['generic']}],
+            'variant':[{'attribute_id':'color','value_type':'list','domain':['gray']},
+                       {'attribute_id':'size','value_type':'list','domain':['os']}]}
+
+def remote_document():
+    return {'id':'PARIS1','name':'Synthetic shorts','sellerSku':'product-a',
+        'family':{'id':'family'},'category':{'id':'category'},
+        'attributes':[{'id':'description','value':'Synthetic description'},
+                      {'id':'brand','value':'Generic','optionId':'generic'}],
+        'variants':[{'id':'VAR1','skuSeller':'sku-a','status':'enabled',
+            'attributes':[{'id':'color','value':'Gray','optionId':'gray'},
+                          {'id':'size','value':'One size','optionId':'os'}],
+            'medias':[]}]}
+
+def base_document():
+    from paris_ops.adapters.v2.public_media_repair import full_context
+    return full_context(remote_document(),schemas())
 
 
 def repair_setup(tmp_path):
@@ -43,7 +65,7 @@ def repair_setup(tmp_path):
     h.store.create_job(job)
     running=job.start(at=t(31));h.store.save_job(running,expected_status=ch.JobStatus.PENDING)
     h.store.save_job(running.succeed(at=t(32)),expected_status=ch.JobStatus.RUNNING)
-    h.live.public_media_repair_snapshot=lambda *args:{'external_listing_id':'PARIS1','fingerprint':'a'*64,'media_count':1}
+    h.live.public_media_repair_snapshot=lambda *args:{'external_listing_id':'PARIS1','fingerprint':'a'*64,'media_count':1,'document':base_document()}
     h.repair=ParisPublicMediaRepairService(media_service=h.service,store=h.store)
     h.paris_listing=listing
     return h
@@ -60,7 +82,7 @@ def test_repair_is_durable_one_shot_and_does_not_change_source_history(tmp_path)
     sub=h.store.get_submission(result['submission_id']);assert sub.operation is ch.SubmissionOperation.UPDATE
     assert sub.resubmits_submission_id=='published' and sub.status is ch.SubmissionStatus.QUEUED
     assert sub.payload.payload_schema_version==SCHEMA
-    doc=json.loads(sub.payload.payload_bytes);assert set(doc['document'])=={'variants'}
+    doc=json.loads(sub.payload.payload_bytes);assert set(doc['document'])=={'product','variants'}
     assert len(doc['document']['variants'][0]['medias'])==2
     assert repair_confirm(h,p)['replayed']
     with pytest.raises(ConflictError):repair_confirm(h,p,ctx(key='another'))
@@ -72,7 +94,7 @@ def test_repair_is_durable_one_shot_and_does_not_change_source_history(tmp_path)
 @pytest.mark.parametrize('kind',['remote','gate','transaction','complete','account','audit'])
 def test_repair_refuses_drift_and_rolls_back(tmp_path,kind,monkeypatch):
     h=repair_setup(tmp_path);p=repair_preview(h)
-    if kind=='remote':h.live.public_media_repair_snapshot=lambda *a:{'external_listing_id':'PARIS1','fingerprint':'b'*64,'media_count':1}
+    if kind=='remote':h.live.public_media_repair_snapshot=lambda *a:{'external_listing_id':'PARIS1','fingerprint':'b'*64,'media_count':1,'document':base_document()}
     elif kind=='gate':h.gate.block=True
     elif kind=='transaction':h.gate.block_transaction=True
     elif kind=='complete':h.live.public_media_repair_snapshot=lambda *a:{'external_listing_id':'PARIS1','fingerprint':'a'*64,'media_count':2}
@@ -93,15 +115,18 @@ def test_repair_refuses_drift_and_rolls_back(tmp_path,kind,monkeypatch):
 def test_adapter_only_sends_media_patch_once_and_rejects_drift(tmp_path):
     from paris_ops.adapters.v2.public_media_repair import update, snapshot
     h=repair_setup(tmp_path);p=repair_preview(h);envelope=p['envelope']
-    current={'id':'PARIS1','variants':[{'id':'VAR1','skuSeller':'sku-a','medias':[]}]}
+    current=remote_document()
     sent=[]
     adapter=SimpleNamespace(description_update_read=lambda *a:deepcopy(current),
+        _get_attribute_items=lambda *a,variant:schemas()['variant' if variant else 'product'],
         _call=lambda fn,**kw:fn(),_member_skus=lambda l:('sku-a',),_channel_failure=lambda *a,**k:None,
-        _public=lambda:SimpleNamespace(update_product=lambda i,d:sent.append((i,d))))
+        _public=lambda:SimpleNamespace(update_product=lambda i,d:(sent.append((i,d)) or SimpleNamespace(status_code=200))))
     envelope['expected_remote_fingerprint']=snapshot(adapter,None,h.paris_listing)['fingerprint']
     result=update(adapter,None,h.paris_listing,envelope)
     assert result.platform_status=='media_pending' and len(sent)==1
-    assert set(sent[0][1])=={'variants'}
+    assert set(sent[0][1])=={'product','variants'}
+    assert sent[0][1]['product']==base_document()['product']
+    assert sent[0][1]['variants'][0]['attributes']==base_document()['variants'][0]['attributes']
     changed=deepcopy(envelope);changed['document']['prices']=[{'value':1}]
     from paris_ops.adapters.v2.errors import ParisChannelFailure
     with pytest.raises(ParisChannelFailure):update(adapter,None,h.paris_listing,changed)
@@ -159,3 +184,109 @@ def test_ml_adapter_picture_read_refuses_detached_picture_before_metadata():
     assert adapter.public_picture_variants(account,listing,'picture-0')['id']=='picture-0'
     with pytest.raises(ValueError):adapter.public_picture_variants(account,listing,'other')
     assert calls==['picture-0']
+
+
+@pytest.mark.parametrize('kind',['option_missing','option_unknown','unknown_attribute','duplicate_attribute','status','media_position'])
+def test_full_context_refuses_incomplete_or_ambiguous_facts(kind):
+    from paris_ops.adapters.v2.public_media_repair import full_context
+    current=remote_document()
+    if kind=='option_missing':del current['attributes'][1]['optionId']
+    elif kind=='option_unknown':current['attributes'][1]['optionId']='not-an-option'
+    elif kind=='unknown_attribute':current['attributes'].append({'id':'unexpected','value':'x'})
+    elif kind=='duplicate_attribute':current['attributes'].append(current['attributes'][0])
+    elif kind=='status':current['variants'][0]['status']='invalid'
+    else:current['variants'][0]['medias']=[{'position':True,'src':'https://invalid.example/a.jpg'}]
+    with pytest.raises(ValueError):full_context(current,schemas())
+
+
+@pytest.mark.parametrize('status',[500,502,504])
+def test_repair_server_errors_are_uncertain_and_are_not_retried(tmp_path,status):
+    from paris_ops.adapters.v2.public_media_repair import update,snapshot
+    from paris_ops.adapters.v2.errors import ParisTransportError
+    h=repair_setup(tmp_path);env=repair_preview(h)['envelope'];sent=[]
+    adapter=SimpleNamespace(description_update_read=lambda *a:remote_document(),
+        _get_attribute_items=lambda *a,variant:schemas()['variant' if variant else 'product'],
+        _call=lambda fn,**kw:fn(),_member_skus=lambda l:('sku-a',),
+        _public=lambda:SimpleNamespace(update_product=lambda *a:(sent.append(a) or SimpleNamespace(status_code=status))))
+    env['expected_remote_fingerprint']=snapshot(adapter,None,h.paris_listing)['fingerprint']
+    with pytest.raises(ParisTransportError) as exc:update(adapter,None,h.paris_listing,env)
+    assert exc.value.reason=='response_lost' and len(sent)==1
+
+
+def unresolved_repair(h,failed=False):
+    from commerce_ops.worker import ChannelWorker
+    from commerce_ops.adapters.channel.bridge import ChannelBridgeTransportError
+    from test_channel_worker import AdapterHarness
+    result=repair_confirm(h)
+    error=ChannelBridgeTransportError(ch.UncertainReason.TIMEOUT)
+    if failed:
+        from commerce_ops.adapters.channel.bridge import ChannelBridgeError
+        error=ChannelBridgeError(ch.ChannelError(kind=ch.ChannelFailureKind.LISTING,message='server failure',code='http_500',no_remote_side_effect=False))
+    adapter=AdapterHarness(on_update=error)
+    worker=ChannelWorker(store=h.store,adapters={ch.Channel.PARIS:adapter},availability=SimpleNamespace(check_available_units=lambda sku:None),write_gate=h.gate,clock=lambda:t(100))
+    assert worker.run_once()
+    return h.store.get_submission(result['submission_id'])
+
+
+def recovery_preview(h,prior):
+    return h.repair.recovery_preview(ctx(),publish_submission_id='published',source_plan_id='source',previous_submission_id=prior.submission_id)
+
+
+def recovery_confirm(h,prior,p,**kw):
+    return h.repair.confirm(ctx(key=kw.pop('key','manual-recovery')),publish_submission_id='published',source_plan_id='source',previous_submission_id=prior.submission_id,
+                           expected_fingerprint=p['fingerprint'],accept_uncertain_outcome=kw.pop('accept',True),approval_reason=kw.pop('reason','Explicit synthetic approval'),**kw)
+
+
+@pytest.mark.parametrize('failed',[False,True])
+def test_manual_recovery_is_separate_once_only_and_preserves_uncertain_history(tmp_path,failed):
+    h=repair_setup(tmp_path);prior=unresolved_repair(h,failed);p=recovery_preview(h,prior)
+    for values in [{'accept':False},{'reason':''}]:
+        with pytest.raises(InvalidStateError):recovery_confirm(h,prior,p,**values)
+    result=recovery_confirm(h,prior,p)
+    new=h.store.get_submission(result['submission_id'])
+    assert new.payload.payload_schema_version==RECOVERY_SCHEMA
+    assert h.store.get_submission(prior.submission_id)==prior
+    assert recovery_confirm(h,prior,p)['replayed']
+    for values in [{'key':'another'},{'reason':'changed'}]:
+        with pytest.raises(ConflictError):recovery_confirm(h,prior,p,**values)
+    assert len(h.store.list_jobs_for_submission(new.submission_id))==1
+    assert json.loads(new.payload.payload_bytes)['recovery']['previous_payload_sha256']==prior.payload.payload_sha256
+
+
+@pytest.mark.parametrize('kind',['previous_state','account','gate','audit','unrelated_unsettled'])
+def test_recovery_transaction_rejects_races_and_rolls_back(tmp_path,monkeypatch,kind):
+    h=repair_setup(tmp_path);prior=unresolved_repair(h);p=recovery_preview(h,prior)
+    original=h.store.create_paris_public_media_recovery_step
+    def race(self,*args):
+        if kind=='previous_state':h.store.save_submission(prior.reconcile_start(at=t(110)),expected_status=ch.SubmissionStatus.UNKNOWN)
+        elif kind=='account':h.store.save_account(replace(h.source_account,status=ch.ChannelAccountStatus.DISABLED))
+        elif kind=='gate':h.gate.block_transaction=True
+        elif kind=='unrelated_unsettled':
+            other=replace(prior,submission_id='other',status=ch.SubmissionStatus.QUEUED,attempts=(),idempotency_key='other')
+            h.store.save_submission(other)
+        else:
+            from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
+            monkeypatch.setattr(SQLiteAuditEventRepository,'append_locked',lambda *a:(_ for _ in ()).throw(RuntimeError('synthetic')))
+        return original(*args)
+    monkeypatch.setattr(type(h.store),'create_paris_public_media_recovery_step',race)
+    with pytest.raises((ConflictError,InvalidStateError,PermissionDeniedError,RuntimeError)):recovery_confirm(h,prior,p)
+    assert all(s.payload.payload_schema_version!=RECOVERY_SCHEMA for s in h.store.list_submissions_for_listing('paris','paris-listing'))
+
+
+def test_recovery_unknown_stays_locked_and_never_resends(tmp_path):
+    from commerce_ops.worker import ChannelWorker
+    from commerce_ops.application.channel.services import ChannelCommandService
+    from commerce_ops.adapters.channel.bridge import ChannelBridgeTransportError
+    from test_channel_worker import AdapterHarness
+    h=repair_setup(tmp_path);prior=unresolved_repair(h);p=recovery_preview(h,prior);r=recovery_confirm(h,prior,p)
+    adapter=AdapterHarness(on_update=ChannelBridgeTransportError(ch.UncertainReason.TIMEOUT))
+    worker=ChannelWorker(store=h.store,adapters={ch.Channel.PARIS:adapter},availability=SimpleNamespace(check_available_units=lambda sku:None),write_gate=h.gate,clock=lambda:t(120))
+    assert worker.run_once() and not worker.run_once()
+    sub=h.store.get_submission(r['submission_id']);assert sub.status is ch.SubmissionStatus.UNKNOWN
+    commands=ChannelCommandService(store=h.store,write_gate=h.gate)
+    commands.reconcile_submission(ctx(),submission_id=sub.submission_id,at=t(121));assert worker.run_once(at=t(122))
+    after=h.store.get_submission(sub.submission_id)
+    assert after.status is ch.SubmissionStatus.NEEDS_REVIEW and not after.to_public()['recovery']['can_resubmit']
+    assert len(adapter.calls)==1
+    for method in (commands.resubmit_submission,commands.requeue_submission):
+        with pytest.raises(InvalidStateError):method(ctx(),submission_id=after.submission_id,at=t(123))

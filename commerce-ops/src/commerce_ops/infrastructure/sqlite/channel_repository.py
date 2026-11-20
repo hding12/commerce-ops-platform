@@ -6320,6 +6320,10 @@ class SQLiteChannelStore:
         return self._create_paris_repair_step(submission, job, audit_event, context, write_gate,
                                              schema="paris.public_media_repair.v1")
 
+    def create_paris_public_media_recovery_step(self, submission, job, audit_event, context, write_gate):
+        return self._create_paris_repair_step(submission, job, audit_event, context, write_gate,
+                                             schema="paris.public_media_recovery.v1")
+
     def _create_paris_repair_step(self, submission, job, audit_event, context, write_gate, *, schema):
         """Atomically claim one Paris review repair using existing append-only tables.
 
@@ -6382,12 +6386,16 @@ class SQLiteChannelStore:
                 ).fetchone()
                 if prior is not None:
                     raise _conflict("paris_review_repair_already_claimed")
+                approved_prior = source.submission_id
+                if schema == 'paris.public_media_recovery.v1':
+                    from .public_media_reference_repository import validate_recovery_claim
+                    approved_prior = validate_recovery_claim(conn, submission, source)
                 unsettled = conn.execute(
                     "SELECT submission_id FROM submissions WHERE channel_account_key = ?"
-                    " AND listing_key = ? AND submission_id <> ?"
+                    " AND listing_key = ? AND submission_id NOT IN (?, ?)"
                     " AND status IN (?, ?, ?, ?, ?) LIMIT 1",
                     (submission.channel_account_key, submission.listing_key,
-                     source.submission_id, SubmissionStatus.QUEUED.value,
+                     source.submission_id, approved_prior, SubmissionStatus.QUEUED.value,
                      SubmissionStatus.SENDING.value, SubmissionStatus.UNKNOWN.value,
                      SubmissionStatus.RECONCILING.value, SubmissionStatus.NEEDS_REVIEW.value),
                 ).fetchone()
@@ -6410,7 +6418,7 @@ class SQLiteChannelStore:
                     if isinstance(frozen_envelope, dict)
                     and isinstance(frozen_envelope.get("document"), dict) else None
                 )
-                if schema == "paris.public_media_repair.v1":
+                if schema in ("paris.public_media_repair.v1", "paris.public_media_recovery.v1"):
                     from .public_media_reference_repository import validate_repair_evidence
                     validate_repair_evidence(conn, frozen_envelope, source)
                     frozen_product = {"id": frozen_envelope.get("external_listing_id")}
