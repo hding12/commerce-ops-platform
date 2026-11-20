@@ -19,7 +19,7 @@ Paris 单向）：
   与 ``sanitize_body``/``sanitize_headers``）：键值、白名单、占位符、canonical
   规则与 S6-01 完全一致；任何层级敏感键 fail-closed 拒绝/脱敏。
 
-镜像仅覆盖 Adapter 使用面；平台其余合同（Repository/Submission/库存等）不在本
+镜像仅覆盖 Adapter 使用面；平台其余合同（Repository/Submission/库存写入等）不在本
 模块范围。字段与规则迁移自 S6-01 冻结源（commerce-ops 合同模块），时间只接受
 tz-aware datetime；本模块不做 IO、不读凭据、不 import ``commerce_ops``。
 """
@@ -1527,3 +1527,23 @@ def _sanitize_body_field(value: object, *, field: str) -> SanitizedBody | None:
     if value is None:
         return None
     return sanitize_body(value)
+
+
+# 只读库存观测镜像；组合根 Bridge 重建平台 DTO，保持单向依赖。
+@dataclass(frozen=True, slots=True, repr=False)
+class InventoryChannelRead:
+    status: str
+    quantity: int | None
+    external_listing_id: str | None
+    external_member_id: str | None
+    observed_at: datetime
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.status not in {"ok", "unpublished", "error", "unsupported", "blocked"}:
+            raise ValueError("invalid inventory read status")
+        if self.quantity is not None and (isinstance(self.quantity, bool) or not isinstance(self.quantity, int) or self.quantity < 0):
+            raise ValueError("invalid inventory quantity")
+        if self.status == "ok" and (self.quantity is None or not self.external_listing_id):
+            raise ValueError("a successful inventory read requires quantity and listing identity")
+        object.__setattr__(self, "observed_at", ensure_aware_datetime(self.observed_at, field="observed_at"))

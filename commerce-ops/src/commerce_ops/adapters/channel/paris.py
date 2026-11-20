@@ -7,7 +7,7 @@
 成功结果重建、错误/传输归一与 fail-closed 规则全部在 ``bridge.py`` 基础中共享
 （Mercado 与 Paris 同一 Bridge 基础规则）。
 
-``paris_ops.adapters.v2`` 直接使用平台纯合同层（只读导入）并经由本模块被组合根
+``paris_ops.adapters.v2`` 使用独立镜像合同，并经由本模块被组合根
 接线，依赖方向保持「组合根 → 渠道包」；本模块是 pyproject 本地路径依赖的接线点。
 """
 
@@ -19,6 +19,7 @@ from paris_ops.adapters.v2.errors import (
 )
 
 from commerce_ops.application.channel.accounts import Channel
+from commerce_ops.application.channel.inventory_adapter import InventoryChannelRead
 
 from .bridge import ChannelAdapterBridge
 
@@ -45,7 +46,13 @@ class ParisV2AdapterBridge(ChannelAdapterBridge):
 
     def read_inventory_quantity(self, account, listing, internal_sku):
         # Source converts safe adapter failures to a read error; no write path exists.
-        return self._adapter.read_inventory_quantity(account, listing, internal_sku)
+        result = self._adapter.read_inventory_quantity(account, listing, internal_sku)
+        return InventoryChannelRead(
+            status=result.status, quantity=result.quantity,
+            external_listing_id=result.external_listing_id,
+            external_member_id=result.external_member_id,
+            observed_at=result.observed_at, reason=result.reason,
+        )
 
     def review_repair_snapshot(self, account, listing, source_payload):
         return self._adapter.review_repair_snapshot(account, listing, source_payload)

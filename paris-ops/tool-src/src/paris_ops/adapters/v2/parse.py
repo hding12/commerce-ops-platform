@@ -412,7 +412,30 @@ def _normalize_variant(entry: dict[str, Any]) -> dict[str, Any]:
         "size": size,
         "rejection_reasons": _parse_rejection_reasons(entry.get("rejectionReasons")),
         "quantity": quantity,
+        "prices": _parse_variant_prices(entry.get("prices")),
     }
+
+
+def _parse_variant_prices(value: Any) -> list[dict[str, Any]]:
+    """Project only observed price values and their official identities."""
+    if not isinstance(value, list):
+        return []
+    prices = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        amount = item.get("value")
+        if type(amount) is not int or not 0 <= amount <= 2**31 - 1:
+            continue
+        row: dict[str, Any] = {"value": amount}
+        for key, raw in (("id", item.get("id")), ("type_id", (item.get("type") or {}).get("id")
+                         if isinstance(item.get("type"), dict) else None),
+                         ("store_price_id", (item.get("storePrice") or {}).get("id")
+                          if isinstance(item.get("storePrice"), dict) else None)):
+            if isinstance(raw, str) and raw.strip():
+                row[key] = raw.strip()
+        prices.append(row)
+    return prices
 
 
 def _parse_product_images(value: Any) -> list[str]:

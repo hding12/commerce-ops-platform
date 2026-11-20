@@ -1609,7 +1609,9 @@ def test_publish_http400_with_sku_errors_is_local_sku_failure():
     assert excinfo.value.scope == "local"
     assert excinfo.value.details.get("http_status") == 400
     validation_errors = excinfo.value.details.get("validation_errors")
-    assert any(item.get("sku_seller") == "PCS-TEST-PRODUCT-001" for item in validation_errors)
+    # Parent identifiers are intentionally projected as a semantic role.
+    assert any(item.get("sku_seller") == "product" for item in validation_errors)
+    assert "PCS-TEST-PRODUCT-001" not in repr(excinfo.value.to_public())
     assert any(item.get("sku_seller") == "SKU-1" for item in validation_errors)
     assert "short-secret" not in repr(excinfo.value.to_public())
 
@@ -1917,7 +1919,7 @@ def test_update_external_not_found_is_local_failure():
 
 
 def _stock_ok(sku: str, quantity: int) -> ApiResult:
-    return _ok({"data": [{"sku": sku, "quantity": quantity, "status": "ENABLED"}]})
+    return _stock_page([{"sku": sku, "quantity": quantity}], total=1)
 
 
 def _queue_verified_product(public: FakePublic) -> None:
@@ -1941,11 +1943,59 @@ def _stock_page(rows: list[dict], *, total: int, limit: int = 25, offset: int = 
     return _ok({"pagging": {"quantity": total, "limit": limit, "offset": offset}, "skus": rows})
 
 
+def test_listing_uses_current_stock_endpoint_and_projects_remote_prices():
+    public = FakePublic()
+    product = _load_fixture("product_view.json")
+    for index, variant in enumerate(product["variants"], 1):
+        variant["sku"] = f"MP-{index}"
+        variant["prices"] = [{"id": f"price-{index}", "value": 6990,
+                              "type": {"id": "normal-price", "name": "Normal"}}]
+    public.enqueue("get_product", _ok(product))
+    public.enqueue("get_stock", _stock_page([{"sku": "MP-1", "quantity": 10}], total=1),
+                   _stock_page([{"sku": "MP-2", "quantity": 10}], total=1))
+    values = dict(make_adapter(public).read_listing(make_account(), _inventory_listing()).values)
+    assert values["stock_units"] == 20 and values["stock_visible"] == "true"
+    assert not public.calls_named("get_stock_by_sku")
+    assert public.calls_named("get_stock")[0][0] == ({"sku": "MP-1", "limit": "25", "offset": "0"},)
+    for index in range(2):
+        assert values[f"paris.variant.{index}.stock"] == 10
+        assert values[f"paris.variant.{index}.price.0.value"] == 6990
+        assert values[f"paris.variant.{index}.price.0.type_id"] == "normal-price"
+
+
+@pytest.mark.parametrize("rows,total", [([{"sku": "WRONG", "quantity": 10}], 1),
+                                        ([{"sku": "SKU-1", "quantity": 10}] * 2, 2)])
+def test_listing_does_not_claim_stock_for_wrong_or_multiple_rows(rows, total):
+    public = FakePublic()
+    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    public.enqueue("get_stock", _stock_page(rows, total=total))
+    values = dict(make_adapter(public).read_listing(make_account(), _inventory_listing()).values)
+    assert values["stock_query_status"] == "unavailable"
+    assert "stock_units" not in values and "paris.variant.0.stock" not in values
+
+
+def test_listing_stock_requires_unambiguous_remote_member_identity():
+    public = FakePublic()
+    product = _load_fixture("product_view.json")
+    product["variants"][0]["id"] = "another-variant"
+    public.enqueue("get_product", _ok(product))
+    values = dict(make_adapter(public).read_listing(make_account(), _inventory_listing()).values)
+    assert values["stock_query_error_code"] == "inventory_mapping_unavailable"
+    assert "stock_units" not in values
+    assert not public.calls_named("get_stock")
+
+
+@pytest.mark.parametrize("value", [True, -1, 1.5, 2**31, "6990", None])
+def test_remote_price_projection_never_coerces_invalid_values(value):
+    view = parse_product_view({"variants": [{"prices": [{"value": value, "type": {"id": "normal"}}]}]})
+    assert view["variants"][0]["prices"] == []
+
+
 def test_sync_status_stock_propagation_delay_is_observed_not_failure():
     public = FakePublic()
     public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
-    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 5))
-    public.enqueue("get_stock_by_sku", _http(404))  # SKU-2 传播中（短暂不可见）
+    public.enqueue("get_stock", _stock_ok("SKU-1", 5))
+    public.enqueue("get_stock", _http(404))  # SKU-2 传播中（短暂不可见）
     result = make_adapter(public).sync_status(make_account(), make_listing(external_id="1000123"))
     assert isinstance(result, ListingStatusResult)
     assert result.found is True
@@ -1964,7 +2014,7 @@ def test_sync_status_stock_propagation_delay_is_observed_not_failure():
 def test_sync_status_stock_fully_visible():
     public = FakePublic()
     public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
-    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 5), _stock_ok("SKU-2", 3))
+    public.enqueue("get_stock", _stock_ok("SKU-1", 5), _stock_ok("SKU-2", 3))
     result = make_adapter(public).sync_status(make_account(), make_listing(external_id="1000123"))
     assert dict(result.values)["stock_visible"] == "true"
     assert dict(result.values)["stock_units"] == 8
@@ -1973,7 +2023,7 @@ def test_sync_status_stock_fully_visible():
 def test_read_listing_keeps_product_status_when_stock_probe_is_forbidden():
     public = FakePublic()
     public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
-    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 5), _http(403))
+    public.enqueue("get_stock", _stock_ok("SKU-1", 5), _http(403))
 
     result = make_adapter(public).read_listing(make_account(), make_listing(external_id="1000123"))
 
@@ -2026,9 +2076,12 @@ def test_read_listing_projects_paris_parent_and_variant_tree_without_fabricating
         ],
     }
     public.enqueue("get_product", _ok(product))
-    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 2), _http(403))
-
-    result = make_adapter(public).read_listing(make_account(), make_listing(external_id="DEMO-PARIS-PRODUCT-1"))
+    public.enqueue("get_stock", _stock_ok("DEMO-OFFICIAL-SKU-1", 2), _http(403))
+    listing = make_listing(external_id="DEMO-PARIS-PRODUCT-1")
+    listing = replace(listing, members=tuple(
+        replace(member, seller_sku=remote["skuSeller"], external_variant_id=remote["id"])
+        for member, remote in zip(listing.members, product["variants"], strict=True)))
+    result = make_adapter(public).read_listing(make_account(), listing)
 
     values = dict(result.values)
     assert values["paris.product.name"] == "Chal sintético de prueba"
@@ -2075,7 +2128,7 @@ def test_parse_product_view_falls_back_to_first_variant_image_and_uses_attribute
 def test_sync_status_still_fails_when_stock_probe_is_forbidden():
     public = FakePublic()
     public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
-    public.enqueue("get_stock_by_sku", _http(403))
+    public.enqueue("get_stock", _http(403))
 
     with pytest.raises(ParisChannelFailure) as excinfo:
         make_adapter(public).sync_status(make_account(), make_listing(external_id="1000123"))
@@ -2116,7 +2169,7 @@ def test_sync_status_disabled_approval_observed():
             ],
         }),
     )
-    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 2), _stock_ok("SKU-2", 2))
+    public.enqueue("get_stock", _stock_ok("SKU-1", 2), _stock_ok("SKU-2", 2))
     result = make_adapter(public).sync_status(make_account(), make_listing(external_id="1000123"))
     values = dict(result.values)
     assert result.found is True
@@ -2135,7 +2188,7 @@ def test_sync_status_product_read_timeout_is_transport_uncertain():
 def test_sync_status_stock_read_timeout_is_transport_uncertain():
     public = FakePublic()
     public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
-    public.enqueue("get_stock_by_sku", socket.timeout("timed out"))
+    public.enqueue("get_stock", socket.timeout("timed out"))
     with pytest.raises(ParisTransportError) as excinfo:
         make_adapter(public).sync_status(make_account(), make_listing(external_id="1000123"))
     assert excinfo.value.reason == "timeout"
@@ -2151,7 +2204,7 @@ def test_sync_status_requires_external_id():
 def test_read_listing_returns_detail_observations():
     public = FakePublic()
     public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
-    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 5), _stock_ok("SKU-2", 3))
+    public.enqueue("get_stock", _stock_ok("SKU-1", 5), _stock_ok("SKU-2", 3))
     result = make_adapter(public).read_listing(make_account(), make_listing(external_id="1000123"))
     values = dict(result.values)
     assert result.found is True
@@ -2172,7 +2225,7 @@ def test_read_listing_preserves_known_paris_channels_without_claiming_status_per
         {"id": "channel-paris", "name": "Paris duplicada"},
     ]
     public.enqueue("get_product", _ok(product))
-    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 5), _stock_ok("SKU-2", 3))
+    public.enqueue("get_stock", _stock_ok("SKU-1", 5), _stock_ok("SKU-2", 3))
     result = make_adapter(public).read_listing(make_account(), make_listing(external_id="1000123"))
     values = dict(result.values)
     assert values["paris_channel_ids"] == "channel-paris, channel-easy"

@@ -59,6 +59,7 @@ from .contracts import (
     ChannelListing,
     FrozenPayload,
     InvalidArgumentError,
+    InventoryChannelRead,
     ListingPlan,
     ListingPublishResult,
     ListingStatusResult,
@@ -81,7 +82,6 @@ from .parse import (
     parse_frozen_payload_document,
     parse_jwt_exp,
     parse_product_view,
-    parse_stock_by_sku,
     worst_approval,
 )
 from .session import ParisSession
@@ -2218,8 +2218,6 @@ class ParisV2Adapter:
         ``GET /v2/stock/sku/{skuParent}`` 已标为 ``Deprecado``，此处不使用。
         """
         import re
-        import math
-        from commerce_ops.application.channel.inventory_adapter import InventoryChannelRead
         now = utc_now()
         external = getattr(listing, "external_listing_id", None)
         members = [m for m in listing.members if m.internal_sku == internal_sku]
@@ -2242,6 +2240,19 @@ class ParisV2Adapter:
         marketplace_sku = variant_rows[0].get("sku")
         if not isinstance(marketplace_sku, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", marketplace_sku):
             return unavailable("inventory_mapping_unavailable", "blocked")
+        try:
+            quantity = self._read_exact_stock_quantity(marketplace_sku, self._effective_seller_sku(members[0]))
+        except ParisChannelFailure as exc:
+            if exc.code != "inventory_quantity_unavailable":
+                raise
+            return unavailable("inventory_quantity_unavailable")
+        if quantity is None:
+            return unavailable("inventory_quantity_unavailable")
+        return unavailable("inventory_sync_unsupported", "unsupported", quantity)
+
+    def _read_exact_stock_quantity(self, marketplace_sku: str, member_sku: str) -> int | None:
+        """Current documented stock GET; exact SKU and complete, stable pagination only."""
+        import math
         limit = 25
         offset = 0
         total: int | None = None
@@ -2261,11 +2272,13 @@ class ParisV2Adapter:
                 lambda: self._public().get_stock(params), method="GET", path="/v2/stock",
             )
             self._channel_failure(
-                result, member_skus=(self._effective_seller_sku(members[0]),),
+                result, member_skus=(member_sku,),
                 not_found_allowed=True,
             )
+            if result.status_code == 404:
+                return None
             if not result.ok:
-                return unavailable("inventory_quantity_unavailable")
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Exact stock response is incomplete or ambiguous", code="inventory_quantity_unavailable")
             data = result.data
             page = data.get("skus") if isinstance(data, dict) else None
             paging = data.get("pagging") if isinstance(data, dict) else None
@@ -2275,30 +2288,32 @@ class ParisV2Adapter:
             if (not isinstance(page, list) or page_total is None or page_limit is None
                     or page_offset is None or page_limit != limit or page_offset != offset
                     or page_total < 0 or len(page) > limit):
-                return unavailable("inventory_quantity_unavailable")
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Exact stock response is incomplete or ambiguous", code="inventory_quantity_unavailable")
             if total is None:
                 total = page_total
             elif total != page_total:
-                return unavailable("inventory_quantity_unavailable")
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Exact stock response is incomplete or ambiguous", code="inventory_quantity_unavailable")
             if offset + len(page) > total:
-                return unavailable("inventory_quantity_unavailable")
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Exact stock response is incomplete or ambiguous", code="inventory_quantity_unavailable")
             if any(not isinstance(row, dict) or not isinstance(row.get("sku"), str)
                    or row.get("sku") != marketplace_sku for row in page):
-                return unavailable("inventory_quantity_unavailable")
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Exact stock response is incomplete or ambiguous", code="inventory_quantity_unavailable")
             entries.extend(page)
             offset += len(page)
             if offset == total:
                 complete = True
                 break
             if not page:
-                return unavailable("inventory_quantity_unavailable")
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Exact stock response is incomplete or ambiguous", code="inventory_quantity_unavailable")
         if not complete or total is None or len(entries) != total:
-            return unavailable("inventory_quantity_unavailable")
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Exact stock response is incomplete or ambiguous", code="inventory_quantity_unavailable")
+        if not entries:
+            return None
         matches = [entry for entry in entries if entry.get("sku") == marketplace_sku]
         quantity = exact_integer(matches[0].get("quantity")) if len(matches) == 1 else None
         if quantity is None or quantity < 0:
-            return unavailable("inventory_quantity_unavailable")
-        return unavailable("inventory_sync_unsupported", "unsupported", quantity)
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Exact stock response is incomplete or ambiguous", code="inventory_quantity_unavailable")
+        return quantity
 
     def read_listing(
         self, account: ChannelAccount, listing: ChannelListing
@@ -2442,6 +2457,11 @@ class ParisV2Adapter:
         else:
             values["stock_query_status"] = "unavailable"
             values["stock_query_error_code"] = stock_error_code
+        if detail and stock_visible:
+            for index, variant in enumerate(variants[:100]):
+                quantity = variant.get("observed_stock")
+                if type(quantity) is int:
+                    values[f"paris.variant.{index}.stock"] = quantity
         return ListingStatusResult(
             found=True,
             external_listing_id=external_id,
@@ -2516,6 +2536,12 @@ class ParisV2Adapter:
                 value = variant.get(field)
                 if isinstance(value, str) and value.strip():
                     values[f"{prefix}.{field}"] = value.strip()
+            prices = variant.get("prices") if isinstance(variant.get("prices"), list) else []
+            values[f"{prefix}.price_count"] = len(prices)
+            for price_index, price in enumerate(prices[:20]):
+                for key, value in price.items():
+                    if type(value) is int or (isinstance(value, str) and value):
+                        values[f"{prefix}.price.{price_index}.{key}"] = value
             images = variant.get("images") if isinstance(variant.get("images"), list) else []
             values[f"{prefix}.image_count"] = len(images)
             for image_index, url in enumerate(images[:20]):
@@ -2538,37 +2564,33 @@ class ParisV2Adapter:
     def _observe_stock(
         self, listing: ChannelListing, view: Mapping[str, Any], *, tolerate_failures: bool = False
     ) -> tuple[bool, int, int, str | None]:
-        """逐成员 SKU 只读观测库存可见性（``GET /v2/stock/sku/{sku}``）。
-
-        规则：SKU 读回 404/查无条目 → 该 SKU 不可见（观测事实，不抛错）；明确
-        4xx（非 404）/5xx/鉴权/限流 → ``ChannelError``；传输不确定 →
-        ``ParisTransportError``。仅 ``read_listing`` 可将明确的库存渠道错误作为附加
-        unavailable 观测返回；``sync_status`` 仍抛出。策略关闭库存观测时返回全量不可见。
-        """
+        """Observe exact Marketplace SKUs through current GET /v2/stock, never the deprecated path."""
         if not self.policy.stock_observe:
             return False, 0, 0, None
-        member_skus = self._member_skus(listing)
         visible_skus = 0
         total_units = 0
-        for sku in member_skus:
-            result = self._call(
-                lambda: self._public().get_stock_by_sku(sku),
-                method="GET",
-                path=f"/v2/stock/sku/{sku}",
-            )
+        variants = view.get("variants", ())
+        used = set()
+        for member in listing.members:
+            seller_sku = self._effective_seller_sku(member)
+            matches = [row for row in variants if row.get("seller_sku") == seller_sku
+                       and (member.external_variant_id is None or row.get("external_id") == member.external_variant_id)]
+            if len(matches) != 1:
+                return False, visible_skus, 0, "inventory_mapping_unavailable"
+            variant = matches[0]
+            marketplace_sku = variant.get("official_sku")
+            if (not isinstance(marketplace_sku, str) or not marketplace_sku
+                    or marketplace_sku in used):
+                return False, visible_skus, 0, "inventory_mapping_unavailable"
+            used.add(marketplace_sku)
             try:
-                self._channel_failure(result, member_skus=(sku,), not_found_allowed=True)
+                quantity = self._read_exact_stock_quantity(marketplace_sku, seller_sku)
             except ParisChannelFailure as exc:
                 if not tolerate_failures:
                     raise
-                # 商品详情仍是有效观测；明确记录库存失败，避免把部分总量当完整总量。
                 return False, visible_skus, 0, exc.code or "stock_query_failed"
-            if result.status_code == 404:
-                continue
-            if not result.ok:
-                continue
-            visible, quantity = parse_stock_by_sku(result.data)
-            if visible:
+            if quantity is not None:
                 visible_skus += 1
-                total_units += quantity or 0
-        return visible_skus == len(member_skus), visible_skus, total_units, None
+                total_units += quantity
+                variant["observed_stock"] = quantity
+        return visible_skus == len(listing.members), visible_skus, total_units, None

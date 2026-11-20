@@ -124,8 +124,10 @@ def _subprocess_script() -> str:
         err = c.ChannelError(
             kind=c.ChannelFailureKind.LISTING, message="m", code="c", details={"http_status": 400}
         )
-        assert set(err.to_public()) == {"kind", "scope", "code", "message", "details", "occurred_at"}
+        assert set(err.to_public()) == {"kind", "scope", "code", "message", "details", "occurred_at", "no_remote_side_effect"}
         assert err.to_public()["scope"] == "local"
+        stock = c.InventoryChannelRead("unsupported", 10, "item-1", None, c.utc_now(), "inventory_sync_unsupported")
+        assert stock.quantity == 10 and stock.status == "unsupported"
         pub = c.ListingPublishResult(
             external_listing_id="1000123",
             external_variant_ids={"m1": "2000001"},
@@ -255,7 +257,7 @@ def test_mirror_error_contract_frozen_public_structure():
         occurred_at=_T,
     )
     public = error.to_public()
-    assert set(public) == {"kind", "scope", "code", "message", "details", "occurred_at"}
+    assert set(public) == {"kind", "scope", "code", "message", "details", "occurred_at", "no_remote_side_effect"}
     assert public["kind"] == "sku"
     assert public["scope"] == "local"
     assert public["occurred_at"] == _T.astimezone(timezone.utc).isoformat()

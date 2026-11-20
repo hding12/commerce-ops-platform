@@ -1146,3 +1146,19 @@ def test_description_results_are_rebuilt_as_platform_dtos() -> None:
     name, args = adapter.description_calls[0]
     assert name == "write_description"
     assert args[2] is payload and args[1] is listing and args[0] is account
+
+
+def test_paris_inventory_bridge_reconstructs_platform_dto():
+    from datetime import datetime, timezone
+    from paris_ops.adapters.v2.contracts import InventoryChannelRead as ParisRead
+    from commerce_ops.application.channel.inventory_adapter import InventoryChannelRead
+    from commerce_ops.adapters.channel.paris import ParisV2AdapterBridge
+    observed = ParisRead("unsupported", 10, "item-1", None, datetime.now(timezone.utc),
+                         "inventory_sync_unsupported")
+    adapter = FakeOkAdapter()
+    adapter.read_inventory_quantity = lambda *args: observed
+    bridge = ParisV2AdapterBridge(adapter=adapter)
+    result = bridge.read_inventory_quantity(None, None, "sku-1")
+    assert isinstance(result, InventoryChannelRead)
+    for field in ("status", "quantity", "external_listing_id", "external_member_id", "observed_at", "reason"):
+        assert getattr(result, field) == getattr(observed, field)
