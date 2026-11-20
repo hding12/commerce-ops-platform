@@ -1138,6 +1138,8 @@ class Runtime:
         from commerce_ops.infrastructure.sqlite import SQLiteChannelStore
         public_derived = PublicDerivedMediaService(SQLiteChannelStore(self.database),
             media_services.gallery_query, media_services.hero_query)
+        from commerce_ops.application.media.public_publish import PublicPublishMediaService
+        public_publish = PublicPublishMediaService(SQLiteChannelStore(self.database), media_services.gallery_query)
         return WebDependencies(
             resolve_user_role=self._user_resolver,
             csrf_secret=csrf_secret,
@@ -1163,6 +1165,7 @@ class Runtime:
             sales_packaging=sales_packaging,
             machine_identity=MachineIdentityService(SQLiteMachineIdentityStore(self.database)),
             public_derived_media_service=public_derived,
+            public_publish_media_service=public_publish,
         )
 
     def worker_bundle(self) -> "WorkerBundle":
@@ -1215,6 +1218,7 @@ class WebDependencies:
     sales_packaging: Any | None = None
     machine_identity: Any | None = None
     public_derived_media_service: Any | None = None
+    public_publish_media_service: Any | None = None
     size_measurements: Any | None = None
 
     def to_create_app_kwargs(self) -> dict[str, Any]:
@@ -1244,6 +1248,7 @@ class WebDependencies:
             "sales_packaging": self.sales_packaging,
             "machine_identity": self.machine_identity,
             "public_derived_media_service": self.public_derived_media_service,
+            "public_publish_media_service": self.public_publish_media_service,
         }
 
     def __repr__(self) -> str:

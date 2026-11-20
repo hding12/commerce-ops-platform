@@ -626,6 +626,9 @@ def _build_media_preparation(
         ),
     )
     from commerce_ops.infrastructure.sqlite.public_media_reference_repository import SQLitePublicMediaReferenceRepository
+    from commerce_ops.application.channel.public_media_reference import PlanPublicMediaReferences
+    from commerce_ops.cli.media_composition import build_media_api_services
+    from commerce_ops.infrastructure.media.paris_outpaint import PreparedParisOutpaintRenderer
     return ChannelMediaPreparationService(
         resolver=selection_resolver,
         repository=media_repository,
@@ -634,7 +637,11 @@ def _build_media_preparation(
         clock=clock_now,
         plan_reader=plan_reader,
         write_gate=runtime.maintenance_gate,
-        public_references=SQLitePublicMediaReferenceRepository(runtime.database, clock=clock_now),
+        public_references=PlanPublicMediaReferences(
+            account_reader=reader, selection_resolver=selection_resolver,
+            gallery_query=build_media_api_services(runtime).gallery_query,
+            derivative_verifier=PreparedParisOutpaintRenderer().verify,
+            fallback=SQLitePublicMediaReferenceRepository(runtime.database, clock=clock_now)),
     )
 
 

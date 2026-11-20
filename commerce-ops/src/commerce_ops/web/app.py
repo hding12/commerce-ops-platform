@@ -599,6 +599,7 @@ def create_app(
     published_content_catalog: Any | None = None,
     paris_content_service: Any | None = None,
     public_derived_media_service: Any | None = None,
+    public_publish_media_service: Any | None = None,
 ) -> FastAPI:
     """构造 Web FastAPI 应用。
 
@@ -767,6 +768,9 @@ def create_app(
     if public_derived_media_service is not None:
         from .api.public_derived import create_public_derived_router
         app.include_router(create_public_derived_router(public_derived_media_service))
+    if public_publish_media_service is not None:
+        from .api.public_derived import create_public_publish_router
+        app.include_router(create_public_publish_router(public_publish_media_service))
     if UI_RELEASE_TYPE == "legacy":
         app.include_router(pages.router)
     else:

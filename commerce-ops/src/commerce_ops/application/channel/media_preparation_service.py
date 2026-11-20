@@ -234,12 +234,15 @@ class ChannelMediaPreparationService:
                 "plan_not_ready",
                 "media preparation requires a draft or confirmed plan",
             )
-        self._preflight_uploader(channel_account_key=plan.channel_account_key)
         if (self._public_references is not None and plan.channel.value == "paris"
                 and self._public_references.find(plan)):
             existing = self.inspect(plan)
             if existing.overall_ready:
                 return existing.mapping
+            from .public_media_reference import PlanPublicMediaReference
+            if any(isinstance(r, PlanPublicMediaReference) for r in self._public_references.find(plan).values()):
+                raise _state("media", "public_media_not_ready", "public media is blocked by an unresolved preparation")
+        self._preflight_uploader(channel_account_key=plan.channel_account_key)
         selection = self._resolve_selection(plan)
         self._check_selection_binding(plan, selection)
         # 逐唯一 (channel_account_key, sha256) 处理；canonical 顺序（sku 升序、
@@ -320,8 +323,11 @@ class ChannelMediaPreparationService:
                 sha256=content_key[1], current=record,
             ))
             reference = references.get(asset.sha256)
-            # Never mask an in-flight/unknown upload, or an existing successful upload.
-            if reference is not None and (record is None or record.status is UploadStatus.FAILED):
+            from .public_media_reference import PlanPublicMediaReference
+            # Pending/UNKNOWN history stays blocking. A new frozen public source may
+            # replace an old temporary READY URL, without changing its upload receipt.
+            if reference is not None and (record is None or record.status is UploadStatus.FAILED
+                    or (isinstance(reference, PlanPublicMediaReference) and record.status is UploadStatus.READY)):
                 reference.require_binding(plan)
                 record = reference
             if record is None:
@@ -438,6 +444,10 @@ class ChannelMediaPreparationService:
         fingerprint = _plan_fingerprint(fresh_plan)
         if fresh_plan.plan_id != plan.plan_id or fingerprint != _plan_fingerprint(plan):
             raise _state("plan", "plan_changed", "the plan changed; refresh before retrying")
+        if self._public_references is not None:
+            from .public_media_reference import PlanPublicMediaReference
+            if any(isinstance(r, PlanPublicMediaReference) for r in self._public_references.find(fresh_plan).values()):
+                raise _state("media", "public_media_no_upload_retry", "public media references do not use upload retries")
         if not isinstance(self._repository, ChannelMediaRetryRepository):
             raise ConfigurationError(
                 "media retry is not available for this repository",

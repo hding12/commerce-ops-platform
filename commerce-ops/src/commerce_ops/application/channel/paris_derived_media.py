@@ -35,14 +35,14 @@ class ParisDerivedMediaService:
             raise InvalidStateError('a trusted HTTPS delivery origin is required')
         self.origin = public_base_url.rstrip('/')
 
-    def _plan(self, ctx, plan_id):
+    def _plan(self, ctx, plan_id, *, preparing=False):
         _require_admin(ctx)
         plan = self.channel.query.get_plan(ctx, plan_id)
         account = self.store.get_account(plan.channel_account_key)
         if (account is None or not account.enabled or account.channel.value != 'paris'
-                or plan.channel.value != 'paris' or plan.status.value != 'confirmed'
-                or len(plan.hero_version_refs) != 1 or len(plan.members) != 1
-                or not plan.members[0].internal_sku or plan.members[0].units_per_sale != 1):
+                or plan.channel.value != 'paris' or plan.status.value not in ({'draft', 'confirmed'} if preparing else {'confirmed'})
+                or len(plan.hero_version_refs) != 1 or (len(plan.members) != 1 and not preparing)
+                or not plan.members or any(not m.internal_sku or m.units_per_sale != 1 for m in plan.members)):
             raise InvalidStateError('a single-SKU confirmed Paris plan with one hero version is required')
         return plan
 
@@ -65,7 +65,7 @@ class ParisDerivedMediaService:
         return expected
 
     def prepare(self, ctx, *, plan_id):
-        plan = self._plan(ctx, plan_id)
+        plan = self._plan(ctx, plan_id, preparing=True)
         if Capability.PRODUCT_WRITE not in ctx.capabilities:
             from commerce_ops.application.contracts import PermissionDeniedError
             raise PermissionDeniedError('derivative preparation requires product write')

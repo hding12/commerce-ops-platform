@@ -30,6 +30,7 @@
 - 所有旧脚本仍保留在 `workspace/tmp/`，尚未删除
 
 ## 当前默认上架路径
+- Commerce Ops 的新内容更新与新刊登优先使用公开商品 API；图片由已确认发布任务授权的 HTTPS 来源提供。下述 BFF 补图描述仅保留为旧工具兼容路径，不作为平台新计划的默认恢复方式；详见 [切换方案](../plans/2026-11-21-paris-public-api.md)。
 - 已验证的官方主写链优先级：
   - `POST /v1/auth/apiKey`
   - `POST /v2/products`

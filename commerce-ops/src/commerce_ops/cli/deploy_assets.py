@@ -852,10 +852,16 @@ def _remove_frozen_derived_route(text: str) -> tuple[str, bool]:
     """Remove exactly one frozen public handle, rejecting partial/expanded variants."""
     if "/public/" not in text and "@derived" not in text:
         return text, False
+    routes = (
+        r"^/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\.png$",
+        r"^/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\.jpg$",
+        r"^/public/channel-media/(dmr-[0-9a-f]{24}/[0-9a-f]{64}\.png|publish/[A-Za-z0-9][A-Za-z0-9._-]{0,199}/[0-9a-f]{64}\.(png|jpg|webp))$",
+    )
+    route_pattern = "(?:" + "|".join(re.escape(route) for route in routes) + ")"
     pattern = re.compile(
         r"^\t@derived \{\n"
         r"\t\tmethod GET HEAD\n"
-        r"\t\tpath_regexp derived \^/public/channel-media/dmr-\[0-9a-f\]\{24\}/\[0-9a-f\]\{64\}\\\.(?:png|jpg)\$\n"
+        r"\t\tpath_regexp derived " + route_pattern + r"\n"
         r"\t\}\n"
         r"\thandle @derived \{\n"
         r"\t\treverse_proxy (?:__CADDY_UPSTREAM__|(?:127\.0\.0\.1|\[::1\]):[0-9]+) \{\n"

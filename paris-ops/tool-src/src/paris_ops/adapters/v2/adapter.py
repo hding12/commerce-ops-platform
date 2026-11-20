@@ -1689,6 +1689,10 @@ class ParisV2Adapter:
         """Read-only Public and BFF full-context comparison after content update."""
         current = self.description_update_read(account, listing)
         observed = self._paris_content_patch_projection(current)
+        if isinstance(expected_snapshot, dict) and expected_snapshot.get("public_contract") == "v2":
+            for variant in observed["variants"]:
+                if "status" in variant:
+                    variant["status"] = variant["status"].upper()
         differences = self._paris_content_diff(expected_document, observed)
         review = []
         for variant in current.get("variants", []):

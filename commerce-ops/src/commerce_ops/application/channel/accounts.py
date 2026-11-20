@@ -175,7 +175,7 @@ def require_supported_channel(channel: object) -> Channel:
 ACCOUNT_CONFIG_ALLOWED_KEYS: Mapping[Channel, frozenset[str]] = MappingProxyType(
     {
         Channel.MERCADO_LIBRE: frozenset({"listing_type_id", "site_id"}),
-        Channel.PARIS: frozenset({"public_base_url", "bff_base_url"}),
+        Channel.PARIS: frozenset({"public_base_url", "bff_base_url", "public_media_origin"}),
     }
 )
 
@@ -279,6 +279,9 @@ def validate_account_config_profile(
         validate_https_base_url(public_value, field="public_base_url")
         if "bff_base_url" in normalized:
             validate_https_base_url(normalized["bff_base_url"], field="bff_base_url")
+        if "public_media_origin" in normalized:
+            from .public_media_reference import validate_media_origin
+            validate_media_origin(normalized["public_media_origin"])
     else:
         listing_type = normalized.get("listing_type_id")
         if listing_type is None:

@@ -1,5 +1,7 @@
 # 多项目工作区代理协作规则（Commerce Ops Platform）
 
+2026-11-21 用户批准 Paris 商品主流程优先官方公开 API：新内容计划使用 Public 完整上下文更新；旧冻结 BFF/Public 计划与 UNKNOWN 历史保持原传输。正常发布可通过管理员配置的 HTTPS origin 引用已确认任务冻结的 Gallery 图片；仅精确计划/哈希 GET/HEAD，保留账号、Revision、30 天窗口及代理校验。选择 Paris 扩图主图时，详情图必须匹配已保存且原像素校验通过的同一派生配置。见 [切换方案](plans/2026-11-21-paris-public-api.md)。
+
 2026-10-09 用户批准已有渠道商品的查询预览与确认关联：Admin 使用独立 `channel.link.read` / `channel.link.write` scope，旧凭证不扩权；验证账号归属、逐 SKU 映射、重复关联、Revision 与远端关键指纹，事务保存来源证据、幂等结果与审计。界面统一展示渠道链接；后台保留真实来源，不伪造发布记录，不修改渠道商品。库存接管及历史补扣须另经用户确认，本次关联不触发。见 [合同](plans/machine-access/2026-10-09-existing-listing-link.md)。
 
 ## 定位说明

@@ -160,7 +160,7 @@ def test_local_binding_fingerprint_tracks_product_and_physical_sku_mapping():
     assert _local_binding_fingerprint(listing) != first
 
 
-def _integrated_service(tmp_path, *, gateway=None, gate=None):
+def _integrated_service(tmp_path, *, gateway=None, gate=None, legacy_bff=True):
     from test_paris_description_update import make_sqlite_service, ATTR_ID
 
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -248,7 +248,42 @@ def _integrated_service(tmp_path, *, gateway=None, gate=None):
     service = ParisContentService(accounts=legacy._accounts, query=legacy._query, gateway=gateway,
         store=legacy._store, write_gate=gate or legacy._gate,
         clock=lambda: datetime(2026, 10, 29, tzinfo=timezone.utc))
+    if legacy_bff:
+        # Construct frozen pre-migration plans for compatibility tests.
+        def legacy_read(account, listing):
+            from commerce_ops.application.channel.paris_content import _classified_read_error
+            try:
+                return gateway.paris_content_update_read(account, listing)
+            except Exception as exc:
+                mapped = _classified_read_error(exc)
+                if mapped is None: raise
+                raise mapped from exc
+        service._read_remote_content = legacy_read
+    else:
+        def public_read(account, listing):
+            value = content_read(account, listing)
+            return {key: val for key, val in value.items() if not key.startswith('bff_')} | {'transport': 'public'}
+        gateway.paris_content_update_read_public = public_read
     return service, legacy, gateway, db
+
+
+def test_new_content_uses_public_when_bff_is_unavailable(tmp_path):
+    service, _, gateway, _ = _integrated_service(tmp_path, legacy_bff=False)
+    gateway.current['variants'][0]['status'] = 'ENABLED'
+    def forbidden(*args, **kwargs):
+        raise AssertionError('new plans must never call BFF')
+    gateway.paris_content_update_read = forbidden
+    gateway.paris_content_update_write = forbidden
+    read = service.read(_admin_context(), 'acct', 'listing-1')
+    assert read['transport'] == 'public'
+    plan = service.preview(_admin_context('public-preview'), 'acct', 'listing-1',
+        expected_remote_fingerprint=read['remote_fingerprint'], expected_schema_fingerprint=read['schema_fingerprint'],
+        reason='Public API migration', changes={'title':'New public title'})
+    assert plan['rows'][0]['transport'] == 'public'
+    result = service.confirm(_admin_context('public-confirm'), 'acct', plan['plan_id'], expected_version=1)
+    assert result['rows'][0]['status'] == 'SUCCEEDED'
+    assert gateway.writes == 1 and gateway.current['name'] == 'New public title'
+    assert gateway.current['variants'][0]['status'] == 'ENABLED'
 
 
 def _admin_context(key=None):

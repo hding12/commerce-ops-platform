@@ -102,7 +102,7 @@ def test_caddy_render_snapshot_matches_frozen_layout() -> None:
         ":8080 {\n"
         "\t@derived {\n"
         "\t\tmethod GET HEAD\n"
-        "\t\tpath_regexp derived ^/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.png$\n"
+        "\t\tpath_regexp derived ^/public/channel-media/(dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.png|publish/[A-Za-z0-9][A-Za-z0-9._-]{0,199}/[0-9a-f]{64}\\.(png|jpg|webp))$\n"
         "\t}\n"
         "\thandle @derived {\n"
         "\t\treverse_proxy 127.0.0.1:8000 {\n"
@@ -853,13 +853,13 @@ def test_forged_header_override_structures_are_detected() -> None:
 def test_public_derived_route_is_exact_and_identity_isolation_is_frozen() -> None:
     rendered = _rendered_caddy()
     assert "method GET HEAD" in rendered
-    assert "path_regexp derived ^/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.png$" in rendered
+    assert "path_regexp derived ^/public/channel-media/(dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.png|publish/[A-Za-z0-9][A-Za-z0-9._-]{0,199}/[0-9a-f]{64}\\.(png|jpg|webp))$" in rendered
     assert "header_up -X-Authenticated-User" in rendered
     assert "header_up -X-Commerce-Machine-Transport" in rendered
     assert "respond 404" in rendered
     mutations = (
         ("method GET HEAD", "method GET POST"),
-        ("/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.png", "/public/*"),
+        ("/public/channel-media/(dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.png|publish/[A-Za-z0-9][A-Za-z0-9._-]{0,199}/[0-9a-f]{64}\\.(png|jpg|webp))", "/public/*"),
         ("header_up -X-Authenticated-User\n", ""),
         ("handle @derived {", "handle {"),
         ("header_up -X-Commerce-Machine-Transport\n", "header_up X-Commerce-Machine-Transport forged\n"),
@@ -867,6 +867,13 @@ def test_public_derived_route_is_exact_and_identity_isolation_is_frozen() -> Non
     for old, new in mutations:
         candidate = rendered.replace(old, new, 1)
         assert m.check_caddyfile_structure(candidate)
+
+
+def test_repository_template_allows_only_frozen_publish_and_derived_media():
+    template = (Path(__file__).resolve().parents[2] / 'deploy/commerce-ops/caddy/Caddyfile.template').read_text()
+    assert m.check_caddyfile_structure(template) == ()
+    for old, new in [('(png|jpg|webp)', '.*'), ('{0,199}', '*'), ('method GET HEAD', 'method GET POST')]:
+        assert m.check_caddyfile_structure(template.replace(old, new))
 
 
 def test_caddy_literals_reject_banned_tokens_and_low_ports() -> None:

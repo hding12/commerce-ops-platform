@@ -231,7 +231,7 @@ def _patch(snapshot: dict[str, Any], changes: dict[str, Any] | None = None, *, r
             normalized_status = _normalize_variant_status(status)
             if normalized_status is None:
                 raise InvalidStateError("Paris variant status is unsupported", details={"reason": "variant_status_invalid"})
-            copied["status"] = normalized_status
+            copied["status"] = normalized_status.upper() if snapshot.get("public_contract") == "v2" else normalized_status
         patch_variants.append(copied)
 
     title = product.get("name")
@@ -291,7 +291,10 @@ class ParisContentService:
 
     def _read_remote_content(self, account, listing):
         try:
-            return self._gateway.paris_content_update_read(account, listing)
+            snapshot = self._gateway.paris_content_update_read_public(account, listing)
+            if snapshot.get("transport", "public") != "public":
+                raise InvalidStateError("Paris public content transport is unavailable")
+            return {**snapshot, "transport": "public", "public_contract": "v2"}
         except Exception as exc:
             mapped = _classified_read_error(exc)
             if mapped is None:
@@ -353,11 +356,14 @@ class ParisContentService:
                               "diff": diff, "fingerprint": remote_fp,
                               "schema_fingerprint": schema_fp, "changes": changes,
                               "transport": transport, "bff_fingerprint": bff_fingerprint,
+                              "public_contract": snapshot.get("public_contract"),
                               "binding_fingerprint": binding_fp,
                               "proposal_fingerprint": _digest({"remote": remote_fp, "schema": schema_fp, "changes": changes}),
                               "patch_document": document, "bff_patch_document": bff_document,
                               "remote_snapshot": ({"product": snapshot["product"], "transport": "bff",
-                                                   "bff_document": bff_document} if transport == "bff" else snapshot["product"]),
+                                                   "bff_document": bff_document} if transport == "bff" else
+                                                  {"product": snapshot["product"], "transport": "public", "public_contract": "v2"}
+                                                  if snapshot.get("public_contract") == "v2" else snapshot["product"]),
                               "status": "READY", "affected_item_ids": [listing.external_listing_id]}]}
         request_fp = _digest({"account_key": account_key, "listing_key": listing_key, "reason": reason.strip(),
                               "remote": remote_fp, "schema": schema_fp, "changes": changes})
@@ -399,6 +405,8 @@ class ParisContentService:
                     return _public_plan(self._plan(account_key, plan_id))
                 if row.get("transport") == "bff":
                     live = self._gateway.paris_content_update_read(account, listing)
+                elif row.get("public_contract") == "v2":
+                    live = self._read_remote_content(account, listing)
                 else:
                     live = self._gateway.paris_content_update_read_public(account, listing)
                 binding_fp = self._assert_binding(listing, live)

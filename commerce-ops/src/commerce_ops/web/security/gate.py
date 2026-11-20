@@ -155,8 +155,9 @@ class SecurityGate:
     def inspect_public_media(self, scope: dict[str, Any]) -> ErrorResult | None:
         """Validate the intentionally identity-free derived-media GET/HEAD surface."""
         path = scope.get("path", "")
+        from commerce_ops.application.channel.public_media_reference import PUBLIC_PUBLISH_PATH
         if not isinstance(path, str) or re.fullmatch(
-            r"/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\.png", path
+            r"/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\.png|" + PUBLIC_PUBLISH_PATH, path
         ) is None:
             return _error(404, ErrorCode.NOT_FOUND, "not_found")
         if scope.get("method") not in {"GET", "HEAD"}:

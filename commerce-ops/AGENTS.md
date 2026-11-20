@@ -1,5 +1,7 @@
 # Commerce Ops Platform V2 组合根协作说明
 
+Paris 新内容计划和正常发布图片的官方 API 切换遵循 [2026-11-21 方案](../plans/2026-11-21-paris-public-api.md)：公开图片入口只读取已确认发布载荷授权的精确图片，不创建伪上传回执；原冻结计划与 UNKNOWN 不自动迁移或重发。
+
 2026-10-09 用户批准已有渠道商品的查询预览与确认关联：独立 `channel.link.read` / `channel.link.write` scope 首版仅 Admin，旧凭证不扩权；共用 Application 权限、门禁、CAS、幂等与审计。界面统一展示，后台保留真实来源，不伪造发布记录、不修改渠道商品；库存及历史补扣另经用户确认。见 [合同](../plans/machine-access/2026-10-09-existing-listing-link.md)。
 
 先遵循根 [AGENTS.md](../AGENTS.md)；本文件只补充平台包约束。根文件的隔离、安全、代理分工、分层测试和最终验收规则同样适用，不在此重复。用户已授权的运营任务按受控 Application/机机入口执行，无需因代理或线程身份重复授权；共同入口见 [机机运营说明](../plans/machine-access/operations.md)。已加载且未变化的指令不重复全文读取。

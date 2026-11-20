@@ -88,7 +88,8 @@ def test_paris_read_scope_cannot_preview_confirm_or_reconcile():
 def test_machine_route_end_to_end_uses_real_sqlite_paris_service(tmp_path):
     from test_paris_content import _integrated_service
 
-    service, _legacy, gateway, db = _integrated_service(tmp_path)
+    service, _legacy, gateway, db = _integrated_service(tmp_path, legacy_bff=False)
+    gateway.current['variants'][0]['status'] = 'ENABLED'
     gateway.fail_write = True
     scopes = {"channel.paris_content.read", "channel.paris_content.draft", "channel.paris_content.execute"}
     client = TestClient(app(scopes, service))

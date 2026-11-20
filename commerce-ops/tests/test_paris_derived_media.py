@@ -111,6 +111,14 @@ def test_prepare_clones_ready_hero_and_replay_keeps_source_immutable(monkeypatch
     assert len(media.mutations)==first_mutations
 
 
+def test_prepare_allows_draft_size_variants_without_expanding_repair_writes(monkeypatch):
+    svc,channel,_,plan,media=build(monkeypatch)
+    plan.status.value='draft'
+    plan.members=plan.members+(SimpleNamespace(internal_sku='sku-b',units_per_sale=1,variant_key='variant-b'),)
+    assert svc.prepare(ctx(),plan_id=plan.plan_id)['bindings']==1
+    with pytest.raises(InvalidStateError):svc.preview(ctx(),publish_submission_id='publish-a')
+
+
 def test_preview_requires_rejected_remote_and_bound_ready_hero(monkeypatch):
     svc,_,_,_,_=build(monkeypatch,approval="approved")
     with pytest.raises(InvalidStateError):svc.preview(ctx(),publish_submission_id="publish-a")
