@@ -290,3 +290,70 @@ def test_recovery_unknown_stays_locked_and_never_resends(tmp_path):
     assert len(adapter.calls)==1
     for method in (commands.resubmit_submission,commands.requeue_submission):
         with pytest.raises(InvalidStateError):method(ctx(),submission_id=after.submission_id,at=t(123))
+
+
+def test_patch_status_uses_runtime_uppercase_enum():
+    assert base_document()['variants'][0]['status']=='ENABLED'
+    from paris_ops.adapters.v2.public_media_repair import full_context
+    current=remote_document();current['variants'][0]['status']='Disabled'
+    assert full_context(current,schemas())['variants'][0]['status']=='DISABLED'
+
+
+def status_validation_failure(h):
+    from commerce_ops.worker import ChannelWorker
+    from commerce_ops.adapters.channel.bridge import ChannelBridgeError
+    from commerce_ops.application.channel.paris_public_media_repair import STATUS_VALIDATION_MESSAGE
+    from test_channel_worker import AdapterHarness
+    snapshot=h.live.public_media_repair_snapshot
+    def legacy(*a):
+        data=snapshot(*a);data['document']['variants'][0]['status']='Enabled';return data
+    h.live.public_media_repair_snapshot=legacy
+    first=unresolved_repair(h,failed=True);p=recovery_preview(h,first);r=recovery_confirm(h,first,p)
+    error=ch.ChannelError(kind=ch.ChannelFailureKind.LISTING,message='invalid enum',code='http_400',no_remote_side_effect=False,
+        details={'http_status':400,'validation_message':STATUS_VALIDATION_MESSAGE})
+    adapter=AdapterHarness(on_update=ChannelBridgeError(error))
+    worker=ChannelWorker(store=h.store,adapters={ch.Channel.PARIS:adapter},availability=SimpleNamespace(check_available_units=lambda sku:None),write_gate=h.gate,clock=lambda:t(120))
+    assert worker.run_once()
+    h.live.public_media_repair_snapshot=snapshot
+    return h.store.get_submission(r['submission_id'])
+
+
+def test_explicit_status_validation_recovery_is_bounded_to_one_more_claim(tmp_path):
+    from commerce_ops.application.channel.paris_public_media_repair import VALIDATION_RECOVERY_SCHEMA, validate_recovery_source
+    h=repair_setup(tmp_path);prior=status_validation_failure(h);p=recovery_preview(h,prior)
+    with pytest.raises(InvalidStateError):recovery_confirm(h,prior,p,accept=False)
+    r=recovery_confirm(h,prior,p,key='validation-recovery')
+    new=h.store.get_submission(r['submission_id'])
+    assert new.payload.payload_schema_version==VALIDATION_RECOVERY_SCHEMA
+    assert json.loads(new.payload.payload_bytes)['document']['variants'][0]['status']=='ENABLED'
+    assert h.store.get_submission(prior.submission_id)==prior
+    assert recovery_confirm(h,prior,p,key='validation-recovery')['replayed']
+    with pytest.raises(ConflictError):recovery_confirm(h,prior,p,key='another')
+    with pytest.raises(InvalidStateError):validate_recovery_source(new)
+    from commerce_ops.worker import ChannelWorker
+    from commerce_ops.adapters.channel.bridge import ChannelBridgeTransportError
+    from commerce_ops.application.channel.services import ChannelCommandService
+    from test_channel_worker import AdapterHarness
+    adapter=AdapterHarness(on_update=ChannelBridgeTransportError(ch.UncertainReason.TIMEOUT))
+    worker=ChannelWorker(store=h.store,adapters={ch.Channel.PARIS:adapter},availability=SimpleNamespace(check_available_units=lambda sku:None),write_gate=h.gate,clock=lambda:t(130))
+    assert worker.run_once() and not worker.run_once()
+    after=h.store.get_submission(new.submission_id)
+    assert after.status is ch.SubmissionStatus.UNKNOWN and len(adapter.calls)==1
+    commands=ChannelCommandService(store=h.store,write_gate=h.gate)
+    with pytest.raises(InvalidStateError):commands.resubmit_submission(ctx(),submission_id=after.submission_id,at=t(131))
+
+
+@pytest.mark.parametrize('mutation',['message','status_code','wire_status','error_code','schema'])
+def test_validation_recovery_does_not_accept_other_failures(tmp_path,mutation):
+    from commerce_ops.application.channel.paris_public_media_repair import validate_recovery_source
+    h=repair_setup(tmp_path);prior=status_validation_failure(h);attempt=prior.attempts[-1];error=attempt.error
+    if mutation in ('message','status_code'):
+        details=dict(error.details);details['validation_message' if mutation=='message' else 'http_status']='different' if mutation=='message' else 500
+        prior=replace(prior,attempts=(replace(attempt,error=replace(error,details=details)),))
+    elif mutation=='error_code':prior=replace(prior,attempts=(replace(attempt,error=replace(error,code='http_500')),))
+    elif mutation=='schema':prior=replace(prior,payload=replace(prior.payload,payload_schema_version='other'))
+    else:
+        from commerce_ops.application.channel.payload import FrozenPayload,canonical_json_bytes
+        doc=json.loads(prior.payload.payload_bytes);doc['document']['variants'][0]['status']='ENABLED'
+        prior=replace(prior,payload=FrozenPayload(canonical_json_bytes(doc),prior.payload.payload_schema_version,frozen_at=t(50)))
+    with pytest.raises(InvalidStateError):validate_recovery_source(prior)

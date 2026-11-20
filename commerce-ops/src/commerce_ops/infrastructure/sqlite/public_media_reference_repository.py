@@ -62,7 +62,9 @@ def validate_recovery_claim(conn, submission, published):
     if meta.get('accept_uncertain_outcome') is not True or not isinstance(meta.get('approval_reason'), str) or not meta['approval_reason'].strip():
         raise ConflictError('explicit recovery approval is missing')
     prior = _load_submission(conn, meta.get('previous_submission_id'))
-    if (prior is None or prior.payload.payload_schema_version != 'paris.public_media_repair.v1'
+    from commerce_ops.application.channel.paris_public_media_repair import validate_recovery_source
+    if (validate_recovery_source(prior) != submission.payload.payload_schema_version
+            or meta.get('schema') != submission.payload.payload_schema_version
             or prior.resubmits_submission_id != published.submission_id
             or prior.listing_key != submission.listing_key or prior.channel_account_key != submission.channel_account_key
             or prior.payload.payload_sha256 != meta.get('previous_payload_sha256')

@@ -61,7 +61,7 @@ def full_context(current, schemas):
         'attributes': attributes(current.get('attributes'), 'product')}
     variants = []
     for row in current['variants']:
-        status = {'enabled': 'Enabled', 'disabled': 'Disabled'}.get(str(row.get('status', '')).casefold())
+        status = {'enabled': 'ENABLED', 'disabled': 'DISABLED'}.get(str(row.get('status', '')).casefold())
         if status is None or not isinstance(row.get('medias'), list):
             raise ValueError('unsupported current variant context')
         medias = []

@@ -47,7 +47,7 @@
 - 同一 listing 永久只允许一个该补图 claim；超时/断线保持 UNKNOWN，普通状态/图片数量不足以自动确认特定 PATCH 成功，不允许普通 resubmit 绕过。明确接收与图片实际到达分开显示。
 - 修复不再增加表、依赖或 UI；复用同日已完成正式备份、隔离恢复和 schema54 证据，补做代码、渠道写保护及当前安装绑定验收。
 
-## 完整上下文更正与一次人工恢复（执行待用户批准）
+## 完整上下文更正与一次人工恢复（已获单次批准并执行）
 
 - 2026-11-20 重新核对官方 OpenAPI 1.0.11：<https://back-dev-portal.ecomm.cencosud.cl/documentations> 的 `PATCH /v2/products/{id}` 完整说明明确要求全部商品上下文，不能只传变化字段。此前实现只传 medias，属于实现遗漏；本地一条补图返回 500，但不能据此断言无副作用或认定遗漏为 500 的唯一原因。旧尝试和永久 claim 保持不变。
 - 正常修复预览读取当前完整商品、全部变体及官方 schema；保留 name、sellerSku、family/category、全部属性、variant status/SKU/属性。枚举按实时 optionId 与 schema domain 核对，无法明确映射即拒绝。冻结完整 base/document 及远端/schema 指纹；Worker 发送前再次 GET，只有媒体允许变化，任何漂移在 PATCH 前终止。5xx 一律进入 UNKNOWN，不自动重试。
@@ -55,3 +55,9 @@
 - 拟增加 `paris.public_media_recovery.v1`：仅 Admin CLI 显式指定原首次补图 submission、接受旧结果不确定风险并写明批准理由后创建。必须绑定原成功刊登、原精确媒体 ID/SHA、原尝试 payload/state 指纹和最新远端完整上下文；独立追加 Submission/Job/audit，同一刊登仅一次人工恢复。原 claim 不改，普通 resubmit/requeue 禁止；新恢复异常仍锁定，不能对恢复再恢复。
 - 事务只豁免明确指定并冻结的旧不确定尝试，任何其他未决写入仍阻断；原尝试/账号/计划/来源变更、写门禁或审计失败全部回滚。审批理由、旧 submission 与新 payload 均可追溯。不增加机器 scope、不改 schema、不释放库存、不重建刊登。
 - 只读实测预览已取得完整 15 项商品属性、2 项变体属性；只有图片由 1 张改为原授权的 2 张 JPG，所有非图片字段相等。执行前仍重新预览并核验；该读取不代表旧请求不会延迟完成。
+
+## 运行接口枚举差异与校验恢复（新增执行待批准）
+
+- 全上下文尝试返回明确 `http_400`，字段 `variants.0.status` 实际只接受 `ENABLED, DISABLED, DELETED, LOCKED`；官方 OpenAPI 写的是 `Enabled/Disabled`。以当前只读快照及返回的具体校验信息为依据，将原 enabled/disabled 语义按全大写序列化，仍不开放删除或锁定状态。不能将该 400 当成旧 500 无副作用的证明。
+- 用户此前批准的单次恢复已执行完毕且保留失败历史，不自动再次执行。另准备受限 `paris.public_media_validation_recovery.v1`：只接受上一恢复 schema 的唯一 SEND、FAILED/http_400/HTTP400、完整精确的状态枚举错误，且旧冻结 payload 使用 Enabled/Disabled。其它 400、5xx、UNKNOWN、已大写状态、其它 schema 均不符合该恢复条件。
+- 仍需新的 Admin 显式接受不确定风险及批准理由、最新远端/来源预览、旧尝试 hash/state 绑定、原子审计与独立永久 claim；每刊登仅一次这个校验恢复，不能对它继续恢复。任何其它未决提交仍阻断。原商品、SKU、价格、库存、媒体来源均不扩大。

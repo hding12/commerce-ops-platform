@@ -6321,8 +6321,10 @@ class SQLiteChannelStore:
                                              schema="paris.public_media_repair.v1")
 
     def create_paris_public_media_recovery_step(self, submission, job, audit_event, context, write_gate):
+        if submission.payload.payload_schema_version not in ("paris.public_media_recovery.v1", "paris.public_media_validation_recovery.v1"):
+            raise _invalid_state("unsupported_media_recovery")
         return self._create_paris_repair_step(submission, job, audit_event, context, write_gate,
-                                             schema="paris.public_media_recovery.v1")
+                                             schema=submission.payload.payload_schema_version)
 
     def _create_paris_repair_step(self, submission, job, audit_event, context, write_gate, *, schema):
         """Atomically claim one Paris review repair using existing append-only tables.
@@ -6387,7 +6389,7 @@ class SQLiteChannelStore:
                 if prior is not None:
                     raise _conflict("paris_review_repair_already_claimed")
                 approved_prior = source.submission_id
-                if schema == 'paris.public_media_recovery.v1':
+                if schema in ('paris.public_media_recovery.v1', 'paris.public_media_validation_recovery.v1'):
                     from .public_media_reference_repository import validate_recovery_claim
                     approved_prior = validate_recovery_claim(conn, submission, source)
                 unsettled = conn.execute(
@@ -6418,7 +6420,7 @@ class SQLiteChannelStore:
                     if isinstance(frozen_envelope, dict)
                     and isinstance(frozen_envelope.get("document"), dict) else None
                 )
-                if schema in ("paris.public_media_repair.v1", "paris.public_media_recovery.v1"):
+                if schema in ("paris.public_media_repair.v1", "paris.public_media_recovery.v1", "paris.public_media_validation_recovery.v1"):
                     from .public_media_reference_repository import validate_repair_evidence
                     validate_repair_evidence(conn, frozen_envelope, source)
                     frozen_product = {"id": frozen_envelope.get("external_listing_id")}

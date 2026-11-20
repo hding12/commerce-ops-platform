@@ -13,6 +13,36 @@ from .services import CHANNEL_WRITE_OPERATION, JOB_TYPE_UPDATE
 
 SCHEMA = 'paris.public_media_repair.v1'
 RECOVERY_SCHEMA = 'paris.public_media_recovery.v1'
+VALIDATION_RECOVERY_SCHEMA = 'paris.public_media_validation_recovery.v1'
+STATUS_VALIDATION_MESSAGE = 'variants.0.status must be one of the following values: ENABLED, DISABLED, DELETED, LOCKED'
+
+
+def recovery_schema_for(prior):
+    schema = prior.payload.payload_schema_version if prior else None
+    if schema == SCHEMA:
+        return RECOVERY_SCHEMA
+    if schema == RECOVERY_SCHEMA:
+        return VALIDATION_RECOVERY_SCHEMA
+    raise InvalidStateError('no further media recovery is supported')
+
+
+def validate_recovery_source(prior):
+    schema = recovery_schema_for(prior)
+    if (prior.status.value not in ('failed', 'unknown', 'needs_review')
+            or len([a for a in prior.attempts if a.kind.value == 'send']) != 1
+            or (not prior.to_public()['recovery']['can_reconcile'] and prior.status.value != 'needs_review')):
+        raise InvalidStateError('recovery requires the original unresolved media attempt')
+    if schema == VALIDATION_RECOVERY_SCHEMA:
+        attempt = prior.attempts[-1]
+        error = attempt.error
+        document = json.loads(prior.payload.payload_bytes).get('document', {})
+        variants = document.get('variants', [])
+        if (prior.status.value != 'failed' or len(prior.attempts) != 1 or error is None
+                or error.code != 'http_400' or error.details.get('http_status') != 400
+                or error.details.get('validation_message') != STATUS_VALIDATION_MESSAGE
+                or len(variants) != 1 or variants[0].get('status') not in ('Enabled', 'Disabled')):
+            raise InvalidStateError('only the documented mixed-case status validation failure can be recovered')
+    return schema
 
 
 class ParisPublicMediaRepairService:
@@ -58,17 +88,14 @@ class ParisPublicMediaRepairService:
     def recovery_preview(self, ctx, *, publish_submission_id, source_plan_id, previous_submission_id):
         _require_admin(ctx)
         prior = self.store.get_submission(previous_submission_id)
-        if (prior is None or prior.payload.payload_schema_version != SCHEMA
-                or prior.resubmits_submission_id != publish_submission_id
-                or prior.status.value not in ('failed', 'unknown', 'needs_review')
-                or len([a for a in prior.attempts if a.kind.value == 'send']) != 1
-                or not prior.to_public()['recovery']['can_reconcile'] and prior.status.value != 'needs_review'):
-            raise InvalidStateError('recovery requires the original one-shot unresolved media attempt')
+        schema = validate_recovery_source(prior)
+        if prior.resubmits_submission_id != publish_submission_id:
+            raise InvalidStateError('the recovery publish binding changed')
         if any(j.status.value in ('pending', 'running') for j in self.store.list_jobs_for_submission(prior.submission_id)):
             raise InvalidStateError('the previous attempt still has an active job')
         preview = self.preview(ctx, publish_submission_id=publish_submission_id, source_plan_id=source_plan_id)
         doc = preview['envelope']
-        doc['recovery'] = {'previous_submission_id': prior.submission_id,
+        doc['recovery'] = {'schema': schema, 'previous_submission_id': prior.submission_id,
                            'previous_payload_sha256': prior.payload.payload_sha256,
                            'previous_state_fingerprint': fingerprint(prior.to_public())}
         return {'fingerprint': fingerprint(doc), 'envelope': doc}
@@ -79,7 +106,7 @@ class ParisPublicMediaRepairService:
         recovery = previous_submission_id is not None
         if recovery and (accept_uncertain_outcome is not True or not isinstance(approval_reason, str) or not approval_reason.strip()):
             raise InvalidStateError('recovery requires explicit uncertainty acceptance and approval reason')
-        schema = RECOVERY_SCHEMA if recovery else SCHEMA
+        schema = recovery_schema_for(self.store.get_submission(previous_submission_id)) if recovery else SCHEMA
         if not ctx.idempotency_key:
             raise InvalidStateError('an idempotency key is required')
         source, account, listing, _ = _source_submission(self.store, publish_submission_id)

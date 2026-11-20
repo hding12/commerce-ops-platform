@@ -1436,7 +1436,7 @@ class ChannelWorker:
                 return
             listing_after = listing
         result_note = None
-        if submission.payload.payload_schema_version in ('paris.public_media_repair.v1', 'paris.public_media_recovery.v1'):
+        if submission.payload.payload_schema_version in ('paris.public_media_repair.v1', 'paris.public_media_recovery.v1', 'paris.public_media_validation_recovery.v1'):
             result_note = 'paris_media_repair_accepted; image verification pending'
         if submission.operation is SubmissionOperation.PUBLISH and submission.channel is Channel.PARIS:
             observed = (result.platform_status or "").casefold()
@@ -1616,7 +1616,7 @@ class ChannelWorker:
             # 描述步骤对账：只读描述资源（GET），不重发写请求。
             self._reconcile_description(submission, job, account, listing, adapter, at=at)
             return
-        if submission.payload.payload_schema_version in ('paris.public_media_repair.v1', 'paris.public_media_recovery.v1'):
+        if submission.payload.payload_schema_version in ('paris.public_media_repair.v1', 'paris.public_media_recovery.v1', 'paris.public_media_validation_recovery.v1'):
             # A status or image count alone cannot prove which PATCH supplied the media.
             # Keep uncertain writes locked; never infer non-delivery or resend.
             self._finalize_reconcile_unknown(submission, job, at=at,
