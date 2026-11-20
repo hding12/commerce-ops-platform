@@ -764,10 +764,18 @@ def render_caddyfile(
     - ``upstream`` 必须为字面回环；``users_file`` 必须为绝对路径（basic_auth import 目标）。
     - 输出确定性字节文本（重复调用一致）；不执行 caddy、无网络/进程副作用。
     """
+    derived_present = "/public/" in template_text or "@derived" in template_text
+    machine_proxy_present = "http://127.0.0.1:8081 {" in template_text
     for marker in CADDY_TEMPLATE_MARKERS:
-        expected_count = 2 if marker == CADDY_UPSTREAM_MARKER and "http://127.0.0.1:8081 {" in template_text else 1
+        expected_count = 1
+        if marker == CADDY_UPSTREAM_MARKER:
+            expected_count += int(derived_present) + int(machine_proxy_present)
         if template_text.count(marker) != expected_count:
             raise _config("Caddy 模板标记缺失或重复", reason=REASON_MARKER_MISSING)
+    if derived_present:
+        _, route_error = _remove_frozen_derived_route(template_text)
+        if route_error:
+            raise _config("公开派生媒体路由不符合冻结结构", reason=REASON_UNEXPECTED_MARKER)
     found = set(_PLACEHOLDER_RE.findall(template_text))
     if found != set(CADDY_TEMPLATE_MARKERS):
         raise _config("Caddy 模板含未知标记", reason=REASON_UNEXPECTED_MARKER)
@@ -840,7 +848,40 @@ def render_unit_template(template_text: str, values: Mapping[str, str]) -> str:
 # 结构与字面量检查（伪造 Header 覆盖结构 / 安全字面量；纯文本静态断言）
 # ---------------------------------------------------------------------------
 
+def _remove_frozen_derived_route(text: str) -> tuple[str, bool]:
+    """Remove exactly one frozen public handle, rejecting partial/expanded variants."""
+    if "/public/" not in text and "@derived" not in text:
+        return text, False
+    pattern = re.compile(
+        r"^\t@derived \{\n"
+        r"\t\tmethod GET HEAD\n"
+        r"\t\tpath_regexp derived \^/public/channel-media/dmr-\[0-9a-f\]\{24\}/\[0-9a-f\]\{64\}\\\.jpg\$\n"
+        r"\t\}\n"
+        r"\thandle @derived \{\n"
+        r"\t\treverse_proxy (?:__CADDY_UPSTREAM__|(?:127\.0\.0\.1|\[::1\]):[0-9]+) \{\n"
+        r"\t\t\theader_up -X-Authenticated-User\n"
+        r"\t\t\theader_up -X-Commerce-Machine-Transport\n"
+        r"\t\t\}\n"
+        r"\t\}\n",
+        re.MULTILINE,
+    )
+    matches = list(pattern.finditer(text))
+    if (len(matches) != 1 or text.count("/public/") != 1
+            or text.count("@derived") != 2):
+        return text, True
+    match = matches[0]
+    return text[:match.start()] + text[match.end():], False
+
+
 def check_caddyfile_structure(text: str) -> tuple[str, ...]:
+    """Check optional frozen public route, then apply legacy protection checks unchanged."""
+    stripped, invalid_derived = _remove_frozen_derived_route(text)
+    if invalid_derived:
+        return ("公开派生媒体路由必须是唯一冻结的 GET/HEAD 路由",)
+    return _check_caddyfile_structure_without_derived(stripped)
+
+
+def _check_caddyfile_structure_without_derived(text: str) -> tuple[str, ...]:
     """静态断言 §5.2 冻结骨架（位置与顺序；不执行 caddy）：
 
     - ``basic_auth``（新版本）或 ``basicauth``（Caddy 2.6.x）必须先于
@@ -955,7 +996,7 @@ def check_caddy_literals(text: str) -> tuple[str, ...]:
     for banned in _BANNED_LITERALS:
         if banned in lower:
             problems.append(f"配置含被禁止的配置面字面量：{banned}")
-    block_keywords = {"handle", "basic_auth", "basicauth", "reverse_proxy"}
+    block_keywords = {"handle", "basic_auth", "basicauth", "reverse_proxy", "@derived"}
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):

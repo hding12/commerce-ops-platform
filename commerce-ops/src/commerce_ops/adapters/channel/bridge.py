@@ -650,6 +650,9 @@ class ChannelAdapterBridge:
     def public_picture_variants(self, account, listing, picture_id):
         return self._mapping_read("public_picture_variants", account, listing, picture_id)
 
+    def paris_stock_repair_snapshot(self, account, listing):
+        return self._mapping_read("paris_stock_repair_snapshot", account, listing)
+
     def public_media_repair_snapshot(self, account, listing):
         return self._mapping_read("public_media_repair_snapshot", account, listing)
 

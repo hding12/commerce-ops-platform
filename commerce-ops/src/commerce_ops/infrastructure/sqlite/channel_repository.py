@@ -6326,6 +6326,14 @@ class SQLiteChannelStore:
         return self._create_paris_repair_step(submission, job, audit_event, context, write_gate,
                                              schema=submission.payload.payload_schema_version)
 
+    def create_paris_derived_media_step(self, submission, job, audit_event, context, write_gate):
+        return self._create_paris_repair_step(submission, job, audit_event, context, write_gate,
+                                             schema="paris.derived_media_replace.v1")
+
+    def create_paris_stock_repair_step(self, submission, job, audit_event, context, write_gate):
+        return self._create_paris_repair_step(submission, job, audit_event, context, write_gate,
+                                             schema="paris.stock_repair.v1")
+
     def _create_paris_repair_step(self, submission, job, audit_event, context, write_gate, *, schema):
         """Atomically claim one Paris review repair using existing append-only tables.
 
@@ -6346,6 +6354,13 @@ class SQLiteChannelStore:
                 or job.submission_id != submission.submission_id
                 or job.status is not JobStatus.PENDING):
             raise _invalid_state("paris_review_repair_shape_invalid")
+        if schema in ("paris.derived_media_replace.v1", "paris.stock_repair.v1"):
+            from commerce_ops.application.channel.paris_review_repair import _require_admin_cli
+            _require_admin_cli(context)
+            if (submission.created_by != context.actor or submission.idempotency_key != context.idempotency_key
+                    or audit_event.actor != context.actor or job.created_by != context.actor
+                    or job.job_type != "channel.update"):
+                raise _conflict("paris_repair_actor_or_claim_changed")
         if not callable(getattr(write_gate, "require_write_allowed_in_transaction", None)):
             raise _invalid_state("paris_review_repair_write_gate_invalid")
         conn = self._database.connect()
@@ -6423,6 +6438,13 @@ class SQLiteChannelStore:
                 if schema in ("paris.public_media_repair.v1", "paris.public_media_recovery.v1", "paris.public_media_validation_recovery.v1"):
                     from .public_media_reference_repository import validate_repair_evidence
                     validate_repair_evidence(conn, frozen_envelope, source)
+                    frozen_product = {"id": frozen_envelope.get("external_listing_id")}
+                if schema in ("paris.derived_media_replace.v1", "paris.stock_repair.v1"):
+                    from .paris_derived_evidence import validate_derived_media_claim, validate_stock_claim
+                    if schema == "paris.derived_media_replace.v1":
+                        validate_derived_media_claim(conn, frozen_envelope, source, bound_listing)
+                    else:
+                        validate_stock_claim(conn, frozen_envelope, source, bound_listing)
                     frozen_product = {"id": frozen_envelope.get("external_listing_id")}
                 if (not isinstance(frozen_product, dict)
                         or frozen_product.get("id") != bound_listing.external_listing_id):

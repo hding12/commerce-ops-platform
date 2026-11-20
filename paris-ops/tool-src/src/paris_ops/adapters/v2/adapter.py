@@ -103,7 +103,7 @@ _SCHEMA_PAGE_SIZE = 100
 _MAX_SCHEMA_PAGES = 100
 _MAX_SCHEMA_ITEMS = _SCHEMA_PAGE_SIZE * _MAX_SCHEMA_PAGES
 
-_SUPPORTED_SCHEMAS = frozenset({SCHEMA_PUBLISH, SCHEMA_PUBLISH_V2, SCHEMA_PUBLIC_UPDATE, SCHEMA_BFF_PATCH, "paris.review_resubmit.v1", "paris.public_media_repair.v1", "paris.public_media_recovery.v1", "paris.public_media_validation_recovery.v1"})
+_SUPPORTED_SCHEMAS = frozenset({SCHEMA_PUBLISH, SCHEMA_PUBLISH_V2, SCHEMA_PUBLIC_UPDATE, SCHEMA_BFF_PATCH, "paris.review_resubmit.v1", "paris.public_media_repair.v1", "paris.public_media_recovery.v1", "paris.public_media_validation_recovery.v1", "paris.derived_media_replace.v1", "paris.stock_repair.v1"})
 
 # 渠道状态/审核 token 集（与 parse 模块一致）。
 _APPROVAL_TOKENS = frozenset({"approved", "pending", "rejected"})
@@ -1550,6 +1550,10 @@ class ParisV2Adapter:
         envelope = parse_frozen_payload_document(repair_payload)
         return reconcile(self, account, listing, envelope)
 
+    def paris_stock_repair_snapshot(self, account, listing):
+        from .stock_repair import snapshot
+        return snapshot(self, account, listing)
+
     def public_media_repair_snapshot(self, account, listing):
         from .public_media_repair import snapshot
         return snapshot(self, account, listing)
@@ -1951,6 +1955,12 @@ class ParisV2Adapter:
 
         if schema in ("paris.public_media_repair.v1", "paris.public_media_recovery.v1", "paris.public_media_validation_recovery.v1"):
             from .public_media_repair import update
+            return update(self, account, listing, doc)
+        if schema == "paris.derived_media_replace.v1":
+            from .derived_media import update
+            return update(self, account, listing, doc)
+        if schema == "paris.stock_repair.v1":
+            from .stock_repair import update
             return update(self, account, listing, doc)
         if schema == "paris.review_resubmit.v1":
             from .review_repair import update

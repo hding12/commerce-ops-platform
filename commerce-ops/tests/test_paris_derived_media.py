@@ -1,0 +1,192 @@
+"""Contract tests for the separately reviewed Paris derivative replacement service."""
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from commerce_ops.application.channel.paris_derived_media import ParisDerivedMediaService, PROFILE, SCHEMA
+from commerce_ops.application.channel.public_media_reference import fingerprint
+from commerce_ops.application.contracts import Capability, ExecutionContext, Source, ConflictError, InvalidStateError, PermissionDeniedError
+
+
+def ctx(actor="admin", idem="key", admin=True):
+    caps = frozenset(Capability) if admin else frozenset({Capability.READ})
+    return ExecutionContext(actor=actor, source=Source.CLI, capabilities=caps, idempotency_key=idem)
+
+
+def asset(sha, role="hero", ordinal=0):
+    return SimpleNamespace(sha256=sha, role=SimpleNamespace(value=role), ordinal=ordinal, internal_sku="sku-a")
+
+
+class Gate:
+    def __init__(self): self.calls=[]; self.block=False
+    def require_write_allowed(self, context, operation):
+        self.calls.append(operation)
+        if self.block: raise PermissionDeniedError("maintenance")
+
+
+class Store:
+    def __init__(self): self.submissions=[]; self.created=[]
+    def get_account(self, key): return SimpleNamespace(channel_account_key=key, channel=SimpleNamespace(value="paris"), enabled=True)
+    def list_submissions_for_listing(self, *_): return self.submissions
+    def create_paris_derived_media_step(self, sub, job, event, context, gate):
+        self.created.append((sub,job,event)); self.submissions.append(sub); return True
+
+
+class Media:
+    def __init__(self, original, derivative_assets):
+        self.original=original; self.derivative_assets=derivative_assets
+        self.hero_query=SimpleNamespace(get=self.get_hero)
+        self.gallery_query=SimpleNamespace(get=self.get_gallery, list=lambda *_:self.derivative_assets)
+        self.hero_mutation=SimpleNamespace(execute=self.mutate)
+        self.gallery_upload=SimpleNamespace(upload=lambda command:SimpleNamespace(sha256=__import__('hashlib').sha256(command.content).hexdigest()))
+        self.gallery_query.read=lambda product, sha, context:SimpleNamespace(content=b"synthetic-media-"+sha.encode())
+        self.mutations=[]; self.heroes={original.hero_version_id:original}
+    def get_hero(self, product, version, context):
+        if version not in self.heroes:
+            from commerce_ops.application.contracts import NotFoundError
+            raise NotFoundError("missing")
+        return self.heroes[version]
+    def get_gallery(self, *args): return self.derivative_assets[0]
+    def mutate(self, command):
+        self.mutations.append(command)
+        action=command.action.value
+        if action=="clone_draft":
+            self.heroes[command.hero_version_id]=SimpleNamespace(hero_version_id=command.hero_version_id,status=SimpleNamespace(value="draft"),bindings=(),version_name="Original")
+        elif action=="set_binding":
+            hero=self.heroes[command.hero_version_id]
+            hero.bindings=tuple(hero.bindings)+(command.binding,)
+        elif action=="promote":
+            self.heroes[command.hero_version_id].status=SimpleNamespace(value="ready")
+    def hero(self, version, bindings): return SimpleNamespace(hero_version_id=version,status=SimpleNamespace(value="ready"),bindings=bindings,version_name="Original")
+
+
+class Channel:
+    def __init__(self, plan, assets, snapshot):
+        self.query=SimpleNamespace(get_plan=lambda *_:plan)
+        self.media=SimpleNamespace(reference_inputs=lambda _: (SimpleNamespace(assets=assets),None))
+        self.gate=Gate(); self.clock=lambda:datetime(2026,11,20,tzinfo=timezone.utc)
+        self.live=SimpleNamespace(query=lambda *_:SimpleNamespace(is_current=True,snapshot=SimpleNamespace(values={"paris.product.approval":"rejected"})),
+                                  public_media_repair_snapshot=lambda *_:snapshot)
+
+
+def build(monkeypatch, *, approval="rejected", rows=None, hero_matches=True):
+    import commerce_ops.application.channel.paris_derived_media as module
+    source_asset=asset("a"*64,"hero",0); detail=asset("b"*64,"detail",1); assets=[source_asset,detail]
+    plan=SimpleNamespace(channel=SimpleNamespace(value="paris"),status=SimpleNamespace(value="confirmed"),
+        hero_version_refs=("hero-original",),members=(SimpleNamespace(internal_sku="sku-a",units_per_sale=1,variant_key="variant-a"),),
+        product_key="product-a",source_revision_id="revision-a",plan_id="plan-a",channel_account_key="account-a")
+    original=SimpleNamespace(hero_version_id="hero-original",status=SimpleNamespace(value="ready"),
+        bindings=(SimpleNamespace(variant_id="variant-a",sha256=source_asset.sha256),),version_name="Source")
+    # The deterministic renderer output is used to compute the exact stored derivative facts.
+    renderer=lambda content:b"jpeg-"+content
+    derived={sha:__import__('hashlib').sha256(renderer(b"synthetic-media-"+sha.encode())).hexdigest() for sha in (source_asset.sha256,detail.sha256)}
+    media=Media(original,[])
+    hero_id='paris-'+module.fingerprint([PROFILE,plan.product_key,plan.hero_version_refs[0]])[:32]
+    bindings=(SimpleNamespace(variant_id="variant-a",sha256=derived[source_asset.sha256]),) if hero_matches else ()
+    media.heroes[hero_id]=media.hero(hero_id,bindings)
+    gallery=[SimpleNamespace(basename=module.derived_basename(a.sha256),image_format="jpeg",width=1000,height=1400,sha256=derived[a.sha256]) for a in assets]
+    media.derivative_assets=gallery; media.gallery_query.list=lambda *_:gallery
+    document={"product":{"name":"Product"},"variants":[{"skuSeller":"sku-a","medias":[]}]}
+    snapshot={"fingerprint":"c"*64,"document":document,"external_listing_id":"external-a"}
+    channel=Channel(plan,assets,snapshot); store=Store()
+    source=SimpleNamespace(submission_id="publish-a",plan_id="plan-a",channel_account_key="account-a",listing_key="listing-a",source_revision_id="revision-a",channel=__import__('commerce_ops.application.channel.accounts',fromlist=['Channel']).Channel.PARIS)
+    listing=SimpleNamespace(members=(SimpleNamespace(internal_sku="sku-a",variant_key="variant-a"),),external_listing_id="external-a",listing_key="listing-a",product_key="product-a",source_revision_id="revision-a")
+    account=SimpleNamespace(channel_account_key="account-a")
+    monkeypatch.setattr(module,"_source_submission",lambda *_:(source,account,listing,()))
+    channel.live.query=lambda *_:SimpleNamespace(is_current=True,snapshot=SimpleNamespace(values={"paris.product.approval":approval}))
+    svc=ParisDerivedMediaService(channel_media=channel,store=store,media_services=media,renderer=SimpleNamespace(render=renderer),public_base_url="https://media.example.test")
+    return svc,channel,store,plan,media
+
+
+def test_prepare_clones_ready_hero_and_replay_keeps_source_immutable(monkeypatch):
+    svc,channel,_,plan,media=build(monkeypatch)
+    media.heroes.pop(svc._hero_id(plan))
+    before=media.heroes["hero-original"].bindings
+    result=svc.prepare(ctx(),plan_id=plan.plan_id)
+    first_mutations=len(media.mutations)
+    repeated=svc.prepare(ctx("admin","another"),plan_id=plan.plan_id)
+    assert result["hero_version_id"]==repeated["hero_version_id"] and result["bindings"]==1
+    assert media.heroes["hero-original"].bindings==before
+    assert len(media.mutations)==first_mutations
+
+
+def test_preview_requires_rejected_remote_and_bound_ready_hero(monkeypatch):
+    svc,_,_,_,_=build(monkeypatch,approval="approved")
+    with pytest.raises(InvalidStateError):svc.preview(ctx(),publish_submission_id="publish-a")
+    svc,_,_,_,_=build(monkeypatch,hero_matches=False)
+    with pytest.raises(ConflictError):svc.preview(ctx(),publish_submission_id="publish-a")
+
+
+def test_preview_freezes_two_images_and_changes_only_media(monkeypatch):
+    svc,_,_,_,_=build(monkeypatch)
+    result=svc.preview(ctx(),publish_submission_id="publish-a"); env=result["envelope"]
+    assert len(env["rows"])==2
+    assert env["document"]["product"]==env["base_document"]["product"]
+    assert env["document"]["variants"][0]["medias"]!=env["base_document"]["variants"][0]["medias"]
+    assert env["expected_remote_fingerprint"]=="c"*64
+
+
+def test_confirm_gate_claim_idempotency_actor_and_fingerprint(monkeypatch):
+    svc,channel,store,_,_=build(monkeypatch); preview=svc.preview(ctx(),publish_submission_id="publish-a")
+    channel.gate.block=True
+    with pytest.raises(PermissionDeniedError):svc.confirm(ctx(),publish_submission_id="publish-a",expected_fingerprint=preview["fingerprint"])
+    channel.gate.block=False
+    with pytest.raises(ConflictError):svc.confirm(ctx(),publish_submission_id="publish-a",expected_fingerprint="f"*64)
+    assert not store.created
+    assert svc.confirm(ctx(),publish_submission_id="publish-a",expected_fingerprint=preview["fingerprint"])["replayed"] is False
+    assert svc.confirm(ctx(),publish_submission_id="publish-a",expected_fingerprint=preview["fingerprint"])["replayed"] is True
+    with pytest.raises(ConflictError):svc.confirm(ctx(actor="another"),publish_submission_id="publish-a",expected_fingerprint=preview["fingerprint"])
+    assert len(store.created)==1 and store.created[0][0].payload.payload_schema_version==SCHEMA
+
+
+def test_prepare_and_preview_reject_non_admin(monkeypatch):
+    svc,_,_,plan,_=build(monkeypatch)
+    with pytest.raises(PermissionDeniedError):svc.prepare(ctx(admin=False),plan_id=plan.plan_id)
+    with pytest.raises(PermissionDeniedError):svc.preview(ctx(admin=False),publish_submission_id="publish-a")
+
+
+def test_prepare_with_real_gallery_probe_and_hero_state_machine():
+    from dataclasses import replace
+    from io import BytesIO
+    from PIL import Image
+    from support import media_browser_fixture as fixture
+    from commerce_ops.application.media.gallery_service import GalleryUploadService, GalleryUploadCommand
+    from commerce_ops.application.media.hero_service import HeroMutationCommand, HeroMutationAction
+    from commerce_ops.application.product.hero import HeroVersionBinding
+    from commerce_ops.infrastructure.media import PillowGalleryImageProbe
+    from commerce_ops.infrastructure.media.paris_portrait import PillowParisPortraitRenderer
+    media = fixture.build_fixture_composition()
+    media.gallery_upload = GalleryUploadService(image_probe=PillowGalleryImageProbe(), existence=media.state.existence,
+        media_blobs=media.state.blob_repo, submitter=fixture.FixtureGallerySubmitter(media.state), maintenance_gate=fixture.FixtureWriteGate())
+    context = ctx()
+    product = fixture.FIXTURE_PRODUCT_KEY
+    sources=[]
+    for index,color in enumerate(('red','blue')):
+        buffer=BytesIO(); Image.new('RGB',(1254,1254),color).save(buffer,'PNG')
+        uploaded=media.gallery_upload.upload(GalleryUploadCommand(context=replace(context,idempotency_key=f'source-{index}'),
+            mutation_id=f'source-{index}',product_key=product,basename=f'synthetic-source-{index}.png',content=buffer.getvalue()))
+        sources.append(uploaded.sha256)
+    original='synthetic-source-version'
+    def mutate(action,key,**kw):
+        return media.hero_mutation.execute(HeroMutationCommand(context=replace(context,idempotency_key=key),mutation_id=key,
+            product_key=product,hero_version_id=original,action=action,**kw))
+    mutate(HeroMutationAction.CLONE_DRAFT,'source-clone',source_version_id=fixture.SEED_READY_VERSION_ID,version_name='Source-合成')
+    for variant in ('v-1001','v-1002','v-1003'):
+        mutate(HeroMutationAction.SET_BINDING,'source-bind-'+variant,binding=HeroVersionBinding(variant_id=variant,sha256=sources[0]))
+    mutate(HeroMutationAction.PROMOTE,'source-promote')
+    plan=SimpleNamespace(channel=SimpleNamespace(value='paris'),status=SimpleNamespace(value='confirmed'),
+        hero_version_refs=(original,),members=(SimpleNamespace(internal_sku='sku-a',units_per_sale=1),),
+        product_key=product,source_revision_id='rev-test',plan_id='plan-test',channel_account_key='account-test')
+    channel=Channel(plan,[asset(sources[0]),asset(sources[1],'detail',1)],{})
+    svc=ParisDerivedMediaService(channel_media=channel,store=Store(),media_services=media.bundle(),
+        renderer=PillowParisPortraitRenderer(),public_base_url='https://example.test')
+    before=media.hero_query.get(product,original,context)
+    result=svc.prepare(context,plan_id=plan.plan_id)
+    hero=media.hero_query.get(product,result['hero_version_id'],context)
+    assert hero.status.value=='ready' and len(hero.bindings)==3
+    assert hero.version_name.startswith('Paris竖版-1000x1400-')
+    assert media.hero_query.get(product,original,context)==before
+    derivatives=[g for g in media.gallery_query.list(product,context) if g.basename.startswith(PROFILE)]
+    assert len(derivatives)==2 and all((g.width,g.height,g.image_format)==(1000,1400,'jpeg') for g in derivatives)
+    assert svc.prepare(context,plan_id=plan.plan_id)==result

@@ -1599,6 +1599,23 @@ class ChannelQueryService:
             "submission",
         )
 
+    def listing_media_replacements(self, context, channel_account_key, listing_key):
+        """Local replacement history; success means API acceptance, not verified pictures."""
+        listing = self.get_listing(context, channel_account_key, listing_key)
+        records = []
+        for sub in self.list_submissions_for_listing(context, channel_account_key, listing_key):
+            if sub.payload.payload_schema_version != "paris.derived_media_replace.v1":
+                continue
+            env = json.loads(sub.payload.payload_bytes)
+            if (sub.plan_id != listing.created_from_plan_id or sub.source_revision_id != listing.source_revision_id
+                    or env.get("product_key") != listing.product_key
+                    or env.get("external_listing_id") != listing.external_listing_id
+                    or not isinstance(env.get("hero_version_id"), str)):
+                raise _state("submission", _REASON_STORE_INVALID, "invalid stored media replacement")
+            records.append({"hero_version_id": env["hero_version_id"], "submission_id": sub.submission_id,
+                            "status": sub.status.value})
+        return tuple(records)
+
     def list_submissions_for_plan(
         self, context: object, plan_id: object
     ) -> tuple[Submission, ...]:
@@ -3438,7 +3455,7 @@ class ChannelCommandService:
         if submission.payload.payload_schema_version == FORBIDDEN_DELETE_PAYLOAD_SCHEMA:
             raise _state("submission", "forbidden_delete_requires_admin_workflow",
                          "forbidden deletion cannot use generic requeue")
-        if submission.payload.payload_schema_version in ('paris.public_media_repair.v1', 'paris.public_media_recovery.v1', 'paris.public_media_validation_recovery.v1'):
+        if submission.payload.payload_schema_version in ('paris.public_media_repair.v1', 'paris.public_media_recovery.v1', 'paris.public_media_validation_recovery.v1', 'paris.derived_media_replace.v1', 'paris.stock_repair.v1'):
             raise _state('submission', 'public_media_repair_already_claimed',
                          'public media repair cannot use generic requeue')
         if submission.status is SubmissionStatus.BLOCKED:
@@ -3502,7 +3519,7 @@ class ChannelCommandService:
         if original.payload.payload_schema_version == PARIS_REVIEW_REPAIR_SCHEMA:
             raise _state("submission", "paris_review_repair_requires_admin_workflow",
                          "Paris review repair cannot use generic resubmit")
-        if original.payload.payload_schema_version in ('paris.public_media_repair.v1', 'paris.public_media_recovery.v1', 'paris.public_media_validation_recovery.v1'):
+        if original.payload.payload_schema_version in ('paris.public_media_repair.v1', 'paris.public_media_recovery.v1', 'paris.public_media_validation_recovery.v1', 'paris.derived_media_replace.v1', 'paris.stock_repair.v1'):
             raise _state('submission', 'public_media_repair_already_claimed',
                          'public media repair cannot use generic resubmit')
         if original.status not in (SubmissionStatus.FAILED, SubmissionStatus.NEEDS_REVIEW):

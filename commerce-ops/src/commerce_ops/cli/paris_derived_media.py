@@ -1,0 +1,73 @@
+"""Explicit Admin operations for stored Paris renditions and bounded stock repair."""
+import argparse
+import json
+
+
+def build_service(runtime, public_base_url):
+    from commerce_ops.application.channel.paris_derived_media import ParisDerivedMediaService
+    from commerce_ops.infrastructure.media.paris_portrait import PillowParisPortraitRenderer
+    from commerce_ops.infrastructure.sqlite import SQLiteChannelStore
+    from .media_composition import build_media_api_services
+    from .paris_public_media import build_service as build_channel_media
+    return ParisDerivedMediaService(channel_media=build_channel_media(runtime),
+        store=SQLiteChannelStore(runtime.database), media_services=build_media_api_services(runtime),
+        renderer=PillowParisPortraitRenderer(), public_base_url=public_base_url)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument('action', choices=['prepare', 'preview', 'confirm', 'stock-preview', 'stock-confirm'])
+    parser.add_argument('--plan-id')
+    parser.add_argument('--publish-submission-id')
+    parser.add_argument('--public-base-url')
+    parser.add_argument('--expected-fingerprint')
+    parser.add_argument('--idempotency-key')
+    parser.add_argument('--apply', action='store_true')
+    args = parser.parse_args(argv)
+    if args.action == 'prepare':
+        if not (args.plan_id and args.apply and args.idempotency_key):
+            parser.error('prepare requires --plan-id, --apply and --idempotency-key')
+    elif not args.publish_submission_id:
+        parser.error('a publish submission is required')
+    if args.action.endswith('confirm') and not (args.apply and args.idempotency_key and args.expected_fingerprint):
+        parser.error('confirm requires --apply, --expected-fingerprint and --idempotency-key')
+    if not args.action.startswith('stock-') and not args.public_base_url:
+        parser.error('a trusted --public-base-url is required')
+    from commerce_ops.application.contracts import ExecutionContext, Role, Source, capabilities_for_role
+    from commerce_ops.application.contracts.errors import CommerceOpsError
+    from .channel_accounts import build_default_context
+    from .bootstrap import resolve_config, open_runtime
+    try:
+        operator = build_default_context()
+        operator.authorization.require_system_operator()
+        ctx = ExecutionContext(actor=operator.actor(), source=Source.CLI,
+            capabilities=capabilities_for_role(Role.ADMIN), idempotency_key=args.idempotency_key)
+        runtime = open_runtime(resolve_config())
+        if args.action.startswith('stock-'):
+            from commerce_ops.application.channel.paris_stock_repair import ParisStockRepairService
+            from commerce_ops.infrastructure.sqlite import SQLiteChannelStore
+            from .paris_public_media import build_service as build_channel_media
+            channel = build_channel_media(runtime)
+            service = ParisStockRepairService(query=channel.query, live=channel.live,
+                store=SQLiteChannelStore(runtime.database), write_gate=runtime.maintenance_gate)
+        else:
+            service = build_service(runtime, args.public_base_url)
+        if args.action == 'prepare':
+            result = service.prepare(ctx, plan_id=args.plan_id)
+        elif args.action.endswith('confirm'):
+            result = service.confirm(ctx, publish_submission_id=args.publish_submission_id,
+                expected_fingerprint=args.expected_fingerprint)
+        else:
+            result = service.preview(ctx, publish_submission_id=args.publish_submission_id)
+        print(json.dumps({'data': result}, ensure_ascii=False))
+        return 0
+    except CommerceOpsError as exc:
+        print(json.dumps({'error': exc.to_public()}, ensure_ascii=False))
+        return 1
+    except Exception:
+        print(json.dumps({'error': {'code': 'internal_error', 'message': 'Controlled Paris repair failed'}}))
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

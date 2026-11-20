@@ -500,6 +500,14 @@ class SecurityMiddleware:
         if not self._gate.should_apply(scope):
             await self.app(scope, receive, send)
             return
+        if scope.get("path", "").startswith("/public/channel-media"):
+            err = self._gate.inspect_public_media(scope)
+            if err is not None:
+                response = JSONResponse(status_code=err.status, content=err.to_envelope())
+                await response(scope, receive, send)
+                return
+            await self.app(scope, receive, send)
+            return
         state: GateState | None
         err: ErrorResult | None
         if scope.get("path", "").startswith("/machine"):
@@ -590,6 +598,7 @@ def create_app(
     published_content_service: Any | None = None,
     published_content_catalog: Any | None = None,
     paris_content_service: Any | None = None,
+    public_derived_media_service: Any | None = None,
 ) -> FastAPI:
     """构造 Web FastAPI 应用。
 
@@ -669,6 +678,8 @@ def create_app(
     ``application.channel.ChannelMediaPreparationService``），由组合方显式提供。
     Web 层绝不隐式上传：渠道图片只经 ``.../media/actions`` 的显式 ``prepare``。
     """
+    if public_derived_media_service is not None and not callable(getattr(public_derived_media_service, "read", None)):
+        raise ConfigurationError("public derived media service is invalid")
     _validate_intake_composition(intake_services, intake_ai_scheduler)
     _validate_media_composition(media_services)
     _validate_inventory_composition(inventory_services)
@@ -753,6 +764,9 @@ def create_app(
     from .security.machine import MachineSecurityGate
     machine_gate = MachineSecurityGate(machine_identity, gate.trusted_proxy_hosts)
     app.add_middleware(SecurityMiddleware, gate=gate, machine_gate=machine_gate)
+    if public_derived_media_service is not None:
+        from .api.public_derived import create_public_derived_router
+        app.include_router(create_public_derived_router(public_derived_media_service))
     if UI_RELEASE_TYPE == "legacy":
         app.include_router(pages.router)
     else:

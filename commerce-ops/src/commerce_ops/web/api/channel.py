@@ -1888,6 +1888,9 @@ def _execute_product_listings(
                             projected["frozen_hero_version_refs"] = list(plan.hero_version_refs)
                         if frozen_packaging is not None:
                             projected["frozen_packaging"] = frozen_packaging
+        replacement_reader = getattr(query_service, "listing_media_replacements", None)
+        if callable(replacement_reader) and listing.product_key == product_key and listing.channel.value == "paris":
+            projected["media_replacements"] = list(replacement_reader(ctx, listing.channel_account_key, listing.listing_key))
         bindings = bindings_by_listing.get((listing.channel_account_key, listing.listing_key), [])
         if bindings:
             members_by_key = {member.member_key: member for member in listing.members}

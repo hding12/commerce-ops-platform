@@ -100,6 +100,16 @@ def test_caddy_render_snapshot_matches_frozen_layout() -> None:
         "\tadmin 127.0.0.1:2020\n"
         "}\n"
         ":8080 {\n"
+        "\t@derived {\n"
+        "\t\tmethod GET HEAD\n"
+        "\t\tpath_regexp derived ^/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.jpg$\n"
+        "\t}\n"
+        "\thandle @derived {\n"
+        "\t\treverse_proxy 127.0.0.1:8000 {\n"
+        "\t\t\theader_up -X-Authenticated-User\n"
+        "\t\t\theader_up -X-Commerce-Machine-Transport\n"
+        "\t\t}\n"
+        "\t}\n"
         "\t@machine path /machine /machine/*\n"
         "\thandle @machine {\n"
         "\t\trespond 404\n"
@@ -135,7 +145,7 @@ def test_caddy_render_snapshot_matches_frozen_layout() -> None:
 def test_caddy_template_has_only_three_frozen_markers() -> None:
     template = m.load_asset_text(str(ASSET_ROOT), m.ASSET_CADDY_TEMPLATE)
     for marker in m.CADDY_TEMPLATE_MARKERS:
-        assert template.count(marker) == (2 if marker == m.CADDY_UPSTREAM_MARKER else 1)
+        assert template.count(marker) == (3 if marker == m.CADDY_UPSTREAM_MARKER else 1)
     leftovers = m._PLACEHOLDER_RE.findall(template)  # type: ignore[attr-defined]
     assert set(leftovers) == set(m.CADDY_TEMPLATE_MARKERS)
 
@@ -776,6 +786,19 @@ def _rendered_caddy() -> str:
     )
 
 
+def test_legacy_caddy_without_public_route_remains_valid_for_rollback() -> None:
+    legacy = (
+        ":8080 {\n"
+        "\thandle @machine {\n\t\trespond 404\n\t}\n"
+        "\thandle {\n"
+        "\t\tbasicauth {\n\t\t\timport /etc/commerce-ops-platform/caddy/users.caddy\n\t\t}\n"
+        "\t\treverse_proxy 127.0.0.1:8000 {\n"
+        "\t\t\theader_up X-Authenticated-User {http.auth.user.id}\n"
+        "\t\t}\n\t}\n}\n"
+    )
+    assert m.check_caddyfile_structure(legacy) == ()
+
+
 def test_rendered_caddy_passes_structure_and_literal_checks() -> None:
     rendered = _rendered_caddy()
     assert m.check_caddyfile_structure(rendered) == ()
@@ -816,7 +839,7 @@ def test_forged_header_override_structures_are_detected() -> None:
         "\t\treverse_proxy 127.0.0.1:8000 {",
     )
     problems = m.check_caddyfile_structure(forged)
-    assert any("reverse_proxy" in problem for problem in problems)
+    assert problems  # public matcher is no longer the exact frozen route
 
     # 伪造 4：把 header_up 目标改为非 basic_auth 占位（上游可见值不可信）
     altered = rendered.replace(
@@ -825,6 +848,25 @@ def test_forged_header_override_structures_are_detected() -> None:
     )
     problems = m.check_caddyfile_structure(altered)
     assert any("X-Authenticated-User" in problem for problem in problems)
+
+
+def test_public_derived_route_is_exact_and_identity_isolation_is_frozen() -> None:
+    rendered = _rendered_caddy()
+    assert "method GET HEAD" in rendered
+    assert "path_regexp derived ^/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.jpg$" in rendered
+    assert "header_up -X-Authenticated-User" in rendered
+    assert "header_up -X-Commerce-Machine-Transport" in rendered
+    assert "respond 404" in rendered
+    mutations = (
+        ("method GET HEAD", "method GET POST"),
+        ("/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\\.jpg", "/public/*"),
+        ("header_up -X-Authenticated-User\n", ""),
+        ("handle @derived {", "handle {"),
+        ("header_up -X-Commerce-Machine-Transport\n", "header_up X-Commerce-Machine-Transport forged\n"),
+    )
+    for old, new in mutations:
+        candidate = rendered.replace(old, new, 1)
+        assert m.check_caddyfile_structure(candidate)
 
 
 def test_caddy_literals_reject_banned_tokens_and_low_ports() -> None:

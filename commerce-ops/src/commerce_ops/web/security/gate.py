@@ -152,6 +152,27 @@ class SecurityGate:
             return False
         return True
 
+    def inspect_public_media(self, scope: dict[str, Any]) -> ErrorResult | None:
+        """Validate the intentionally identity-free derived-media GET/HEAD surface."""
+        path = scope.get("path", "")
+        if not isinstance(path, str) or re.fullmatch(
+            r"/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\.jpg", path
+        ) is None:
+            return _error(404, ErrorCode.NOT_FOUND, "not_found")
+        if scope.get("method") not in {"GET", "HEAD"}:
+            return _error(404, ErrorCode.NOT_FOUND, "not_found")
+        if scope.get("query_string", b"") not in (b"", None):
+            return _error(404, ErrorCode.NOT_FOUND, "not_found")
+        headers = scope.get("headers") or []
+        host = _single_header(headers, HOST_HEADER)
+        if not host or host not in self._allowed_hosts:
+            return _error(404, ErrorCode.NOT_FOUND, "not_found")
+        client = scope.get("client")
+        if (client is None or not isinstance(client, (tuple, list)) or not client
+                or str(client[0]).lower() not in self._trusted_proxy_hosts):
+            return _error(404, ErrorCode.NOT_FOUND, "not_found")
+        return None
+
     def inspect(self, scope: dict[str, Any]) -> tuple[GateState | None, ErrorResult | None]:
         """检查请求 scope；返回 (state, None) 或 (None, err)。"""
         headers = scope.get("headers") or []

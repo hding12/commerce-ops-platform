@@ -1134,6 +1134,10 @@ class Runtime:
             sales_packaging = self._sales_packaging
         from commerce_ops.application.system.machine_identity import MachineIdentityService
         from commerce_ops.infrastructure.sqlite.machine_identity import SQLiteMachineIdentityStore
+        from commerce_ops.application.media.public_derived import PublicDerivedMediaService
+        from commerce_ops.infrastructure.sqlite import SQLiteChannelStore
+        public_derived = PublicDerivedMediaService(SQLiteChannelStore(self.database),
+            media_services.gallery_query, media_services.hero_query)
         return WebDependencies(
             resolve_user_role=self._user_resolver,
             csrf_secret=csrf_secret,
@@ -1158,6 +1162,7 @@ class Runtime:
             catalog_classification=catalog_classification,
             sales_packaging=sales_packaging,
             machine_identity=MachineIdentityService(SQLiteMachineIdentityStore(self.database)),
+            public_derived_media_service=public_derived,
         )
 
     def worker_bundle(self) -> "WorkerBundle":
@@ -1209,6 +1214,7 @@ class WebDependencies:
     catalog_classification: Any | None = None
     sales_packaging: Any | None = None
     machine_identity: Any | None = None
+    public_derived_media_service: Any | None = None
     size_measurements: Any | None = None
 
     def to_create_app_kwargs(self) -> dict[str, Any]:
@@ -1237,6 +1243,7 @@ class WebDependencies:
             "catalog_classification": self.catalog_classification,
             "sales_packaging": self.sales_packaging,
             "machine_identity": self.machine_identity,
+            "public_derived_media_service": self.public_derived_media_service,
         }
 
     def __repr__(self) -> str:

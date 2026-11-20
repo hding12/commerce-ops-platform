@@ -37,3 +37,13 @@ it("does not turn failed or denied queries into zero usage and retries read-only
  await screen.findByText("合成店铺 A");
  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
 });
+it("shows a derivative replacement separately without claiming verified live images", () => {
+ const changed = {...payload.data.listings[0], media_replacements: [{hero_version_id:"paris-version", submission_id:"dmr-synthetic", status:"succeeded"}]};
+ const index = parseProductChannelIndex({data:{...payload.data,listings:[changed]}}, "p")!;
+ render(<MemoryRouter><HeroShopUsage heroId="paris-version" usage={{productKey:"p",index,retry:vi.fn()}} /></MemoryRouter>);
+ expect(screen.getByText("图片替换记录")).toBeVisible();
+ expect(screen.getByText("已提交，待核验渠道图片")).toBeVisible();
+ expect(screen.getByRole("link",{name:"EXT-1"})).toBeVisible();
+ expect(index.listings[0]?.frozen_hero_version_refs).toEqual(["h1"]);
+ expect(parseProductChannelIndex({data:{...payload.data,listings:[{...changed,media_replacements:[{hero_version_id:42}]}]}},"p")).toBeNull();
+});

@@ -1,0 +1,180 @@
+"""Persist deterministic Paris derivatives in Gallery/Hero before one-shot replacement."""
+import hashlib
+import json
+from copy import deepcopy
+from dataclasses import replace
+from urllib.parse import urlsplit
+
+from commerce_ops.application.audit import AuditEvent, AuditResult
+from commerce_ops.application.contracts import Capability, ConflictError, InvalidStateError, NotFoundError
+from commerce_ops.application.media.gallery_service import GalleryUploadCommand
+from commerce_ops.application.media.hero_service import HeroMutationCommand, HeroMutationAction
+from commerce_ops.application.product.hero import HeroVersionBinding
+from .paris_review_repair import _require_admin_cli as _require_admin
+from .paris_review_repair import _source_submission
+from .public_media_reference import fingerprint
+from .payload import FrozenPayload, canonical_json_bytes
+from .submissions import Submission, SubmissionOperation
+from .jobs import Job
+from .services import CHANNEL_WRITE_OPERATION, JOB_TYPE_UPDATE
+
+SCHEMA = 'paris.derived_media_replace.v1'
+PROFILE = 'paris-portrait-v1'
+
+
+def derived_basename(source_sha):
+    return f'{PROFILE}-{source_sha}.jpg'
+
+
+class ParisDerivedMediaService:
+    def __init__(self, *, channel_media, store, media_services, renderer, public_base_url):
+        self.channel, self.store, self.media, self.renderer = channel_media, store, media_services, renderer
+        parts = urlsplit(public_base_url)
+        if (parts.scheme != 'https' or not parts.hostname or parts.username or parts.password
+                or parts.port not in (None, 443) or parts.path not in ('', '/') or parts.query or parts.fragment):
+            raise InvalidStateError('a trusted HTTPS delivery origin is required')
+        self.origin = public_base_url.rstrip('/')
+
+    def _plan(self, ctx, plan_id):
+        _require_admin(ctx)
+        plan = self.channel.query.get_plan(ctx, plan_id)
+        account = self.store.get_account(plan.channel_account_key)
+        if (account is None or not account.enabled or account.channel.value != 'paris'
+                or plan.channel.value != 'paris' or plan.status.value != 'confirmed'
+                or len(plan.hero_version_refs) != 1 or len(plan.members) != 1
+                or not plan.members[0].internal_sku or plan.members[0].units_per_sale != 1):
+            raise InvalidStateError('a single-SKU confirmed Paris plan with one hero version is required')
+        return plan
+
+    def _hero_id(self, plan):
+        return 'paris-' + fingerprint([PROFILE, plan.product_key, plan.hero_version_refs[0]])[:32]
+
+    def _context(self, ctx, product, stage):
+        return replace(ctx, idempotency_key='paris-derive-' + fingerprint([product, PROFILE, stage]))
+
+    def _derive(self, ctx, product, source_sha):
+        content = self.media.gallery_query.read(product, source_sha, ctx)
+        rendered = self.renderer.render(content.content)
+        expected = hashlib.sha256(rendered).hexdigest()
+        command = GalleryUploadCommand(context=self._context(ctx, product, source_sha),
+            mutation_id='pdg-' + fingerprint([product, PROFILE, source_sha]), product_key=product,
+            basename=derived_basename(source_sha), content=rendered)
+        result = self.media.gallery_upload.upload(command)
+        if result.sha256 != expected:
+            raise ConflictError('the derivative encoding differs from the stored profile')
+        return expected
+
+    def prepare(self, ctx, *, plan_id):
+        plan = self._plan(ctx, plan_id)
+        if Capability.PRODUCT_WRITE not in ctx.capabilities:
+            from commerce_ops.application.contracts import PermissionDeniedError
+            raise PermissionDeniedError('derivative preparation requires product write')
+        self.channel.gate.require_write_allowed(ctx, 'media.hero.mutate')
+        product = plan.product_key
+        original = self.media.hero_query.get(product, plan.hero_version_refs[0], ctx)
+        if original.status.value not in ('ready', 'archived'):
+            raise InvalidStateError('the source hero must be immutable')
+        bindings = {b.variant_id: self._derive(ctx, product, b.sha256) for b in original.bindings}
+        selected, _ = self.channel.media.reference_inputs(plan)
+        for asset in selected.assets:
+            self._derive(ctx, product, asset.sha256)
+        hero_id = self._hero_id(plan)
+        def mutate(action, stage, **kw):
+            return self.media.hero_mutation.execute(HeroMutationCommand(action=action,
+                context=self._context(ctx, product, [hero_id, stage]), mutation_id='pdh-'+fingerprint([hero_id, stage]),
+                product_key=product, hero_version_id=hero_id, **kw))
+        try:
+            hero = self.media.hero_query.get(product, hero_id, ctx)
+        except NotFoundError:
+            source_name = ''.join(c if c.isalnum() or c in '-_' else '-' for c in original.version_name)
+            mutate(HeroMutationAction.CLONE_DRAFT, 'clone', source_version_id=original.hero_version_id,
+                   version_name='Paris竖版-1000x1400-'+source_name[:30])
+            hero = self.media.hero_query.get(product, hero_id, ctx)
+        if hero.status.value == 'draft':
+            for variant, sha in bindings.items():
+                mutate(HeroMutationAction.SET_BINDING, ['bind', variant, sha],
+                       binding=HeroVersionBinding(variant_id=variant, sha256=sha))
+            mutate(HeroMutationAction.PROMOTE, 'promote')
+            hero = self.media.hero_query.get(product, hero_id, ctx)
+        if hero.status.value != 'ready' or {b.variant_id:b.sha256 for b in hero.bindings} != bindings:
+            raise ConflictError('the derived hero version no longer matches its source')
+        return {'product_key':product, 'hero_version_id':hero_id, 'source_hero_version_id':original.hero_version_id,
+                'profile':PROFILE, 'bindings':len(bindings)}
+
+    def preview(self, ctx, *, publish_submission_id):
+        _require_admin(ctx)
+        source, account, listing, _ = _source_submission(self.store, publish_submission_id)
+        plan = self._plan(ctx, source.plan_id)
+        if (plan.channel_account_key != source.channel_account_key
+                or plan.source_revision_id != source.source_revision_id
+                or plan.product_key != listing.product_key
+                or listing.source_revision_id != source.source_revision_id):
+            raise ConflictError('the original publish identity changed')
+        hero_id = self._hero_id(plan)
+        hero = self.media.hero_query.get(plan.product_key, hero_id, ctx)
+        if hero.status.value != 'ready':
+            raise InvalidStateError('the Paris derivative hero must first be ready')
+        gallery = self.media.gallery_query.list(plan.product_key, ctx)
+        selected, _ = self.channel.media.reference_inputs(plan)
+        assets = sorted(selected.assets, key=lambda a:(a.role.value != 'hero', a.ordinal))
+        if len(listing.members) != 1 or not 2 <= len(assets) <= 10:
+            raise InvalidStateError('replacement requires two to ten images for one exact SKU')
+        sid = 'dmr-' + fingerprint([source.submission_id, PROFILE, hero_id])[:24]
+        rows=[]
+        for position, asset in enumerate(assets, 1):
+            matches=[g for g in gallery if g.basename==derived_basename(asset.sha256)]
+            if len(matches)!=1:
+                raise InvalidStateError('the source image has no unique stored derivative')
+            derived=matches[0]
+            if (derived.image_format!='jpeg' or (derived.width,derived.height)!=(1000,1400)
+                    or derived.sha256==asset.sha256 or asset.internal_sku!=listing.members[0].internal_sku):
+                raise InvalidStateError('invalid stored derivative facts')
+            if asset.role.value=='hero' and not any(b.variant_id==listing.members[0].variant_key and b.sha256==derived.sha256 for b in hero.bindings):
+                raise ConflictError('the hero binding differs from the selected derivative')
+            rows.append({'source_sha256':asset.sha256,'sha256':derived.sha256,
+                'internal_sku':asset.internal_sku,'role':asset.role.value,'position':position,
+                'public_url':f'{self.origin}/public/channel-media/{sid}/{derived.sha256}.jpg'})
+        live=self.channel.live.query(account,listing)
+        if not live.is_current or live.snapshot.values.get('paris.product.approval')!='rejected':
+            raise InvalidStateError('only a currently rejected listing can be repaired')
+        snapshot=self.channel.live.public_media_repair_snapshot(account,listing)
+        document=deepcopy(snapshot['document'])
+        document['variants'][0]['medias']=[{'position':r['position'],'src':r['public_url'],'name':r['sha256']+'.jpg'} for r in rows]
+        envelope={'profile':PROFILE,'product_key':plan.product_key,'hero_version_id':hero_id,
+            'source_hero_version_id':plan.hero_version_refs[0], 'source_revision_id':plan.source_revision_id,
+            'publish_submission_id':source.submission_id,'external_listing_id':listing.external_listing_id,
+            'submission_id':sid,'delivery_origin':self.origin,'rows':rows,
+            'expected_remote_fingerprint':snapshot['fingerprint'], 'base_document':snapshot['document'],'document':document}
+        return {'fingerprint':fingerprint(envelope),'envelope':envelope}
+
+    def confirm(self, ctx, *, publish_submission_id, expected_fingerprint):
+        _require_admin(ctx)
+        if not ctx.idempotency_key:
+            raise InvalidStateError('an idempotency key is required')
+        self.channel.gate.require_write_allowed(ctx, CHANNEL_WRITE_OPERATION)
+        source,account,listing,_=_source_submission(self.store,publish_submission_id)
+        for old in self.store.list_submissions_for_listing(account.channel_account_key,listing.listing_key):
+            if old.payload.payload_schema_version==SCHEMA:
+                frozen=json.loads(old.payload.payload_bytes)
+                if (old.created_by!=ctx.actor or old.idempotency_key!=ctx.idempotency_key
+                        or frozen.get('preview_fingerprint')!=expected_fingerprint):
+                    raise ConflictError('this listing already has a derivative replacement claim')
+                return {'submission_id':old.submission_id,'replayed':True}
+        preview=self.preview(ctx,publish_submission_id=publish_submission_id)
+        if preview['fingerprint']!=expected_fingerprint:
+            raise ConflictError('the remote product or derived images changed after preview')
+        envelope={**preview['envelope'],'preview_fingerprint':expected_fingerprint}
+        now=self.channel.clock();sid=envelope['submission_id']
+        payload=FrozenPayload(canonical_json_bytes(envelope),SCHEMA,frozen_at=now)
+        submission=Submission(submission_id=sid,channel=source.channel,channel_account_key=source.channel_account_key,
+            operation=SubmissionOperation.UPDATE,listing_key=source.listing_key,payload=payload,
+            created_by=ctx.actor,created_at=now,plan_id=source.plan_id,source_revision_id=source.source_revision_id,
+            idempotency_key=ctx.idempotency_key,resubmits_submission_id=source.submission_id).queue(at=now)
+        job=Job(job_id=sid+'.job.1',job_type=JOB_TYPE_UPDATE,submission_id=sid,created_by=ctx.actor,created_at=now)
+        event=AuditEvent.from_context(ctx,event_id='audit-'+sid,action='channel.paris_derived_media.replace',
+            object_type='channel.listing',object_id=listing.listing_key,result=AuditResult.SUCCESS,occurred_at=now,
+            reason='Use stored Paris portrait derivatives on the original listing',
+            change_summary={'submission_id':sid,'hero_version_id':envelope['hero_version_id'],
+                            'preview_fingerprint':expected_fingerprint,'payload_sha256':payload.payload_sha256})
+        self.store.create_paris_derived_media_step(submission,job,event,ctx,self.channel.gate)
+        return {'submission_id':sid,'replayed':False}

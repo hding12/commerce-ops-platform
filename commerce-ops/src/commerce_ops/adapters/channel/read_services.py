@@ -308,6 +308,9 @@ class ChannelReadServices:
         self._require_same_identity(account, listing)
         return self._bridge_for(account.channel).public_picture_variants(account, listing, picture_id)
 
+    def paris_stock_repair_snapshot(self, account, listing):
+        return self._bridge_for(account.channel).paris_stock_repair_snapshot(account, listing)
+
     def public_media_repair_snapshot(self, account, listing):
         self._require_same_identity(account, listing)
         return self._bridge_for(account.channel).public_media_repair_snapshot(account, listing)

@@ -1,0 +1,151 @@
+"""Real SQLite atomic claims for stored renditions and bounded stock restoration."""
+import json
+from copy import deepcopy
+from dataclasses import replace
+from datetime import timedelta
+import pytest
+from commerce_ops.application.audit import AuditEvent, AuditResult
+from commerce_ops.application.channel.payload import FrozenPayload, canonical_json_bytes
+from commerce_ops.application.channel.submissions import Submission, SubmissionOperation
+from commerce_ops.application.channel.jobs import Job
+from commerce_ops.application.channel.accounts import Channel
+from commerce_ops.application.contracts.errors import ConflictError, InvalidStateError, PermissionDeniedError
+from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
+from commerce_ops.infrastructure.sqlite.paris_derived_evidence import _fingerprint
+from test_paris_review_repair_sqlite import _admin, _prepare, Gate
+
+
+def _case(tmp_path, kind):
+    db,store,_,audit,source,listing=_prepare(tmp_path)
+    plan=store.get_plan(source.plan_id);member=listing.members[0];now=source.created_at
+    sid=('dmr-' if kind=='derived' else 'psr-')+'a'*24
+    env={'publish_submission_id':source.submission_id,'external_listing_id':listing.external_listing_id}
+    if kind=='stock':
+        row={'internal_sku':member.internal_sku,'external_variant_id':member.external_variant_id,
+             'seller_sku':member.effective_seller_sku,'marketplace_sku':'MK-SYNTHETIC','quantity':0}
+        identity={'external_listing_id':listing.external_listing_id,'rows':[row]}
+        snapshot={**identity,'fingerprint':_fingerprint(identity)}
+        env.update(base_snapshot=snapshot,expected_remote_fingerprint=snapshot['fingerprint'],
+            rows=[{**row,'current_quantity':0,'target_quantity':plan.members[0].publish_quantity}])
+        schema='paris.stock_repair.v1';method=store.create_paris_stock_repair_step
+    else:
+        from commerce_ops.infrastructure.sqlite import SQLiteHeroVersionRepository
+        from commerce_ops.infrastructure.sqlite.gallery_repository import SQLiteProductGalleryRepository
+        from commerce_ops.application.media.assets import ProductGalleryAsset
+        from commerce_ops.application.media.hero import HeroVersion
+        from commerce_ops.application.product.hero import HeroVersionBinding
+        from test_sqlite_hero_repository import _seed_mutation
+        gallery=SQLiteProductGalleryRepository(db);heroes=SQLiteHeroVersionRepository(db)
+        for sha,basename,width,height in [('a'*64,'source-a.png',1254,1254),('b'*64,'source-b.png',1254,1254),
+                ('c'*64,'paris-portrait-v1-'+('a'*64)+'.jpg',1000,1400),('d'*64,'paris-portrait-v1-'+('b'*64)+'.jpg',1000,1400)]:
+            gallery.register(ProductGalleryAsset(product_key=plan.product_key,sha256=sha,basename=basename,
+                image_format='jpeg' if basename.endswith('.jpg') else 'png',width=width,height=height,byte_size=1000,
+                created_by='admin:test',created_at=now))
+        for hero_id,sha in [(plan.hero_version_refs[0],'a'*64),('paris-derived','c'*64)]:
+            mid='hero-'+hero_id;_seed_mutation(db,mid)
+            draft=HeroVersion(hero_version_id=hero_id,product_key=plan.product_key,version_name=hero_id,
+                created_by='admin:test',created_at=now,bindings=(HeroVersionBinding(variant_id=member.variant_key,sha256=sha),))
+            heroes.create_draft(draft,source_mutation_id=mid)
+            heroes.save(draft,draft.promote(active_variant_ids=[member.variant_key],at=now+timedelta(seconds=1)))
+        origin='https://example.test';rows=[]
+        for i,(src,target) in enumerate([('a'*64,'c'*64),('b'*64,'d'*64)],1):
+            rows.append(dict(source_sha256=src,sha256=target,internal_sku=member.internal_sku,position=i,
+                role='hero' if i==1 else 'detail',public_url=f'{origin}/public/channel-media/{sid}/{target}.jpg'))
+        base={'product':{'name':'Synthetic','sellerSku':'seller-parent','category':'cat','familyId':'fam','attributes':[]},
+              'variants':[{'skuSeller':member.effective_seller_sku,'status':'DISABLED','attributes':[],'medias':[]}]}
+        doc=deepcopy(base);doc['variants'][0]['medias']=[{'position':r['position'],'src':r['public_url'],'name':r['sha256']+'.jpg'} for r in rows]
+        env.update(profile='paris-portrait-v1',product_key=plan.product_key,hero_version_id='paris-derived',
+            source_hero_version_id=plan.hero_version_refs[0],source_revision_id=source.source_revision_id,
+            submission_id=sid,delivery_origin=origin,rows=rows,base_document=base,document=doc,expected_remote_fingerprint='e'*64)
+        schema='paris.derived_media_replace.v1';method=store.create_paris_derived_media_step
+    env['preview_fingerprint']=_fingerprint(env)
+    ctx=_admin('claim-'+kind)
+    sub=Submission(submission_id=sid,channel=Channel.PARIS,channel_account_key=source.channel_account_key,
+        operation=SubmissionOperation.UPDATE,listing_key=source.listing_key,payload=FrozenPayload(canonical_json_bytes(env),schema,frozen_at=now),
+        created_by=ctx.actor,created_at=now,plan_id=source.plan_id,source_revision_id=source.source_revision_id,
+        idempotency_key=ctx.idempotency_key,resubmits_submission_id=source.submission_id).queue(at=now)
+    job=Job(job_id=sid+'.job.1',job_type='channel.update',submission_id=sid,created_by=ctx.actor,created_at=now)
+    event=AuditEvent.from_context(ctx,event_id='audit-'+sid,action='channel.paris_repair.confirm',object_type='channel.listing',
+        object_id=listing.listing_key,result=AuditResult.SUCCESS,occurred_at=now)
+    return db,store,audit,method,sub,job,event,ctx,env
+
+
+@pytest.mark.parametrize('kind',['derived','stock'])
+def test_real_claim_success_replay_and_actor_binding(tmp_path,kind):
+    db,store,audit,method,sub,job,event,ctx,_=_case(tmp_path,kind)
+    assert method(sub,job,event,ctx,Gate()) is True
+    assert store.get_submission(sub.submission_id)==sub and store.list_jobs_for_submission(sub.submission_id)==(job,)
+    assert len(audit.list(limit=20))==1
+    assert method(sub,job,event,ctx,Gate()) is False
+    with pytest.raises(ConflictError):method(sub,job,event,replace(ctx,actor='other-admin'),Gate())
+    with pytest.raises(ConflictError):method(sub,job,event,replace(ctx,idempotency_key='different'),Gate())
+    second=replace(sub,submission_id=sub.submission_id+'x')
+    second_job=replace(job,job_id=second.submission_id+'.job.1',submission_id=second.submission_id)
+    with pytest.raises(ConflictError):method(second,second_job,event,ctx,Gate())
+
+
+@pytest.mark.parametrize('kind',['derived','stock'])
+@pytest.mark.parametrize('failure',['gate','audit','unknown'])
+def test_real_claim_failure_rolls_back_all_new_rows(tmp_path,monkeypatch,kind,failure):
+    db,store,audit,method,sub,job,event,ctx,_=_case(tmp_path,kind);gate=Gate()
+    if failure=='gate':
+        def deny(*args):raise PermissionDeniedError('maintenance')
+        gate.require_write_allowed_in_transaction=deny
+    elif failure=='audit':
+        def fail(*args):raise RuntimeError('synthetic audit failure')
+        monkeypatch.setattr(SQLiteAuditEventRepository,'append_locked',fail)
+    else:
+        import commerce_ops.application.channel as ch
+        old=replace(sub,submission_id='unsettled-other',payload=FrozenPayload(b'{}','paris.bff_patch.v1',frozen_at=sub.created_at))
+        old=old.send_started(at=sub.created_at)
+        attempt=ch.SubmissionAttempt(attempt_id='other-attempt',submission_id=old.submission_id,sequence=1,kind=ch.AttemptKind.SEND,
+            outcome=ch.AttemptOutcome.UNKNOWN,started_at=sub.created_at,finished_at=sub.created_at,
+            uncertain_reason=ch.UncertainReason.RESPONSE_LOST, exchange=ch.SanitizedExchange(request_headers={},occurred_at=sub.created_at))
+        store.save_submission(old.mark_unknown(attempt))
+    with pytest.raises((ConflictError,PermissionDeniedError,RuntimeError)):method(sub,job,event,ctx,gate)
+    assert store.get_submission(sub.submission_id) is None and not store.list_jobs_for_submission(sub.submission_id)
+    assert not audit.list(limit=20)
+
+
+@pytest.mark.parametrize('kind',['derived','stock'])
+@pytest.mark.parametrize('change',['identity','fact','account'])
+def test_claim_revalidates_frozen_facts_inside_transaction(tmp_path,kind,change):
+    db,store,audit,method,sub,job,event,ctx,env=_case(tmp_path,kind)
+    if change=='account':
+        from commerce_ops.application.channel.accounts import ChannelAccountStatus
+        store.save_account(replace(store.get_account(sub.channel_account_key),status=ChannelAccountStatus.DISABLED))
+    else:
+        if change=='identity':env['external_listing_id']='other-listing'
+        elif kind=='derived':env['document']['product']['name']='changed'
+        else:env['rows'][0]['target_quantity']+=1
+        env['preview_fingerprint']=_fingerprint({k:v for k,v in env.items() if k!='preview_fingerprint'})
+        sub=replace(sub,payload=FrozenPayload(canonical_json_bytes(env),sub.payload.payload_schema_version,frozen_at=sub.created_at))
+    with pytest.raises((ConflictError,InvalidStateError)):method(sub,job,event,ctx,Gate())
+    assert store.get_submission(sub.submission_id) is None and not audit.list(limit=20)
+
+
+@pytest.mark.parametrize('kind',['derived','stock'])
+@pytest.mark.parametrize('ambiguous',[False,True])
+def test_worker_sends_once_and_generic_retry_stays_blocked(tmp_path,kind,ambiguous):
+    from test_channel_store_sqlite import AdapterHarness, SqliteAvailabilityPort, _MonotonicClock
+    from commerce_ops.worker import ChannelWorker
+    from commerce_ops.application.channel.services import ChannelCommandService, ChannelQueryService
+    from commerce_ops.application.channel.adapter import ListingUpdateResult
+    db,store,_,method,sub,job,event,ctx,_=_case(tmp_path,kind)
+    method(sub,job,event,ctx,Gate())
+    before=store.get_plan(sub.plan_id)
+    result=TimeoutError('synthetic timeout') if ambiguous else ListingUpdateResult(external_listing_id='EXT-1',platform_status='media_pending')
+    adapter=AdapterHarness(on_update=result)
+    worker=ChannelWorker(store=store,adapters={Channel.PARIS:adapter},availability=SqliteAvailabilityPort(db),write_gate=Gate(),clock=_MonotonicClock(3000))
+    assert worker.run_once()
+    saved=store.get_submission(sub.submission_id)
+    assert saved.status.value==('unknown' if ambiguous else 'succeeded')
+    assert sum(call[0]=='update' for call in adapter.calls)==1
+    worker.run_once()
+    assert sum(call[0]=='update' for call in adapter.calls)==1
+    assert store.get_plan(sub.plan_id)==before
+    if kind=='derived':
+        records=ChannelQueryService(store=store).listing_media_replacements(ctx,sub.channel_account_key,sub.listing_key)
+        assert records==({'hero_version_id':'paris-derived','submission_id':sub.submission_id,'status':saved.status.value},)
+    commands=ChannelCommandService(store=store,write_gate=Gate())
+    with pytest.raises(InvalidStateError):commands.requeue_submission(ctx,submission_id=sub.submission_id)

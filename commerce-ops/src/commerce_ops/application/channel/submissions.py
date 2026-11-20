@@ -704,6 +704,8 @@ _GENERIC_RESUBMIT_EXCLUDED_SCHEMAS = frozenset({
     "paris.public_media_repair.v1",
     "paris.public_media_recovery.v1",
     "paris.public_media_validation_recovery.v1",
+    "paris.derived_media_replace.v1",
+    "paris.stock_repair.v1",
 })
 
 

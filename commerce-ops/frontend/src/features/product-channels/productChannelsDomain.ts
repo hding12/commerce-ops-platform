@@ -19,6 +19,7 @@ export type ChannelListing = UnknownRecord & {
   members: ListingMember[];
   frozen_plan_members?: UnknownRecord[];
   frozen_hero_version_refs?: string[];
+  media_replacements?: Array<{ hero_version_id: string; submission_id: string; status: string }>;
   effective_members?: UnknownRecord[];
 };
 export type ChannelAccount = UnknownRecord & { channel_account_key: string; channel: string; display_name: string; status: string };
@@ -53,6 +54,7 @@ function parseListing(value: unknown): ChannelListing | null {
   const members = value.members.map(parseMember);
   if (members.some((item) => item === null)) return null;
   if (value.frozen_hero_version_refs !== undefined && (!Array.isArray(value.frozen_hero_version_refs) || !value.frozen_hero_version_refs.every(nonEmpty))) return null;
+  if (value.media_replacements !== undefined && (!Array.isArray(value.media_replacements) || !value.media_replacements.every(row => record(row) && nonEmpty(row.hero_version_id) && nonEmpty(row.submission_id) && ["queued", "sending", "succeeded", "unknown", "failed", "reconciling", "needs_review", "canceled"].includes(String(row.status))))) return null;
   if (value.frozen_plan_members !== undefined && (!Array.isArray(value.frozen_plan_members) || !value.frozen_plan_members.every(record))) return null;
   if (value.effective_members !== undefined && (!Array.isArray(value.effective_members) || !value.effective_members.every(record))) return null;
   return { ...value, members: members as ListingMember[] } as ChannelListing;

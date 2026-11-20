@@ -6,6 +6,16 @@
 	admin 127.0.0.1:2020
 }
 __CADDY_PUBLIC_ADDR__ {
+	@derived {
+		method GET HEAD
+		path_regexp derived ^/public/channel-media/dmr-[0-9a-f]{24}/[0-9a-f]{64}\.jpg$
+	}
+	handle @derived {
+		reverse_proxy __CADDY_UPSTREAM__ {
+			header_up -X-Authenticated-User
+			header_up -X-Commerce-Machine-Transport
+		}
+	}
 	@machine path /machine /machine/*
 	handle @machine {
 		respond 404
