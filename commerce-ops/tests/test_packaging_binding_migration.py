@@ -6,12 +6,12 @@ import sqlite3
 from commerce_ops.infrastructure.sqlite import SQLiteDatabase, get_migrations
 
 
-def test_binding_migration_is_registered_at_tail_and_creates_append_only_tables(tmp_path):
+def test_binding_migration_is_registered_and_creates_append_only_tables(tmp_path):
     database = SQLiteDatabase(tmp_path / "synthetic.sqlite")
-    assert database.migrate()[-1] == 53
-    assert database.schema_version() == 53
+    assert database.migrate()[-1] == 54
+    assert database.schema_version() == 54
     assert database.migrate() == ()
-    migration = get_migrations()[-1]
+    migration = next(m for m in get_migrations() if m.version == 53)
     assert migration.name == "create-explicit-fixed-bundle-binding-batches"
     conn = database.connect()
     try:

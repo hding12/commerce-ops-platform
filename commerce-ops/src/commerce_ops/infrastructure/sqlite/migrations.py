@@ -298,6 +298,7 @@ from .costing_migration import COSTING_MIGRATION
 from .sales_origins_migration import SALES_ORIGINS_MIGRATION
 from .published_content_migration import PUBLISHED_CONTENT_MIGRATION
 from .channel_media_retry_migration import CHANNEL_MEDIA_RETRY_MIGRATION
+from .public_media_reference_migration import PUBLIC_MEDIA_REFERENCE_MIGRATION
 from .optional_attribute_tasks_migration import OPTIONAL_ATTRIBUTE_TASKS_MIGRATION
 
 # ---------------------------------------------------------------- 台账表
@@ -4524,6 +4525,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
     ),
     SchemaMigration(version=52, name="create-existing-listing-packaging-bindings", statements=PACKAGING_BINDING_MIGRATION),
     SchemaMigration(version=53, name="create-explicit-fixed-bundle-binding-batches", statements=FIXED_BUNDLE_BINDING_BATCH_MIGRATION),
+    SchemaMigration(version=54, name="create-explicit-public-media-references", statements=PUBLIC_MEDIA_REFERENCE_MIGRATION),
 )
 
 

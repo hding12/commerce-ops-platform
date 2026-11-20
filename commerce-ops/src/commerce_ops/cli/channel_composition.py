@@ -625,6 +625,7 @@ def _build_media_preparation(
             (Channel.PARIS, paris_uploader),
         ),
     )
+    from commerce_ops.infrastructure.sqlite.public_media_reference_repository import SQLitePublicMediaReferenceRepository
     return ChannelMediaPreparationService(
         resolver=selection_resolver,
         repository=media_repository,
@@ -633,6 +634,7 @@ def _build_media_preparation(
         clock=clock_now,
         plan_reader=plan_reader,
         write_gate=runtime.maintenance_gate,
+        public_references=SQLitePublicMediaReferenceRepository(runtime.database, clock=clock_now),
     )
 
 

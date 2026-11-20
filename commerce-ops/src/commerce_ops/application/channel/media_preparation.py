@@ -1049,17 +1049,21 @@ def compile_external_picture_mapping(
             "the media selection does not cover every plan member identity",
         )
 
+    from .public_media_reference import ExistingPublicMediaReference
+
     pictures_by_sku: dict[str, list[str]] = {}
     for member in plan.members:
         sku_assets = [asset for asset in selection.assets if asset.identity_key == member.sale_key]
         sku_pictures: list[str] = []
         for asset in sku_assets:
             record = upload_records.get(asset.sha256)
-            if record is None or not isinstance(record, ChannelMediaUploadRecord):
+            if record is None or not isinstance(record, (ChannelMediaUploadRecord, ExistingPublicMediaReference)):
                 raise NotFoundError(
                     "a channel media upload record was not found for a selected asset",
                     details={"field": "upload_record", "reason": "upload_record_not_found"},
                 )
+            if isinstance(record, ExistingPublicMediaReference):
+                record.require_binding(plan)
             if record.status is not UploadStatus.READY:
                 reason = {
                     UploadStatus.PENDING: "upload_pending",

@@ -156,7 +156,7 @@ class ChannelMediaPreparationService:
 
     __slots__ = (
         "_resolver", "_repository", "_uploader", "_upload_id_factory", "_clock",
-        "_plan_reader", "_write_gate",
+        "_plan_reader", "_write_gate", "_public_references",
     )
 
     def __init__(
@@ -169,6 +169,7 @@ class ChannelMediaPreparationService:
         clock: object,
         plan_reader: object | None = None,
         write_gate: object | None = None,
+        public_references: object | None = None,
     ) -> None:
         """注入已冻结依赖；只做类型校验（零 IO、零环境读取，错误不回显输入值）。
 
@@ -210,6 +211,7 @@ class ChannelMediaPreparationService:
         self._clock: Callable[[], datetime] = clock  # type: ignore[assignment]
         self._plan_reader = plan_reader
         self._write_gate = write_gate
+        self._public_references = public_references
 
     # -- 公开入口 -------------------------------------------------------------
 
@@ -233,6 +235,11 @@ class ChannelMediaPreparationService:
                 "media preparation requires a draft or confirmed plan",
             )
         self._preflight_uploader(channel_account_key=plan.channel_account_key)
+        if (self._public_references is not None and plan.channel.value == "paris"
+                and self._public_references.find(plan)):
+            existing = self.inspect(plan)
+            if existing.overall_ready:
+                return existing.mapping
         selection = self._resolve_selection(plan)
         self._check_selection_binding(plan, selection)
         # 逐唯一 (channel_account_key, sha256) 处理；canonical 顺序（sku 升序、
@@ -288,6 +295,7 @@ class ChannelMediaPreparationService:
         self._check_selection_binding(plan, selection)
         account = selection.channel_account_key
         # 逐唯一 (账号, sha) 归类计数（canonical 顺序；跨 SKU 共享内容只计一次）。
+        references = self._public_references.find(plan) if self._public_references is not None else {}
         records: dict[str, ChannelMediaUploadRecord] = {}
         retry_entries: list[ChannelMediaRetryEntry] = []
         counts: dict[UploadStatus, int] = {status: 0 for status in UploadStatus}
@@ -301,34 +309,25 @@ class ChannelMediaPreparationService:
             record = self._read_content(
                 channel_account_key=content_key[0], sha256=content_key[1]
             )
-            if record is None:
-                missing += 1
-                retry_entries.append(ChannelMediaRetryEntry(
-                    channel_account_key=content_key[0], media_id=asset.media_id,
-                    sha256=content_key[1], current=None,
-                ))
-                continue
-            if not isinstance(record, ChannelMediaUploadRecord):
-                raise _state(
-                    "repository",
-                    _REASON_DEPENDENCY_INVALID,
-                    "find_content must return a ChannelMediaUploadRecord or None",
-                )
-            if (
-                record.channel_account_key != account
-                or record.sha256 != asset.sha256
-            ):
-                # 内容键归属漂移（依赖违约）：查询键与返回记录身份不一致，fail-closed。
-                raise _state(
-                    "repository",
-                    _REASON_DEPENDENCY_INVALID,
-                    "find_content returned a record for another content key",
-                )
-            records[record.sha256] = record
+            if record is not None and not isinstance(record, ChannelMediaUploadRecord):
+                raise _state("repository", _REASON_DEPENDENCY_INVALID,
+                             "find_content must return a ChannelMediaUploadRecord or None")
+            if record is not None and (record.channel_account_key != account or record.sha256 != asset.sha256):
+                raise _state("repository", _REASON_DEPENDENCY_INVALID,
+                             "find_content returned a record for another content key")
             retry_entries.append(ChannelMediaRetryEntry(
                 channel_account_key=content_key[0], media_id=asset.media_id,
                 sha256=content_key[1], current=record,
             ))
+            reference = references.get(asset.sha256)
+            # Never mask an in-flight/unknown upload, or an existing successful upload.
+            if reference is not None and (record is None or record.status is UploadStatus.FAILED):
+                reference.require_binding(plan)
+                record = reference
+            if record is None:
+                missing += 1
+                continue
+            records[record.sha256] = record
             counts[record.status] += 1
         ready = counts[UploadStatus.READY]
         pending = counts[UploadStatus.PENDING]
@@ -362,6 +361,22 @@ class ChannelMediaPreparationService:
             mapping=mapping,
             **self._retry_status(plan, tuple(retry_entries), failed, pending, unknown),
         )
+
+    def reference_inputs(self, plan):
+        """Read exact selected assets and upload history; callers authorize the plan first."""
+        selection = self._resolve_selection(plan)
+        self._check_selection_binding(plan, selection)
+        records = {asset.sha256: self._read_content(
+            channel_account_key=plan.channel_account_key, sha256=asset.sha256,
+        ) for asset in selection.assets}
+        for asset in selection.assets:
+            record = records[asset.sha256]
+            if record is not None and (not isinstance(record, ChannelMediaUploadRecord)
+                    or record.channel_account_key != plan.channel_account_key
+                    or record.sha256 != asset.sha256 or record.media_id != asset.media_id):
+                raise _state("repository", _REASON_DEPENDENCY_INVALID,
+                             "the selected upload record identity changed")
+        return selection, records
 
     @staticmethod
     def _retry_status(

@@ -321,6 +321,7 @@ _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
         # ---- migrations 47..49: retries, optional attributes, Ads analytics ----
         "channel_media_retry_intents",
         "channel_media_upload_attempts",
+        "channel_public_media_references",
         "optional_attribute_tasks",
         "ads_analytics_fences",
         "ads_analytics_runs",
@@ -495,6 +496,7 @@ _FOREIGN_OPERATIONAL_TABLES: Final[tuple[str, ...]] = (
     # Migrations 47-49: channel retry, optional attributes, and Ads analytics.
     "channel_media_retry_intents",
     "channel_media_upload_attempts",
+    "channel_public_media_references",
     "optional_attribute_tasks",
     "ads_analytics_fences",
     "ads_analytics_runs",

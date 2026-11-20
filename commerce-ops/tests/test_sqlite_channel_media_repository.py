@@ -312,7 +312,7 @@ def test_explicit_retry_appends_attempt_and_idempotently_replays_latest(db_path)
             plan_id=draft.plan_id, request_fingerprint="0" * 64,
         )
     assert exc.value.details["reason"] == "idempotency_conflict"
-    assert db.schema_version() == 53
+    assert db.schema_version() == 54
 
 
 def test_retry_repository_cas_hashes_full_plan_not_only_updated_at(db_path) -> None:
