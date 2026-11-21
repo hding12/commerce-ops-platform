@@ -2698,3 +2698,56 @@ def test_inventory_read_never_turns_stock_http_errors_into_zero(status_code):
             make_account(), _inventory_listing(), "internal-sku-2",
         )
         assert result.status == "error" and result.quantity is None
+
+@pytest.mark.parametrize('configured,store_channels,expected_ok', [
+    (['channel-paris'], ['channel-paris'], True),
+    ([], ['channel-paris'], True),
+    (['channel-unknown'], ['channel-paris'], False),
+    (['channel-paris', 'channel-paris'], ['channel-paris'], False),
+    (['channel-paris'], [], False),
+])
+def test_category_directory_401_uses_official_store_channel_identities(configured, store_channels, expected_ok):
+    public = _authenticated_public()
+    public.enqueue('get_store_prices', _ok([
+        {'id': 'store-' + str(i), 'name': 'Store', 'channel': {'id': c, 'name': 'Marketplace'}}
+        for i, c in enumerate(store_channels)
+    ]))
+    public.enqueue('get_price_types', _ok({'results': [{'id': 'base', 'name': 'Normal'}]}))
+    bff = FakeBff()
+    bff.enqueue('get_category_sale_channels', _ok({'categoryId': 'leaf-1', 'channelIds': configured}))
+    bff.enqueue('get_channels', _http(401))
+    adapter = make_adapter(public, bff)
+    if expected_ok:
+        result = adapter.get_pricing_options(make_account(), 'leaf-1')
+        assert result.eligible_channel_ids == tuple(configured)
+        assert result.eligibility_source == 'category_config'
+    else:
+        with pytest.raises(ParisChannelFailure):
+            adapter.get_pricing_options(make_account(), 'leaf-1')
+
+@pytest.mark.parametrize('stores', [
+    [{'id': 'same', 'name': 'A', 'channel': {'id': 'channel-paris', 'name': 'Marketplace'}},
+     {'id': 'same', 'name': 'B', 'channel': {'id': 'channel-paris', 'name': 'Marketplace'}}],
+    [{'id': 'one', 'name': 'A', 'channel': {'id': 'channel-paris', 'name': 'Marketplace'}},
+     {'id': 'two', 'name': 'B', 'channel': {'id': 'channel-paris', 'name': 'Different'}}],
+    [{'id': 'one', 'name': 'A'}],
+])
+def test_category_directory_401_rejects_invalid_public_directory(stores):
+    public = _authenticated_public()
+    public.enqueue('get_store_prices', _ok(stores))
+    bff = FakeBff()
+    bff.enqueue('get_category_sale_channels', _ok({'categoryId': 'leaf-1', 'channelIds': ['channel-paris']}))
+    bff.enqueue('get_channels', _http(401))
+    with pytest.raises(ParisChannelFailure):
+        make_adapter(public, bff).get_pricing_options(make_account(), 'leaf-1')
+
+
+def test_category_directory_401_does_not_ignore_public_auth_failure():
+    public = _authenticated_public()
+    public.enqueue('get_store_prices', _http(401))
+    bff = FakeBff()
+    bff.enqueue('get_category_sale_channels', _ok({'categoryId': 'leaf-1', 'channelIds': ['channel-paris']}))
+    bff.enqueue('get_channels', _http(401))
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public, bff).get_pricing_options(make_account(), 'leaf-1')
+    assert excinfo.value.kind is ChannelFailureKind.AUTHENTICATION

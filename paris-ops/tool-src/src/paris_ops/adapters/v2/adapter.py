@@ -1141,9 +1141,31 @@ class ParisV2Adapter:
         directory = self._call(
             channels_get, method="GET", path="/api/channels/",
         )
-        self._channel_failure(directory, not_found_allowed=False)
-        data = directory.data
-        results = data.get("results") if isinstance(data, dict) else None
+        store_data = None
+        if directory.status_code == 401:
+            # OpenAPI 1.0.11 /v2/store-prices identifies enabled stores and their
+            # channel identities. It supplies the directory only: eligibility
+            # still comes from the successful, exact category-bound config.
+            stores = self._call(self._public().get_store_prices, method="GET", path="/v2/store-prices")
+            self._channel_failure(stores, not_found_allowed=False)
+            store_data = stores.data
+            if not isinstance(store_data, list) or not store_data:
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris official channel directory is invalid", code="invalid_channel_directory")
+            results = []
+            seen_stores: set[str] = set()
+            for store in store_data:
+                if (not isinstance(store, dict) or not isinstance(store.get("id"), str)
+                        or not store["id"] or store["id"] in seen_stores
+                        or not isinstance(store.get("channel"), dict)):
+                    raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris official channel directory is invalid", code="invalid_channel_directory")
+                seen_stores.add(store["id"])
+                channel = store["channel"]
+                if channel not in results:
+                    results.append(channel)
+        else:
+            self._channel_failure(directory, not_found_allowed=False)
+            data = directory.data
+            results = data.get("results") if isinstance(data, dict) else None
         if not isinstance(results, list) or not results:
             raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris official channel directory is invalid", code="invalid_channel_directory")
         channel_ids: set[str] = set()
@@ -1176,7 +1198,7 @@ class ParisV2Adapter:
             if parsed_id in parsed_ids or parsed_id not in channel_ids:
                 raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris category channel eligibility response contains an unknown or duplicate channel", code="invalid_category_channel_eligibility")
             parsed_ids.append(parsed_id)
-        return tuple(parsed_ids), "category_config", None
+        return tuple(parsed_ids), "category_config", store_data
 
     def get_pricing_options(self, account: ChannelAccount, category_id: str | None = None) -> ParisPricingOptionsResult:
         """Read the official store-price and price-type choices used by new Paris plans."""
