@@ -669,6 +669,43 @@ def test_worker_recovery_of_interrupted_reconcile_marks_needs_review() -> None:
     assert len(env.adapter.calls) == 0
 
 
+
+def test_interrupted_reconcile_explicit_retry_preserves_send_and_is_idempotent() -> None:
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="interrupted-retry")
+    sub = env.store.get_submission(result.submissions[0].submission_id)
+    _make_unknown(env, sub, at_claim=6, at_final=7)
+    action = env.svc.reconcile_submission(_viewer_ctx(), submission_id=sub.submission_id, at=t(8))
+    job = action.jobs[-1]
+    env.store.save_job(job.start(at=t(8)), expected_status=ch.JobStatus.PENDING)
+    env.worker.recover()
+    interrupted = env.store.get_submission(sub.submission_id)
+    assert env.worker.run_once() is False
+    retry = env.svc.reconcile_submission(_viewer_ctx(), submission_id=sub.submission_id, at=t(1002))
+    replay = env.svc.reconcile_submission(_viewer_ctx(), submission_id=sub.submission_id, at=t(1003))
+    assert retry.jobs == replay.jobs
+    assert retry.submission.attempts == interrupted.attempts
+    assert retry.submission.payload == interrupted.payload
+    assert env.store.get_job(job.job_id).status is ch.JobStatus.UNKNOWN
+    env.worker.run_once()
+    final = env.store.get_submission(sub.submission_id)
+    assert final.status is ch.SubmissionStatus.SUCCEEDED
+    assert [a.kind for a in final.attempts] == [ch.AttemptKind.SEND, ch.AttemptKind.RECONCILE]
+    assert final.attempts[0] == interrupted.attempts[0]
+    assert env.ledger.exposure("sku-1") == (5, 0)
+    assert all(call[0] != "publish" for call in env.adapter.calls)
+
+
+def test_completed_unresolved_reconcile_cannot_use_interrupted_retry() -> None:
+    env = Harness(on_hand={"sku-1": 10}, adapter=AdapterHarness(on_status=TimeoutError("unknown")))
+    result = env.confirm(plan_id="completed-unresolved")
+    sub = env.store.get_submission(result.submissions[0].submission_id)
+    _make_unknown(env, sub, at_claim=6, at_final=7)
+    env.svc.reconcile_submission(_viewer_ctx(), submission_id=sub.submission_id, at=t(8))
+    env.worker.run_once()
+    with pytest.raises(InvalidStateError):
+        env.svc.reconcile_submission(_viewer_ctx(), submission_id=sub.submission_id, at=t(1002))
+
 def test_worker_reconcile_unknown_result_needs_human_review() -> None:
     env = Harness(on_hand={"sku-1": 10},
                   adapter=AdapterHarness(on_status=TimeoutError("still unknown")))
@@ -751,3 +788,38 @@ def test_worker_skips_sending_for_unknown_job_type_by_canceling() -> None:
     assert env.worker.run_once() is True
     assert env.store.get_job(weird.job_id).status is ch.JobStatus.CANCELED
     assert len(env.adapter.calls) == 0
+
+
+@pytest.mark.parametrize("fault", ["missing_job", "completed_job", "different_time", "ordinary_reason", "maintenance"])
+def test_interrupted_reconcile_recovery_rejects_unproven_or_forbidden(fault: str) -> None:
+    from dataclasses import replace
+    from commerce_ops.application.contracts.errors import CommerceOpsError
+    env = Harness(on_hand={"sku-1": 10})
+    result = env.confirm(plan_id="recovery-boundary")
+    sub = env.store.get_submission(result.submissions[0].submission_id)
+    _make_unknown(env, sub, at_claim=6, at_final=7)
+    action = env.svc.reconcile_submission(_viewer_ctx(), submission_id=sub.submission_id, at=t(8))
+    job = action.jobs[-1]
+    env.store.save_job(job.start(at=t(8)), expected_status=ch.JobStatus.PENDING)
+    env.worker.recover()
+    sub = env.store.get_submission(sub.submission_id)
+    original_list = env.store.list_jobs_for_submission
+    if fault == "missing_job":
+        env.store.list_jobs_for_submission = lambda _: ()
+    elif fault == "completed_job":
+        env.store.list_jobs_for_submission = lambda key: tuple(
+            replace(row, status=ch.JobStatus.SUCCEEDED) if row.job_id == job.job_id else row
+            for row in original_list(key))
+    elif fault == "different_time":
+        env.store.list_jobs_for_submission = lambda key: tuple(
+            replace(row, finished_at=t(900)) if row.job_id == job.job_id else row
+            for row in original_list(key))
+    elif fault == "ordinary_reason":
+        original_get = env.store.get_submission
+        env.store.get_submission = lambda key: replace(original_get(key), needs_review_reason="unresolved")
+    else:
+        env.svc = ChannelCommandService(store=env.store, write_gate=DenyWriteGate())
+    with pytest.raises(CommerceOpsError):
+        env.svc.reconcile_submission(_viewer_ctx(), submission_id=sub.submission_id, at=t(1002))
+    assert env.adapter.calls == []
+    assert env.ledger.exposure("sku-1") == (0, 5)

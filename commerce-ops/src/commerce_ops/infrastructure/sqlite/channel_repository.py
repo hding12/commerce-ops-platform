@@ -3166,6 +3166,10 @@ class SQLiteSubmissionRepository:
             return
         if not can_transition(previous.status, current.status):
             raise _invalid_state("illegal_submission_transition")
+        if (previous.status is SubmissionStatus.NEEDS_REVIEW
+                and current.status is SubmissionStatus.RECONCILING
+                and not previous.is_interrupted_reconcile()):
+            raise _invalid_state("not_interrupted_reconcile")
         unsupported = changed - _SUBMISSION_STATE_FIELDS
         if unsupported:
             raise _conflict("submission_unsupported_change")

@@ -1812,6 +1812,18 @@ def test_worker_recovery_of_interrupted_reconcile_marks_needs_review(db_path: st
     assert store.get_job(reconcile_job.job_id).status is ch.JobStatus.UNKNOWN
     assert worker.recover() == 0
     assert occupancy(db_path) == (0, 5)  # UNKNOWN 占用保留（无自动释放）
+    action = svc.reconcile_submission(ctx_for(Role.VIEWER, actor="viewer-1"),
+                                      submission_id=submission_id, at=t(1001))
+    assert action.submission.attempts == final_sub.attempts
+    assert action.submission.payload == final_sub.payload
+    assert worker.run_once() is True
+    settled = store.get_submission(submission_id)
+    assert settled.status is ch.SubmissionStatus.SUCCEEDED
+    assert len(settled.attempts) == 2
+    assert settled.attempts[0] == final_sub.attempts[0]
+    assert occupancy(db_path) == (5, 0)
+    assert store.get_job(reconcile_job.job_id).status is ch.JobStatus.UNKNOWN
+    assert worker.run_once() is False
 
 
 # ---------------------------------------------------------------------------
@@ -2277,3 +2289,27 @@ def test_sqlite_create_description_step_idempotent_and_drift_conflicts(db_path: 
     else:  # pragma: no cover - 必须冲突
         raise AssertionError("description step drift must conflict")
     assert store.get_submission(description.submission_id) == stored
+
+
+def test_unknown_send_query_error_preserves_occupancy_without_crashing(db_path: str) -> None:
+    from commerce_ops.adapters.channel.bridge import ChannelBridgeError
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = make_worker(db, store)
+    result = confirm_scenario(store, svc, plan_id="query-failure-after-unknown")
+    bundle.adapter.on_publish = TimeoutError("unknown send")
+    assert bundle.worker.run_once()
+    sub_id = result.submissions[0].submission_id
+    original = store.get_submission(sub_id)
+    bundle.adapter.on_status = ChannelBridgeError(ch.ChannelError(
+        kind=ch.ChannelFailureKind.LISTING, message="listing has no external id yet",
+        code="missing_external_id", occurred_at=t(1001)))
+    svc.reconcile_submission(ctx_for(Role.VIEWER), submission_id=sub_id, at=t(1001))
+    assert bundle.worker.run_once()
+    final = store.get_submission(sub_id)
+    assert final.status is ch.SubmissionStatus.NEEDS_REVIEW
+    assert final.attempts[0] == original.attempts[0]
+    assert final.attempts[-1].kind is ch.AttemptKind.RECONCILE
+    assert final.attempts[-1].outcome is ch.AttemptOutcome.UNKNOWN
+    assert occupancy(db_path) == (0, 5)
+    assert final.to_public()["recovery"]["can_resubmit"] is False

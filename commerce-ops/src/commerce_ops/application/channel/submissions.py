@@ -19,6 +19,7 @@ Submission 是每次业务发布的持久实体：冻结最终渠道 payload 与
     unknown → reconciling               （只读对账，禁止自动重发）
     failed → reconciling                （仅最新 SEND 歧义时开放，只读核对）
     reconciling → succeeded | failed | needs_review
+    needs_review → reconciling          （仅经批准的中断只读对账恢复）
 
 取消/删除边界（V2 13.4）：``draft`` 可**删除**（记录移除）；``confirmed``/
 ``queued``/``blocked`` 可**取消**（→ ``canceled``，保留历史并记录原因）；
@@ -135,6 +136,7 @@ _ALLOWED_TRANSITIONS: frozenset[tuple[SubmissionStatus, SubmissionStatus]] = fro
         (SubmissionStatus.SENDING, SubmissionStatus.FAILED),
         (SubmissionStatus.SENDING, SubmissionStatus.UNKNOWN),
         (SubmissionStatus.UNKNOWN, SubmissionStatus.RECONCILING),
+        (SubmissionStatus.NEEDS_REVIEW, SubmissionStatus.RECONCILING),
         (SubmissionStatus.FAILED, SubmissionStatus.RECONCILING),
         (SubmissionStatus.RECONCILING, SubmissionStatus.SUCCEEDED),
         (SubmissionStatus.RECONCILING, SubmissionStatus.FAILED),
@@ -533,11 +535,26 @@ class Submission:
             )
         return self._finalize(SubmissionStatus.UNKNOWN, attempt=attempt)
 
+    def is_interrupted_reconcile(self) -> bool:
+        """仅识别 Worker 中断恢复标记；Application 另核验持久 Job 证据。"""
+        return (
+            self.status is SubmissionStatus.NEEDS_REVIEW
+            and self.needs_review_reason == "对账任务中断，结果未确认；请人工核对渠道后台后重新发起对账"
+            and bool(self.attempts)
+            and self.attempts[-1].kind is AttemptKind.SEND
+            and self.attempts[-1].outcome is AttemptOutcome.UNKNOWN
+        )
+
     def reconcile_start(self, *, at: datetime | None = None) -> Submission:
         """UNKNOWN 或仍有歧义的 FAILED → RECONCILING；只读对账，不重发 payload。"""
         if self.status is SubmissionStatus.FAILED and not has_ambiguous_latest_send_failure(self):
             raise InvalidStateError(
                 "failed submission has no unresolved send outcome to reconcile",
+                details={"field": "status", "reason": "not_reconcilable"},
+            )
+        if self.status is SubmissionStatus.NEEDS_REVIEW and not self.is_interrupted_reconcile():
+            raise InvalidStateError(
+                "only an interrupted read-only reconcile can be restarted",
                 details={"field": "status", "reason": "not_reconcilable"},
             )
         at = at or utc_now()

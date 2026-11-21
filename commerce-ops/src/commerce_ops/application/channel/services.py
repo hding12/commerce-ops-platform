@@ -3576,6 +3576,9 @@ class ChannelCommandService:
     ) -> SubmissionActionResult:
         """发起 UNKNOWN 或歧义 FAILED 的只读核对（需要 ``channel.sync``，Viewer 可调用）。
 
+        用户批准的中断恢复例外：仅 Worker 恢复标记、原 SEND UNKNOWN 且持久中断
+        RECONCILE Job 与当前版本匹配时，可从 NEEDS_REVIEW 显式重新只读对账。
+        已完成但仍不确定的对账不在此范围，不提供重新发送权限。
         UNKNOWN，以及最新 SEND 为 FAILED 且缺少无副作用证明的 FAILED，均可进入
         RECONCILING 并创建 ``channel.reconcile`` PENDING Job。Worker 只尝试既有只读
         查询，**不重发 payload**。此入口只提供本地核对流程，不推断渠道端空搜索/404
@@ -3590,7 +3593,28 @@ class ChannelCommandService:
                 "the submission does not exist",
                 details={"field": "submission_id", "reason": _REASON_NOT_FOUND},
             )
-        if submission.status is SubmissionStatus.UNKNOWN or (
+        interrupted = submission.is_interrupted_reconcile()
+        if interrupted:
+            plan = self._store.get_plan(submission.plan_id) if submission.plan_id else None
+            listing = self._store.get_listing(submission.channel_account_key, submission.listing_key)
+            if (plan is None or listing is None
+                    or plan.channel_account_key != submission.channel_account_key
+                    or listing.created_from_plan_id != submission.plan_id
+                    or plan.source_revision_id != submission.source_revision_id):
+                raise _state("submission", _REASON_SUBMISSION_NOT_RECONCILABLE,
+                             "interrupted reconcile plan binding does not match")
+            prior_jobs = tuple(self._store.list_jobs_for_submission(submission.submission_id))
+            latest = max(prior_jobs, key=lambda row: row.created_at, default=None)
+            if (
+                latest is None or latest.job_type != JOB_TYPE_RECONCILE
+                or latest.status is not JobStatus.UNKNOWN
+                or latest.started_at is None
+                or latest.finished_at != submission.updated_at
+                or any(row.status in (JobStatus.PENDING, JobStatus.RUNNING) for row in prior_jobs)
+            ):
+                raise _state("submission", _REASON_SUBMISSION_NOT_RECONCILABLE,
+                             "interrupted reconcile evidence does not match")
+        if interrupted or submission.status is SubmissionStatus.UNKNOWN or (
             submission.status is SubmissionStatus.FAILED
             and has_ambiguous_latest_send_failure(submission)
         ):

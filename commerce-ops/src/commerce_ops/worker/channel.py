@@ -1997,7 +1997,15 @@ class ChannelWorker:
     def _finalize_reconcile_failure(
         self, submission: Submission, job: Job, *, at: datetime, exc: BaseException
     ) -> None:
-        """对账查询异常：明确失败 → Submission FAILED；不确定 → NEEDS_REVIEW。"""
+        """查询失败不能推翻原 UNKNOWN 发送；保留其未知占用。"""
+        latest_send = next((row for row in reversed(submission.attempts)
+                            if row.kind is AttemptKind.SEND), None)
+        if latest_send is not None and latest_send.outcome is AttemptOutcome.UNKNOWN:
+            self._finalize_reconcile_unknown(
+                submission, job, at=at,
+                note="read-only query failed; original send outcome remains unknown",
+            )
+            return
         decision = classify_execution_failure(exc)
         started_at = job.started_at if job.started_at is not None else at
         if decision.outcome is AttemptOutcome.FAILED:
