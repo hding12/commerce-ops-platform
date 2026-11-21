@@ -1955,6 +1955,7 @@ def test_listing_uses_current_stock_endpoint_and_projects_remote_prices():
                    _stock_page([{"sku": "MP-2", "quantity": 10}], total=1))
     values = dict(make_adapter(public).read_listing(make_account(), _inventory_listing()).values)
     assert values["stock_units"] == 20 and values["stock_visible"] == "true"
+    assert values["stock_query_status"] == "succeeded"
     assert not public.calls_named("get_stock_by_sku")
     assert public.calls_named("get_stock")[0][0] == ({"sku": "MP-1", "limit": "25", "offset": "0"},)
     for index in range(2):

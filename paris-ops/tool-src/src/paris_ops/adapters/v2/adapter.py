@@ -2453,6 +2453,7 @@ class ParisV2Adapter:
         values["stock_visible_skus"] = stock_visible_skus
         values["stock_visible"] = "true" if stock_visible else "false"
         if stock_error_code is None:
+            values["stock_query_status"] = "succeeded" if stock_visible else "unavailable"
             values["stock_units"] = stock_units
         else:
             values["stock_query_status"] = "unavailable"
