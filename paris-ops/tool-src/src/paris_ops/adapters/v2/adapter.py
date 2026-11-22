@@ -1643,6 +1643,7 @@ class ParisV2Adapter:
                     "name": attr.get("name"),
                     "type": value_type,
                     "editable": editable,
+                    "read_only": bool(attr.get("read_only", True)),
                     "options": options,
                     "reason": None if editable else "unsupported_or_incomplete_schema",
                     "max_length": attr.get("value_max_length"),

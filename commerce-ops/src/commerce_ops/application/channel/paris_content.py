@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from commerce_ops.application.contracts import Capability, ExecutionContext, PermissionDeniedError
+from commerce_ops.application.contracts import Capability, ExecutionContext, PermissionDeniedError, Source
 from commerce_ops.application.contracts.errors import ConflictError, InvalidArgumentError, InvalidStateError, NotFoundError
 from commerce_ops.application.channel.accounts import Channel
 from commerce_ops.application.channel.submissions import SubmissionOperation, SubmissionStatus
@@ -315,9 +315,49 @@ class ParisContentService:
                 "title": raw["name"], "attributes": self._read_attributes(raw.get("attributes"), schemas.get("product", [])),
                 "variants": self._read_variants(raw.get("variants"), schemas.get("variant", []))}
 
+    def preview_ppum(self, ctx, account_key, listing_key, *, expected_remote_fingerprint,
+                     expected_schema_fingerprint, reason):
+        self._require_ppum_cli(ctx)
+        return self._preview(ctx, account_key, listing_key,
+            expected_remote_fingerprint=expected_remote_fingerprint,
+            expected_schema_fingerprint=expected_schema_fingerprint, reason=reason,
+            changes={}, ppum_repair=True)
+
+    @staticmethod
+    def _require_ppum_cli(ctx):
+        context = _admin(ctx)
+        if context.source is not Source.CLI:
+            raise PermissionDeniedError("PPUM repair requires the Admin CLI")
+
+    def _ppum_document(self, ctx, listing, snapshot):
+        from .paris_ppum import missing_ppum
+        plan = self._query.get_plan(ctx, listing.created_from_plan_id)
+        if (plan.status.value != 'confirmed' or plan.channel.value != 'paris'
+                or plan.channel_account_key != listing.channel_account_key
+                or plan.product_key != listing.product_key
+                or plan.source_revision_id != listing.source_revision_id
+                or not plan.members
+                or any(m.units_per_sale != 1 or m.packaging_kind != 'uniform' for m in plan.members)
+                or {m.seller_sku or m.internal_sku for m in plan.members}
+                   != {m.effective_seller_sku for m in listing.members}):
+            raise InvalidStateError("PPUM repair requires an unchanged frozen single-unit plan")
+        document, _ = _patch(snapshot, require_changes=False)
+        additions = missing_ppum(snapshot, 1)
+        document['product']['attributes'].extend(additions)
+        return document, [{'scope': 'product', 'attribute_id': a['id'], 'before': None,
+                           'after': a['value']} for a in additions]
+
     def preview(self, ctx, account_key: str, listing_key: str, *, expected_remote_fingerprint: str,
                 expected_schema_fingerprint: str, reason: str, changes: dict[str, Any]) -> dict[str, Any]:
+        return self._preview(ctx, account_key, listing_key,
+            expected_remote_fingerprint=expected_remote_fingerprint,
+            expected_schema_fingerprint=expected_schema_fingerprint, reason=reason, changes=changes)
+
+    def _preview(self, ctx, account_key: str, listing_key: str, *, expected_remote_fingerprint: str,
+                expected_schema_fingerprint: str, reason: str, changes: dict[str, Any], ppum_repair: bool = False) -> dict[str, Any]:
         context = _admin(ctx); self._validate_reason(reason)
+        if ppum_repair:
+            self._require_ppum_cli(context)
         if not context.idempotency_key:
             raise InvalidArgumentError("idempotency key is required", details={"reason": "idempotency_key_required"})
         if not re.fullmatch(r"[0-9a-f]{64}", str(expected_remote_fingerprint)) or not re.fullmatch(r"[0-9a-f]{64}", str(expected_schema_fingerprint)):
@@ -332,7 +372,7 @@ class ParisContentService:
         remote_fp, schema_fp = _digest(snapshot["product"]), _digest(snapshot["schema"])
         if remote_fp != expected_remote_fingerprint or schema_fp != expected_schema_fingerprint:
             raise ConflictError("Paris listing or edit schema changed; read again before preview", details={"reason": "snapshot_stale"})
-        document, diff = _patch(snapshot, changes)
+        document, diff = self._ppum_document(context, listing, snapshot) if ppum_repair else _patch(snapshot, changes)
         transport = snapshot.get("transport", "public")
         bff_document = None
         bff_fingerprint = None
@@ -360,6 +400,7 @@ class ParisContentService:
                               "binding_fingerprint": binding_fp,
                               "proposal_fingerprint": _digest({"remote": remote_fp, "schema": schema_fp, "changes": changes}),
                               "patch_document": document, "bff_patch_document": bff_document,
+                              "ppum_repair": ppum_repair,
                               "remote_snapshot": ({"product": snapshot["product"], "transport": "bff",
                                                    "bff_document": bff_document} if transport == "bff" else
                                                   {"product": snapshot["product"], "transport": "public", "public_contract": "v2"}
@@ -388,6 +429,8 @@ class ParisContentService:
         if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 1:
             raise InvalidArgumentError("expected version must be a positive integer", details={"reason": "version_invalid"})
         plan = self._plan(account_key, plan_id); self._account(context, account_key)
+        if any(row.get("ppum_repair") for row in plan["rows"]):
+            self._require_ppum_cli(context)
         with self._store.execution_guard(plan_id):
             fp = _digest({"account_key": account_key, "plan_id": plan_id, "expected_version": expected_version})
             self._gate.require_write_allowed(context, "channel.write")
@@ -416,7 +459,8 @@ class ParisContentService:
                 if _digest(live["product"]) != row["fingerprint"] or _digest(live["schema"]) != row["schema_fingerprint"]:
                     self._finish(context, plan_id, row, "STALE", "渠道商品或可编辑 schema 已变化，请重新读取并预览。", None, True)
                     return _public_plan(self._plan(account_key, plan_id))
-                fresh_doc, _ = _patch(live, row["changes"])
+                fresh_doc, _ = (self._ppum_document(context, listing, live) if row.get("ppum_repair")
+                                else _patch(live, row["changes"]))
                 if fresh_doc != row["patch_document"]:
                     self._finish(context, plan_id, row, "STALE", "渠道完整更新文档与预览不一致。", None, True)
                     return _public_plan(self._plan(account_key, plan_id))

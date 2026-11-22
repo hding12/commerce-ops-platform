@@ -60,3 +60,5 @@
 4. 客户端层：`clients/` (public_api, pim_bff)
 5. 命令层：`commands/` (13 个正式命令)
 6. 迁移矩阵：`design/07-实施计划/2026-07-08-Paris-脚本迁移矩阵.md`
+
+2026-11-23 内容 schema 只读投影额外保留官方 read_only 标志，供 Admin 限定 PPUM 补齐核验；普通编辑类型与机器权限不变。见 [拒审修复方案](../plans/2026-11-23-paris-rejection-repair.md)。

@@ -71,3 +71,5 @@ Paris 新内容计划和正常发布图片的官方 API 切换遵循 [2026-11-21
 2026-10-29 用户批准 Paris 已有渠道链接内容的 API-only 机机能力：Admin 显式独立 `channel.paris_content.read/draft/execute` scope，旧凭证不扩权；支持标题及现有商品/变体文本和官方枚举属性。完整上下文预览、关联与远端/schema 指纹复核、持久互斥、幂等、审计和 UNKNOWN 只读对账，沿用生产门禁；不改商品库、类目、SKU 身份、图片、价格、库存或复审标志。能力合同见 [Paris 内容机机接口](../plans/machine-access/2026-10-29-paris-content.md)。部署状态以验收记录为准。
 
 2026-10-29 用户批准商品库文本维护 API 与机机能力：已有 Product 层 TEXT 字段按 Product Type 约束逐字段修改，内部来源描述复用既有独立服务；新增 Admin 显式 `product.text.write` / `product.source.write` scope，旧凭证不扩权。两者共用 Mutation/Revision、维护门禁、CAS、幂等和审计，不自动修改渠道；正式事实查询补齐补充事实及尺码测量。见 [商品文本维护合同](../plans/machine-access/2026-10-29-product-text-write.md)。
+
+2026-11-23 用户批准拒审修复限定补齐：Admin CLI 可为已发布单件商品补入官方 schema 中缺失的三个 PPUM 属性；旧内容机器接口不扩权。派生图支持单 SKU 同款多件包装，冻结包装数量与身份不变。保留完整上下文、CAS、审计、幂等与 UNKNOWN；见 [方案](../plans/2026-11-23-paris-rejection-repair.md)。

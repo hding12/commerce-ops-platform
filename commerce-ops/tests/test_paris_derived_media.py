@@ -200,3 +200,45 @@ def test_prepare_with_real_gallery_probe_and_hero_state_machine(tmp_path):
     derivatives=[g for g in media.gallery_query.list(product,context) if g.basename.startswith(PROFILE)]
     assert len(derivatives)==2 and all((g.width,g.height,g.image_format)==(1254,1756,'png') for g in derivatives)
     assert svc.prepare(context,plan_id=plan.plan_id)==result
+
+
+def test_same_sku_multipack_requires_frozen_count_seller_and_quantity(monkeypatch):
+    import json
+    from commerce_ops.application.channel.paris_packaging import PACK_COUNT
+    svc,_,_,plan,_=build(monkeypatch)
+    member=plan.members[0];member.units_per_sale=12;member.packaging_kind='uniform'
+    member.seller_sku='sku-a-pack12';member.publish_quantity=10
+    source=SimpleNamespace(payload=SimpleNamespace(payload_bytes=json.dumps({
+        'product':{'attributes':[{'id':PACK_COUNT,'value':'12'}]},
+        'variants':[{'skuSeller':'sku-a-pack12','quantity':10}]}).encode()))
+    listing=SimpleNamespace(members=[SimpleNamespace(effective_seller_sku='sku-a-pack12',internal_sku='sku-a')])
+    assert svc._plan(ctx(),plan.plan_id)==plan
+    svc._validate_package(plan,source,listing)
+    for field,bad in [('units_per_sale',11),('seller_sku','other'),('publish_quantity',9)]:
+        old=getattr(member,field);setattr(member,field,bad)
+        with pytest.raises(ConflictError):svc._validate_package(plan,source,listing)
+        setattr(member,field,old)
+    member.packaging_kind='fixed_bundle'
+    with pytest.raises(InvalidStateError):svc._plan(ctx(),plan.plan_id)
+
+
+def test_multipack_preview_changes_only_images_and_keeps_remote_package(monkeypatch):
+    import json
+    import commerce_ops.application.channel.paris_derived_media as module
+    from commerce_ops.application.channel.paris_packaging import PACK_COUNT
+    svc,channel,store,plan,_=build(monkeypatch)
+    source,account,listing,jobs=module._source_submission(store,'publish-a')
+    member=plan.members[0];member.units_per_sale=12;member.packaging_kind='uniform'
+    member.seller_sku='sku-a-pack12';member.publish_quantity=10
+    listing.members[0].effective_seller_sku=member.seller_sku
+    original={'product':{'name':'Pack 12','attributes':[{'id':PACK_COUNT,'value':'12'}]},
+              'variants':[{'skuSeller':member.seller_sku,'quantity':10,'medias':[]}],
+              'prices':[{'value':9990}]}
+    source.payload=SimpleNamespace(payload_bytes=json.dumps(original).encode())
+    live={'product':original['product'],'variants':[{'skuSeller':member.seller_sku,'medias':[]}]}
+    channel.live.public_media_repair_snapshot=lambda *_:{'document':live,'fingerprint':'c'*64}
+    result=svc.preview(ctx(),publish_submission_id='publish-a')['envelope']
+    assert result['document']['product']==live['product']
+    assert result['document']['variants'][0]['skuSeller']==member.seller_sku
+    assert source.payload.payload_bytes==json.dumps(original).encode()
+    assert member.units_per_sale==12 and member.publish_quantity==10

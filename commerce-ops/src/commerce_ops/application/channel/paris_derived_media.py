@@ -42,7 +42,8 @@ class ParisDerivedMediaService:
         if (account is None or not account.enabled or account.channel.value != 'paris'
                 or plan.channel.value != 'paris' or plan.status.value not in ({'draft', 'confirmed'} if preparing else {'confirmed'})
                 or len(plan.hero_version_refs) != 1 or (len(plan.members) != 1 and not preparing)
-                or not plan.members or any(not m.internal_sku or m.units_per_sale != 1 for m in plan.members)):
+                or not plan.members or any(not m.internal_sku or type(m.units_per_sale) is not int or m.units_per_sale < 1
+                       or getattr(m, "packaging_kind", "uniform") != "uniform" for m in plan.members)):
             raise InvalidStateError('a single-SKU confirmed Paris plan with one hero version is required')
         return plan
 
@@ -101,6 +102,29 @@ class ParisDerivedMediaService:
         return {'product_key':product, 'hero_version_id':hero_id, 'source_hero_version_id':original.hero_version_id,
                 'profile':PROFILE, 'bindings':len(bindings)}
 
+    @staticmethod
+    def _validate_package(plan, source, listing):
+        member = plan.members[0]
+        if member.units_per_sale == 1:
+            return
+        from decimal import Decimal, InvalidOperation
+        from .paris_packaging import PACK_COUNT
+        try:
+            original = json.loads(source.payload.payload_bytes)
+            attrs = original['product']['attributes']
+            counts = [a['value'] for a in attrs if a['id'] == PACK_COUNT]
+            valid = (len(counts) == 1 and Decimal(counts[0]) == member.units_per_sale
+                and len(original['variants']) == 1 and len(listing.members) == 1
+                and member.seller_sku and member.seller_sku != member.internal_sku
+                and original['variants'][0]['skuSeller'] == member.seller_sku
+                and listing.members[0].effective_seller_sku == member.seller_sku
+                and listing.members[0].internal_sku == member.internal_sku
+                and original['variants'][0]['quantity'] == member.publish_quantity)
+        except (KeyError, TypeError, ValueError, InvalidOperation):
+            valid = False
+        if not valid:
+            raise ConflictError('the frozen Paris package identity or quantity changed')
+
     def preview(self, ctx, *, publish_submission_id):
         _require_admin(ctx)
         source, account, listing, _ = _source_submission(self.store, publish_submission_id)
@@ -110,6 +134,7 @@ class ParisDerivedMediaService:
                 or plan.product_key != listing.product_key
                 or listing.source_revision_id != source.source_revision_id):
             raise ConflictError('the original publish identity changed')
+        self._validate_package(plan, source, listing)
         hero_id = self._hero_id(plan)
         hero = self.media.hero_query.get(plan.product_key, hero_id, ctx)
         if hero.status.value != 'ready':
