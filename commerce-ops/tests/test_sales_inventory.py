@@ -77,9 +77,10 @@ def _archive_json(payload):
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def _seed(path, *, items=None, units=2, units_by_plan=None, legacy_packaging=False, on_hand=20, occupancy=0, detail=True, unresolved_job=False,
+def _seed(path, *, channel="mercado_libre", items=None, units=2, units_by_plan=None, legacy_packaging=False, on_hand=20, occupancy=0, detail=True, unresolved_job=False,
           shipment_detail=True, shipment_age_seconds=0, shipment_substatus="",
           mediations=None, returns=None, refund_amount=None, buyer_note=None):
+    assert channel in ("mercado_libre", "paris")
     db = SQLiteDatabase(path)
     db.migrate()
     conn = _raw(path)
@@ -101,7 +102,7 @@ def _seed(path, *, items=None, units=2, units_by_plan=None, legacy_packaging=Fal
             conn.execute("INSERT INTO sku_assignments VALUES('SKU-1','p1','var-1','vkey-1',0,'{}',?)", (TS,))
             conn.execute(
                 "INSERT INTO channel_accounts(channel_account_key,channel,display_name,status,credential_ref,config_profile,created_at) "
-                "VALUES('acct-1','mercado_libre','synthetic','enabled','fake-ref','{}',?)", (TS,))
+                "VALUES('acct-1',?,'synthetic','enabled','fake-ref','{}',?)", (channel, TS,))
             for n in (1, 2):
                 plan = f'plan-{n}'
                 listing = f'listing-key-{n}'
@@ -111,7 +112,7 @@ def _seed(path, *, items=None, units=2, units_by_plan=None, legacy_packaging=Fal
                 packaging_version = None if legacy_packaging else 1
                 conn.execute(
                     "INSERT INTO listing_plans(plan_id,channel,channel_account_key,product_key,source_revision_id,listing_mode,adapter_version,rules_version,schema_version,created_by,created_at) "
-                    "VALUES(?,'mercado_libre','acct-1','pkey-1','rev-1','one_listing_per_sku','adapter-v1','rules-v1','schema-v1','admin',?)",
+                    f"VALUES(?,'{channel}','acct-1','pkey-1','rev-1','one_listing_per_sku','adapter-v1','rules-v1','schema-v1','admin',?)",
                     (plan, TS))
                 conn.execute(
                     "INSERT INTO listing_plan_snapshots(plan_id,snapshot_seq,status,stale,stale_reasons_json,content_json,account_config_json,hero_version_refs_json,validation_json,updated_at,frozen_payload_bytes,frozen_payload_sha256,payload_schema_version,payload_frozen_at,confirmed_by,confirmed_at,packaging_id,packaging_version) "
@@ -122,7 +123,7 @@ def _seed(path, *, items=None, units=2, units_by_plan=None, legacy_packaging=Fal
                     (plan, package_units))
                 conn.execute(
                     "INSERT INTO channel_listings(channel_account_key,listing_key,channel,listing_mode,product_key,source_revision_id,created_from_plan_id,created_by,created_at,lifecycle_status,external_listing_id) "
-                    "VALUES('acct-1',?,'mercado_libre','one_listing_per_sku','pkey-1','rev-1',?,'admin',?,'active',?)",
+                    f"VALUES('acct-1',?,'{channel}','one_listing_per_sku','pkey-1','rev-1',?,'admin',?,'active',?)",
                     (listing, plan, TS, external))
                 conn.execute(
                     "INSERT INTO channel_listing_members(channel_account_key,listing_key,member_key,product_key,variant_key,internal_sku,external_variant_id) "
@@ -130,7 +131,7 @@ def _seed(path, *, items=None, units=2, units_by_plan=None, legacy_packaging=Fal
             if unresolved_job:
                 conn.execute(
                     "INSERT INTO submissions(submission_id,channel,channel_account_key,operation,listing_key,source_revision_id,payload_bytes,payload_sha256,payload_schema,payload_frozen_at,created_by,created_at,status,updated_at) "
-                    "VALUES('sub-pending','mercado_libre','acct-1','publish','listing-key-1','rev-1',X'7B7D',?,'schema-v1',?,'admin',?,'queued',?)",
+                    f"VALUES('sub-pending','{channel}','acct-1','publish','listing-key-1','rev-1',X'7B7D',?,'schema-v1',?,'admin',?,'queued',?)",
                     (HEX, TS, TS, TS))
                 conn.execute("INSERT INTO channel_jobs(job_id,job_type,submission_id,created_by,created_at,status,updated_at) VALUES('job-pending','publish','sub-pending','admin',?,'unknown',?)", (TS, TS))
             conn.execute(

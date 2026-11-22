@@ -1071,7 +1071,8 @@ def test_create_plan_draft_persists_and_replays() -> None:
         )
 
 
-def test_packaging_plan_preserves_user_buyer_facing_copy() -> None:
+@pytest.mark.parametrize('channel', [ch.Channel.MERCADO_LIBRE, ch.Channel.PARIS])
+def test_packaging_plan_preserves_user_buyer_facing_copy(channel) -> None:
     class SalesPackaging:
         def list(self, product_key: str, context: object) -> object:
             assert product_key == "prod-1"
@@ -1094,7 +1095,7 @@ def test_packaging_plan_preserves_user_buyer_facing_copy() -> None:
             }
 
     command = ChannelCommandService(
-        store=make_store_with_account(), write_gate=AllowWriteGate(),
+        store=FakeChannelStore().seed(make_account(channel=channel)), write_gate=AllowWriteGate(),
         sales_packaging=SalesPackaging(),
     )
     original = make_content()
@@ -2539,7 +2540,8 @@ def test_set_price_appends_and_dedupes() -> None:
     assert store.list_price_records("ml-main-01", "sku-1")[-1].amount == 11990
 
 
-def test_packaging_price_uses_packaging_sku_validation_and_is_idempotent() -> None:
+@pytest.mark.parametrize('channel', [ch.Channel.MERCADO_LIBRE, ch.Channel.PARIS])
+def test_packaging_price_uses_packaging_sku_validation_and_is_idempotent(channel) -> None:
     class SalesPackaging:
         def __init__(self, *, sku: str = "sku-1", active: bool = True,
                      revision: str = "rev-9") -> None:
@@ -2563,7 +2565,7 @@ def test_packaging_price_uses_packaging_sku_validation_and_is_idempotent() -> No
                 "unit_basis_confirmation_required": True,
             }
 
-    store = make_store_with_account()
+    store = FakeChannelStore().seed(make_account(channel=channel))
     command = ChannelCommandService(
         store=store, write_gate=AllowWriteGate(), sales_packaging=SalesPackaging(),
     )
@@ -2588,7 +2590,8 @@ def test_packaging_price_uses_packaging_sku_validation_and_is_idempotent() -> No
         ("inactive", "sku-1"),
     ],
 )
-def test_packaging_price_rejects_wrong_sku_and_stale_or_inactive_packaging(sales: str, sku: str) -> None:
+@pytest.mark.parametrize('channel', [ch.Channel.MERCADO_LIBRE, ch.Channel.PARIS])
+def test_packaging_price_rejects_wrong_sku_and_stale_or_inactive_packaging(sales: str, sku: str, channel) -> None:
     class SalesPackaging:
         def list(self, product_key: str, context: object) -> object:
             row_sku = "sku-other" if sales == "wrong_sku" else "sku-1"
@@ -2609,7 +2612,7 @@ def test_packaging_price_rejects_wrong_sku_and_stale_or_inactive_packaging(sales
                 "unit_basis_confirmation_required": True,
             }
 
-    store = make_store_with_account()
+    store = FakeChannelStore().seed(make_account(channel=channel))
     command = ChannelCommandService(store=store, write_gate=AllowWriteGate(), sales_packaging=SalesPackaging())
     with pytest.raises(InvalidArgumentError) as error:
         command.set_channel_price(

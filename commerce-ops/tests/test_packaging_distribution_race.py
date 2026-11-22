@@ -17,7 +17,8 @@ from test_inventory_distribution import (
 from commerce_ops.adapters.channel.inventory_source import ChannelInventorySource
 
 
-def test_two_accounts_single_and_three_pack_cannot_double_spend_stock(tmp_path):
+@pytest.mark.parametrize('channel, pack_units', [(Channel.MERCADO_LIBRE, 3), (Channel.PARIS, 12)])
+def test_two_accounts_packaging_cannot_double_spend_stock(tmp_path, channel, pack_units):
     config = RuntimeConfig(data_root=str(tmp_path / 'data'), secrets_root=str(tmp_path / 'secrets'))
     bootstrap.initialize_runtime(config)
     runtime = bootstrap.open_runtime(config)
@@ -30,13 +31,13 @@ def test_two_accounts_single_and_three_pack_cannot_double_spend_stock(tmp_path):
     sku = allocation.assignments[0].internal_sku
     runtime.inventory_ledger.commit_stocktake(StocktakeRequest(
         operation_id='stock-race', actor_id='tester', reason='synthetic race stock',
-        idempotency_key='stock-race', occurred_at=NOW, lines=(StocktakeLine(sku, 5),),
+        idempotency_key='stock-race', occurred_at=NOW, lines=(StocktakeLine(sku, pack_units * 2 - 1),),
     ))
     pairs = []
-    for index, units in enumerate((1, 3), 1):
-        account = ChannelAccount(Channel.MERCADO_LIBRE, f'account-{index}', 'Synthetic', 'fake-ref', created_at=NOW)
+    for index, units in enumerate((1, pack_units), 1):
+        account = ChannelAccount(channel, f'account-{index}', 'Synthetic', 'fake-ref', created_at=NOW)
         listing = ChannelListing(
-            listing_key=f'listing-{index}', channel=Channel.MERCADO_LIBRE,
+            listing_key=f'listing-{index}', channel=channel,
             channel_account_key=account.channel_account_key, listing_mode=ListingMode.ONE_LISTING_PER_SKU,
             members=(ListingMember(f'member-{index}', PRODUCT, 'variant-1', sku),),
             product_key=PRODUCT, source_revision_id='race-revision', created_from_plan_id=f'plan-{index}',
@@ -47,19 +48,19 @@ def test_two_accounts_single_and_three_pack_cannot_double_spend_stock(tmp_path):
     links = LinkStore(*pairs[0], (pairs[1],), database=runtime.database)
     adapter = FakeInventoryAdapter()
     adapter.focus_sku = sku
-    source = ChannelInventorySource(store=links, adapters={Channel.MERCADO_LIBRE: adapter}, clock=clock)
+    source = ChannelInventorySource(store=links, adapters={channel: adapter}, clock=clock)
     allocations = AllocationQueryService(skus=skus, ledger=runtime.inventory_ledger,
         store=SQLiteReallocationStore(runtime.database), reconciliations=SQLiteReconciliationRepository(runtime.database))
     store = SQLiteInventoryDistributionStore(runtime.database)
     service = InventoryDistributionService(store=store, source=source, products=ProductSource(),
         skus=skus, ledger=runtime.inventory_ledger, allocation=allocations, maintenance_gate=AllowGate(), clock=clock)
     plans = []
-    for index, quantity in enumerate((3, 1), 1):
+    for index, quantity in enumerate((pack_units, 1), 1):
         plans.append(service.preview(_context('editor', {Capability.READ, Capability.PRODUCT_WRITE}, f'preview-{index}'),
             PRODUCT, {'reason': 'synthetic competing allocation', 'rows': [{'internal_sku': sku, 'targets': [
                 {'channel_account_key': f'account-{index}', 'listing_key': f'listing-{index}',
                  'member_key': f'member-{index}', 'quantity': quantity}]}]}))
-    assert [p['items'][0]['steps'][0]['delta_base_units'] for p in plans] == [3, 3]
+    assert [p['items'][0]['steps'][0]['delta_base_units'] for p in plans] == [pack_units, pack_units]
     barrier = Barrier(2)
     def confirm(index):
         ctx = _context('publisher', {Capability.READ, Capability.CHANNEL_PUBLISH}, f'confirm-{index}')
@@ -86,6 +87,6 @@ def test_two_accounts_single_and_three_pack_cannot_double_spend_stock(tmp_path):
     conn = runtime.database.connect()
     try:
         row = conn.execute('SELECT SUM(confirmed_quantity),SUM(unknown_exposure_quantity) FROM channel_allocations WHERE internal_sku=?', (sku,)).fetchone()
-        assert tuple(row) == (0, 3)
+        assert tuple(row) == (0, pack_units)
     finally:
         conn.close()

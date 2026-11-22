@@ -762,6 +762,10 @@ def _members_for_packaging(
 def _validate_packaging_payloads(plan: ListingPlan, entries: Sequence[ListingPayload]) -> None:
     if plan.packaging_id is None:
         return
+    if plan.channel.value == "paris":
+        from .paris_packaging import validate_paris_packaging_payloads
+        validate_paris_packaging_payloads(plan, entries)
+        return
     if plan.channel.value != "mercado_libre":
         raise InvalidArgumentError(
             "sales packaging is not supported for this channel",
@@ -2026,7 +2030,7 @@ class ChannelCommandService:
             )
         package_key = clean_identity_token(packaging_id, field="packaging_id") if packaging_id is not None else None
         if package_key is not None:
-            if account.channel.value != "mercado_libre":
+            if account.channel.value not in ("mercado_libre", "paris"):
                 raise InvalidArgumentError(
                     "sales packaging is not supported for this channel",
                     details={"field": "packaging_id", "reason": "packaging_channel_unsupported"},
@@ -2054,6 +2058,8 @@ class ChannelCommandService:
                     "the selected sales packaging is not valid for this SKU",
                     details={"field": "packaging_id", "reason": "packaging_sku_mismatch"},
                 )
+            if account.channel.value == "paris" and matches[0].get("kind") == "fixed_bundle":
+                raise InvalidArgumentError("Paris fixed bundles are not supported", details={"field": "packaging_id", "reason": "packaging_channel_unsupported"})
         elif product_key is not None:
             raise InvalidArgumentError(
                 "product_key requires a packaging_id",
@@ -2173,7 +2179,7 @@ class ChannelCommandService:
                 details={"field": "packaging_id", "reason": "fixed_bundle_configuration_required"},
             )
         if package_key is not None:
-            if account.channel.value != "mercado_libre":
+            if account.channel.value not in ("mercado_libre", "paris") or (account.channel.value == "paris" and fixed_members):
                 raise InvalidArgumentError(
                     "sales packaging is not supported for this channel",
                     details={"field": "packaging_id", "reason": "packaging_channel_unsupported"},
@@ -2311,6 +2317,8 @@ class ChannelCommandService:
                 details={"field": "packaging_id", "reason": "fixed_bundle_configuration_required"},
             )
         if target_packaging_id is not None:
+            if plan.channel.value not in ("mercado_libre", "paris") or (plan.channel.value == "paris" and fixed_members):
+                raise InvalidArgumentError("sales packaging is not supported for this channel", details={"field": "packaging_id", "reason": "packaging_channel_unsupported"})
             if not effective_members:
                 raise InvalidArgumentError(
                     "a packaging plan requires at least one member",
