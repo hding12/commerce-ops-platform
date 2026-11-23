@@ -288,3 +288,52 @@ def test_completed_publish_recovery_never_ignores_unsettled_or_failed_child_jobs
     def job(value):return SimpleNamespace(job_type='channel.publish',status=SimpleNamespace(value=value))
     assert not completed_manual_retry_jobs((job('succeeded'),job(status)))
     assert not completed_manual_retry_jobs((job('canceled'),))
+
+
+@pytest.mark.parametrize('code,enabled', [('derived_media_conflict', True), ('derived_media_conflict', False), ('http_400', True)])
+def test_preflight_recovery_is_explicit_atomic_and_preserves_failed_history(tmp_path, code, enabled):
+    from commerce_ops.adapters.channel.bridge import ChannelBridgeError
+    from commerce_ops.application.channel.errors import ChannelError, ChannelFailureKind
+    from test_channel_store_sqlite import AdapterHarness, SqliteAvailabilityPort, _MonotonicClock
+    from commerce_ops.worker import ChannelWorker
+    db,store,audit,method,sub,job,event,ctx,env=_case(tmp_path,'derived')
+    method(sub,job,event,ctx,Gate())
+    adapter=AdapterHarness(on_update=ChannelBridgeError(ChannelError(
+        kind=ChannelFailureKind.LISTING, message='synthetic preflight failure', code=code, no_remote_side_effect=False)))
+    worker=ChannelWorker(store=store,adapters={Channel.PARIS:adapter},availability=SqliteAvailabilityPort(db),write_gate=Gate(),clock=_MonotonicClock(3000))
+    assert worker.run_once()
+    previous=store.get_submission(sub.submission_id)
+    assert previous.status.value=='failed'
+    new,njob,nevent,nctx=_recovery_claim(sub,job,event,ctx,env)
+    data=json.loads(new.payload.payload_bytes)
+    if enabled:data['recovery']['kind']='preflight_conflict'
+    data['preview_fingerprint']=_fingerprint({k:v for k,v in data.items() if k!='preview_fingerprint'})
+    new=replace(new,payload=FrozenPayload(canonical_json_bytes(data),new.payload.payload_schema_version,frozen_at=new.created_at))
+    if not enabled or code!='derived_media_conflict':
+        with pytest.raises(ConflictError):method(new,njob,nevent,nctx,Gate())
+        assert store.get_submission(new.submission_id) is None
+        return
+    gate=Gate()
+    def deny(*args):raise PermissionDeniedError('maintenance')
+    gate.require_write_allowed_in_transaction=deny
+    with pytest.raises(PermissionDeniedError):method(new,njob,nevent,nctx,gate)
+    assert store.get_submission(new.submission_id) is None
+    with pytest.MonkeyPatch.context() as patch:
+        def fail(*args):raise RuntimeError('synthetic audit failure')
+        patch.setattr(SQLiteAuditEventRepository,'append_locked',fail)
+        with pytest.raises(RuntimeError):method(new,njob,nevent,nctx,Gate())
+    assert store.get_submission(new.submission_id) is None and not store.list_jobs_for_submission(new.submission_id)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results=list(pool.map(lambda _:method(new,njob,nevent,nctx,Gate()),range(2)))
+    assert sorted(results)==[False,True]
+    assert store.get_submission(sub.submission_id)==previous
+    assert not previous.attempts[0].error.no_remote_side_effect
+    adapter.on_update=None
+    assert worker.run_once()
+    assert store.get_submission(new.submission_id).status.value=='succeeded'
+    assert len(adapter.calls)==2
+    assert not worker.run_once()
+    third=replace(new,submission_id=new.submission_id+'x')
+    with pytest.raises(ConflictError):method(third,replace(njob,job_id=third.submission_id+'.job.1',submission_id=third.submission_id),nevent,nctx,Gate())
+    assert len(audit.list(limit=20))==2

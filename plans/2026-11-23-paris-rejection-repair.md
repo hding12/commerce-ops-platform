@@ -32,3 +32,12 @@
 ## 成功人工恢复刊登的修图兼容
 
 原修图入口误将所有带 resubmits 来源的成功刊登排除。仅对已有 Admin 人工恢复审计、载荷与身份完全一致、恢复唯一实际发送成功、任务均已终结（允许历史预检取消）的来源允许既有媒体维护。事务重新验证审计中的两项风险确认和父子来源绑定，仅将该明确祖先排除出媒体操作的未决提交互斥；其他未决任务仍阻断。旧 UNKNOWN/needs_review、历史与库存占用不改变，不创建新的发布请求，不开放一般复审或通用重发。
+
+
+## 同日用户批准：六条发送前快照冲突的限定恢复
+
+Admin CLI/Application 使用显式 `recover_preflight_conflict`，仅接纳原派生图 FAILED、唯一 SEND FAILED 且精确错误码 `derived_media_conflict` 的原始提交；该码只在 Adapter 验证和读取快照阶段抛出，PATCH 在其后。事务另核对唯一 channel.update 任务已失败。旧 no_remote_side_effect=false 和所有历史保持原样，不将普通失败或 UNKNOWN 当作无副作用。
+
+恢复载荷冻结原提交身份、哈希及恢复种类，原图片哈希/顺序/尺寸不变，重新读取完整快照，Worker 再核对后只发一次。沿用每刊登最多一次恢复、Admin/维护门禁、原子审计、并发幂等；不扩机器 scope。不处理 UNKNOWN 浴巾、类别修改或图片再加工。实际运营仅执行用户另批的六条清单。
+
+官方依据复核于2026-11-23：已取得的 Cencosud OpenAPI 1.0.11（https://developers.ecomm.cencosud.com/）PATCH /v2/products/{id} 产品、变体、medias合同保持不变；官方未提供失败请求可重发保证。本例依赖已核实的本地发送前错误路径和用户单次授权，不推定平台幂等。

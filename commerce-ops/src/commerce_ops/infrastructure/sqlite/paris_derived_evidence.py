@@ -164,17 +164,22 @@ def validate_derived_media_claim(conn, envelope, source, listing):
 
 
 def validate_derived_recovery_claim(submission, previous):
-    """Exactly one explicit recovery of accepted media; never a generic resend."""
+    """Exactly one explicit accepted-media or preflight-conflict recovery."""
     try:
         new=json.loads(submission.payload.payload_bytes)
         old=json.loads(previous.payload.payload_bytes)
         def protected(rows):
             return [{k:v for k,v in row.items() if k != 'public_url'} for row in rows]
-        valid = (previous.status.value == 'succeeded'
+        from commerce_ops.application.channel.paris_derived_media import eligible_media_recovery
+        recovery = new.get('recovery', {})
+        preflight = recovery.get('kind') == 'preflight_conflict'
+        expected = {'submission_id':previous.submission_id, 'payload_sha256':previous.payload.payload_sha256}
+        if preflight:
+            expected['kind'] = 'preflight_conflict'
+        valid = (eligible_media_recovery(previous, preflight_conflict=preflight)
             and previous.payload.payload_schema_version == 'paris.derived_media_replace.v1'
             and not old.get('recovery')
-            and new.get('recovery') == {'submission_id':previous.submission_id,
-                                       'payload_sha256':previous.payload.payload_sha256}
+            and recovery == expected
             and previous.resubmits_submission_id == submission.resubmits_submission_id
             and previous.plan_id == submission.plan_id
             and previous.source_revision_id == submission.source_revision_id

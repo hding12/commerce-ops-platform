@@ -291,3 +291,30 @@ def test_prepare_preserves_unselected_nonsquare_binding(monkeypatch):
     media.derivative_assets.append(SimpleNamespace(sha256='f'*64,width=1024,height=1536,basename='original.png'))
     svc.prepare(ctx(),plan_id=plan.plan_id)
     assert any(b.variant_id=='unselected' and b.sha256=='f'*64 for b in media.heroes[svc._hero_id(plan)].bindings)
+
+
+@pytest.mark.parametrize('status,kind,outcome,code,count', [
+    ('failed','send','failed','derived_media_conflict',1),
+    ('unknown','send','unknown','derived_media_conflict',1),
+    ('failed','reconcile','failed','derived_media_conflict',1),
+    ('failed','send','failed','http_500',1),
+    ('failed','send','failed','derived_media_conflict',2),
+])
+def test_preflight_recovery_requires_exact_single_failure(monkeypatch,status,kind,outcome,code,count):
+    from dataclasses import replace
+    from commerce_ops.application.channel.submissions import SubmissionStatus
+    svc,channel,store,_,_=build(monkeypatch)
+    first=svc.preview(ctx(),publish_submission_id='publish-a')
+    svc.confirm(ctx(),publish_submission_id='publish-a',expected_fingerprint=first['fingerprint'])
+    base=store.submissions[0]
+    # Pure eligibility input; persisted-state correctness is tested through the real Worker separately.
+    old=SimpleNamespace(**{f:getattr(base,f) for f in ('submission_id','payload','resubmits_submission_id','channel_account_key','listing_key')},
+        status=SubmissionStatus(status), attempts=tuple(SimpleNamespace(kind=SimpleNamespace(value=kind),outcome=SimpleNamespace(value=outcome),error=SimpleNamespace(code=code)) for _ in range(count)))
+    channel.query.get_submission=lambda *_:old
+    kwargs=dict(publish_submission_id='publish-a',recovery_submission_id=old.submission_id,recover_preflight_conflict=True)
+    if (status,kind,outcome,code,count)!=('failed','send','failed','derived_media_conflict',1):
+        with pytest.raises(ConflictError):svc.preview(ctx(),**kwargs)
+    else:
+        result=svc.preview(ctx(),**kwargs)
+        assert result['envelope']['recovery']['kind']=='preflight_conflict'
+        assert result['envelope']['rows'][0]['sha256']==first['envelope']['rows'][0]['sha256']

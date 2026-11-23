@@ -22,6 +22,8 @@ def main(argv=None):
     parser.add_argument('--publish-submission-id')
     parser.add_argument('--public-base-url')
     parser.add_argument('--expected-fingerprint')
+    parser.add_argument('--recovery-submission-id')
+    parser.add_argument('--recover-preflight-conflict', action='store_true')
     parser.add_argument('--idempotency-key')
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
@@ -34,6 +36,12 @@ def main(argv=None):
         parser.error('confirm requires --apply, --expected-fingerprint and --idempotency-key')
     if not args.action.startswith('stock-') and not args.public_base_url:
         parser.error('a trusted --public-base-url is required')
+    if (args.recovery_submission_id or args.recover_preflight_conflict) and args.action not in ('preview', 'confirm'):
+        parser.error('recovery is only available for media preview/confirm')
+    if args.recover_preflight_conflict and not args.recovery_submission_id:
+        parser.error('--recover-preflight-conflict requires --recovery-submission-id')
+    recovery = {} if args.action.startswith('stock-') else dict(
+        recovery_submission_id=args.recovery_submission_id, recover_preflight_conflict=args.recover_preflight_conflict)
     from commerce_ops.application.contracts import ExecutionContext, Role, Source, capabilities_for_role
     from commerce_ops.application.contracts.errors import CommerceOpsError
     from .channel_accounts import build_default_context
@@ -57,9 +65,9 @@ def main(argv=None):
             result = service.prepare(ctx, plan_id=args.plan_id)
         elif args.action.endswith('confirm'):
             result = service.confirm(ctx, publish_submission_id=args.publish_submission_id,
-                expected_fingerprint=args.expected_fingerprint)
+                expected_fingerprint=args.expected_fingerprint, **recovery)
         else:
-            result = service.preview(ctx, publish_submission_id=args.publish_submission_id)
+            result = service.preview(ctx, publish_submission_id=args.publish_submission_id, **recovery)
         print(json.dumps({'data': result}, ensure_ascii=False))
         return 0
     except CommerceOpsError as exc:

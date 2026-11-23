@@ -26,6 +26,18 @@ def _source_submission(store, submission_id):
     return _initial_source_submission(store, submission_id, allow_completed_manual_retry=True)
 
 
+def eligible_media_recovery(previous, *, preflight_conflict=False):
+    """Narrow historical pre-PATCH failure exception; never infer from HTTP errors."""
+    if not preflight_conflict:
+        return previous.status.value == 'succeeded'
+    attempts = previous.attempts
+    return (previous.status.value == 'failed' and len(attempts) == 1
+            and attempts[0].kind.value == 'send'
+            and attempts[0].outcome.value == 'failed'
+            and attempts[0].error is not None
+            and attempts[0].error.code == 'derived_media_conflict')
+
+
 def derived_basename(source_sha):
     return f'{PROFILE}-{source_sha}.png'
 
@@ -139,7 +151,7 @@ class ParisDerivedMediaService:
         if not valid:
             raise ConflictError('the frozen Paris package identity or quantity changed')
 
-    def preview(self, ctx, *, publish_submission_id, recovery_submission_id=None):
+    def preview(self, ctx, *, publish_submission_id, recovery_submission_id=None, recover_preflight_conflict=False):
         _require_admin(ctx)
         source, account, listing, _ = _source_submission(self.store, publish_submission_id)
         plan = self._plan(ctx, source.plan_id)
@@ -159,10 +171,12 @@ class ParisDerivedMediaService:
         assets = sorted(selected.assets, key=lambda a:(a.role.value != 'hero', a.ordinal))
         if len(listing.members) != 1 or not 2 <= len(assets) <= 10:
             raise InvalidStateError('replacement requires two to ten images for one exact SKU')
+        if recover_preflight_conflict and not recovery_submission_id:
+            raise InvalidStateError("preflight recovery requires an original submission")
         recovery = None
         if recovery_submission_id is not None:
             old = self.channel.query.get_submission(ctx, recovery_submission_id)
-            if (old.payload.payload_schema_version != SCHEMA or old.status.value != 'succeeded'
+            if (old.payload.payload_schema_version != SCHEMA or not eligible_media_recovery(old, preflight_conflict=recover_preflight_conflict)
                     or old.resubmits_submission_id != source.submission_id
                     or old.channel_account_key != source.channel_account_key or old.listing_key != source.listing_key):
                 raise ConflictError('recovery requires the original accepted derived-media attempt')
@@ -170,6 +184,8 @@ class ParisDerivedMediaService:
             if old_envelope.get('recovery'):
                 raise ConflictError('a derived-media recovery cannot be recovered again')
             recovery = {'submission_id': old.submission_id, 'payload_sha256': old.payload.payload_sha256}
+            if recover_preflight_conflict:
+                recovery['kind'] = 'preflight_conflict'
         identity = [source.submission_id, PROFILE, hero_id]
         if recovery is not None:
             identity.append(recovery)
@@ -221,7 +237,7 @@ class ParisDerivedMediaService:
             envelope['recovery'] = recovery
         return {'fingerprint':fingerprint(envelope),'envelope':envelope}
 
-    def confirm(self, ctx, *, publish_submission_id, expected_fingerprint, recovery_submission_id=None):
+    def confirm(self, ctx, *, publish_submission_id, expected_fingerprint, recovery_submission_id=None, recover_preflight_conflict=False):
         _require_admin(ctx)
         if not ctx.idempotency_key:
             raise InvalidStateError('an idempotency key is required')
@@ -237,7 +253,8 @@ class ParisDerivedMediaService:
                     raise ConflictError('this listing already has a derivative replacement claim')
                 return {'submission_id':old.submission_id,'replayed':True}
         preview=self.preview(ctx,publish_submission_id=publish_submission_id,
-                             recovery_submission_id=recovery_submission_id)
+                             recovery_submission_id=recovery_submission_id,
+                             recover_preflight_conflict=recover_preflight_conflict)
         if preview['fingerprint']!=expected_fingerprint:
             raise ConflictError('the remote product or derived images changed after preview')
         envelope={**preview['envelope'],'preview_fingerprint':expected_fingerprint}
@@ -252,6 +269,7 @@ class ParisDerivedMediaService:
             object_type='channel.listing',object_id=listing.listing_key,result=AuditResult.SUCCESS,occurred_at=now,
             reason='Use stored Paris portrait derivatives on the original listing',
             change_summary={'submission_id':sid,'hero_version_id':envelope['hero_version_id'],
-                            'preview_fingerprint':expected_fingerprint,'payload_sha256':payload.payload_sha256})
+                            'preview_fingerprint':expected_fingerprint,'payload_sha256':payload.payload_sha256,
+                            'recovery':envelope.get('recovery')})
         self.store.create_paris_derived_media_step(submission,job,event,ctx,self.channel.gate)
         return {'submission_id':sid,'replayed':False}

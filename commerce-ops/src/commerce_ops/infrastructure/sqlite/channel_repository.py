@@ -6415,6 +6415,14 @@ class SQLiteChannelStore:
                         raise _conflict("paris_review_repair_already_claimed")
                     previous = _load_submission(conn, prior[0]['submission_id'])
                     validate_derived_recovery_claim(submission, previous)
+                    if json.loads(submission.payload.payload_bytes)['recovery'].get('kind') == 'preflight_conflict':
+                        previous_jobs = conn.execute(
+                            "SELECT job_type,status FROM channel_jobs WHERE submission_id = ?",
+                            (previous.submission_id,),
+                        ).fetchall()
+                        if (len(previous_jobs) != 1 or previous_jobs[0]['job_type'] != 'channel.update'
+                                or previous_jobs[0]['status'] != JobStatus.FAILED.value):
+                            raise _conflict('paris_derived_recovery_preflight_jobs_changed')
                 elif schema == 'paris.derived_media_replace.v1' and json.loads(submission.payload.payload_bytes).get('recovery'):
                     raise _conflict('paris_derived_recovery_source_missing')
                 approved_prior = source.submission_id
