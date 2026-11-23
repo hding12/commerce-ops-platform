@@ -6409,21 +6409,34 @@ class SQLiteChannelStore:
                     (submission.channel_account_key, submission.listing_key,
                      schema),
                 ).fetchall()
+                manual_prior = source.submission_id
+                recovery = (json.loads(submission.payload.payload_bytes).get('recovery') or {}) if schema == 'paris.derived_media_replace.v1' else {}
                 if prior:
-                    from .paris_derived_evidence import validate_derived_recovery_claim
-                    if schema != 'paris.derived_media_replace.v1' or len(prior) != 1:
+                    from .paris_derived_evidence import validate_derived_recovery_claim, validate_manual_media_history
+                    if schema != 'paris.derived_media_replace.v1':
                         raise _conflict("paris_review_repair_already_claimed")
-                    previous = _load_submission(conn, prior[0]['submission_id'])
-                    validate_derived_recovery_claim(submission, previous)
-                    if json.loads(submission.payload.payload_bytes)['recovery'].get('kind') == 'preflight_conflict':
-                        previous_jobs = conn.execute(
-                            "SELECT job_type,status FROM channel_jobs WHERE submission_id = ?",
-                            (previous.submission_id,),
-                        ).fetchall()
-                        if (len(previous_jobs) != 1 or previous_jobs[0]['job_type'] != 'channel.update'
-                                or previous_jobs[0]['status'] != JobStatus.FAILED.value):
-                            raise _conflict('paris_derived_recovery_preflight_jobs_changed')
-                elif schema == 'paris.derived_media_replace.v1' and json.loads(submission.payload.payload_bytes).get('recovery'):
+                    if recovery.get('kind') == 'manual_attested':
+                        history = [_load_submission(conn, p['submission_id']) for p in prior]
+                        manual_prior = validate_manual_media_history(submission, history)
+                        for item in history:
+                            jobs = conn.execute("SELECT job_type,status FROM channel_jobs WHERE submission_id = ?", (item.submission_id,)).fetchall()
+                            if (len(jobs) != 1 or jobs[0]['job_type'] != 'channel.update'
+                                    or jobs[0]['status'] != item.status.value):
+                                raise _conflict('paris_manual_media_history_jobs_changed')
+                    else:
+                        if len(prior) != 1:
+                            raise _conflict("paris_review_repair_already_claimed")
+                        previous = _load_submission(conn, prior[0]['submission_id'])
+                        validate_derived_recovery_claim(submission, previous)
+                        if recovery.get('kind') == 'preflight_conflict':
+                            previous_jobs = conn.execute(
+                                "SELECT job_type,status FROM channel_jobs WHERE submission_id = ?",
+                                (previous.submission_id,),
+                            ).fetchall()
+                            if (len(previous_jobs) != 1 or previous_jobs[0]['job_type'] != 'channel.update'
+                                    or previous_jobs[0]['status'] != JobStatus.FAILED.value):
+                                raise _conflict('paris_derived_recovery_preflight_jobs_changed')
+                elif recovery:
                     raise _conflict('paris_derived_recovery_source_missing')
                 approved_prior = source.submission_id
                 if schema == 'paris.derived_media_replace.v1' and source.resubmits_submission_id is not None:
@@ -6434,10 +6447,10 @@ class SQLiteChannelStore:
                     approved_prior = validate_recovery_claim(conn, submission, source)
                 unsettled = conn.execute(
                     "SELECT submission_id FROM submissions WHERE channel_account_key = ?"
-                    " AND listing_key = ? AND submission_id NOT IN (?, ?)"
+                    " AND listing_key = ? AND submission_id NOT IN (?, ?, ?)"
                     " AND status IN (?, ?, ?, ?, ?) LIMIT 1",
                     (submission.channel_account_key, submission.listing_key,
-                     source.submission_id, approved_prior, SubmissionStatus.QUEUED.value,
+                     source.submission_id, approved_prior, manual_prior, SubmissionStatus.QUEUED.value,
                      SubmissionStatus.SENDING.value, SubmissionStatus.UNKNOWN.value,
                      SubmissionStatus.RECONCILING.value, SubmissionStatus.NEEDS_REVIEW.value),
                 ).fetchone()

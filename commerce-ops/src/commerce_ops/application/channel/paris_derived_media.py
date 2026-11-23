@@ -151,7 +151,7 @@ class ParisDerivedMediaService:
         if not valid:
             raise ConflictError('the frozen Paris package identity or quantity changed')
 
-    def preview(self, ctx, *, publish_submission_id, recovery_submission_id=None, recover_preflight_conflict=False):
+    def preview(self, ctx, *, publish_submission_id, recovery_submission_id=None, recover_preflight_conflict=False, manual_recovery_reason=None, accept_delayed_effects=False):
         _require_admin(ctx)
         source, account, listing, _ = _source_submission(self.store, publish_submission_id)
         plan = self._plan(ctx, source.plan_id)
@@ -171,21 +171,30 @@ class ParisDerivedMediaService:
         assets = sorted(selected.assets, key=lambda a:(a.role.value != 'hero', a.ordinal))
         if len(listing.members) != 1 or not 2 <= len(assets) <= 10:
             raise InvalidStateError('replacement requires two to ten images for one exact SKU')
+        if manual_recovery_reason is not None and (not recovery_submission_id or recover_preflight_conflict):
+            raise InvalidStateError('Manual recovery requires a source and cannot combine recovery modes')
+        if accept_delayed_effects and manual_recovery_reason is None:
+            raise InvalidStateError('Manual recovery requires a reason')
         if recover_preflight_conflict and not recovery_submission_id:
             raise InvalidStateError("preflight recovery requires an original submission")
         recovery = None
         if recovery_submission_id is not None:
             old = self.channel.query.get_submission(ctx, recovery_submission_id)
-            if (old.payload.payload_schema_version != SCHEMA or not eligible_media_recovery(old, preflight_conflict=recover_preflight_conflict)
+            if (old.payload.payload_schema_version != SCHEMA
+                    or (manual_recovery_reason is None and not eligible_media_recovery(old, preflight_conflict=recover_preflight_conflict))
                     or old.resubmits_submission_id != source.submission_id
                     or old.channel_account_key != source.channel_account_key or old.listing_key != source.listing_key):
                 raise ConflictError('recovery requires the original accepted derived-media attempt')
             old_envelope = json.loads(old.payload.payload_bytes)
-            if old_envelope.get('recovery'):
+            if old_envelope.get('recovery') and manual_recovery_reason is None:
                 raise ConflictError('a derived-media recovery cannot be recovered again')
             recovery = {'submission_id': old.submission_id, 'payload_sha256': old.payload.payload_sha256}
             if recover_preflight_conflict:
                 recovery['kind'] = 'preflight_conflict'
+            if manual_recovery_reason is not None:
+                from .paris_media_manual_recovery import manual_recovery_reference
+                recovery = manual_recovery_reference(old, reason=manual_recovery_reason,
+                    accept_delayed_effects=accept_delayed_effects)
         identity = [source.submission_id, PROFILE, hero_id]
         if recovery is not None:
             identity.append(recovery)
@@ -237,7 +246,7 @@ class ParisDerivedMediaService:
             envelope['recovery'] = recovery
         return {'fingerprint':fingerprint(envelope),'envelope':envelope}
 
-    def confirm(self, ctx, *, publish_submission_id, expected_fingerprint, recovery_submission_id=None, recover_preflight_conflict=False):
+    def confirm(self, ctx, *, publish_submission_id, expected_fingerprint, recovery_submission_id=None, recover_preflight_conflict=False, manual_recovery_reason=None, accept_delayed_effects=False):
         _require_admin(ctx)
         if not ctx.idempotency_key:
             raise InvalidStateError('an idempotency key is required')
@@ -248,13 +257,16 @@ class ParisDerivedMediaService:
                 if old.submission_id == recovery_submission_id:
                     continue
                 frozen=json.loads(old.payload.payload_bytes)
+                if manual_recovery_reason is not None and (frozen.get('recovery') or {}).get('kind') != 'manual_attested':
+                    continue
                 if (old.created_by!=ctx.actor or old.idempotency_key!=ctx.idempotency_key
                         or frozen.get('preview_fingerprint')!=expected_fingerprint):
                     raise ConflictError('this listing already has a derivative replacement claim')
                 return {'submission_id':old.submission_id,'replayed':True}
         preview=self.preview(ctx,publish_submission_id=publish_submission_id,
                              recovery_submission_id=recovery_submission_id,
-                             recover_preflight_conflict=recover_preflight_conflict)
+                             recover_preflight_conflict=recover_preflight_conflict,
+                             manual_recovery_reason=manual_recovery_reason, accept_delayed_effects=accept_delayed_effects)
         if preview['fingerprint']!=expected_fingerprint:
             raise ConflictError('the remote product or derived images changed after preview')
         envelope={**preview['envelope'],'preview_fingerprint':expected_fingerprint}

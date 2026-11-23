@@ -318,3 +318,21 @@ def test_preflight_recovery_requires_exact_single_failure(monkeypatch,status,kin
         result=svc.preview(ctx(),**kwargs)
         assert result['envelope']['recovery']['kind']=='preflight_conflict'
         assert result['envelope']['rows'][0]['sha256']==first['envelope']['rows'][0]['sha256']
+
+
+def test_explicit_manual_preview_binds_risk_and_keeps_source_images(monkeypatch):
+    svc,channel,store,_,_=build(monkeypatch)
+    first=svc.preview(ctx(),publish_submission_id='publish-a')
+    svc.confirm(ctx(),publish_submission_id='publish-a',expected_fingerprint=first['fingerprint'])
+    base=store.submissions[0]
+    old=SimpleNamespace(**{f:getattr(base,f) for f in ('submission_id','payload','resubmits_submission_id','channel_account_key','listing_key')},
+        status=SimpleNamespace(value='unknown'),attempts=(SimpleNamespace(kind=SimpleNamespace(value='send'),outcome=SimpleNamespace(value='unknown')),))
+    channel.query.get_submission=lambda *_:old
+    kwargs=dict(publish_submission_id='publish-a',recovery_submission_id=old.submission_id,manual_recovery_reason='User accepts delayed effect')
+    with pytest.raises(InvalidStateError):svc.preview(ctx(),**kwargs)
+    p=svc.preview(ctx(),accept_delayed_effects=True,**kwargs)
+    assert p['envelope']['recovery']['kind']=='manual_attested'
+    assert p['envelope']['recovery']['source_status']=='unknown'
+    assert p['envelope']['rows'][0]['sha256']==first['envelope']['rows'][0]['sha256']
+    result=svc.confirm(ctx(idem='manual'),expected_fingerprint=p['fingerprint'],accept_delayed_effects=True,**kwargs)
+    assert not result['replayed'] and len(store.created)==2

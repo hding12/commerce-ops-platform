@@ -176,9 +176,14 @@ def validate_derived_recovery_claim(submission, previous):
         expected = {'submission_id':previous.submission_id, 'payload_sha256':previous.payload.payload_sha256}
         if preflight:
             expected['kind'] = 'preflight_conflict'
-        valid = (eligible_media_recovery(previous, preflight_conflict=preflight)
+        manual = recovery.get('kind') == 'manual_attested'
+        if manual:
+            from commerce_ops.application.channel.paris_media_manual_recovery import manual_recovery_reference
+            expected = manual_recovery_reference(previous, reason=recovery.get('reason'),
+                accept_delayed_effects=recovery.get('accept_delayed_effects'))
+        valid = ((manual or eligible_media_recovery(previous, preflight_conflict=preflight))
             and previous.payload.payload_schema_version == 'paris.derived_media_replace.v1'
-            and not old.get('recovery')
+            and (manual or not old.get('recovery'))
             and recovery == expected
             and previous.resubmits_submission_id == submission.resubmits_submission_id
             and previous.plan_id == submission.plan_id
@@ -186,10 +191,29 @@ def validate_derived_recovery_claim(submission, previous):
             and previous.channel_account_key == submission.channel_account_key
             and previous.listing_key == submission.listing_key
             and protected(old['rows']) == protected(new['rows']))
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except (AttributeError, KeyError, TypeError, ValueError, InvalidStateError):
         valid=False
     if not valid:
         _conflict('paris_derived_recovery_binding_invalid')
+
+
+def validate_manual_media_history(submission, prior):
+    new = json.loads(submission.payload.payload_bytes)
+    recovery = new.get('recovery') or {}
+    candidates = [p for p in prior if p.submission_id == recovery.get('submission_id')]
+    if len(candidates) != 1 or len(prior) not in (1, 2):
+        _conflict('paris_manual_media_history_changed')
+    previous = candidates[0]
+    validate_derived_recovery_claim(submission, previous)
+    ancestor_ref = json.loads(previous.payload.payload_bytes).get('recovery')
+    others = [p for p in prior if p.submission_id != previous.submission_id]
+    if ancestor_ref:
+        if len(others) != 1 or others[0].submission_id != ancestor_ref.get('submission_id'):
+            _conflict('paris_manual_media_ancestor_changed')
+        validate_derived_recovery_claim(previous, others[0])
+    elif others:
+        _conflict('paris_manual_media_unexpected_history')
+    return previous.submission_id
 
 
 def validate_stock_claim(conn, envelope, source, listing):

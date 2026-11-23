@@ -24,6 +24,8 @@ def main(argv=None):
     parser.add_argument('--expected-fingerprint')
     parser.add_argument('--recovery-submission-id')
     parser.add_argument('--recover-preflight-conflict', action='store_true')
+    parser.add_argument('--manual-recovery-reason')
+    parser.add_argument('--accept-delayed-effects', action='store_true')
     parser.add_argument('--idempotency-key')
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
@@ -36,12 +38,13 @@ def main(argv=None):
         parser.error('confirm requires --apply, --expected-fingerprint and --idempotency-key')
     if not args.action.startswith('stock-') and not args.public_base_url:
         parser.error('a trusted --public-base-url is required')
-    if (args.recovery_submission_id or args.recover_preflight_conflict) and args.action not in ('preview', 'confirm'):
+    if (args.recovery_submission_id or args.recover_preflight_conflict or args.manual_recovery_reason or args.accept_delayed_effects) and args.action not in ('preview', 'confirm'):
         parser.error('recovery is only available for media preview/confirm')
     if args.recover_preflight_conflict and not args.recovery_submission_id:
         parser.error('--recover-preflight-conflict requires --recovery-submission-id')
     recovery = {} if args.action.startswith('stock-') else dict(
-        recovery_submission_id=args.recovery_submission_id, recover_preflight_conflict=args.recover_preflight_conflict)
+        recovery_submission_id=args.recovery_submission_id, recover_preflight_conflict=args.recover_preflight_conflict,
+        manual_recovery_reason=args.manual_recovery_reason, accept_delayed_effects=args.accept_delayed_effects)
     from commerce_ops.application.contracts import ExecutionContext, Role, Source, capabilities_for_role
     from commerce_ops.application.contracts.errors import CommerceOpsError
     from .channel_accounts import build_default_context

@@ -315,6 +315,57 @@ class ParisContentService:
                 "title": raw["name"], "attributes": self._read_attributes(raw.get("attributes"), schemas.get("product", [])),
                 "variants": self._read_variants(raw.get("variants"), schemas.get("variant", []))}
 
+    @staticmethod
+    def _require_category_cli(ctx):
+        context = _admin(ctx)
+        if context.source is not Source.CLI:
+            raise PermissionDeniedError("Category repair requires the Admin CLI")
+
+    def inspect_category_repair(self, ctx, account_key, listing_key, *, target_category_id):
+        self._require_category_cli(ctx)
+        account = self._account(ctx, account_key)
+        listing = self._listing(ctx, account_key, listing_key)
+        self._require_published_source(ctx, listing)
+        snapshot = self._read_remote_content(account, listing)
+        self._assert_binding(listing, snapshot)
+        document, diff, category = self._category_document(ctx, account, listing, snapshot, target_category_id)
+        return {'remote_fingerprint': _digest(snapshot['product']), 'schema_fingerprint': _digest(snapshot['schema']),
+                'diff': diff, 'category_repair': category, 'variant_count': len(document['variants'])}
+
+    def preview_category_repair(self, ctx, account_key, listing_key, *, target_category_id,
+                                expected_remote_fingerprint, expected_schema_fingerprint, reason):
+        self._require_category_cli(ctx)
+        if not isinstance(target_category_id, str) or not target_category_id.strip() or len(target_category_id) > 200:
+            raise InvalidArgumentError("A target category is required")
+        return self._preview(ctx, account_key, listing_key,
+            expected_remote_fingerprint=expected_remote_fingerprint,
+            expected_schema_fingerprint=expected_schema_fingerprint, reason=reason,
+            changes={}, category_target=target_category_id)
+
+    def _category_document(self, ctx, account, listing, snapshot, target):
+        self._require_category_cli(ctx)
+        raw = snapshot['product']
+        family = raw['family']['id']
+        plan = self._query.get_plan(ctx, listing.created_from_plan_id)
+        classification = plan.content.paris_classification
+        if (snapshot.get('public_contract') != 'v2' or raw.get('statusApproval') != 'rejected'
+                or plan.status.value != 'confirmed' or classification is None
+                or classification.family_id != family
+                or plan.channel_account_key != listing.channel_account_key
+                or plan.product_key != listing.product_key or plan.source_revision_id != listing.source_revision_id
+                or {m.seller_sku or m.internal_sku for m in plan.members}
+                   != {m.effective_seller_sku for m in listing.members}):
+            raise InvalidStateError("Category repair requires an unchanged same-family rejected publish")
+        tree = self._gateway.get_category_tree(account, family)
+        matches = [c for c in tree.categories if c.category_id == target and c.is_selectable is True]
+        if tree.family_id != family or len(matches) != 1 or target == raw['category']['id']:
+            raise InvalidStateError("Target must be a different selectable category in the current family")
+        document, _ = _patch(snapshot, require_changes=False)
+        before = document['product']['category']
+        document['product']['category'] = target
+        evidence = {'family_id': family, 'target': matches[0].to_public()}
+        return document, [{'scope':'product', 'field':'category', 'before':before, 'after':target}], evidence
+
     def preview_ppum(self, ctx, account_key, listing_key, *, expected_remote_fingerprint,
                      expected_schema_fingerprint, reason):
         self._require_ppum_cli(ctx)
@@ -354,10 +405,12 @@ class ParisContentService:
             expected_schema_fingerprint=expected_schema_fingerprint, reason=reason, changes=changes)
 
     def _preview(self, ctx, account_key: str, listing_key: str, *, expected_remote_fingerprint: str,
-                expected_schema_fingerprint: str, reason: str, changes: dict[str, Any], ppum_repair: bool = False) -> dict[str, Any]:
+                expected_schema_fingerprint: str, reason: str, changes: dict[str, Any], ppum_repair: bool = False, category_target: str | None = None) -> dict[str, Any]:
         context = _admin(ctx); self._validate_reason(reason)
         if ppum_repair:
             self._require_ppum_cli(context)
+        if category_target is not None:
+            self._require_category_cli(context)
         if not context.idempotency_key:
             raise InvalidArgumentError("idempotency key is required", details={"reason": "idempotency_key_required"})
         if not re.fullmatch(r"[0-9a-f]{64}", str(expected_remote_fingerprint)) or not re.fullmatch(r"[0-9a-f]{64}", str(expected_schema_fingerprint)):
@@ -372,7 +425,12 @@ class ParisContentService:
         remote_fp, schema_fp = _digest(snapshot["product"]), _digest(snapshot["schema"])
         if remote_fp != expected_remote_fingerprint or schema_fp != expected_schema_fingerprint:
             raise ConflictError("Paris listing or edit schema changed; read again before preview", details={"reason": "snapshot_stale"})
-        document, diff = self._ppum_document(context, listing, snapshot) if ppum_repair else _patch(snapshot, changes)
+        category_repair = None
+        if category_target is not None:
+            document, diff, category_repair = self._category_document(context, account, listing, snapshot, category_target)
+        else:
+            document, diff = self._ppum_document(context, listing, snapshot) if ppum_repair else _patch(snapshot, changes)
+        request_changes = {**changes, **({'category_repair': category_repair} if category_repair else {})}
         transport = snapshot.get("transport", "public")
         bff_document = None
         bff_fingerprint = None
@@ -398,16 +456,16 @@ class ParisContentService:
                               "transport": transport, "bff_fingerprint": bff_fingerprint,
                               "public_contract": snapshot.get("public_contract"),
                               "binding_fingerprint": binding_fp,
-                              "proposal_fingerprint": _digest({"remote": remote_fp, "schema": schema_fp, "changes": changes}),
+                              "proposal_fingerprint": _digest({"remote": remote_fp, "schema": schema_fp, "changes": request_changes}),
                               "patch_document": document, "bff_patch_document": bff_document,
-                              "ppum_repair": ppum_repair,
+                              "ppum_repair": ppum_repair, "category_repair": category_repair,
                               "remote_snapshot": ({"product": snapshot["product"], "transport": "bff",
                                                    "bff_document": bff_document} if transport == "bff" else
                                                   {"product": snapshot["product"], "transport": "public", "public_contract": "v2"}
                                                   if snapshot.get("public_contract") == "v2" else snapshot["product"]),
                               "status": "READY", "affected_item_ids": [listing.external_listing_id]}]}
         request_fp = _digest({"account_key": account_key, "listing_key": listing_key, "reason": reason.strip(),
-                              "remote": remote_fp, "schema": schema_fp, "changes": changes})
+                              "remote": remote_fp, "schema": schema_fp, "changes": request_changes})
         saved = self._store.save_preview(context, internal, fingerprint=request_fp, write_gate=self._gate)
         return _public_plan(saved)
 
@@ -431,6 +489,8 @@ class ParisContentService:
         plan = self._plan(account_key, plan_id); self._account(context, account_key)
         if any(row.get("ppum_repair") for row in plan["rows"]):
             self._require_ppum_cli(context)
+        if any(row.get("category_repair") for row in plan["rows"]):
+            self._require_category_cli(context)
         with self._store.execution_guard(plan_id):
             fp = _digest({"account_key": account_key, "plan_id": plan_id, "expected_version": expected_version})
             self._gate.require_write_allowed(context, "channel.write")
@@ -459,8 +519,14 @@ class ParisContentService:
                 if _digest(live["product"]) != row["fingerprint"] or _digest(live["schema"]) != row["schema_fingerprint"]:
                     self._finish(context, plan_id, row, "STALE", "渠道商品或可编辑 schema 已变化，请重新读取并预览。", None, True)
                     return _public_plan(self._plan(account_key, plan_id))
-                fresh_doc, _ = (self._ppum_document(context, listing, live) if row.get("ppum_repair")
-                                else _patch(live, row["changes"]))
+                if row.get('category_repair'):
+                    fresh_doc, _, category = self._category_document(context, account, listing, live,
+                        row['category_repair']['target']['category_id'])
+                    if category != row['category_repair']:
+                        raise ConflictError("The selected category changed after preview")
+                else:
+                    fresh_doc, _ = (self._ppum_document(context, listing, live) if row.get("ppum_repair")
+                                    else _patch(live, row["changes"]))
                 if fresh_doc != row["patch_document"]:
                     self._finish(context, plan_id, row, "STALE", "渠道完整更新文档与预览不一致。", None, True)
                     return _public_plan(self._plan(account_key, plan_id))
