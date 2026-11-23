@@ -99,7 +99,7 @@ def _prepare_needs_review(db_path):
 
 
 def _prepare_paris_source(db_path, *, needs_review=False, no_remote_side_effect=False,
-                          schema="paris.publish.v2", external_listing_id=None):
+                          schema="paris.publish.v2", external_listing_id=None, variant_key=None):
     """Create a fully synthetic Paris listing and an ambiguous frozen SEND."""
     db, store = build_env(db_path, on_hand={_SKU: 20})
     gate = TransactionalGate()
@@ -124,7 +124,7 @@ def _prepare_paris_source(db_path, *, needs_review=False, no_remote_side_effect=
         product_key="pkey-1",
         source_revision_id="rev-1",
         listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
-        members=(replace(make_member(), seller_sku="GNR-0004-xxx-OS"),),
+        members=(replace(make_member(), seller_sku="GNR-0004-xxx-OS", variant_key=variant_key or f"var-{_SKU}"),),
         content=make_content(),
         account_config_snapshot={},
         adapter_version="paris.adapter.v2",
@@ -157,7 +157,7 @@ def _prepare_paris_source(db_path, *, needs_review=False, no_remote_side_effect=
         members=(ch.ListingMember(
             member_key="paris-manual-retry-member",
             product_key="pkey-1",
-            variant_key=f"var-{_SKU}",
+            variant_key=variant_key or f"var-{_SKU}",
             internal_sku=_SKU,
             seller_sku="GNR-0004-xxx-OS",
         ),),

@@ -15,12 +15,12 @@ from commerce_ops.infrastructure.sqlite.paris_derived_evidence import _fingerpri
 from test_paris_review_repair_sqlite import _admin, _prepare, Gate
 
 
-def _case(tmp_path, kind, *, wrong_binding=None):
+def _case(tmp_path, kind, *, wrong_binding=None, setup=None):
     import test_paris_review_repair_sqlite as fixture
     make_member=fixture.make_member
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(fixture,'make_member',lambda sku,**kw:replace(make_member(sku,**kw),variant_key='vk-'+sku))
-        db,store,_,audit,source,listing=_prepare(tmp_path)
+        db,store,_,audit,source,listing=(setup or _prepare)(tmp_path)
     plan=store.get_plan(source.plan_id);member=listing.members[0];now=source.created_at
     sid=('dmr-' if kind=='derived' else 'psr-')+'a'*24
     env={'publish_submission_id':source.submission_id,'external_listing_id':listing.external_listing_id}
@@ -216,3 +216,62 @@ def test_recovery_rejects_changed_original_image_evidence(tmp_path,change):
     else:data['rows'][0]['source_sha256' if change=='source' else 'sha256']='f'*64
     new=replace(new,payload=FrozenPayload(canonical_json_bytes(data),new.payload.payload_schema_version,frozen_at=new.created_at))
     with pytest.raises(ConflictError):validate_derived_recovery_claim(new,replace(sub,status=SubmissionStatus.SUCCEEDED))
+
+
+def _completed_publish_setup(tmp_path):
+    from test_manual_publish_retry import _prepare_paris_source, _confirm, _service
+    from test_channel_store_sqlite import AdapterHarness, SqliteAvailabilityPort, _MonotonicClock
+    from commerce_ops.worker import ChannelWorker
+    db,store,gate,parent=_prepare_paris_source(str(tmp_path/'recovered.sqlite'),needs_review=True,variant_key='vk-sku-1')
+    result=_confirm(_service(store,gate),parent)
+    worker=ChannelWorker(store=store,adapters={Channel.PARIS:AdapterHarness()},availability=SqliteAvailabilityPort(db),write_gate=gate,clock=_MonotonicClock(3000))
+    assert worker.run_once()
+    source=store.get_submission(result['submission']['submission_id'])
+    assert source.status.value=='succeeded'
+    return db,store,None,SQLiteAuditEventRepository(db),source,store.get_listing(source.channel_account_key,source.listing_key)
+
+
+def test_derived_media_accepts_attested_completed_publish_without_resolving_parent(tmp_path):
+    from commerce_ops.application.channel.paris_derived_media import _source_submission
+    from commerce_ops.application.channel.paris_review_repair import _source_submission as ordinary_source
+    db,store,audit,method,sub,job,event,ctx,env=_case(tmp_path,'derived',setup=_completed_publish_setup)
+    source=store.get_submission(sub.resubmits_submission_id);parent=store.get_submission(source.resubmits_submission_id)
+    with pytest.raises(InvalidStateError):ordinary_source(store,source.submission_id)
+    assert _source_submission(store,source.submission_id)[0]==source
+    assert method(sub,job,event,ctx,Gate())
+    assert store.get_submission(parent.submission_id)==parent
+    assert parent.status.value=='needs_review'
+    assert not method(sub,job,event,ctx,Gate())
+    from test_channel_store_sqlite import AdapterHarness, SqliteAvailabilityPort, _MonotonicClock, occupancy
+    from commerce_ops.worker import ChannelWorker
+    from commerce_ops.application.channel.adapter import ListingUpdateResult
+    path=str(tmp_path/'recovered.sqlite');before=occupancy(path,account=source.channel_account_key)
+    adapter=AdapterHarness(on_update=ListingUpdateResult(external_listing_id='EXT-1',platform_status='media_pending'))
+    worker=ChannelWorker(store=store,adapters={Channel.PARIS:adapter},availability=SqliteAvailabilityPort(db),write_gate=Gate(),clock=_MonotonicClock(5000))
+    assert worker.run_once()
+    assert store.get_submission(sub.submission_id).status.value=='succeeded'
+    assert store.get_submission(parent.submission_id)==parent
+    assert occupancy(path,account=source.channel_account_key)==before
+
+
+def test_completed_publish_requires_original_manual_audit(tmp_path,monkeypatch):
+    from commerce_ops.infrastructure.sqlite.paris_derived_evidence import validate_completed_publish_recovery
+    db,store,_,audit,source,_=_completed_publish_setup(tmp_path)
+    conn=db.connect()
+    try:
+        assert validate_completed_publish_recovery(conn,source)==source.resubmits_submission_id
+        from commerce_ops.application.channel.manual_publish_retry import ManualPublishRetryService
+        sid=ManualPublishRetryService._retry_id(source.resubmits_submission_id,source.created_by,'unattested')
+        forged=replace(source,idempotency_key='unattested',submission_id=sid,attempts=tuple(replace(a,submission_id=sid) for a in source.attempts))
+        with pytest.raises(ConflictError):validate_completed_publish_recovery(conn,forged)
+    finally:conn.close()
+
+
+def test_completed_publish_does_not_exempt_another_unresolved_submission(tmp_path):
+    db,store,_,method,sub,job,event,ctx,_=_case(tmp_path,'derived',setup=_completed_publish_setup)
+    source=store.get_submission(sub.resubmits_submission_id);parent=store.get_submission(source.resubmits_submission_id)
+    other_id='unrelated-uncertain-publish'
+    other=replace(parent,submission_id=other_id,attempts=tuple(replace(a,submission_id=other_id,attempt_id=a.attempt_id+'-other') for a in parent.attempts))
+    store.save_submission(other)
+    with pytest.raises(ConflictError):method(sub,job,event,ctx,Gate())
+    assert store.get_submission(sub.submission_id) is None

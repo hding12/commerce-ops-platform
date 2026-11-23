@@ -47,7 +47,7 @@ def _require_admin_cli(context: object) -> ExecutionContext:
     return context
 
 
-def _source_submission(store: ReviewRepairStore, original_submission_id: object) -> tuple[Submission, Any, Any, Any]:
+def _source_submission(store: ReviewRepairStore, original_submission_id: object, *, allow_completed_manual_retry=False) -> tuple[Submission, Any, Any, Any]:
     if not isinstance(original_submission_id, str) or not original_submission_id:
         raise InvalidArgumentError("publish submission id is required", details={"field": "submission_id", "reason": "required"})
     source = store.get_submission(original_submission_id)
@@ -55,8 +55,11 @@ def _source_submission(store: ReviewRepairStore, original_submission_id: object)
             or source.operation is not SubmissionOperation.PUBLISH
             or source.status is not SubmissionStatus.SUCCEEDED or not source.attempts
             or source.attempts[-1].outcome.value != "succeeded"
-            or source.resubmits_submission_id is not None):
+            or (source.resubmits_submission_id is not None and not allow_completed_manual_retry)):
         raise InvalidStateError("a successful Paris publish source is required", details={"field": "submission_id", "reason": "source_not_successful_publish"})
+    if source.resubmits_submission_id is not None:
+        from .manual_publish_retry import completed_manual_retry_parent
+        completed_manual_retry_parent(store, source)
     listing = store.get_listing(source.channel_account_key, source.listing_key)
     account = store.get_account(source.channel_account_key)
     if (listing is None or account is None or listing.channel is not Channel.PARIS

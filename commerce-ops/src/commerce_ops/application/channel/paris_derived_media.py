@@ -11,7 +11,7 @@ from commerce_ops.application.media.gallery_service import GalleryUploadCommand
 from commerce_ops.application.media.hero_service import HeroMutationCommand, HeroMutationAction
 from commerce_ops.application.product.hero import HeroVersionBinding
 from .paris_review_repair import _require_admin_cli as _require_admin
-from .paris_review_repair import _source_submission
+from .paris_review_repair import _source_submission as _initial_source_submission
 from .public_media_reference import fingerprint
 from .payload import FrozenPayload, canonical_json_bytes
 from .submissions import Submission, SubmissionOperation
@@ -20,6 +20,10 @@ from .services import CHANNEL_WRITE_OPERATION, JOB_TYPE_UPDATE
 
 SCHEMA = 'paris.derived_media_replace.v1'
 PROFILE = 'paris-outpaint-v1'
+
+
+def _source_submission(store, submission_id):
+    return _initial_source_submission(store, submission_id, allow_completed_manual_retry=True)
 
 
 def derived_basename(source_sha):

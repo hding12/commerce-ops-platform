@@ -6414,6 +6414,9 @@ class SQLiteChannelStore:
                 elif schema == 'paris.derived_media_replace.v1' and json.loads(submission.payload.payload_bytes).get('recovery'):
                     raise _conflict('paris_derived_recovery_source_missing')
                 approved_prior = source.submission_id
+                if schema == 'paris.derived_media_replace.v1' and source.resubmits_submission_id is not None:
+                    from .paris_derived_evidence import validate_completed_publish_recovery
+                    approved_prior = validate_completed_publish_recovery(conn, source)
                 if schema in ('paris.public_media_recovery.v1', 'paris.public_media_validation_recovery.v1'):
                     from .public_media_reference_repository import validate_recovery_claim
                     approved_prior = validate_recovery_claim(conn, submission, source)

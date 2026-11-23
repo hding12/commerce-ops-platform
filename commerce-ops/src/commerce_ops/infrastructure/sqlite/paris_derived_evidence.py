@@ -234,3 +234,31 @@ def validate_stock_claim(conn, envelope, source, listing):
         seen.add(sku)
     if seen!={sku for sku,row in remote.items() if row['quantity']==0}:
         _conflict("paris_stock_repair_zero_subset_changed")
+
+
+def validate_completed_publish_recovery(conn, source):
+    """Only the attested ancestor may remain unresolved during this media-only update."""
+    from .channel_repository import _load_submission, _load_job
+    from commerce_ops.application.channel.manual_publish_retry import completed_manual_retry_parent
+    from types import SimpleNamespace
+    store = SimpleNamespace(get_submission=lambda sid: _load_submission(conn, sid),
+        list_jobs_for_submission=lambda sid: tuple(_load_job(conn, row['job_id']) for row in
+            conn.execute('SELECT job_id FROM channel_jobs WHERE submission_id=?', (sid,))))
+    parent = completed_manual_retry_parent(store, source)
+    event = conn.execute('SELECT actor,source,action,object_id,result,change_summary FROM audit_events WHERE event_id=?',
+                         ('audit-'+source.submission_id,)).fetchone()
+    try:
+        facts = json.loads(event['change_summary'])
+        valid = (event['actor'] == source.created_by and event['source'] == 'cli'
+            and event['action'] == 'channel.manual_publish_retry.confirm'
+            and event['object_id'] == source.listing_key and event['result'] == 'success'
+            and facts['source_submission_id'] == parent.submission_id
+            and facts['new_submission_id'] == source.submission_id
+            and facts['payload_sha256'] == source.payload.payload_sha256
+            and facts['manual_not_found_attested'] is True
+            and facts['duplicate_publish_risk_acknowledged'] is True)
+    except (KeyError, TypeError, ValueError):
+        valid = False
+    if not valid:
+        _conflict('paris_derived_media_completed_recovery_audit_missing')
+    return parent.submission_id
