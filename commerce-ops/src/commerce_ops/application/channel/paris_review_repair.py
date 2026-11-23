@@ -66,7 +66,11 @@ def _source_submission(store: ReviewRepairStore, original_submission_id: object,
             or listing.external_listing_id is None or listing.created_from_plan_id != source.plan_id):
         raise InvalidStateError("the source publish is not bound to an active Paris listing", details={"field": "listing", "reason": "source_listing_mismatch"})
     jobs = tuple(store.list_jobs_for_submission(source.submission_id))
-    if not jobs or any(job.status.value != "succeeded" for job in jobs):
+    jobs_complete = bool(jobs) and all(job.status.value == 'succeeded' for job in jobs)
+    if allow_completed_manual_retry and source.resubmits_submission_id is not None:
+        from .manual_publish_retry import completed_manual_retry_jobs
+        jobs_complete = completed_manual_retry_jobs(jobs)
+    if not jobs_complete:
         raise InvalidStateError("the source publish has unsettled jobs", details={"field": "submission_id", "reason": "source_job_unsettled"})
     return source, account, listing, jobs
 

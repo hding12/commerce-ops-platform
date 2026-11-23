@@ -6394,10 +6394,14 @@ class SQLiteChannelStore:
                         or source.source_revision_id != submission.source_revision_id):
                     raise _conflict("paris_review_repair_source_changed")
                 source_jobs = conn.execute(
-                    "SELECT status FROM channel_jobs WHERE submission_id = ? ORDER BY job_id",
+                    "SELECT job_id,status FROM channel_jobs WHERE submission_id = ? ORDER BY job_id",
                     (source.submission_id,),
                 ).fetchall()
-                if not source_jobs or any(row["status"] != JobStatus.SUCCEEDED.value for row in source_jobs):
+                source_jobs_complete = bool(source_jobs) and all(row['status'] == JobStatus.SUCCEEDED.value for row in source_jobs)
+                if schema == 'paris.derived_media_replace.v1' and source.resubmits_submission_id is not None:
+                    from commerce_ops.application.channel.manual_publish_retry import completed_manual_retry_jobs
+                    source_jobs_complete = completed_manual_retry_jobs(tuple(_load_job(conn,row['job_id']) for row in source_jobs))
+                if not source_jobs_complete:
                     raise _conflict("paris_review_repair_source_jobs_changed")
                 prior = conn.execute(
                     "SELECT submission_id FROM submissions WHERE channel_account_key = ?"

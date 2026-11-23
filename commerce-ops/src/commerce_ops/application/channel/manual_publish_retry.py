@@ -55,13 +55,19 @@ def _latest_send_is_ambiguous(source: Submission) -> bool:
     return latest_send is not None and latest_send.outcome.value == "unknown"
 
 
+def completed_manual_retry_jobs(jobs):
+    return (bool(jobs) and any(j.status.value == 'succeeded' for j in jobs)
+            and all(j.job_type == 'channel.publish' and j.status.value in {'succeeded','canceled'} for j in jobs))
+
+
 def completed_manual_retry_parent(store, submission):
     """Validate an already successful recovery without resolving its old ambiguity."""
     parent = store.get_submission(submission.resubmits_submission_id)
     if (not isinstance(parent, Submission) or submission.channel is not Channel.PARIS
             or submission.operation is not SubmissionOperation.PUBLISH
             or submission.status is not SubmissionStatus.SUCCEEDED
-            or not submission.attempts or submission.attempts[-1].outcome.value != 'succeeded'
+            or len(submission.attempts) != 1 or submission.attempts[0].kind.value != 'send'
+            or submission.attempts[0].outcome.value != 'succeeded'
             or parent.channel is not submission.channel
             or parent.operation is not SubmissionOperation.PUBLISH
             or parent.resubmits_submission_id is not None

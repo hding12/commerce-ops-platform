@@ -224,6 +224,10 @@ def _completed_publish_setup(tmp_path):
     from commerce_ops.worker import ChannelWorker
     db,store,gate,parent=_prepare_paris_source(str(tmp_path/'recovered.sqlite'),needs_review=True,variant_key='vk-sku-1')
     result=_confirm(_service(store,gate),parent)
+    child_id=result['submission']['submission_id']
+    canceled=store.list_jobs_for_submission(child_id)[0]
+    store.save_job(canceled.cancel(by='admin:test',at=canceled.created_at))
+    store.create_job(replace(canceled,job_id=child_id+'.job.2'))
     worker=ChannelWorker(store=store,adapters={Channel.PARIS:AdapterHarness()},availability=SqliteAvailabilityPort(db),write_gate=gate,clock=_MonotonicClock(3000))
     assert worker.run_once()
     source=store.get_submission(result['submission']['submission_id'])
@@ -275,3 +279,12 @@ def test_completed_publish_does_not_exempt_another_unresolved_submission(tmp_pat
     store.save_submission(other)
     with pytest.raises(ConflictError):method(sub,job,event,ctx,Gate())
     assert store.get_submission(sub.submission_id) is None
+
+
+@pytest.mark.parametrize('status',['pending','running','unknown','failed'])
+def test_completed_publish_recovery_never_ignores_unsettled_or_failed_child_jobs(status):
+    from types import SimpleNamespace
+    from commerce_ops.application.channel.manual_publish_retry import completed_manual_retry_jobs
+    def job(value):return SimpleNamespace(job_type='channel.publish',status=SimpleNamespace(value=value))
+    assert not completed_manual_retry_jobs((job('succeeded'),job(status)))
+    assert not completed_manual_retry_jobs((job('canceled'),))
