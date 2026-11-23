@@ -242,3 +242,52 @@ def test_multipack_preview_changes_only_images_and_keeps_remote_package(monkeypa
     assert result['document']['variants'][0]['skuSeller']==member.seller_sku
     assert source.payload.payload_bytes==json.dumps(original).encode()
     assert member.units_per_sale==12 and member.publish_quantity==10
+
+
+def test_explicit_accepted_recovery_keeps_images_and_claims_once(monkeypatch):
+    from dataclasses import replace
+    from commerce_ops.application.channel.submissions import SubmissionStatus
+    svc,channel,store,_,_=build(monkeypatch)
+    first=svc.preview(ctx(),publish_submission_id='publish-a')
+    svc.confirm(ctx(),publish_submission_id='publish-a',expected_fingerprint=first['fingerprint'])
+    old=replace(store.submissions[0],status=SubmissionStatus.SUCCEEDED)
+    store.submissions[0]=old
+    channel.query.get_submission=lambda *_:old
+    recovery=svc.preview(ctx(idem='recovery'),publish_submission_id='publish-a',recovery_submission_id=old.submission_id)
+    assert recovery['envelope']['rows'][0]['sha256']==first['envelope']['rows'][0]['sha256']
+    assert recovery['envelope']['submission_id']!=old.submission_id
+    kwargs=dict(publish_submission_id='publish-a',recovery_submission_id=old.submission_id,expected_fingerprint=recovery['fingerprint'])
+    assert not svc.confirm(ctx(idem='recovery'),**kwargs)['replayed']
+    assert svc.confirm(ctx(idem='recovery'),**kwargs)['replayed']
+    with pytest.raises(ConflictError):svc.confirm(ctx(idem='another'),**kwargs)
+    assert len(store.created)==2
+
+
+@pytest.mark.parametrize('status',['unknown','failed','queued'])
+def test_recovery_never_accepts_unresolved_or_failed_attempt(monkeypatch,status):
+    from dataclasses import replace
+    from commerce_ops.application.channel.submissions import SubmissionStatus
+    svc,channel,store,_,_=build(monkeypatch)
+    p=svc.preview(ctx(),publish_submission_id='publish-a')
+    svc.confirm(ctx(),publish_submission_id='publish-a',expected_fingerprint=p['fingerprint'])
+    old=replace(store.submissions[0],status=SubmissionStatus(status))
+    channel.query.get_submission=lambda *_:old
+    with pytest.raises(ConflictError):svc.preview(ctx(),publish_submission_id='publish-a',recovery_submission_id=old.submission_id)
+
+
+def test_crop_evidence_is_part_of_frozen_preview(monkeypatch):
+    svc,_,_,_,_=build(monkeypatch)
+    svc.renderer.crop_evidence=lambda sha:dict(retain_height=850,reason='remove_bottom_promotional_strip') if sha=='a'*64 else None
+    rows=svc.preview(ctx(),publish_submission_id='publish-a')['envelope']['rows']
+    assert rows[0]['source_crop']['retain_height']==850
+    assert 'source_crop' not in rows[1]
+
+
+def test_prepare_preserves_unselected_nonsquare_binding(monkeypatch):
+    svc,_,_,plan,media=build(monkeypatch)
+    media.heroes.pop(svc._hero_id(plan))
+    extra=SimpleNamespace(variant_id='unselected',sha256='f'*64)
+    media.original.bindings+=(extra,)
+    media.derivative_assets.append(SimpleNamespace(sha256='f'*64,width=1024,height=1536,basename='original.png'))
+    svc.prepare(ctx(),plan_id=plan.plan_id)
+    assert any(b.variant_id=='unselected' and b.sha256=='f'*64 for b in media.heroes[svc._hero_id(plan)].bindings)

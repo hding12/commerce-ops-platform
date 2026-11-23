@@ -57,3 +57,19 @@ def test_changed_prepared_image_never_passes_as_original(tmp_path,images):
     source,_,name=images
     (tmp_path/name).write_bytes(encode(Image.new('RGB',(1000,1400),'red')))
     with pytest.raises(InvalidStateError):PreparedParisOutpaintRenderer(tmp_path).render(source)
+
+
+def test_explicit_bottom_crop_preserves_retained_pixels_and_default_rejects(tmp_path, images):
+    source,data,name=images
+    image=Image.open(BytesIO(data)).convert('RGB')
+    image.paste('#a09080',(0,700,1000,1400));cropped=encode(image)
+    (tmp_path/name).write_bytes(cropped)
+    sha=hashlib.sha256(source).hexdigest()
+    with pytest.raises(InvalidStateError):PreparedParisOutpaintRenderer(tmp_path).render(source)
+    renderer=PreparedParisOutpaintRenderer(tmp_path,approved_bottom_crops={sha:700})
+    assert renderer.render(source)==cropped
+    assert renderer.crop_evidence(sha)=={'retain_height':700,'reason':'remove_bottom_promotional_strip'}
+    image.putpixel((300,400),(0,0,0))
+    with pytest.raises(InvalidStateError):renderer.verify(source,encode(image))
+    with pytest.raises(InvalidStateError):
+        PreparedParisOutpaintRenderer(tmp_path,approved_bottom_crops={sha:499}).verify(source,cropped)

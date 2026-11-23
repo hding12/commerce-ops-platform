@@ -6400,13 +6400,19 @@ class SQLiteChannelStore:
                 if not source_jobs or any(row["status"] != JobStatus.SUCCEEDED.value for row in source_jobs):
                     raise _conflict("paris_review_repair_source_jobs_changed")
                 prior = conn.execute(
-                    "SELECT 1 FROM submissions WHERE channel_account_key = ?"
-                    " AND listing_key = ? AND payload_schema = ? LIMIT 1",
+                    "SELECT submission_id FROM submissions WHERE channel_account_key = ?"
+                    " AND listing_key = ? AND payload_schema = ?",
                     (submission.channel_account_key, submission.listing_key,
                      schema),
-                ).fetchone()
-                if prior is not None:
-                    raise _conflict("paris_review_repair_already_claimed")
+                ).fetchall()
+                if prior:
+                    from .paris_derived_evidence import validate_derived_recovery_claim
+                    if schema != 'paris.derived_media_replace.v1' or len(prior) != 1:
+                        raise _conflict("paris_review_repair_already_claimed")
+                    previous = _load_submission(conn, prior[0]['submission_id'])
+                    validate_derived_recovery_claim(submission, previous)
+                elif schema == 'paris.derived_media_replace.v1' and json.loads(submission.payload.payload_bytes).get('recovery'):
+                    raise _conflict('paris_derived_recovery_source_missing')
                 approved_prior = source.submission_id
                 if schema in ('paris.public_media_recovery.v1', 'paris.public_media_validation_recovery.v1'):
                     from .public_media_reference_repository import validate_recovery_claim

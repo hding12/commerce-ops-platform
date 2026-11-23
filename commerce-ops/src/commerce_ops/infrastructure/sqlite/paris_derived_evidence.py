@@ -132,6 +132,12 @@ def validate_derived_media_claim(conn, envelope, source, listing):
                 or type(row.get('width')) is not int or type(row.get('height')) is not int
                 or (row['width'],row['height']) != (gallery['width'],gallery['height'])):
             _conflict("paris_derived_media_gallery_facts_changed")
+        crop = row.get('source_crop')
+        if crop is not None and (not isinstance(crop, dict) or set(crop) != {'retain_height','reason'}
+                or crop.get('reason') != 'remove_bottom_promotional_strip'
+                or type(crop.get('retain_height')) is not int
+                or not src_gallery['height']//2 <= crop['retain_height'] < src_gallery['height']):
+            _conflict('paris_derived_media_crop_evidence_invalid')
         if row.get("role") == "hero" and derived_bindings.get(variant_ids[sku]) != target:
             _conflict("paris_derived_media_hero_binding_changed")
         if row.get("role") == "hero" and source_bindings.get(variant_ids[sku]) != src:
@@ -155,6 +161,30 @@ def validate_derived_media_claim(conn, envelope, source, listing):
     if (expected_doc != doc or doc["variants"][0].get("skuSeller") != member.effective_seller_sku
             or doc["variants"][0].get("status") not in ("ENABLED","DISABLED")):
         _conflict("paris_derived_media_nonmedia_fields_changed")
+
+
+def validate_derived_recovery_claim(submission, previous):
+    """Exactly one explicit recovery of accepted media; never a generic resend."""
+    try:
+        new=json.loads(submission.payload.payload_bytes)
+        old=json.loads(previous.payload.payload_bytes)
+        def protected(rows):
+            return [{k:v for k,v in row.items() if k != 'public_url'} for row in rows]
+        valid = (previous.status.value == 'succeeded'
+            and previous.payload.payload_schema_version == 'paris.derived_media_replace.v1'
+            and not old.get('recovery')
+            and new.get('recovery') == {'submission_id':previous.submission_id,
+                                       'payload_sha256':previous.payload.payload_sha256}
+            and previous.resubmits_submission_id == submission.resubmits_submission_id
+            and previous.plan_id == submission.plan_id
+            and previous.source_revision_id == submission.source_revision_id
+            and previous.channel_account_key == submission.channel_account_key
+            and previous.listing_key == submission.listing_key
+            and protected(old['rows']) == protected(new['rows']))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        valid=False
+    if not valid:
+        _conflict('paris_derived_recovery_binding_invalid')
 
 
 def validate_stock_claim(conn, envelope, source, listing):

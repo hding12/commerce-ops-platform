@@ -3,7 +3,7 @@ import argparse
 import json
 
 
-def build_service(runtime, public_base_url, prepared_images_dir=None):
+def build_service(runtime, public_base_url, prepared_images_dir=None, *, approved_bottom_crops=None):
     from commerce_ops.application.channel.paris_derived_media import ParisDerivedMediaService
     from commerce_ops.infrastructure.media.paris_outpaint import PreparedParisOutpaintRenderer
     from commerce_ops.infrastructure.sqlite import SQLiteChannelStore
@@ -11,7 +11,7 @@ def build_service(runtime, public_base_url, prepared_images_dir=None):
     from .paris_public_media import build_service as build_channel_media
     return ParisDerivedMediaService(channel_media=build_channel_media(runtime),
         store=SQLiteChannelStore(runtime.database), media_services=build_media_api_services(runtime),
-        renderer=PreparedParisOutpaintRenderer(prepared_images_dir), public_base_url=public_base_url)
+        renderer=PreparedParisOutpaintRenderer(prepared_images_dir, approved_bottom_crops=approved_bottom_crops), public_base_url=public_base_url)
 
 
 def main(argv=None):

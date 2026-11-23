@@ -75,8 +75,18 @@ class ParisDerivedMediaService:
         original = self.media.hero_query.get(product, plan.hero_version_refs[0], ctx)
         if original.status.value not in ('ready', 'archived'):
             raise InvalidStateError('the source hero must be immutable')
-        bindings = {b.variant_id: self._derive(ctx, product, b.sha256) for b in original.bindings}
         selected, _ = self.channel.media.reference_inputs(plan)
+        selected_hashes = {asset.sha256 for asset in selected.assets}
+        gallery = {a.sha256: a for a in self.media.gallery_query.list(product, ctx)}
+        bindings = {}
+        for b in original.bindings:
+            a = gallery.get(b.sha256)
+            # Unselected non-square source bindings are preserved, not published
+            # or asserted compliant. Only selected assets enter replacement rows.
+            if a and b.sha256 not in selected_hashes and a.width != a.height:
+                bindings[b.variant_id] = b.sha256
+            else:
+                bindings[b.variant_id] = self._derive(ctx, product, b.sha256)
         for asset in selected.assets:
             self._derive(ctx, product, asset.sha256)
         hero_id = self._hero_id(plan)
@@ -125,7 +135,7 @@ class ParisDerivedMediaService:
         if not valid:
             raise ConflictError('the frozen Paris package identity or quantity changed')
 
-    def preview(self, ctx, *, publish_submission_id):
+    def preview(self, ctx, *, publish_submission_id, recovery_submission_id=None):
         _require_admin(ctx)
         source, account, listing, _ = _source_submission(self.store, publish_submission_id)
         plan = self._plan(ctx, source.plan_id)
@@ -145,7 +155,21 @@ class ParisDerivedMediaService:
         assets = sorted(selected.assets, key=lambda a:(a.role.value != 'hero', a.ordinal))
         if len(listing.members) != 1 or not 2 <= len(assets) <= 10:
             raise InvalidStateError('replacement requires two to ten images for one exact SKU')
-        sid = 'dmr-' + fingerprint([source.submission_id, PROFILE, hero_id])[:24]
+        recovery = None
+        if recovery_submission_id is not None:
+            old = self.channel.query.get_submission(ctx, recovery_submission_id)
+            if (old.payload.payload_schema_version != SCHEMA or old.status.value != 'succeeded'
+                    or old.resubmits_submission_id != source.submission_id
+                    or old.channel_account_key != source.channel_account_key or old.listing_key != source.listing_key):
+                raise ConflictError('recovery requires the original accepted derived-media attempt')
+            old_envelope = json.loads(old.payload.payload_bytes)
+            if old_envelope.get('recovery'):
+                raise ConflictError('a derived-media recovery cannot be recovered again')
+            recovery = {'submission_id': old.submission_id, 'payload_sha256': old.payload.payload_sha256}
+        identity = [source.submission_id, PROFILE, hero_id]
+        if recovery is not None:
+            identity.append(recovery)
+        sid = 'dmr-' + fingerprint(identity)[:24]
         rows=[]
         for position, asset in enumerate(assets, 1):
             matches=[g for g in gallery if g.basename==derived_basename(asset.sha256)]
@@ -171,6 +195,9 @@ class ParisDerivedMediaService:
                 'internal_sku':asset.internal_sku,'role':asset.role.value,'position':position,
                 'width':derived.width,'height':derived.height,
                 'public_url':f'{self.origin}/public/channel-media/{sid}/{derived.sha256}.png'})
+            crop = self.renderer.crop_evidence(asset.sha256) if hasattr(self.renderer, 'crop_evidence') else None
+            if crop is not None:
+                rows[-1]['source_crop'] = crop
         live=self.channel.live.query(account,listing)
         if not live.is_current or live.snapshot.values.get('paris.product.approval')!='rejected':
             raise InvalidStateError('only a currently rejected listing can be repaired')
@@ -182,9 +209,15 @@ class ParisDerivedMediaService:
             'publish_submission_id':source.submission_id,'external_listing_id':listing.external_listing_id,
             'submission_id':sid,'delivery_origin':self.origin,'rows':rows,
             'expected_remote_fingerprint':snapshot['fingerprint'], 'base_document':snapshot['document'],'document':document}
+        if recovery is not None:
+            def protected(items):
+                return [{k:v for k,v in r.items() if k != 'public_url'} for r in items]
+            if protected(rows) != protected(old_envelope.get('rows', [])):
+                raise ConflictError('recovery must reuse exactly the original stored images')
+            envelope['recovery'] = recovery
         return {'fingerprint':fingerprint(envelope),'envelope':envelope}
 
-    def confirm(self, ctx, *, publish_submission_id, expected_fingerprint):
+    def confirm(self, ctx, *, publish_submission_id, expected_fingerprint, recovery_submission_id=None):
         _require_admin(ctx)
         if not ctx.idempotency_key:
             raise InvalidStateError('an idempotency key is required')
@@ -192,12 +225,15 @@ class ParisDerivedMediaService:
         source,account,listing,_=_source_submission(self.store,publish_submission_id)
         for old in self.store.list_submissions_for_listing(account.channel_account_key,listing.listing_key):
             if old.payload.payload_schema_version==SCHEMA:
+                if old.submission_id == recovery_submission_id:
+                    continue
                 frozen=json.loads(old.payload.payload_bytes)
                 if (old.created_by!=ctx.actor or old.idempotency_key!=ctx.idempotency_key
                         or frozen.get('preview_fingerprint')!=expected_fingerprint):
                     raise ConflictError('this listing already has a derivative replacement claim')
                 return {'submission_id':old.submission_id,'replayed':True}
-        preview=self.preview(ctx,publish_submission_id=publish_submission_id)
+        preview=self.preview(ctx,publish_submission_id=publish_submission_id,
+                             recovery_submission_id=recovery_submission_id)
         if preview['fingerprint']!=expected_fingerprint:
             raise ConflictError('the remote product or derived images changed after preview')
         envelope={**preview['envelope'],'preview_fingerprint':expected_fingerprint}

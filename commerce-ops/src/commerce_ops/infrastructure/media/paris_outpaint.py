@@ -14,7 +14,11 @@ _LIMIT = 20 * 1024 * 1024
 
 
 class PreparedParisOutpaintRenderer:
-    def __init__(self, directory=None):
+    def __init__(self, directory=None, *, approved_bottom_crops=None):
+        self.approved_bottom_crops = dict(approved_bottom_crops or {})
+        if any(not isinstance(k, str) or len(k) != 64 or any(c not in '0123456789abcdef' for c in k)
+               or type(v) is not int or v < 1 for k,v in self.approved_bottom_crops.items()):
+            raise InvalidStateError('invalid explicitly approved bottom crop')
         self.directory = Path(directory) if directory is not None else None
         if self.directory is not None and (self.directory.is_symlink() or not self.directory.is_dir()):
             raise InvalidStateError('prepared outpaint directory must be a regular directory')
@@ -42,11 +46,17 @@ class PreparedParisOutpaintRenderer:
         _,original=self._decode(source)
         fmt,image=self._decode(derived)
         width,height=original.size
+        retained = self.approved_bottom_crops.get(hashlib.sha256(source).hexdigest(), height)
         if (width != height or width < 1000 or fmt != 'PNG'
+                or not height//2 <= retained <= height
                 or image.size != (width,(width*7+4)//5)
-                or image.crop((0,0,width,height)).tobytes() != original.tobytes()):
+                or image.crop((0,0,width,retained)).tobytes() != original.crop((0,0,width,retained)).tobytes()):
             raise InvalidStateError('outpaint must preserve every original pixel in a lossless portrait PNG')
         return image.size
+
+    def crop_evidence(self, source_sha):
+        retained = self.approved_bottom_crops.get(source_sha)
+        return None if retained is None else {'retain_height': retained, 'reason': 'remove_bottom_promotional_strip'}
 
     def render(self, source):
         if self.directory is None:

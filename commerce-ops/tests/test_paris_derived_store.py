@@ -164,3 +164,55 @@ def test_claim_uses_authoritative_sku_variant_id(tmp_path,wrong_binding):
     db,store,audit,method,sub,job,event,ctx,env=_case(tmp_path,'derived',wrong_binding=wrong_binding)
     with pytest.raises(ConflictError):method(sub,job,event,ctx,Gate())
     assert store.get_submission(sub.submission_id) is None and not audit.list(limit=20)
+
+
+def _recovery_claim(sub,job,event,ctx,env):
+    env=deepcopy(env);sid='dmr-'+'b'*24
+    env['submission_id']=sid
+    env['recovery']={'submission_id':sub.submission_id,'payload_sha256':sub.payload.payload_sha256}
+    for row in env['rows']:row['public_url']=row['public_url'].replace(sub.submission_id,sid)
+    for variant in env['document']['variants']:
+        for media in variant['medias']:media['src']=media['src'].replace(sub.submission_id,sid)
+    env['preview_fingerprint']=_fingerprint({k:v for k,v in env.items() if k!='preview_fingerprint'})
+    ctx=replace(ctx,idempotency_key='recovery-key')
+    new=replace(sub,submission_id=sid,idempotency_key=ctx.idempotency_key,
+        payload=FrozenPayload(canonical_json_bytes(env),sub.payload.payload_schema_version,frozen_at=sub.created_at))
+    return new,replace(job,job_id=sid+'.job.1',submission_id=sid),AuditEvent.from_context(ctx,event_id=event.event_id+'r',action=event.action,object_type=event.object_type,object_id=event.object_id,result=AuditResult.SUCCESS,occurred_at=sub.created_at),ctx
+
+
+@pytest.mark.parametrize('status',['succeeded','unknown'])
+def test_atomic_recovery_only_once_from_accepted_attempt(tmp_path,status):
+    from commerce_ops.application.channel.submissions import SubmissionStatus
+    db,store,audit,method,sub,job,event,ctx,env=_case(tmp_path,'derived')
+    method(sub,job,event,ctx,Gate())
+    from test_channel_store_sqlite import AdapterHarness, SqliteAvailabilityPort, _MonotonicClock
+    from commerce_ops.worker import ChannelWorker
+    from commerce_ops.application.channel.adapter import ListingUpdateResult
+    adapter=AdapterHarness(on_update=TimeoutError('synthetic') if status=='unknown' else ListingUpdateResult(external_listing_id='EXT-1',platform_status='media_pending'))
+    worker=ChannelWorker(store=store,adapters={Channel.PARIS:adapter},availability=SqliteAvailabilityPort(db),write_gate=Gate(),clock=_MonotonicClock(3000))
+    assert worker.run_once()
+    new,njob,nevent,nctx=_recovery_claim(sub,job,event,ctx,env)
+    if status!='succeeded':
+        with pytest.raises(ConflictError):method(new,njob,nevent,nctx,Gate())
+        assert store.get_submission(new.submission_id) is None
+        return
+    assert method(new,njob,nevent,nctx,Gate())
+    assert not method(new,njob,nevent,nctx,Gate())
+    assert len(audit.list(limit=20))==2
+    again=replace(new,submission_id=new.submission_id+'r')
+    with pytest.raises(ConflictError):method(again,replace(njob,job_id=again.submission_id+'.job.1',submission_id=again.submission_id),nevent,nctx,Gate())
+    assert store.get_submission(sub.submission_id).payload==sub.payload
+
+
+@pytest.mark.parametrize('change',['source','target','position','old_hash'])
+def test_recovery_rejects_changed_original_image_evidence(tmp_path,change):
+    from commerce_ops.application.channel.submissions import SubmissionStatus
+    from commerce_ops.infrastructure.sqlite.paris_derived_evidence import validate_derived_recovery_claim
+    _,_,_,_,sub,job,event,ctx,env=_case(tmp_path,'derived')
+    new,_,_,_=_recovery_claim(sub,job,event,ctx,env)
+    data=json.loads(new.payload.payload_bytes)
+    if change=='old_hash':data['recovery']['payload_sha256']='f'*64
+    elif change=='position':data['rows'][0]['position']=2
+    else:data['rows'][0]['source_sha256' if change=='source' else 'sha256']='f'*64
+    new=replace(new,payload=FrozenPayload(canonical_json_bytes(data),new.payload.payload_schema_version,frozen_at=new.created_at))
+    with pytest.raises(ConflictError):validate_derived_recovery_claim(new,replace(sub,status=SubmissionStatus.SUCCEEDED))
