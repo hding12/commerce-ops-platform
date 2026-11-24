@@ -103,3 +103,12 @@ def test_timeout_is_propagated_without_retry():
     listing,envelope,_=fixture(); adapter=Adapter(timeout=True)
     with pytest.raises(TimeoutError): derived_media.update(adapter,object(),listing,envelope)
     assert adapter.patch_calls==[] and len(adapter.calls)==1
+
+
+def test_background_profile_uses_same_full_context_patch_and_stale_guard():
+    listing,env,_=fixture();env['profile']='paris-background-v1'
+    adapter=Adapter();derived_media.update(adapter,None,listing,env)
+    assert len(adapter.patch_calls)==1 and adapter.patch_calls[0][1]==env['document']
+    adapter=Adapter(snapshot_drift=True)
+    with pytest.raises(Exception):derived_media.update(adapter,None,listing,env)
+    assert not adapter.patch_calls

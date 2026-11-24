@@ -48,3 +48,11 @@ Admin CLI/Application 使用显式 `recover_preflight_conflict`，仅接纳原�
 - Admin CLI/Application 独立类目修正入口，仅处理已发布且当前拒审商品。保持原冻结家族与全部 SKU/变体绑定；实时家族目录必须证明目标为可选叶子。预览冻结旧/新类目及目标证据，确认重新校验目录、远端/schema/本地指纹；完整公开 PATCH 仅修改 category，其余媒体、属性、状态、价格与库存保持。沿用内容持久互斥、幂等、审计和 UNKNOWN，不扩展普通内容 changes 或旧机器 scope。
 - 在原派生图普通恢复之外，增加 Admin 明确接受延迟生效风险的单次人工恢复。仅原始 UNKNOWN 或一次已完成普通恢复可作为父提交；原图片哈希、顺序、尺寸与来源逐项绑定。最多一条人工恢复，不能再次恢复该记录，不能绕过其他未决请求。事务验证完整祖先链、任务终态及风险确认；只豁免精确父请求的互斥，不改变旧 UNKNOWN、占用或历史。
 - 两项运营分别按用户指定刊登执行。图片已生效则跳过，不为重审重新发送相同图片。用户仍不授权联系官方支持；图案文字拒审只做内部核查，不移除商品本体图案。
+
+## 2026-11-24 用户批准的仅背景替换
+
+新增独立 `paris-background-v1` 派生版本，仅 Admin CLI/Application 接受人工审查的来源 SHA、完整商品多边形、整数平移与目标 SHA。模型只生成外围背景，商品区域逐 RGBA 像素验证，不缩放、擦字或改变实际印花。未指定保护区的详情图仍保留全部原像素。新 Hero 按选定来源图片集合独立派生，其余原绑定保留；不覆盖旧版本。沿用已有一次提交、完整远端快照、CAS、审计、UNKNOWN 和公开精确图片授权，不能用新 profile 绕过已有提交 claim。生产售价、库存及 SKU 不变。
+
+官方资料（2026-11-24全文查阅）：[主图规范](https://ayuda.marketplace.paris.cl/buenas-practicas-de-publicacion/)要求单视图及浅色/白色背景，并禁止场景主图；[拒审说明](https://ayuda.marketplace.paris.cl/rechazo-de-productos/)将主图文字/印章归为 IMT。资料未明确商品实际印花文字例外，背景修改不能保证消除此类拒审，不自动反复提交或联系支持。
+
+已成功提交过普通扩图的条目，本次可通过独立 `background_revision` 引用该成功原尝试：保留旧记录，要求同一发布来源、Revision、SKU、图片来源和位置；仅允许从无恢复祖先的 `paris-outpaint-v1` 到 `paris-background-v1` 一次转换。原 UNKNOWN、其它恢复链和第二次换背景均拒绝；旧的同图恢复规则不变。

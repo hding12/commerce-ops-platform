@@ -15,7 +15,7 @@ from commerce_ops.infrastructure.sqlite.paris_derived_evidence import _fingerpri
 from test_paris_review_repair_sqlite import _admin, _prepare, Gate
 
 
-def _case(tmp_path, kind, *, wrong_binding=None, setup=None):
+def _case(tmp_path, kind, *, wrong_binding=None, setup=None, profile="paris-outpaint-v1"):
     import test_paris_review_repair_sqlite as fixture
     make_member=fixture.make_member
     with pytest.MonkeyPatch.context() as patch:
@@ -43,7 +43,7 @@ def _case(tmp_path, kind, *, wrong_binding=None, setup=None):
         # Real identities are distinct: plan variant_key versus immutable Hero variant_id.
         variant_id='var-'+member.internal_sku
         for sha,basename,width,height in [('a'*64,'source-a.png',1254,1254),('b'*64,'source-b.png',1254,1254),
-                ('c'*64,'paris-outpaint-v1-'+('a'*64)+'.png',1254,1756),('d'*64,'paris-outpaint-v1-'+('b'*64)+'.png',1254,1756)]:
+                ('c'*64,profile+'-'+('a'*64)+'.png',1254,1756),('d'*64,profile+'-'+('b'*64)+'.png',1254,1756)]:
             gallery.register(ProductGalleryAsset(product_key=plan.product_key,sha256=sha,basename=basename,
                 image_format='png' if basename.endswith('.png') else 'png',width=width,height=height,byte_size=1000,
                 created_by='admin:test',created_at=now))
@@ -62,10 +62,12 @@ def _case(tmp_path, kind, *, wrong_binding=None, setup=None):
         base={'product':{'name':'Synthetic','sellerSku':'seller-parent','category':'cat','familyId':'fam','attributes':[]},
               'variants':[{'skuSeller':member.effective_seller_sku,'status':'DISABLED','attributes':[],'medias':[]}]}
         doc=deepcopy(base);doc['variants'][0]['medias']=[{'position':r['position'],'src':r['public_url'],'name':r['sha256']+'.png'} for r in rows]
-        env.update(profile='paris-outpaint-v1',product_key=plan.product_key,hero_version_id='paris-derived',
+        env.update(profile=profile,product_key=plan.product_key,hero_version_id='paris-derived',
             source_hero_version_id=plan.hero_version_refs[0],source_revision_id=source.source_revision_id,
             submission_id=sid,delivery_origin=origin,rows=rows,base_document=base,document=doc,expected_remote_fingerprint='e'*64)
         schema='paris.derived_media_replace.v1';method=store.create_paris_derived_media_step
+    if kind == 'derived' and profile == 'paris-background-v1':
+        env['rows'][0]['foreground_preservation']={'polygon':[[100,100],[1100,100],[1100,1100],[100,1100]],'offset':[0,100],'derived_sha256':'c'*64}
     env['preview_fingerprint']=_fingerprint(env)
     ctx=_admin('claim-'+kind)
     sub=Submission(submission_id=sid,channel=Channel.PARIS,channel_account_key=source.channel_account_key,
@@ -337,3 +339,26 @@ def test_preflight_recovery_is_explicit_atomic_and_preserves_failed_history(tmp_
     third=replace(new,submission_id=new.submission_id+'x')
     with pytest.raises(ConflictError):method(third,replace(njob,job_id=third.submission_id+'.job.1',submission_id=third.submission_id),nevent,nctx,Gate())
     assert len(audit.list(limit=20))==2
+
+
+@pytest.mark.parametrize('failure',[None,'missing','hash','small','gate','audit'])
+def test_background_claim_enforces_evidence_and_atomicity(tmp_path,monkeypatch,failure):
+    db,store,audit,method,sub,job,event,ctx,env=_case(tmp_path,'derived',profile='paris-background-v1')
+    gate=Gate()
+    if failure=='missing':env['rows'][0].pop('foreground_preservation')
+    if failure=='hash':env['rows'][0]['foreground_preservation']['derived_sha256']='0'*64
+    if failure=='small':env['rows'][0]['foreground_preservation']['polygon']=[[0,0],[1,0],[1,1]]
+    if failure=='gate':
+        def deny(*a):raise PermissionDeniedError('maintenance')
+        gate.require_write_allowed_in_transaction=deny
+    if failure=='audit':
+        def fail(*a):raise RuntimeError('synthetic audit failure')
+        monkeypatch.setattr(SQLiteAuditEventRepository,'append_locked',fail)
+    env['preview_fingerprint']=_fingerprint({k:v for k,v in env.items() if k!='preview_fingerprint'})
+    sub=replace(sub,payload=FrozenPayload(canonical_json_bytes(env),sub.payload.payload_schema_version,frozen_at=sub.created_at))
+    if failure:
+        with pytest.raises((ConflictError,InvalidStateError,PermissionDeniedError,RuntimeError)):method(sub,job,event,ctx,gate)
+        assert store.get_submission(sub.submission_id) is None and not store.list_jobs_for_submission(sub.submission_id)
+    else:
+        assert method(sub,job,event,ctx,gate) is True
+        assert method(sub,job,event,ctx,gate) is False

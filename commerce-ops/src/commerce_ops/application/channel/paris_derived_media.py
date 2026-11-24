@@ -38,13 +38,16 @@ def eligible_media_recovery(previous, *, preflight_conflict=False):
             and attempts[0].error.code == 'derived_media_conflict')
 
 
-def derived_basename(source_sha):
-    return f'{PROFILE}-{source_sha}.png'
+def derived_basename(source_sha, profile=PROFILE):
+    return f'{profile}-{source_sha}.png'
 
 
 class ParisDerivedMediaService:
     def __init__(self, *, channel_media, store, media_services, renderer, public_base_url):
         self.channel, self.store, self.media, self.renderer = channel_media, store, media_services, renderer
+        self.profile = getattr(renderer, "profile", PROFILE)
+        if self.profile not in (PROFILE, "paris-background-v1"):
+            raise InvalidStateError("unsupported Paris derivative profile")
         parts = urlsplit(public_base_url)
         if (parts.scheme != 'https' or not parts.hostname or parts.username or parts.password
                 or parts.port not in (None, 443) or parts.path not in ('', '/') or parts.query or parts.fragment):
@@ -64,18 +67,22 @@ class ParisDerivedMediaService:
         return plan
 
     def _hero_id(self, plan):
-        return 'paris-' + fingerprint([PROFILE, plan.product_key, plan.hero_version_refs[0]])[:32]
+        identity = [self.profile, plan.product_key, plan.hero_version_refs[0]]
+        if self.profile == 'paris-background-v1':
+            selected, _ = self.channel.media.reference_inputs(plan)
+            identity.append(sorted(a.sha256 for a in selected.assets))
+        return 'paris-' + fingerprint(identity)[:32]
 
     def _context(self, ctx, product, stage):
-        return replace(ctx, idempotency_key='paris-derive-' + fingerprint([product, PROFILE, stage]))
+        return replace(ctx, idempotency_key='paris-derive-' + fingerprint([product, self.profile, stage]))
 
     def _derive(self, ctx, product, source_sha):
         content = self.media.gallery_query.read(product, source_sha, ctx)
         rendered = self.renderer.render(content.content)
         expected = hashlib.sha256(rendered).hexdigest()
         command = GalleryUploadCommand(context=self._context(ctx, product, source_sha),
-            mutation_id='pdg-' + fingerprint([product, PROFILE, source_sha]), product_key=product,
-            basename=derived_basename(source_sha), content=rendered)
+            mutation_id='pdg-' + fingerprint([product, self.profile, source_sha]), product_key=product,
+            basename=derived_basename(source_sha, self.profile), content=rendered)
         result = self.media.gallery_upload.upload(command)
         if result.sha256 != expected:
             raise ConflictError('the derivative encoding differs from the stored profile')
@@ -99,7 +106,7 @@ class ParisDerivedMediaService:
             a = gallery.get(b.sha256)
             # Unselected non-square source bindings are preserved, not published
             # or asserted compliant. Only selected assets enter replacement rows.
-            if a and b.sha256 not in selected_hashes and a.width != a.height:
+            if a and b.sha256 not in selected_hashes and (a.width != a.height or self.profile == 'paris-background-v1'):
                 bindings[b.variant_id] = b.sha256
             else:
                 bindings[b.variant_id] = self._derive(ctx, product, b.sha256)
@@ -115,7 +122,7 @@ class ParisDerivedMediaService:
         except NotFoundError:
             source_name = ''.join(c if c.isalnum() or c in '-_' else '-' for c in original.version_name)
             mutate(HeroMutationAction.CLONE_DRAFT, 'clone', source_version_id=original.hero_version_id,
-                   version_name='Paris扩图-原像素保留-'+source_name[:30])
+                   version_name=('Paris换背景-商品像素保留-' if self.profile == 'paris-background-v1' else 'Paris扩图-原像素保留-')+source_name[:30])
             hero = self.media.hero_query.get(product, hero_id, ctx)
         if hero.status.value == 'draft':
             for variant, sha in bindings.items():
@@ -126,7 +133,7 @@ class ParisDerivedMediaService:
         if hero.status.value != 'ready' or {b.variant_id:b.sha256 for b in hero.bindings} != bindings:
             raise ConflictError('the derived hero version no longer matches its source')
         return {'product_key':product, 'hero_version_id':hero_id, 'source_hero_version_id':original.hero_version_id,
-                'profile':PROFILE, 'bindings':len(bindings)}
+                'profile':self.profile, 'bindings':len(bindings)}
 
     @staticmethod
     def _validate_package(plan, source, listing):
@@ -189,19 +196,23 @@ class ParisDerivedMediaService:
             if old_envelope.get('recovery') and manual_recovery_reason is None:
                 raise ConflictError('a derived-media recovery cannot be recovered again')
             recovery = {'submission_id': old.submission_id, 'payload_sha256': old.payload.payload_sha256}
+            if self.profile == 'paris-background-v1':
+                if old_envelope.get('profile') != PROFILE or old.status.value != 'succeeded' or manual_recovery_reason is not None or recover_preflight_conflict:
+                    raise ConflictError('background revision requires one successful original outpaint')
+                recovery['kind'] = 'background_revision'
             if recover_preflight_conflict:
                 recovery['kind'] = 'preflight_conflict'
             if manual_recovery_reason is not None:
                 from .paris_media_manual_recovery import manual_recovery_reference
                 recovery = manual_recovery_reference(old, reason=manual_recovery_reason,
                     accept_delayed_effects=accept_delayed_effects)
-        identity = [source.submission_id, PROFILE, hero_id]
+        identity = [source.submission_id, self.profile, hero_id]
         if recovery is not None:
             identity.append(recovery)
         sid = 'dmr-' + fingerprint(identity)[:24]
         rows=[]
         for position, asset in enumerate(assets, 1):
-            matches=[g for g in gallery if g.basename==derived_basename(asset.sha256)]
+            matches=[g for g in gallery if g.basename==derived_basename(asset.sha256, self.profile)]
             if len(matches)!=1:
                 raise InvalidStateError('the source image has no unique stored derivative')
             derived=matches[0]
@@ -227,19 +238,27 @@ class ParisDerivedMediaService:
             crop = self.renderer.crop_evidence(asset.sha256) if hasattr(self.renderer, 'crop_evidence') else None
             if crop is not None:
                 rows[-1]['source_crop'] = crop
+            if self.profile == 'paris-background-v1':
+                evidence = self.renderer.foreground_evidence(asset.sha256)
+                if asset.role.value == 'hero' and evidence is None:
+                    raise InvalidStateError('background profile requires explicit hero pixel protection')
+                if evidence is not None:
+                    rows[-1]['foreground_preservation'] = evidence
         live=self.channel.live.query(account,listing)
         if not live.is_current or live.snapshot.values.get('paris.product.approval')!='rejected':
             raise InvalidStateError('only a currently rejected listing can be repaired')
         snapshot=self.channel.live.public_media_repair_snapshot(account,listing)
         document=deepcopy(snapshot['document'])
         document['variants'][0]['medias']=[{'position':r['position'],'src':r['public_url'],'name':r['sha256']+'.png'} for r in rows]
-        envelope={'profile':PROFILE,'product_key':plan.product_key,'hero_version_id':hero_id,
+        envelope={'profile':self.profile,'product_key':plan.product_key,'hero_version_id':hero_id,
             'source_hero_version_id':plan.hero_version_refs[0], 'source_revision_id':plan.source_revision_id,
             'publish_submission_id':source.submission_id,'external_listing_id':listing.external_listing_id,
             'submission_id':sid,'delivery_origin':self.origin,'rows':rows,
             'expected_remote_fingerprint':snapshot['fingerprint'], 'base_document':snapshot['document'],'document':document}
         if recovery is not None:
             def protected(items):
+                if recovery.get('kind') == 'background_revision':
+                    return [{k:r[k] for k in ('source_sha256','internal_sku','role','position')} for r in items]
                 return [{k:v for k,v in r.items() if k != 'public_url'} for r in items]
             if protected(rows) != protected(old_envelope.get('rows', [])):
                 raise ConflictError('recovery must reuse exactly the original stored images')

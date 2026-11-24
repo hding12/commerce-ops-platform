@@ -22,7 +22,7 @@ def validate(envelope, listing):
     """
     try:
         rows = envelope["rows"]
-        if (not isinstance(envelope, dict) or envelope.get("profile") != PROFILE
+        if (not isinstance(envelope, dict) or envelope.get("profile") not in (PROFILE, "paris-background-v1")
                 or envelope.get("external_listing_id") != listing.external_listing_id
                 or not isinstance(listing.members, (list, tuple)) or len(listing.members) != 1
                 or not isinstance(rows, list) or not 2 <= len(rows) <= 10):

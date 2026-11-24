@@ -150,3 +150,14 @@ def test_real_security_middleware_only_exempts_exact_derived_read():
         assert client.request(method, url).status_code == 404
     assert client.get(path, headers={'Host': 'evil.test'}).status_code == 404
     assert client.get('/api/v1/session').status_code == 401
+
+@pytest.mark.parametrize('profile',['paris-background-v1','unapproved-profile'])
+def test_background_profile_delivery_stays_exact_and_unknown_profile_closed(profile):
+    store=FakeStore();env=json.loads(store.sub.payload.payload_bytes);env['profile']=profile
+    store.sub.payload.payload_bytes=json.dumps(env).encode();svc,gallery=service(store)
+    if profile=='paris-background-v1':
+        assert svc.read(SID,SHA).content==BODY
+        with pytest.raises(NotFoundError):svc.read(SID,'0'*64)
+    else:
+        with pytest.raises(NotFoundError):svc.read(SID,SHA)
+        assert not gallery.reads

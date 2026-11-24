@@ -42,7 +42,7 @@ def validate_derived_media_claim(conn, envelope, source, listing):
         raise InvalidStateError("paris_derived_media_payload_invalid")
     rows = envelope.get("rows")
     if (not isinstance(rows, list) or not 2 <= len(rows) <= 10
-            or envelope.get("profile") != "paris-outpaint-v1"
+            or envelope.get("profile") not in ("paris-outpaint-v1", "paris-background-v1")
             or not isinstance(envelope.get("expected_remote_fingerprint"), str)
             or not _SHA.fullmatch(envelope["expected_remote_fingerprint"])):
         raise InvalidStateError("paris_derived_media_rows_invalid")
@@ -108,7 +108,7 @@ def validate_derived_media_claim(conn, envelope, source, listing):
         if (not isinstance(src, str) or not _SHA.fullmatch(src) or not isinstance(target, str)
                 or not _SHA.fullmatch(target) or target == src or sku not in bound
                 or type(pos) is not int or pos < 1 or pos in positions
-                or row.get("basename") not in (None, f"paris-outpaint-v1-{src}.png")):
+                or row.get("basename") not in (None, f"{envelope['profile']}-{src}.png")):
             raise InvalidStateError("paris_derived_media_evidence_invalid")
         positions.add(pos)
         source_hashes.add(src); target_hashes.add(target)
@@ -128,10 +128,21 @@ def validate_derived_media_claim(conn, envelope, source, listing):
         if (src_gallery is None or gallery is None or src_gallery['width'] < 1000
                 or src_gallery['width'] != src_gallery['height']
                 or (gallery['basename'],gallery['image_format'],gallery['width'],gallery['height']) !=
-                   (f'paris-outpaint-v1-{src}.png','png',src_gallery['width'],(src_gallery['width']*7+4)//5)
+                   (f"{envelope['profile']}-{src}.png",'png',src_gallery['width'],(src_gallery['width']*7+4)//5)
                 or type(row.get('width')) is not int or type(row.get('height')) is not int
                 or (row['width'],row['height']) != (gallery['width'],gallery['height'])):
             _conflict("paris_derived_media_gallery_facts_changed")
+        foreground = row.get('foreground_preservation')
+        if foreground is not None:
+            from commerce_ops.application.channel.paris_foreground import validate_foreground
+            try:
+                if envelope['profile'] != 'paris-background-v1' or row.get('source_crop') is not None:
+                    raise ValueError
+                validate_foreground(foreground,src_gallery['width'],src_gallery['height'],target)
+            except (ValueError,TypeError,KeyError):
+                _conflict('paris_foreground_evidence_invalid')
+        if envelope['profile'] == 'paris-background-v1' and row['role'] == 'hero' and foreground is None:
+            _conflict('paris_foreground_evidence_missing')
         crop = row.get('source_crop')
         if crop is not None and (not isinstance(crop, dict) or set(crop) != {'retain_height','reason'}
                 or crop.get('reason') != 'remove_bottom_promotional_strip'
@@ -169,6 +180,8 @@ def validate_derived_recovery_claim(submission, previous):
         new=json.loads(submission.payload.payload_bytes)
         old=json.loads(previous.payload.payload_bytes)
         def protected(rows):
+            if (new.get('recovery') or {}).get('kind') == 'background_revision':
+                return [{k:row[k] for k in ('source_sha256','internal_sku','role','position')} for row in rows]
             return [{k:v for k,v in row.items() if k != 'public_url'} for row in rows]
         from commerce_ops.application.channel.paris_derived_media import eligible_media_recovery
         recovery = new.get('recovery', {})
@@ -176,6 +189,10 @@ def validate_derived_recovery_claim(submission, previous):
         expected = {'submission_id':previous.submission_id, 'payload_sha256':previous.payload.payload_sha256}
         if preflight:
             expected['kind'] = 'preflight_conflict'
+        if recovery.get('kind') == 'background_revision':
+            if new.get('profile') != 'paris-background-v1' or old.get('profile') != 'paris-outpaint-v1' or previous.status.value != 'succeeded':
+                raise ValueError('invalid background revision source')
+            expected['kind'] = 'background_revision'
         manual = recovery.get('kind') == 'manual_attested'
         if manual:
             from commerce_ops.application.channel.paris_media_manual_recovery import manual_recovery_reference
