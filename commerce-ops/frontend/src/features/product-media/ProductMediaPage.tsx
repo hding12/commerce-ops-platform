@@ -61,7 +61,11 @@ function randomKey() {
 }
 async function fileSha256(file: File): Promise<string> {
   const bytes = await file.arrayBuffer();
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  // Web Crypto is unavailable on ordinary HTTP. Keep the same SHA-256 identity
+  // locally; never skip response-hash validation or send bytes to a hash service.
+  const digest = typeof globalThis.crypto?.subtle?.digest === "function"
+    ? await globalThis.crypto.subtle.digest("SHA-256", bytes)
+    : (await import("@noble/hashes/sha2.js")).sha256(new Uint8Array(bytes));
   return Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, "0")).join("");
 }
 function readPending(actor: string | null, productKey: string): Pending {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMemoryRouter, Link, Route, RouterProvider, Routes, useLocation, useParams } from "react-router-dom";
@@ -152,6 +153,39 @@ describe("ProductMediaPage", () => {
     fireEvent.change(screen.getByLabelText("用途筛选"), { target: { value: "unused" } });
     expect(screen.getByText(/没有符合筛选的图片/)).toBeInTheDocument();
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "GET")).toHaveLength(3);
+  });
+
+  it.each([55, 56, 64, 65, 20 * 1024 * 1024])("matches native SHA-256 for an HTTP upload of %i bytes", async (length) => {
+    identity(); const getRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
+    vi.stubGlobal("crypto", { getRandomValues });
+    const bytes = Uint8Array.from({ length }, (_, i) => i % 251);
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    const fetchMock = fixtureFetch({ upload: () => response({ mutation_id: "hash-boundary", product_key: "p-media", sha256: hash, basename: "boundary.png", image_format: "png", width: 100, height: 100, byte_size: length, created_at: "2026-10-20T00:00:00Z", replayed: false }) });
+    vi.stubGlobal("fetch", fetchMock); renderMediaPage("gallery");
+    await screen.findByRole("heading", { name: "素材库" });
+    fireEvent.change(screen.getByLabelText("上传图片"), { target: { files: [new File([bytes], "boundary.png", { type: "image/png" })] } });
+    await screen.findByText("已加入素材库。");
+    expect(sessionStorage.getItem("commerce-ops.product-media.upload.v1.editor-media.p-media")).toBeNull();
+  });
+
+  it.each([false, true])("uploads and binds a hero on HTTP; mismatched hash=%s", async (mismatch) => {
+    identity(); const getRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
+    vi.stubGlobal("crypto", { getRandomValues });
+    const fetchMock = fixtureFetch({ upload: () => response({ mutation_id: "http-upload", product_key: "p-media", sha256: mismatch ? uploadHash2 : uploadHash1, basename: "azul_marino.png", image_format: "png", width: 100, height: 100, byte_size: 3, created_at: "2026-10-20T00:00:00Z", replayed: false }) });
+    vi.stubGlobal("fetch", fetchMock); renderMediaPage("hero");
+    fireEvent.click(await screen.findByRole("button", { name: /Draft primavera/ }));
+    const file = new File([new Uint8Array([1, 2, 3])], "azul_marino.png", { type: "image/png" });
+    fireEvent.change(screen.getAllByLabelText("上传并绑定")[0]!, { target: { files: [file] } });
+    if (mismatch) {
+      await screen.findByText(/上传响应身份或图片哈希无法核验/);
+      expect(JSON.parse(sessionStorage.getItem("commerce-ops.product-media.upload.v1.editor-media.p-media")!).sha256).toBe(uploadHash1);
+    } else {
+      await screen.findByText("已上传并绑定。");
+      expect(sessionStorage.getItem("commerce-ops.product-media.upload.v1.editor-media.p-media")).toBeNull();
+    }
+    const writes = fetchMock.mock.calls.filter(([url, init]) => readPath(String(url)).endsWith("/hero-versions/actions") && init?.method === "POST");
+    expect(writes).toHaveLength(mismatch ? 0 : 1);
+    if (!mismatch) expect(JSON.parse(String(writes[0]?.[1]?.body))).toMatchObject({ action: "set_binding", hero_version_id: "hero-draft", sha256: uploadHash1 });
   });
 
   it("clears the uploading notice after a definite rejection", async () => {
