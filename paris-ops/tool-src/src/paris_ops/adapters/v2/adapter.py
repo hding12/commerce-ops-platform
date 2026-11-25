@@ -321,6 +321,22 @@ class ParisV2Adapter:
             raise ParisTransportError("connection_dropped")
         return result
 
+    def _read_call(self, client_call, *, method: str, path: str) -> ApiResult:
+        """Bounded retries for explicit product/schema GETs; never replay writes/auth."""
+        if method != "GET":
+            raise ValueError("read retries require GET")
+        for attempt in range(3):
+            try:
+                result = self._call(client_call, method=method, path=path)
+            except ParisTransportError:
+                if attempt == 2:
+                    raise
+            else:
+                if result.status_code not in {502, 503, 504} or attempt == 2:
+                    return result
+            self._sleep(0.5 * (attempt + 1))
+        raise AssertionError("unreachable")
+
     def _channel_failure(
         self,
         result: ApiResult,
@@ -935,7 +951,7 @@ class ParisV2Adapter:
         total: int | None = None
         offset = 0
         for _ in range(_MAX_SCHEMA_PAGES):
-            result = self._call(
+            result = self._read_call(
                 lambda offset=offset: getattr(self._public(), method_name)(family_id, limit=_SCHEMA_PAGE_SIZE, offset=offset),
                 method="GET", path=f"/v2/attributes/{endpoint}/family/{family_id}?limit={_SCHEMA_PAGE_SIZE}&offset={offset}",
             )
@@ -1593,7 +1609,7 @@ class ParisV2Adapter:
         seller_id = (auth_data.get("jwtPayload") or {}).get("seller_id") if isinstance(auth_data.get("jwtPayload"), dict) else None
         if not isinstance(seller_id, str) or not seller_id:
             raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris seller identity could not be verified", code="description_seller_identity_missing")
-        result = self._call(lambda: self._public().get_product(external_id), method="GET", path=f"/v2/products/{external_id}")
+        result = self._read_call(lambda: self._public().get_product(external_id), method="GET", path=f"/v2/products/{external_id}")
         self._channel_failure(result, member_skus=self._member_skus(listing), not_found_allowed=True)
         data = result.data
         if (not isinstance(data, dict) or data.get("id") != external_id or data.get("sellerId") != seller_id):
@@ -1675,7 +1691,7 @@ class ParisV2Adapter:
         offset = 0
         page_size = 1000
         for _ in range(_MAX_SCHEMA_PAGES):
-            result = self._call(
+            result = self._read_call(
                 lambda offset=offset: self._public().get_attribute_options(attribute_id, limit=page_size, offset=offset),
                 method="GET", path=f"/v2/attributes-options/attribute/{attribute_id}?limit={page_size}&offset={offset}",
             )

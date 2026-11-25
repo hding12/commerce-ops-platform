@@ -1,4 +1,4 @@
-"""Official item-image PUT (ML UP) and complete product PATCH (Paris). No retries."""
+"""Official item-image PUT (ML UP) and complete product PATCH (Paris). No write retries."""
 from __future__ import annotations
 
 import copy
@@ -6,6 +6,7 @@ import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from threading import Lock
 from commerce_ops.application.contracts.errors import InvalidStateError
 
 from commerce_ops.application.channel.hero_shop_update import digest, blocked
@@ -18,18 +19,20 @@ class HeroShopGateway:
         self.ml, self.uploader, self.paris, self.gallery = mercado, uploader, paris, gallery
         self.image_probe = image_probe or paris_image_matches
 
-    def preview(self, ctx, account, targets, plan_id, product_key, *, _single=False):
+    def preview(self, ctx, account, targets, plan_id, product_key, *, _single=False, _schema_batch=None):
         groups, rows = {}, []
         if account.channel.value == 'paris':
             if len(targets)>1 and not _single:
+                schema_batch = ({}, Lock())
                 with ThreadPoolExecutor(max_workers=4) as pool:
-                    batches=pool.map(lambda target:self.preview(ctx,account,[target],plan_id,product_key,_single=True),targets)
+                    batches=pool.map(lambda target:self.preview(ctx,account,[target],plan_id,product_key,
+                        _single=True,_schema_batch=schema_batch),targets)
                     return [row for batch in batches for row in batch]
             for target in targets:
                 listing = target['listing']
                 row = self._row([target], 'paris-description:' + listing.external_listing_id)
                 try:
-                    snapshot = self._paris_read(account, listing)
+                    snapshot = self._paris_preview_read(account, listing, _schema_batch)
                     document, _ = _patch(snapshot, require_changes=False)
                     public = {}
                     for sha in set(target['images'].values()):
@@ -46,8 +49,8 @@ class HeroShopGateway:
                         variant['medias'] = [first, *media[1:]]
                     row.update(before=snapshot['product'], after=document, snapshot=snapshot,
                                fingerprint=digest(snapshot), public_images=public)
-                except Exception:
-                    row.update(status='BLOCKED', reason='无法完整核对 Paris 商品及图片。')
+                except Exception as exc:
+                    row.update(status='BLOCKED', **self._paris_failure(exc))
                 rows.append(row)
             return rows
         headers, seller = self.ml._identity(account)
@@ -140,6 +143,46 @@ class HeroShopGateway:
         snapshot = {**snapshot, 'transport': 'public', 'public_contract': 'v2'}
         ParisContentService._assert_binding(listing, snapshot)
         return snapshot
+
+    def _paris_preview_read(self, account, listing, batch):
+        if batch is None:
+            return self._paris_read(account, listing)
+        # Only schemas are shared, and only within this account's preview request.
+        # Every product is read and bound independently; preflight stays fully fresh.
+        product = self.paris.description_update_read(account, listing)
+        family = product.get('family')
+        family_id = family.get('id') if isinstance(family, dict) else None
+        if not isinstance(family_id, str) or not family_id:
+            blocked('content_family_missing')
+        cache, lock = batch
+        key = (account.channel_account_key, family_id)
+        with lock:
+            if key not in cache:
+                snapshot = self._paris_read(account, listing)
+                if snapshot.get('family_id') != family_id:
+                    blocked('snapshot_stale')
+                cache[key] = copy.deepcopy({'schema': snapshot['schema'], 'family_id': family_id})
+                return snapshot
+            template = copy.deepcopy(cache[key])
+        snapshot = {**template, 'product': product, 'transport': 'public', 'public_contract': 'v2'}
+        ParisContentService._assert_binding(listing, snapshot)
+        return snapshot
+
+    @staticmethod
+    def _paris_failure(exc):
+        error = getattr(exc, 'channel_error', None)
+        code = getattr(error, 'code', None)
+        if code in {'http_502', 'http_503', 'http_504'}:
+            return {'reason_code': code, 'reason': f'Paris 查询暂时失败（HTTP {code[5:]}），尚未完成图片核对。请重新预览。'}
+        if code in {'http_401', 'http_403'}:
+            return {'reason_code': code, 'reason': 'Paris 拒绝读取，请检查店铺连接权限。'}
+        if code == 'http_429':
+            return {'reason_code': code, 'reason': 'Paris 查询受到限流，请稍后重新预览。'}
+        if getattr(exc, 'code', None) == 'channel_transport_error':
+            return {'reason_code': 'channel_transport_error', 'reason': 'Paris 查询连接中断，尚未完成图片核对。请重新预览。'}
+        if isinstance(exc, InvalidStateError) and exc.details.get('reason') == 'remote_images_incomplete':
+            return {'reason_code': 'remote_images_incomplete', 'reason': 'Paris 图片列表缺少主图或位置重复，请核对店铺图片。'}
+        return {'reason_code': 'paris_context_incomplete', 'reason': '无法完整核对 Paris 商品及图片，请核对店铺资料后重新预览。'}
 
     @staticmethod
     def _assert_ml(item, target, *, allow_closed=False):

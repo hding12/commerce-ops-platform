@@ -235,6 +235,59 @@ def test_paris_two_sizes_change_only_first_picture_public_source_requires_confir
     assert len(e.paris.written)==1
 
 
+@pytest.mark.parametrize('different_family',[False,True])
+def test_paris_preview_shares_only_schema_within_one_batch_and_preflight_reads_fresh(tmp_path,different_family):
+    e=setup(tmp_path, Channel.PARIS)
+    calls=[]
+    original=e.paris.paris_content_update_read_public
+    def read(account, listing):
+        calls.append(('schema', listing.external_listing_id))
+        value=original(account, listing)
+        value['product']['id']=listing.external_listing_id
+        if different_family and listing.external_listing_id=='p-4':
+            value['product']['family']['id']='other-family'
+        value['family_id']=value['product']['family']['id']
+        return value
+    def product(account, listing):
+        calls.append(('product', listing.external_listing_id))
+        value=deepcopy(e.paris.doc['product'])
+        value['id']=listing.external_listing_id
+        if different_family and listing.external_listing_id=='p-4':
+            value['family']['id']='other-family'
+        return value
+    e.paris.paris_content_update_read_public=read
+    e.paris.description_update_read=product
+    for index in range(2,5):
+        row=listing(f'lp{index}', f'p-{index}', Channel.PARIS, e.rows[0].members)
+        e.targets.append({'listing':row,'images':dict(e.targets[0]['images']), 'local_fingerprint':digest(row.to_public())})
+    first=preview(e)
+    assert len(first['rows'])==4 and all(r['status']=='READY' for r in first['rows'])
+    schemas=2 if different_family else 1
+    assert len([c for c in calls if c[0]=='schema'])==schemas
+    assert {c[1] for c in calls if c[0]=='product'}=={'p-1','p-2','p-3','p-4'}
+    stored=e.repo.get_plan(first['plan_id'])
+    assert {r['before']['id'] for r in stored['rows']}=={'p-1','p-2','p-3','p-4'}
+    # A later preview and confirmation preflight never reuse this batch's schema.
+    preview(e,'second')
+    assert len([c for c in calls if c[0]=='schema'])==2*schemas
+    e.service.gateway.preflight(e.account,stored['rows'][0],[e.targets[0]])
+    assert len([c for c in calls if c[0]=='schema'])==2*schemas+1
+    assert not e.paris.written
+
+
+def test_paris_preview_distinguishes_gateway_timeout_from_missing_images(tmp_path):
+    e=setup(tmp_path, Channel.PARIS)
+    class Failure(Exception):
+        channel_error=NS(kind=NS(value='channel_unavailable'),code='http_504')
+    def failed(*args):raise Failure('sensitive upstream body must not appear')
+    e.paris.paris_content_update_read_public=failed
+    rows=e.service.gateway.preview(ctx(),e.account,e.targets,'synthetic-plan','product')
+    assert rows[0]['status']=='BLOCKED'
+    assert rows[0]['reason_code']=='http_504' and '504' in rows[0]['reason']
+    assert 'sensitive' not in json.dumps(rows)
+    assert not e.paris.written
+
+
 def test_catalog_uses_product_listings_not_prior_hero_association_and_checks_packaging(tmp_path):
     e=setup(tmp_path)
     view=lambda value: NS(to_public=lambda:deepcopy(value))

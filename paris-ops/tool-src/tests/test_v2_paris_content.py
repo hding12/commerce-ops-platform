@@ -59,6 +59,48 @@ def test_attribute_options_read_all_pages_and_reject_incomplete_or_duplicate_pag
         ParisV2Adapter._narrow_content_attribute_options(["missing-family-option"], [{"id": "global-only", "label": "Other family"}])
 
 
+@pytest.mark.parametrize('failure', [502,503,504,0,'timeout'])
+def test_content_schema_retries_only_failed_read_page(failure):
+    class Flaky(Public):
+        def get_attribute_options(self, attribute_id, limit=100, offset=0):
+            if not self.option_calls:
+                self.option_calls.append((attribute_id,limit,offset))
+                if failure=='timeout':raise TimeoutError('synthetic')
+                return ApiResult(success=False,status_code=failure)
+            return super().get_attribute_options(attribute_id,limit,offset)
+    client=Flaky(); delays=[]
+    result=ParisV2Adapter(ParisSession(public=client),sleep=delays.append)._get_content_attribute_options('attribute-1')
+    assert len(result)==1001
+    assert [c[2] for c in client.option_calls]==[0,0,1]
+    assert delays==[0.5]
+
+
+@pytest.mark.parametrize('status,expected', [(504,3),(401,1),(403,1),(429,1),(400,1)])
+def test_schema_read_retry_is_bounded_and_does_not_retry_rejections(status,expected):
+    client=Public(); calls=[]
+    def failed(*args,**kwargs):
+        calls.append(1)
+        return ApiResult(success=False,status_code=status)
+    client.get_attribute_options=failed
+    with pytest.raises(ParisChannelFailure):
+        ParisV2Adapter(ParisSession(public=client),sleep=lambda _:None)._get_content_attribute_options('attribute-1')
+    assert len(calls)==expected
+
+
+@pytest.mark.parametrize('method', ['POST','PATCH','PUT','DELETE'])
+def test_schema_retry_helper_cannot_send_writes(method):
+    adapter=ParisV2Adapter(ParisSession(public=Public()))
+    calls=[]
+    with pytest.raises(ValueError):
+        adapter._read_call(lambda:calls.append(1),method=method,path='/v2/products/product-1')
+    assert calls==[]
+    def failed_write():
+        calls.append(1)
+        return ApiResult(success=False,status_code=504)
+    assert adapter._call(failed_write,method=method,path='/v2/products/product-1').status_code==504
+    assert calls==[1]
+
+
 def test_listing_read_uses_family_domain_as_option_allowlist():
     client = Public()
     current = product()
