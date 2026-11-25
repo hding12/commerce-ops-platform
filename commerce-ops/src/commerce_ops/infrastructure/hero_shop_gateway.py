@@ -4,7 +4,9 @@ from __future__ import annotations
 import copy
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from commerce_ops.application.contracts.errors import InvalidStateError
 
 from commerce_ops.application.channel.hero_shop_update import digest, blocked
 from commerce_ops.application.channel.paris_content import ParisContentService, _patch
@@ -16,9 +18,13 @@ class HeroShopGateway:
         self.ml, self.uploader, self.paris, self.gallery = mercado, uploader, paris, gallery
         self.image_probe = image_probe or paris_image_matches
 
-    def preview(self, ctx, account, targets, plan_id, product_key):
+    def preview(self, ctx, account, targets, plan_id, product_key, *, _single=False):
         groups, rows = {}, []
         if account.channel.value == 'paris':
+            if len(targets)>1 and not _single:
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    batches=pool.map(lambda target:self.preview(ctx,account,[target],plan_id,product_key,_single=True),targets)
+                    return [row for batch in batches for row in batch]
             for target in targets:
                 listing = target['listing']
                 row = self._row([target], 'paris-description:' + listing.external_listing_id)
@@ -45,35 +51,81 @@ class HeroShopGateway:
                 rows.append(row)
             return rows
         headers, seller = self.ml._identity(account)
-        for target in targets:
+        def read_target(target):
             listing = target['listing']
             row = self._row([target], 'media:' + listing.external_listing_id)
             try:
                 item = self.ml._item(listing.external_listing_id, headers, seller)
                 self._assert_ml(item, target)
-                groups.setdefault(item['user_product_id'], []).append((target, item))
-            except Exception:
-                row.update(status='BLOCKED', reason='仅支持身份与 SKU 已核实的 ML User Product 刊登。')
+                return target,item,None
+            except Exception as exc:
+                row.update(status='BLOCKED', **self._failure(exc))
+                return target,None,row
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results=list(pool.map(read_target,targets))
+        for target,item,row in results:
+            if row is not None:
                 rows.append(row)
-        for uid, group in groups.items():
+            else:
+                groups.setdefault(item['user_product_id'], []).append((target, item))
+        def read_group(entry):
+            uid,group=entry
             chosen = [t for t, _ in group]
             row = self._row(chosen, 'media-up:' + uid)
             try:
                 ids = self._up_ids(headers, seller, uid)
-                if set(ids) != {item['id'] for _, item in group}:
+                known={item['id']:item for _,item in group}
+                if not set(known).issubset(ids):
                     blocked('user_product_scope_incomplete')
-                snapshots = {item['id']: self._ml_snapshot(item) for _, item in group}
+                extra=sorted(set(ids)-set(known))
+                for item_id in extra:
+                    item=self.ml._item(item_id,headers,seller)
+                    self._assert_peer(item,chosen,uid)
+                    known[item_id]=item
+                snapshots = {key:self._ml_snapshot(item) for key,item in known.items()}
                 images = {sha for t in chosen for sha in t['images'].values()}
-                ordered = {tuple(s['pictures']) for s in snapshots.values()}
+                ordered = {tuple(s['pictures'][1:]) for s in snapshots.values()}
                 if len(images) != 1 or len(ordered) != 1:
                     blocked('user_product_images_conflict')
                 row.update(user_product_id=uid, sha256=next(iter(images)), before=snapshots,
                            fingerprint=digest(snapshots), after={'sha256': next(iter(images))},
                            affected_item_ids=sorted(ids))
-            except Exception:
-                row.update(status='BLOCKED', reason='User Product 的完整关联或图片不一致，需先核对。')
-            rows.append(row)
+                if extra:
+                    closed=sum(known[key].get('status')=='closed' for key in extra)
+                    row['scope_note']=f'同一 User Product 另含 {len(extra)} 条同 SKU 刊登（{closed} 条已关闭），一并核对主图；保留其状态。'
+            except Exception as exc:
+                row.update(status='BLOCKED', **self._failure(exc))
+            return row
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            rows.extend(pool.map(read_group,groups.items()))
         return rows
+
+    @staticmethod
+    def _failure(exc):
+        reasons={
+            'traditional_listing_excluded':'该刊登不属于可更新的 ML User Product。',
+            'remote_sku_mismatch':'远端 SKU 与商品记录不一致，本次未更新。',
+            'user_product_peer_unmapped':'同一 User Product 另有关联刊登，其 SKU 或状态无法映射到本商品，本次未更新。',
+            'user_product_scope_incomplete':'ML 返回的关联刊登集合不完整，本次未更新。',
+            'user_product_scope_changed':'关联刊登在查询期间发生变化，请重新预览。',
+            'user_product_images_conflict':'同一 User Product 的目标主图或保留的详情图不一致，本次未更新。',
+            'remote_images_incomplete':'远端图片列表不完整，本次未更新。',
+        }
+        code=exc.details.get('reason') if isinstance(exc,InvalidStateError) else None
+        if code in reasons:return {'reason_code':code,'reason':reasons[code]}
+        return {'reason_code':'channel_read_failed','reason':'渠道查询未完成，尚未判断图片是否一致。请重新预览。'}
+
+    @classmethod
+    def _assert_peer(cls,item,targets,uid):
+        if item.get('user_product_id')!=uid:
+            blocked('user_product_peer_unmapped')
+        for target in targets:
+            try:
+                cls._assert_ml(item,target,allow_closed=True)
+                return
+            except InvalidStateError:
+                pass
+        blocked('user_product_peer_unmapped')
 
     @staticmethod
     def _row(targets, identity):
@@ -90,9 +142,9 @@ class HeroShopGateway:
         return snapshot
 
     @staticmethod
-    def _assert_ml(item, target):
+    def _assert_ml(item, target, *, allow_closed=False):
         if ('user_product_listing' not in (item.get('tags') or []) or item.get('variations')
-                or item.get('catalog_listing') is True or item.get('status') not in {'active', 'paused'}
+                or item.get('catalog_listing') is True or item.get('status') not in ({'active','paused','closed'} if allow_closed else {'active','paused'})
                 or not re.fullmatch(r'MLCU[0-9]+', str(item.get('user_product_id', '')))):
             blocked('traditional_listing_excluded')
         if len(target['images']) != 1:
@@ -145,9 +197,13 @@ class HeroShopGateway:
         if self._up_ids(headers, seller, row['user_product_id']) != row['affected_item_ids']:
             blocked('user_product_scope_changed')
         current = {}
-        for target in targets:
-            item = self.ml._item(target['listing'].external_listing_id, headers, seller)
-            self._assert_ml(item, target)
+        native={target['listing'].external_listing_id:target for target in targets}
+        if not set(native).issubset(row['affected_item_ids']):
+            blocked('user_product_scope_changed')
+        for item_id in row['affected_item_ids']:
+            item = self.ml._item(item_id, headers, seller)
+            if item_id in native:self._assert_ml(item, native[item_id])
+            else:self._assert_peer(item,targets,row['user_product_id'])
             current[item['id']] = self._ml_snapshot(item)
         if digest(current) != row['fingerprint']:
             blocked('snapshot_stale')

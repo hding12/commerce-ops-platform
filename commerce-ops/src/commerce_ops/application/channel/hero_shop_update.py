@@ -249,7 +249,7 @@ class HeroShopUpdateService:
     @staticmethod
     def public(plan):
         result = {k: v for k, v in plan.items() if k != 'rows'}
-        result['rows'] = [{k: row[k] for k in ('row_id', 'item_id', 'listing_keys', 'affected_item_ids', 'status', 'reason') if k in row}
+        result['rows'] = [{k: row[k] for k in ('row_id', 'item_id', 'listing_keys', 'affected_item_ids', 'status', 'reason', 'reason_code', 'scope_note') if k in row}
                           for row in plan['rows']]
         return result
 

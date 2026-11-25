@@ -35,6 +35,7 @@ it('a lost response exposes reconciliation and never automatically resends',asyn
  vi.stubGlobal('fetch',vi.fn(async(input:unknown)=>{
    const url=String(input);
    if(url.endsWith('/confirm')){confirms++;throw new TypeError('offline');}
+   if(url.endsWith('/plans/hmu-test'))throw new TypeError('still offline');
    if(url.endsWith('/reconcile'))reconciles++;
    return new Response(JSON.stringify({data:url.includes('/shops')?{shops:[shop]}:url.endsWith('/reconcile')?{...plan,status:'UNKNOWN',rows:plan.rows.map(r=>({...r,status:'UNKNOWN'}))}:plan}));
  }));
@@ -60,4 +61,80 @@ it('verified usage supersedes frozen history per listing and deduplicates at sho
  index.hero_updates.unshift({...record,hero_version_id:'newest',status:'SUCCEEDED',verified_at:'2026-11-25T02:00:00Z'});
  expect(currentHeroListings(index,'newest').map(x=>x.listing_key)).toEqual(['l1']);
  expect(currentHeroListings(index,'new').map(x=>x.listing_key)).toEqual(['l2']);
+});
+it('names the blocked listing separately from eligible rows',async()=>{
+ const mixed={...plan,rows:[...plan.rows,{...plan.rows[0]!,row_id:'blocked',item_id:'MLC9',listing_keys:['l9'],affected_item_ids:['MLC9'],status:'BLOCKED',reason:'同一 User Product 还有未匹配的刊登。'}]};
+ vi.stubGlobal('fetch',vi.fn(async(input:unknown)=>new Response(JSON.stringify({data:String(input).includes('/shops')?{shops:[shop]}:mixed}))));
+ render(<HeroShopUpdateControl productKey="p" heroId="new" versionName="新主图" onUpdated={()=>{}}/>);
+ fireEvent.click(screen.getByRole('button',{name:'更新到店铺'}));fireEvent.click(await screen.findByRole('checkbox'));
+ fireEvent.click(screen.getByRole('button',{name:'预览更新'}));
+ await screen.findByText('2 条可更新 · 1 条需核对');
+ expect(screen.getByText(/MLC9/)).toHaveTextContent('同一 User Product 还有未匹配的刊登');
+});
+it('reads the original plan after a lost confirmation response without resending',async()=>{
+ let confirms=0,reads=0;
+ vi.stubGlobal('fetch',vi.fn(async(input:unknown)=>{
+  const url=String(input);
+  if(url.endsWith('/confirm')){confirms++;throw new TypeError('lost response');}
+  if(url.endsWith('/plans/hmu-test')){reads++;return new Response(JSON.stringify({data:{...plan,status:'SUCCEEDED',version:5,rows:plan.rows.map(r=>({...r,status:'SUCCEEDED'}))}}));}
+  return new Response(JSON.stringify({data:url.includes('/shops')?{shops:[shop]}:plan}));
+ }));
+ render(<HeroShopUpdateControl productKey="p" heroId="new" versionName="新主图" onUpdated={()=>{}}/>);
+ fireEvent.click(screen.getByRole('button',{name:'更新到店铺'}));fireEvent.click(await screen.findByRole('checkbox'));
+ fireEvent.click(screen.getByRole('button',{name:'预览更新'}));fireEvent.click(await screen.findByRole('button',{name:'确认更新'}));
+ await screen.findByText('2 条已生效');expect(confirms).toBe(1);expect(reads).toBeGreaterThan(0);
+ expect(screen.queryByText('无法连接服务，请检查网络后重试。')).not.toBeInTheDocument();
+});
+it('a failed preview says no shop update was submitted and keeps selection',async()=>{
+ vi.stubGlobal('fetch',vi.fn(async(input:unknown)=>{
+  if(String(input).endsWith('/preview'))throw new TypeError('offline');
+  return new Response(JSON.stringify({data:{shops:[shop]}}));
+ }));
+ render(<HeroShopUpdateControl productKey="p" heroId="new" versionName="新主图" onUpdated={()=>{}}/>);
+ fireEvent.click(screen.getByRole('button',{name:'更新到店铺'}));fireEvent.click(await screen.findByRole('checkbox'));
+ fireEvent.click(screen.getByRole('button',{name:'预览更新'}));
+ expect(await screen.findByRole('alert')).toHaveTextContent('预览连接中断，未提交店铺更新');
+ expect(screen.getByRole('checkbox')).toBeChecked();expect(screen.queryByRole('button',{name:'确认更新'})).not.toBeInTheDocument();
+});
+it('keeps successful shop previews and continues past a failed shop',async()=>{
+ const previewed:string[]=[],confirmed:string[]=[];
+ vi.stubGlobal('fetch',vi.fn(async(input:unknown,init?:RequestInit)=>{
+  const url=String(input);let data:unknown;
+  if(url.includes('/shops'))data={shops:[shop,{...shop,account_key:'b',name:'第二店'},{...shop,account_key:'c',name:'第三店'}]};
+  else if(url.endsWith('/preview')){
+   const key=JSON.parse(String(init?.body)).account_key;previewed.push(key);
+   if(key==='b')throw new TypeError('offline');
+   data={...plan,plan_id:`hmu-${key}`,account_key:key};
+  }else{confirmed.push(url);data={...plan,plan_id:url.includes('hmu-a')?'hmu-a':'hmu-c',status:'SUCCEEDED',rows:plan.rows.map(r=>({...r,status:'SUCCEEDED'}))};}
+  return new Response(JSON.stringify({data}));
+ }));
+ render(<HeroShopUpdateControl productKey="p" heroId="new" versionName="新主图" onUpdated={()=>{}}/>);
+ fireEvent.click(screen.getByRole('button',{name:'更新到店铺'}));await screen.findByText('第二店');
+ for(const box of screen.getAllByRole('checkbox'))fireEvent.click(box);
+ fireEvent.click(screen.getByRole('button',{name:'预览更新'}));
+ expect(await screen.findByRole('alert')).toHaveTextContent('第二店：预览连接中断，未提交店铺更新');
+ expect(previewed).toEqual(['a','b','c']);expect(screen.getAllByText('2 条可更新')).toHaveLength(2);
+ expect(confirmed).toHaveLength(0);
+ fireEvent.click(screen.getByRole('button',{name:'确认更新'}));
+ await waitFor(()=>expect(confirmed).toHaveLength(2));
+ expect(confirmed.every(url=>!url.includes('hmu-b'))).toBe(true);
+});
+it('polls a running original plan after a lost response and refreshes usage without resending',async()=>{
+ let reads=0,confirms=0;const updated=vi.fn();
+ vi.stubGlobal('fetch',vi.fn(async(input:unknown)=>{
+  const url=String(input);let data:unknown;
+  if(url.includes('/shops'))data={shops:[shop]};
+  else if(url.endsWith('/preview'))data=plan;
+  else if(url.endsWith('/confirm')){confirms++;throw new TypeError('lost response');}
+  else{reads++;data={...plan,status:reads===1?'RUNNING':'SUCCEEDED',version:reads+1,rows:plan.rows.map(r=>({...r,status:reads===1?'SENDING':'SUCCEEDED'}))};}
+  return new Response(JSON.stringify({data}));
+ }));
+ render(<HeroShopUpdateControl productKey="p" heroId="new" versionName="新主图" onUpdated={updated}/>);
+ fireEvent.click(screen.getByRole('button',{name:'更新到店铺'}));fireEvent.click(await screen.findByRole('checkbox'));
+ fireEvent.click(screen.getByRole('button',{name:'预览更新'}));fireEvent.click(await screen.findByRole('button',{name:'确认更新'}));
+ await screen.findByText('正在更新 · 0 条已生效');
+ expect(await screen.findByRole('alert')).toHaveTextContent('原任务仍在执行');
+ await screen.findByText('2 条已生效',{}, {timeout:3500});
+ expect(reads).toBeGreaterThanOrEqual(2);expect(confirms).toBe(1);expect(updated).toHaveBeenCalledTimes(2);
+ expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 });

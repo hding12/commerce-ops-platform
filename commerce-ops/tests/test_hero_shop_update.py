@@ -184,7 +184,7 @@ def test_lost_put_response_can_only_read_reconcile(tmp_path):
     lambda e: e.ml.items['MLC1'].update(tags=[]),
     lambda e: e.ml.items['MLC1'].update(catalog_listing=True),
     lambda e: e.ml.items['MLC1']['attributes'][0].update(value_name='OTHER'),
-    lambda e: e.ml.items.update(MLC3={**deepcopy(e.ml.items['MLC1']), 'id':'MLC3'}),
+    lambda e: e.ml.items.update(MLC3={**deepcopy(e.ml.items['MLC1']), 'id':'MLC3', 'attributes':[{'id':'SELLER_SKU','value_name':'FOREIGN'}]}),
     lambda e: e.ml.items['MLC2']['pictures'].append({'id':'different-detail'}),
 ])
 def test_traditional_foreign_sku_missing_sibling_and_different_detail_sets_block(tmp_path, mutate):
@@ -352,3 +352,68 @@ def test_explicit_rejection_and_ambiguous_response_are_distinct(tmp_path,code,ex
     assert confirm(e,preview(e))['rows'][0]['status']==expected
     with e.db.connect() as conn:
         assert conn.execute('SELECT COUNT(*) FROM published_content_locks').fetchone()[0]==(1 if expected=='UNKNOWN' else 0)
+
+
+def test_closed_same_sku_up_peer_is_frozen_and_verified_without_creating_local_link(tmp_path):
+    e = setup(tmp_path)
+    e.ml.items['MLC3'] = {**deepcopy(e.ml.items['MLC1']), 'id':'MLC3', 'status':'closed', 'price':5990, 'available_quantity':0}
+    p = preview(e)
+    assert p['rows'][0]['affected_item_ids'] == ['MLC1','MLC2','MLC3']
+    assert p['rows'][0]['listing_keys'] == ['l1','l2']
+    assert '已关闭' in p['rows'][0]['scope_note']
+    result = confirm(e,p)
+    assert result['status'] == 'SUCCEEDED'
+    assert len([c for c in e.ml.calls if c[0]=='PUT']) == 1
+    assert len(e.service.usage(ctx(),'product')['records']) == 2
+    assert e.ml.items['MLC3']['status']=='closed' and e.ml.items['MLC3']['available_quantity']==0
+
+
+def test_unmatched_up_peer_with_foreign_sku_stays_blocked_with_specific_reason(tmp_path):
+    e = setup(tmp_path)
+    e.ml.items['MLC3'] = {**deepcopy(e.ml.items['MLC1']), 'id':'MLC3', 'status':'closed', 'attributes':[{'id':'SELLER_SKU','value_name':'FOREIGN'}]}
+    rows=e.service.gateway.preview(ctx(),e.account,e.targets,'p','product')
+    assert rows[0]['status']=='BLOCKED'
+    assert rows[0]['reason_code']=='user_product_peer_unmapped'
+    assert 'SKU' in rows[0]['reason']
+    assert e.uploader.calls==0
+
+
+def test_up_may_have_different_old_heroes_when_retained_details_are_identical(tmp_path):
+    e=setup(tmp_path)
+    e.ml.items['MLC2']['pictures'][0]={'id':'different-old-hero'}
+    p=preview(e)
+    assert confirm(e,p)['status']=='SUCCEEDED'
+    assert e.ml.items['MLC1']['pictures']==e.ml.items['MLC2']['pictures']
+
+
+@pytest.mark.parametrize('change', ['sku', 'details', 'status', 'scope'])
+def test_extra_peer_changes_after_preview_block_before_upload(tmp_path, change):
+    e=setup(tmp_path)
+    e.ml.items['MLC3']={**deepcopy(e.ml.items['MLC1']), 'id':'MLC3', 'status':'closed'}
+    p=preview(e)
+    peer=e.ml.items['MLC3']
+    if change=='sku':peer['attributes'][0]['value_name']='OTHER'
+    elif change=='details':peer['pictures'][1]['id']='changed-detail'
+    elif change=='status':peer['status']='active'
+    else:peer['user_product_id']='MLCU10'
+    assert confirm(e,p)['rows'][0]['status']=='STALE'
+    assert e.uploader.calls==0 and not any(c[0]=='PUT' for c in e.ml.calls)
+
+
+def test_incomplete_closed_peer_propagation_keeps_unknown_and_reconcile_only_reads(tmp_path):
+    e=setup(tmp_path)
+    old=deepcopy(e.ml.items['MLC1']['pictures'])
+    e.ml.items['MLC3']={**deepcopy(e.ml.items['MLC1']), 'id':'MLC3', 'status':'closed'}
+    request=e.ml._request
+    def delayed_peer(method,*args,**kwargs):
+        result=request(method,*args,**kwargs)
+        if method=='PUT':e.ml.items['MLC3']['pictures']=deepcopy(old)
+        return result
+    e.ml._request=delayed_peer
+    p=preview(e)
+    assert confirm(e,p)['status']=='UNKNOWN'
+    assert e.service.reconcile(ctx('r1'),'product',p['plan_id'])['status']=='UNKNOWN'
+    assert not any(r['verified_at'] for r in e.service.usage(ctx(),'product')['records'])
+    e.ml.items['MLC3']['pictures']=deepcopy(e.ml.items['MLC1']['pictures'])
+    assert e.service.reconcile(ctx('r2'),'product',p['plan_id'])['status']=='SUCCEEDED'
+    assert len([c for c in e.ml.calls if c[0]=='PUT'])==1 and e.uploader.calls==1

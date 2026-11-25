@@ -12,7 +12,7 @@ export const shopsEnvelope = z.object({data:z.object({shops:z.array(z.object({
 }))})});
 export const updateEnvelope = z.object({data:z.object({
   plan_id:z.string(),hero_version_id:z.string(),product_key:z.string(),account_key:z.string(),status:z.string(),version:z.number().int(),
-  rows:z.array(z.object({row_id:z.string(),item_id:z.string(),listing_keys:z.array(z.string()),affected_item_ids:z.array(z.string()),status,reason:z.string().nullable().optional()})),
+  rows:z.array(z.object({row_id:z.string(),item_id:z.string(),listing_keys:z.array(z.string()),affected_item_ids:z.array(z.string()),status,reason:z.string().nullable().optional(),scope_note:z.string().optional()})),
 })});
 export type HeroUpdatePlan = z.infer<typeof updateEnvelope>['data'];
 export type HeroShop = z.infer<typeof shopsEnvelope>['data']['shops'][number];
