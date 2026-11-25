@@ -61,6 +61,30 @@ function fixtureFetch(overrides: { upload?: (init: RequestInit) => Response | Pr
 afterEach(() => { testRouters.splice(0).forEach((router) => router.dispose()); vi.unstubAllGlobals(); sessionStorage.clear(); document.querySelectorAll('meta[name="app-actor"],meta[name="app-role"],meta[name="csrf-token"]').forEach((node) => node.remove()); vi.restoreAllMocks(); });
 
 describe("ProductMediaPage", () => {
+  it("creates a hero draft when HTTP exposes getRandomValues without randomUUID", async () => {
+    identity(); const random = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
+    vi.stubGlobal("crypto", { getRandomValues: random });
+    let created = false;
+    const fetchMock = fixtureFetch({ heroes: () => created ? [...initialHeroes, { ...heroDraft, hero_version_id: "http-draft", version_name: "HTTP草稿" }] : initialHeroes,
+      hero: () => { created = true; return response({ product_key: "p-media", action: "create_draft", status: "created", hero_version_id: "http-draft", mutation_id: "http-create", replayed: false }); } });
+    vi.stubGlobal("fetch", fetchMock); renderMediaPage("hero");
+    await screen.findByRole("heading", { name: "主图版本" });
+    fireEvent.change(screen.getByLabelText("新草稿名称"), { target: { value: "HTTP草稿" } });
+    fireEvent.click(screen.getByRole("button", { name: "创建空白草稿" }));
+    await waitFor(() => expect(created).toBe(true));
+    const call = fetchMock.mock.calls.find(([url, init]) => readPath(String(url)).endsWith("/hero-versions/actions") && init?.method === "POST");
+    expect(new Headers(call?.[1]?.headers).get("Idempotency-Key")).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(screen.queryByText("浏览器缺少安全随机数支持。")).not.toBeInTheDocument();
+  });
+  it("does not submit a hero mutation when secure randomness is unavailable", async () => {
+    identity(); vi.stubGlobal("crypto", {}); const fetchMock = fixtureFetch(); vi.stubGlobal("fetch", fetchMock);
+    renderMediaPage("hero"); await screen.findByRole("heading", { name: "主图版本" });
+    fireEvent.change(screen.getByLabelText("新草稿名称"), { target: { value: "安全草稿" } });
+    fireEvent.click(screen.getByRole("button", { name: "创建空白草稿" }));
+    expect(await screen.findByText("浏览器缺少安全随机数支持。")).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+  });
+
   it("opens the diagnostics route directly on the existing media diagnostics panel", async () => {
     identity(); vi.stubGlobal("fetch", fixtureFetch());
     renderMediaPage("diagnostics");
