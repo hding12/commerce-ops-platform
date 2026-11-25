@@ -8,7 +8,7 @@ import stat
 import subprocess
 import sys
 
-PROFILES = {"ops": "ops.token", "channel-ops": "ops.token", "catalog-ops": "ops.token", "product-sizes-ops": "ops.token", "product-ops": "product.token", "product-text-ops": "product-text.token"}
+PROFILES = {"ops": "ops.token", "channel-ops": "ops.token", "catalog-ops": "ops.token", "product-sizes-ops": "ops.token", "product-ops": "product.token", "product-text-ops": "product-text.token", "hero-ops": "hero.token"}
 
 def checked_file(path):
     s = path.lstat()
@@ -33,7 +33,7 @@ def main(argv=None, base=None):
     argv = sys.argv if argv is None else argv
     base = Path(os.path.abspath(argv[0])).parent if base is None else Path(base)
     mode = Path(argv[0]).name
-    if mode not in PROFILES and mode != "connect": raise RuntimeError("请使用安装后的 ops、product-ops、product-text-ops 或 connect")
+    if mode not in PROFILES and mode != "connect": raise RuntimeError("请使用安装后的 ops、product-ops、product-text-ops、hero-ops 或 connect")
     config = json.loads(checked_file(base / "connection.json").read_text())
     if mode == "connect":
         ensure_connection(base, config)

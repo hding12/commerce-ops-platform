@@ -35,6 +35,7 @@ MACHINE_SCOPES = frozenset({
     "product.source.read", "product.source.write", "product.text.write", "product.archive", "inventory.cost.write",
     "channel.link.read", "channel.link.write",
     "channel.content.read", "channel.content.draft", "channel.content.execute",
+    "channel.hero.read", "channel.hero.draft", "channel.hero.execute",
     "channel.paris_content.read", "channel.paris_content.draft", "channel.paris_content.execute",
     "product.packaging.read", "product.packaging.write",
 })
@@ -76,7 +77,7 @@ def validate_scopes(values: object, role: Role) -> frozenset[str]:
             "catalog.read", "channel.read", "channel.sync", "inventory.read", "size_grid.read",
             "product.structure.read",
             "product.packaging.read",
-            "channel.content.read",
+            "channel.content.read", "channel.hero.read",
         }),
         Role.EDITOR: frozenset({
             "catalog.read", "catalog.classify", "channel.read", "channel.sync",
@@ -84,7 +85,7 @@ def validate_scopes(values: object, role: Role) -> frozenset[str]:
             "inventory.write", "inventory.allocate", "size_grid.read", "size_grid.draft",
             "product.structure.read", "product.sizes.write", "sales.read", "sales.export",
             "product.packaging.read", "product.packaging.write",
-            "channel.content.read", "channel.content.draft",
+            "channel.content.read", "channel.content.draft", "channel.hero.read",
         }),
         Role.PUBLISHER: frozenset({
             "catalog.read", "catalog.classify", "channel.read", "channel.sync",
@@ -94,6 +95,7 @@ def validate_scopes(values: object, role: Role) -> frozenset[str]:
             "product.structure.read", "product.sizes.write", "sales.read", "sales.export",
             "product.packaging.read", "product.packaging.write",
             "channel.content.read", "channel.content.draft", "channel.content.execute",
+            "channel.hero.read", "channel.hero.draft", "channel.hero.execute",
         }),
         Role.ADMIN: MACHINE_SCOPES,
     }

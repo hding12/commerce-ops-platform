@@ -43,3 +43,7 @@ Chromium 本地 HTTP 非安全上下文，真实 React ProductMediaPage 与样�
 - 未读取或修改真实凭证、生产日志、正式业务数据根或原始商品媒体。浏览器、CLI、API 与数据库验证仅使用上述合成临时范围。
 - 没有用线上店铺测试真实写入，不能把本地验收当成平台实际生效或上线证据。Paris 若对源图重编码且无法以精确字节证明同图，保留待核验；不放宽成相似度确认。
 - 当前归属是最近成功回读记录；平台后台之后自行换图不会主动同步。手工关联但无原计划/包装映射的刊登不自动猜测身份。
+
+## 同日机机扩展
+
+用户明确授权开放机机接口及部署。新增独立 hero 三 scope、6个共享 handler alias、严格 discover schema、受限 hero-ops 客户端配置；旧 scope 不扩权。`test_machine_hero_updates.py`、`test_hero_shop_update.py`、`test_machine_identity.py`、`test_machine_channel_api.py`、`test_machine_paris_content.py`、`test_channel_content_machine.py`、`test_ops_client.py`、`scripts/machine-access/test_entry.py` 合计119 passed（退出0，合成临时根），覆盖旧凭证拒绝、角色/scope拆分、显式确认、幂等、UNKNOWN 只读核对、跨商品拒绝和客户端边界。日志 `/private/tmp/hero-shop-update-20261125/machine-final.log`。部署结果另附，不将本段测试结果当作线上状态。

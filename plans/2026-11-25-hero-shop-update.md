@@ -4,7 +4,7 @@
 
 已定稿主图版本在原商品媒体页增加「更新到店铺」：选择店铺、预览可更新刊登数量、明确确认，完成后原版本面板显示使用店铺。只替换主图，保留远端详情图顺序、文案、价格、库存及刊登身份。ML 仅 User Product，Paris 支持多尺码变体。不新增独立进度页，不要求历史主图版本先补关联。
 
-Viewer/Editor 可读使用记录；Publisher/Admin 经浏览器明确确认写入，复用 CHANNEL_PUBLISH、账号校验、CSRF、维护门禁与幂等。旧机器凭证及 machine alias 不扩展。本合同不授予任何具体生产刊登的更新授权。
+Viewer/Editor 可读使用记录；Publisher/Admin 经浏览器明确确认写入，复用 CHANNEL_PUBLISH、账号校验、CSRF、维护门禁与幂等。旧机器凭证及 machine alias 不扩展。后续用户已批准独立机机能力，见 [机机对照](machine-access/2026-11-25-hero-shop-update.md)。本合同不授予任何具体生产刊登的更新授权。
 
 ## 官方依据（2026-11-25 阅读）
 

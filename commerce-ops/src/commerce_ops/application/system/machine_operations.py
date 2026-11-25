@@ -262,6 +262,12 @@ def _op(name: str, method: str, path: str, source: str, scope: str,
 
 
 MACHINE_OPERATIONS: tuple[MachineOperation, ...] = (
+    _op("channel.hero_shops", "GET", "/channel/hero-updates/products/{product_key}/shops", "channel_hero_shops", "channel.hero.read", Capability.READ, query_fields=('hero_version_id',)),
+    _op("channel.hero_usage", "GET", "/channel/hero-updates/products/{product_key}/usage", "channel_hero_usage", "channel.hero.read", Capability.READ),
+    _op("channel.hero_preview", "POST", "/channel/hero-updates/products/{product_key}/preview", "channel_hero_preview", "channel.hero.draft", Capability.CHANNEL_PUBLISH, effect="draft_write"),
+    _op("channel.hero_plan", "GET", "/channel/hero-updates/products/{product_key}/plans/{plan_id}", "channel_hero_plan", "channel.hero.read", Capability.READ),
+    _op("channel.hero_confirm", "POST", "/channel/hero-updates/products/{product_key}/plans/{plan_id}/confirm", "channel_hero_confirm", "channel.hero.execute", Capability.CHANNEL_PUBLISH, effect="external_write"),
+    _op("channel.hero_reconcile", "POST", "/channel/hero-updates/products/{product_key}/plans/{plan_id}/reconcile", "channel_hero_reconcile", "channel.hero.execute", Capability.CHANNEL_PUBLISH, effect="external_read"),
     _op("sales.accounts", "GET", "/sales/accounts", "sales_accounts", "sales.read", Capability.PRODUCT_WRITE),
     _op("sales.orders", "GET", "/sales/orders", "sales_orders", "sales.read", Capability.PRODUCT_WRITE,
         query_fields=("account_key", "date_from", "date_to", "date_field", "statuses", "payment_status", "logistic_type", "bucket", "search", "page", "page_size")),

@@ -147,6 +147,9 @@ def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | N
     if route.body_field is None:
         return None
     adapters: dict[str, tuple[str, ...]] = {
+        "channel.hero_preview": ("Preview",),
+        "channel.hero_confirm": ("Confirm",),
+        "channel.hero_reconcile": ("Empty",),
         "channel.prices": ("_PRICE_ADAPTER",),
         "channel.ai_suggestions": ("_AI_ADAPTER",),
         "channel.ai_attribute_evidence": ("_ATTRIBUTE_EVIDENCE_ADAPTER",),

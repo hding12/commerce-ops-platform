@@ -136,3 +136,7 @@ AI 默认最多等待 180 秒，其他操作默认 20 秒，可通过 `--timeout
 合同见 [商品文本维护](2026-10-29-product-text-write.md)。独立 `product-text-ops` 客户端使用新凭证 `product-text.token`，只授予 Admin 的 `product.facts.read`、`product.source.read`、`product.text.write`、`product.source.write`；原 `ops` / `product-ops` 凭证保持不变。安装及显式签发后，以 `~/.local/share/commerce-ops/machine-access/product-text-ops discover` 核对实际能力。
 
 先读取当前正式事实与来源描述；`products.text_fields_update` 只修改已存在且 Product Type 定义允许的 Product 层 TEXT 字段，`products.source_description_update` 单独修改内部多语来源。每次均携带当前 `expected_revision_id`、原因和唯一幂等键。连续修改需使用上一次成功返回的新 Revision；写后分别回读，两次操作不宣称整体原子性。超时先核对，不换 key 盲目重发。历史 Revision 和渠道内容不随此次修正改写。
+
+## 主图更新（2026-11-25）
+
+独立 `hero-ops` 入口使用 Publisher 的 `channel.hero.read/draft/execute`，旧共享凭证不扩权。操作、权限及界面对照见 [主图更新机机接口](2026-11-25-hero-shop-update.md)。先 discover，再按商品与主图版本查询可更新店铺、preview、明确 confirm；只读 reconcile 不重发。

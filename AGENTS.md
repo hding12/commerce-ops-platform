@@ -214,3 +214,5 @@ avoid unnecessary secondary labels and descriptions. let the layout do the expla
 2026-11-25 用户明确同款同色不同尺码共用图片：详情图与主图版本以款色组单份维护，新增尺码直接引用；禁止用逐 SKU 批量写入模拟共享。保留旧 Revision、READY 版本和发布快照，差异图片须明确选定；权限、CAS、幂等、原子审计与旧机器 scope 不扩权。见 [共享图片合同](plans/media/2026-11-25-shared-color-media.md)。
 
 2026-11-25 用户批准已定稿主图版本更新已有 ML User Product / Paris 刊登：原界面选择店铺并明确确认，仅替换主图并保留详情图及其他业务字段；完整作用范围、SKU/包装、指纹、持久 claim、幂等、审计与 UNKNOWN 保护保留，回读核验后按 listing 记录使用版本、店铺去重。Publisher/Admin 浏览器入口，旧机器 scope 不扩展；见 [主图更新合同](plans/2026-11-25-hero-shop-update.md)。
+
+2026-11-25 用户进一步批准主图更新机机能力及部署：独立 channel.hero.read/draft/execute，读取 Viewer 以上、预览与执行 Publisher/Admin；共用原界面 Application、受限机器代理、CAS、幂等、审计和 UNKNOWN，旧凭证不扩权，独立签发受限凭证。见 [机机对照](plans/machine-access/2026-11-25-hero-shop-update.md)。

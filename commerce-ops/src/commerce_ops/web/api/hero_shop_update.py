@@ -1,7 +1,6 @@
-"""Browser-only main-image update routes. No machine alias is registered."""
-from fastapi import APIRouter, Depends, Request
+"""Main-image update routes shared by browser and independently scoped machine aliases."""
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict, Field
-from commerce_ops.application.contracts import PermissionDeniedError
 from ..deps import web_execution_context
 
 
@@ -20,37 +19,31 @@ class Empty(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
 
 
-def browser_context(request: Request):
-    if getattr(request.state, 'machine_scopes', None) is not None:
-        raise PermissionDeniedError('该操作尚未开放机器访问')
-    return web_execution_context(request)
-
-
 def create_hero_shop_router(service):
     router = APIRouter(prefix='/api/v1/channel/hero-updates/products/{product_key}', tags=['hero-updates'])
 
-    @router.get('/shops')
-    def shops(product_key: str, hero_version_id: str, ctx=Depends(browser_context)):
+    @router.get('/shops', name='channel_hero_shops')
+    def shops(product_key: str, hero_version_id: str, ctx=Depends(web_execution_context)):
         return {'data': service.choices(ctx, product_key, hero_version_id)}
 
-    @router.get('/usage')
-    def usage(product_key: str, ctx=Depends(browser_context)):
+    @router.get('/usage', name='channel_hero_usage')
+    def usage(product_key: str, ctx=Depends(web_execution_context)):
         return {'data': service.usage(ctx, product_key)}
 
-    @router.post('/preview')
-    def preview(product_key: str, body: Preview, ctx=Depends(browser_context)):
+    @router.post('/preview', name='channel_hero_preview')
+    def preview(product_key: str, body: Preview, ctx=Depends(web_execution_context)):
         return {'data': service.preview(ctx, product_key, body.hero_version_id, body.account_key)}
 
-    @router.get('/plans/{plan_id}')
-    def get(product_key: str, plan_id: str, ctx=Depends(browser_context)):
+    @router.get('/plans/{plan_id}', name='channel_hero_plan')
+    def get(product_key: str, plan_id: str, ctx=Depends(web_execution_context)):
         return {'data': service.get(ctx, product_key, plan_id)}
 
-    @router.post('/plans/{plan_id}/confirm')
-    def confirm(product_key: str, plan_id: str, body: Confirm, ctx=Depends(browser_context)):
+    @router.post('/plans/{plan_id}/confirm', name='channel_hero_confirm')
+    def confirm(product_key: str, plan_id: str, body: Confirm, ctx=Depends(web_execution_context)):
         return {'data': service.confirm(ctx, product_key, plan_id, body.expected_version)}
 
-    @router.post('/plans/{plan_id}/reconcile')
-    def reconcile(product_key: str, plan_id: str, body: Empty, ctx=Depends(browser_context)):
+    @router.post('/plans/{plan_id}/reconcile', name='channel_hero_reconcile')
+    def reconcile(product_key: str, plan_id: str, body: Empty, ctx=Depends(web_execution_context)):
         return {'data': service.reconcile(ctx, product_key, plan_id)}
 
     return router

@@ -97,7 +97,7 @@ class HeroShopUpdateService:
 
     @staticmethod
     def authorize(ctx, write=False):
-        # Dedicated browser-only surface; no old machine alias/scope is broadened.
+        # Browser and registered machine aliases share capabilities; old scopes do not broaden.
         if (not isinstance(ctx, ExecutionContext) or ctx.source != Source.WEB
                 or not ctx.has_capability(Capability.CHANNEL_PUBLISH if write else Capability.READ)):
             raise PermissionDeniedError('没有更新店铺主图的权限')
