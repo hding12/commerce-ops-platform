@@ -34,4 +34,8 @@ Viewer/Editor 可读使用记录；Publisher/Admin 经浏览器明确确认写�
 
 ## 验收与交付
 
+2026-11-26 用户要求全量核对同 SKU 的遗漏刊登并先补关联。已确认的 `external_listing_association` 也是主图目标来源；沿用其真实 association identity、来源 Revision、逐 SKU 映射与关联指纹，不创建伪发布计划或改写历史。仅支持目标商品的活动单 SKU、无远端 variation 的 ML User Product，仍核验实际卖家、SKU、完整 UP 集合、媒体和保护字段；绑定包装的版本及远端明确多件包装不适用。外部关联与系统发布记录分别解析，回读和使用记录均保留原 `external:association_id`。没有关联的远端 SKU 不自动成为写入目标；关联仍须经过既有 Admin 预览/确认合同，不接管库存。
+
+预览可选 `listing_keys` 只收窄本商品、本账号已通过映射的目标，不接受任意远端 ID；空集、重复、未知或跨账号条目均拒绝，集合参与幂等指纹。同一 UP 的影响范围仍完整展开，不因选择子集跳过关联核验。此用于补更新增关联，避免重发既有成功或 UNKNOWN 任务；未知结果仍走原只读核对，不提供恢复重发能力。
+
 见 [验证记录](evidence/2026-11-25-hero-shop-update.md)。开发使用临时合成环境，发布和真实店铺写入另按既有流程执行。

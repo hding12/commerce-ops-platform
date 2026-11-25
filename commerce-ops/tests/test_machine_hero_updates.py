@@ -8,7 +8,8 @@ from commerce_ops.web.app import create_app
 from commerce_ops.web.security import FixedUserAccessResolver
 from test_inventory_api import SECRET, USERS
 from test_machine_paris_content import headers
-from test_hero_shop_update import setup
+from test_hero_shop_update import setup, association_catalog, external_association
+from copy import deepcopy
 
 SCOPES={'channel.hero.read','channel.hero.draft','channel.hero.execute'}
 BASE='/machine/v1/channel/hero-updates/products/product'
@@ -41,6 +42,24 @@ def test_roles_and_independent_scopes(tmp_path):
     assert client(e.service,SCOPES,Role.EDITOR).post(BASE+'/preview',headers=headers('role'),json={'hero_version_id':'new','account_key':'acct'}).status_code==403
     draft=client(e.service,{'channel.hero.draft'})
     assert draft.post(BASE+'/plans/p/confirm',headers=headers('no-execute'),json={'expected_version':1}).status_code==403
+
+
+def test_machine_can_select_only_existing_associated_listings_with_same_scope(tmp_path):
+    e=setup(tmp_path);e.service.catalog=association_catalog(e,[external_association()])
+    e.ml.items={'MLC3':{**deepcopy(e.ml.items['MLC1']),'id':'MLC3'}}
+    c=client(e.service)
+    body={'hero_version_id':'new','account_key':'acct','listing_keys':['external:a1']}
+    p=c.post(BASE+'/preview',headers=headers('associated-preview'),json=body)
+    assert p.status_code==200,p.text
+    plan=p.json()['data'];assert plan['rows'][0]['listing_keys']==['external:a1']
+    changed=c.post(BASE+'/preview',headers=headers('associated-preview'),json={**body,'listing_keys':['l1']})
+    assert changed.status_code in {400,409,422}
+    result=c.post(BASE+'/plans/'+plan['plan_id']+'/confirm',headers=headers('associated-confirm'),json={'expected_version':1})
+    assert result.status_code==200,result.text
+    assert result.json()['data']['status']=='SUCCEEDED'
+    assert c.get(BASE+'/usage',headers=headers()).json()['data']['records'][0]['listing_key']=='external:a1'
+    assert client(e.service,{'channel.hero.read'}).post(BASE+'/preview',headers=headers('denied-association'),json=body).status_code==403
+    assert c.post(BASE+'/preview',headers=headers('unknown-association'),json={**body,'listing_keys':['external:unknown']}).status_code in {400,409}
 
 
 def test_discover_and_machine_execution_keep_unknown_and_idempotency(tmp_path):

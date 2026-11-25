@@ -8,6 +8,7 @@ class Preview(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     hero_version_id: str = Field(min_length=1, max_length=200)
     account_key: str = Field(min_length=1, max_length=200)
+    listing_keys: list[str] | None = Field(default=None, min_length=1, max_length=500)
 
 
 class Confirm(BaseModel):
@@ -32,7 +33,8 @@ def create_hero_shop_router(service):
 
     @router.post('/preview', name='channel_hero_preview')
     def preview(product_key: str, body: Preview, ctx=Depends(web_execution_context)):
-        return {'data': service.preview(ctx, product_key, body.hero_version_id, body.account_key)}
+        return {'data': service.preview(ctx, product_key, body.hero_version_id, body.account_key,
+                                       listing_keys=body.listing_keys)}
 
     @router.get('/plans/{plan_id}', name='channel_hero_plan')
     def get(product_key: str, plan_id: str, ctx=Depends(web_execution_context)):

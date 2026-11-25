@@ -11,7 +11,7 @@ from commerce_ops.application.channel.hero_shop_update import HeroShopCatalog, H
 from commerce_ops.application.channel.plans import PlanMember
 from commerce_ops.application.channel.listings import ListingMember
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
-from commerce_ops.application.contracts.errors import ConflictError, InvalidStateError, PermissionDeniedError, NotFoundError
+from commerce_ops.application.contracts.errors import ConflictError, InvalidStateError, InvalidArgumentError, PermissionDeniedError, NotFoundError
 from commerce_ops.infrastructure.hero_shop_gateway import HeroShopGateway
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
 from commerce_ops.infrastructure.sqlite.channel_repository import SQLiteChannelAccountRepository
@@ -312,6 +312,110 @@ def test_catalog_uses_product_listings_not_prior_hero_association_and_checks_pac
         listing_mode=NS(value='one_listing_per_sku'), members=[PlanMember('SKU-0','v0',9990,units_per_sale=12)])
     targets,skipped=cat.targets(ctx(),'product','new','acct')
     assert len(targets)==2 and not skipped
+
+
+def association_catalog(e, rows):
+    view=lambda value:NS(to_public=lambda:deepcopy(value))
+    hero={'status':'ready','bindings':[{'variant_id':'vid0','sha256':SHA}]}
+    workspace={'product_status':'active','revision_id':'rev1','styles':[{'status':'active','variants':[{
+        'status':'active','variant_key':'v0','variant_id':'vid0','internal_sku':'SKU-0'}]}]}
+    media=NS(hero_query=NS(get=lambda *a:view(hero)),workspace_query=NS(query=lambda *a:view(workspace)),gallery_query=Gallery())
+    e.query.get_plan=lambda c,k:NS(product_key='product',channel_account_key='acct',packaging_id=None,
+        listing_mode=NS(value='one_listing_per_sku'),members=[PlanMember('SKU-0','v0',7990)])
+    return HeroShopCatalog(query=e.query,media=media,packaging=NS(list=lambda *a:{'items':[]}),
+        associations=NS(list_for_product=lambda key:deepcopy(rows)))
+
+
+def external_association():
+    return {'association_id':'a1','listing_key':'external:a1','origin':'external_association',
+        'channel':'mercado_libre','channel_account_key':'acct','product_key':'product',
+        'source_revision_id':'original-revision','remote_fingerprint':'b'*64,
+        'external_listing_id':'MLC3','members':[{'member_key':'single','product_key':'product',
+            'variant_key':'v0','internal_sku':'SKU-0','external_variant_id':None}]}
+
+
+def test_external_association_is_a_real_hero_target_without_fabricated_plan(tmp_path):
+    e=setup(tmp_path); records=[external_association()]
+    cat=association_catalog(e,records)
+    targets,skipped=cat.targets(ctx(),'product','new','acct')
+    assert not skipped
+    linked=next(t for t in targets if t['listing'].listing_key=='external:a1')
+    assert linked['images']=={'SKU-0':SHA}
+    assert linked['source_kind']=='external_association'
+    assert not hasattr(linked['listing'],'created_from_plan_id')
+    assert cat.resolve_listing(ctx(),'product','acct','external:a1').external_listing_id=='MLC3'
+
+
+@pytest.mark.parametrize('change',[
+    {'members':[]},
+    {'members':[{'member_key':'single','product_key':'product','variant_key':'v0','internal_sku':'OTHER','external_variant_id':None}]},
+    {'members':[{'member_key':'one','product_key':'product','variant_key':'v0','internal_sku':'SKU-0','external_variant_id':'variation'}]},
+])
+def test_external_association_requires_complete_active_single_sku_mapping(tmp_path,change):
+    e=setup(tmp_path);record=external_association();record.update(change)
+    cat=association_catalog(e,[record]);targets,skipped=cat.targets(ctx(),'product','new','acct')
+    assert all(t['listing'].listing_key!='external:a1' for t in targets)
+    assert skipped and skipped[-1]['listing_key']=='external:a1'
+
+
+def test_external_target_selection_usage_and_readonly_reconcile(tmp_path):
+    e=setup(tmp_path);records=[external_association()];e.service.catalog=association_catalog(e,records)
+    e.ml.items['MLC3']={**deepcopy(e.ml.items['MLC1']),'id':'MLC3','user_product_id':'MLCU10'}
+    def request(method,path,headers,params=None,body=None):
+        if method=='GET':
+            ids=[i for i,v in e.ml.items.items() if v['user_product_id']==params['user_product_id']]
+            return {'seller_id':'1','results':ids,'paging':{'offset':0,'total':len(ids),'limit':50}}
+        e.ml.calls.append((method,path,deepcopy(body)))
+        e.ml.items['MLC3']['pictures']=deepcopy(body['pictures'])
+        raise TimeoutError('synthetic lost response')
+    e.ml._request=request
+    p=e.service.preview(ctx('p'),'product','new','acct',listing_keys=['external:a1'])
+    assert len(p['rows'])==1 and p['rows'][0]['listing_keys']==['external:a1']
+    assert confirm(e,p)['status']=='UNKNOWN'
+    assert e.service.reconcile(ctx('r'),'product',p['plan_id'])['status']=='SUCCEEDED'
+    records_used=e.service.usage(ctx(),'product')['records']
+    assert [(r['listing_key'],r['status']) for r in records_used]==[('external:a1','SUCCEEDED')]
+    assert [c[1] for c in e.ml.calls if c[0]=='PUT']==['/items/MLC3']
+    assert e.ml.items['MLC1']['pictures'][0]['id']=='old-hero'
+
+
+def test_external_binding_change_after_preview_prevents_upload_and_put(tmp_path):
+    e=setup(tmp_path);records=[external_association()];e.service.catalog=association_catalog(e,records)
+    e.ml.items={'MLC3':{**deepcopy(e.ml.items['MLC1']),'id':'MLC3'}}
+    p=e.service.preview(ctx('p'),'product','new','acct',listing_keys=['external:a1'])
+    records[0]['source_revision_id']='changed-source'
+    result=confirm(e,p)
+    assert result['rows'][0]['status']=='STALE'
+    assert e.uploader.calls==0 and not any(c[0]=='PUT' for c in e.ml.calls)
+
+
+def test_external_mapping_cannot_cross_product_account_or_collide_with_native(tmp_path):
+    e=setup(tmp_path);record=external_association();record['channel_account_key']='other'
+    cat=association_catalog(e,[record]);targets,_=cat.targets(ctx(),'product','new','acct')
+    assert all(t['listing'].listing_key!='external:a1' for t in targets)
+    record['product_key']='other-product'
+    with pytest.raises(InvalidStateError):cat.targets(ctx(),'product','new','acct')
+    record.update(product_key='product',channel_account_key='acct',external_listing_id='MLC1')
+    with pytest.raises(InvalidStateError):cat.targets(ctx(),'product','new','acct')
+    with pytest.raises(PermissionDeniedError):cat.listings(ctx(caps={Capability.CHANNEL_PUBLISH}),'product')
+
+
+@pytest.mark.parametrize('attribute',[{'id':'UNITS_PER_PACK','value_name':'3'}, {'id':'SALE_FORMAT','value_name':'Pack'}])
+def test_external_association_rejects_explicit_multipack_remote_identity(tmp_path,attribute):
+    e=setup(tmp_path);records=[external_association()];e.service.catalog=association_catalog(e,records)
+    e.ml.items={'MLC3':{**deepcopy(e.ml.items['MLC1']),'id':'MLC3'}}
+    e.ml.items['MLC3']['attributes'].append(attribute)
+    with pytest.raises(InvalidStateError):
+        e.service.preview(ctx('p'),'product','new','acct',listing_keys=['external:a1'])
+    assert e.uploader.calls==0 and not any(c[0]=='PUT' for c in e.ml.calls)
+
+
+@pytest.mark.parametrize('selection',[[],['absent'],['l1','l1'],'l1'])
+def test_hero_target_subset_cannot_expand_product_scope(tmp_path,selection):
+    e=setup(tmp_path)
+    with pytest.raises((InvalidStateError,InvalidArgumentError)):
+        e.service.preview(ctx('p'),'product','new','acct',listing_keys=selection)
+    assert not e.ml.calls and e.uploader.calls==0
 
 
 def test_browser_api_csrf_roles_strict_body_and_machine_boundary(tmp_path):

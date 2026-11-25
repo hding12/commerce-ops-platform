@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+import re
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
@@ -21,9 +23,60 @@ def blocked(reason):
     raise InvalidStateError('主图更新暂不可执行', details={'reason': reason})
 
 
+@dataclass(frozen=True)
+class AssociatedHeroListing:
+    """An association identity, never a fabricated ChannelListing or publish plan."""
+    listing_key: str
+    external_listing_id: str
+    product_key: str
+    channel_account_key: str
+
+
 class HeroShopCatalog:
-    def __init__(self, *, query, media, packaging):
+    def __init__(self, *, query, media, packaging, associations=None):
         self.query, self.media, self.packaging = query, media, packaging
+        self.associations = associations
+
+    def _association_rows(self, ctx, product_key):
+        if not isinstance(ctx, ExecutionContext) or not ctx.has_capability(Capability.READ):
+            raise PermissionDeniedError('没有读取商品刊登关联的权限')
+        if self.associations is None:
+            return ()
+        rows = self.associations.list_for_product(product_key)
+        seen = set()
+        for row in rows:
+            if (not isinstance(row, dict) or row.get('product_key') != product_key
+                    or row.get('origin') != 'external_association' or row.get('channel') != 'mercado_libre'
+                    or not isinstance(row.get('association_id'), str) or not row['association_id']
+                    or row.get('listing_key') != 'external:' + row['association_id']
+                    or not isinstance(row.get('channel_account_key'), str) or not row['channel_account_key']
+                    or not re.fullmatch(r'MLC[0-9]+', str(row.get('external_listing_id', '')))
+                    or not row.get('source_revision_id') or not row.get('remote_fingerprint')):
+                blocked('association_identity_invalid')
+            identity = (row['channel_account_key'], row['external_listing_id'])
+            if identity in seen:
+                blocked('duplicate_listing_binding')
+            seen.add(identity)
+        return rows
+
+    @staticmethod
+    def _association_ref(row):
+        return AssociatedHeroListing(**{key: row[key] for key in (
+            'listing_key', 'external_listing_id', 'product_key', 'channel_account_key')})
+
+    def listings(self, ctx, product_key):
+        native = tuple(self.query.list_listings_for_product(ctx, product_key))
+        external = tuple(self._association_ref(row) for row in self._association_rows(ctx, product_key))
+        identities = [(r.channel_account_key, r.external_listing_id) for r in (*native, *external) if r.external_listing_id]
+        if len(identities) != len(set(identities)):
+            blocked('duplicate_listing_binding')
+        return (*native, *external)
+
+    def resolve_listing(self, ctx, product_key, account_key, listing_key):
+        for row in self.listings(ctx, product_key):
+            if row.channel_account_key == account_key and row.listing_key == listing_key:
+                return row
+        raise NotFoundError('商品刊登关联不存在')
 
     def targets(self, ctx, product_key, hero_id, account_key):
         hero = self.media.hero_query.get(product_key, hero_id, ctx).to_public()
@@ -87,6 +140,41 @@ class HeroShopCatalog:
             except (InvalidStateError, NotFoundError) as exc:
                 skipped.append({'listing_key': listing.listing_key, 'item_id': listing.external_listing_id,
                                 'reason': exc.details.get('reason', 'listing_mapping_incomplete')})
+        native_ids = {(r.channel_account_key, r.external_listing_id)
+                      for r in self.query.list_listings_for_product(ctx, product_key)}
+        for association in self._association_rows(ctx, product_key):
+            if association['channel_account_key'] != account_key:
+                continue
+            listing = self._association_ref(association)
+            if (account_key, listing.external_listing_id) in native_ids:
+                blocked('duplicate_listing_binding')
+            try:
+                # Existing association provenance has no sales packaging contract.
+                # Only a single physical SKU can use an unbound single-item hero.
+                if packaging_id is not None:
+                    blocked('packaging_mismatch')
+                members = association.get('members')
+                if not isinstance(members, list) or len(members) != 1:
+                    blocked('sku_mapping_incomplete')
+                member = members[0]
+                if not isinstance(member, dict):
+                    blocked('sku_mapping_incomplete')
+                variant = variants.get(member.get('variant_key'))
+                if (member.get('product_key') != product_key or member.get('external_variant_id') is not None
+                        or not variant or variant['internal_sku'] != member.get('internal_sku')):
+                    blocked('sku_mapping_incomplete')
+                sha = hashes.get(variant['variant_id'])
+                if not sha:
+                    blocked('hero_binding_missing')
+                provenance = {k: association[k] for k in ('association_id', 'source_revision_id',
+                    'remote_fingerprint', 'members', 'external_listing_id', 'channel_account_key', 'product_key')}
+                result.append({'listing': listing, 'images': {member['internal_sku']: sha},
+                    'source_kind': 'external_association',
+                    'local_fingerprint': digest({'association': provenance, 'images': {member['internal_sku']: sha},
+                        'revision': workspace['revision_id'], 'hero': hero, 'packaging': bound_packages})})
+            except (InvalidStateError, NotFoundError) as exc:
+                skipped.append({'listing_key': listing.listing_key, 'item_id': listing.external_listing_id,
+                                'reason': exc.details.get('reason', 'listing_mapping_incomplete')})
         return result, skipped
 
 
@@ -122,11 +210,22 @@ class HeroShopUpdateService:
                                'channel': account.channel.value, 'listing_count': len(targets), 'skipped': skipped})
         return {'shops': result}
 
-    def preview(self, ctx, product_key, hero_id, account_key):
+    def preview(self, ctx, product_key, hero_id, account_key, *, listing_keys=None):
         self.authorize(ctx, True)
         self.gate.require_write_allowed(ctx, 'channel.write')
         account = self._account(ctx, account_key)
         targets, skipped = self.catalog.targets(ctx, product_key, hero_id, account_key)
+        selection = None
+        if listing_keys is not None:
+            if (not isinstance(listing_keys, list) or not 1 <= len(listing_keys) <= 500
+                    or any(not isinstance(key, str) or not key for key in listing_keys)
+                    or len(set(listing_keys)) != len(listing_keys)):
+                raise InvalidArgumentError('刊登选择无效')
+            selection = sorted(listing_keys)
+            available = {t['listing'].listing_key for t in targets}
+            if not set(selection) <= available:
+                blocked('selected_listing_unavailable')
+            targets = [t for t in targets if t['listing'].listing_key in selection]
         if not targets:
             blocked('no_eligible_listings')
         now = self.clock()
@@ -138,8 +237,10 @@ class HeroShopUpdateService:
                 'account_key': account_key, 'channel': account.channel.value, 'status': 'PREVIEW', 'version': 1,
                 'created_at': now.isoformat(), 'expires_at': (now + timedelta(minutes=15)).isoformat(),
                 'rows': rows, 'skipped': skipped}
-        saved = self.store.save_preview(ctx, plan, fingerprint=digest({
-            'schema': SCHEMA, 'product_key': product_key, 'hero_id': hero_id, 'account_key': account_key}), write_gate=self.gate)
+        fingerprint = {'schema': SCHEMA, 'product_key': product_key, 'hero_id': hero_id, 'account_key': account_key}
+        if selection is not None:
+            fingerprint['listing_keys'] = selection
+        saved = self.store.save_preview(ctx, plan, fingerprint=digest(fingerprint), write_gate=self.gate)
         return self.public(saved)
 
     def _plan(self, ctx, product_key, plan_id):
@@ -213,7 +314,9 @@ class HeroShopUpdateService:
                     continue
                 try:
                     # Read original bound listing identities, independent of later local media edits.
-                    chosen = [{'listing': self.query.get_listing(ctx, plan['account_key'], key)} for key in row['listing_keys']]
+                    resolver = getattr(self.catalog, 'resolve_listing', None)
+                    chosen = [{'listing': resolver(ctx, product_key, plan['account_key'], key) if callable(resolver)
+                               else self.query.get_listing(ctx, plan['account_key'], key)} for key in row['listing_keys']]
                     if any(t['listing'].external_listing_id != row['external_ids'][t['listing'].listing_key] for t in chosen):
                         blocked('listing_identity_changed')
                     verified = self.gateway.verify(account, row, chosen)
@@ -229,8 +332,9 @@ class HeroShopUpdateService:
 
     def usage(self, ctx, product_key):
         self.authorize(ctx)
+        reader = getattr(self.catalog, 'listings', self.query.list_listings_for_product)
         valid = {(x.channel_account_key, x.listing_key): x.external_listing_id
-                 for x in self.query.list_listings_for_product(ctx, product_key) if x.product_key == product_key}
+                 for x in reader(ctx, product_key) if x.product_key == product_key}
         rows = []
         for plan in self.store.hero_plans(product_key):
             self.query.get_account(ctx, plan['account_key'])

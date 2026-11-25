@@ -113,6 +113,7 @@ class HeroShopGateway:
             'user_product_scope_changed':'关联刊登在查询期间发生变化，请重新预览。',
             'user_product_images_conflict':'同一 User Product 的目标主图或保留的详情图不一致，本次未更新。',
             'remote_images_incomplete':'远端图片列表不完整，本次未更新。',
+            'packaging_mismatch':'已有刊登的销售包装与主图版本不匹配，本次未更新。',
         }
         code=exc.details.get('reason') if isinstance(exc,InvalidStateError) else None
         if code in reasons:return {'reason_code':code,'reason':reasons[code]}
@@ -198,6 +199,16 @@ class HeroShopGateway:
             attr_skus.add(sku)
         if attr_skus != set(target['images']):
             blocked('remote_sku_mismatch')
+        if target.get('source_kind') == 'external_association':
+            # Associations bind physical SKUs, not a sales-packaging identity.
+            # Never route an explicitly multi-unit offer to a single-item hero.
+            for attribute in item.get('attributes', []):
+                if (attribute.get('id') in {'UNITS_PER_PACK', 'NUMBER_OF_UNITS'}
+                        and str(attribute.get('value_name', '')).strip() not in {'1', '1.0'}):
+                    blocked('packaging_mismatch')
+                if (attribute.get('id') == 'SALE_FORMAT'
+                        and str(attribute.get('value_name', '')).strip().casefold() not in {'unidad', 'unit'}):
+                    blocked('packaging_mismatch')
 
     def _up_ids(self, headers, seller, uid):
         ids, total, offset = [], None, 0

@@ -6,6 +6,7 @@ def build_hero_shop_service(runtime):
     from commerce_ops.infrastructure.hero_shop_gateway import HeroShopGateway
     from commerce_ops.infrastructure.published_content_gateway import MercadoPublishedContentGateway
     from commerce_ops.infrastructure.sqlite.published_content_repository import SQLitePublishedContentRepository
+    from commerce_ops.infrastructure.sqlite.external_listing_association import SQLiteExternalListingAssociationRepository
     from commerce_ops.adapters.channel.credential_injection import MercadoStringTokenProvider
     from mercado_ops.adapters.v2.client import MeliClient
     from mercado_ops.adapters.v2.transport import UrllibJsonTransport
@@ -23,5 +24,6 @@ def build_hero_shop_service(runtime):
         uploader=MeliClient(token_provider=token, transport=transport),
         paris=build_channel_adapters(resolver)[Channel.PARIS], gallery=media.gallery_query)
     return HeroShopUpdateService(query=query,
-        catalog=HeroShopCatalog(query=query, media=media, packaging=build_sales_packaging_service(runtime)),
+        catalog=HeroShopCatalog(query=query, media=media, packaging=build_sales_packaging_service(runtime),
+            associations=SQLiteExternalListingAssociationRepository(runtime.database)),
         gateway=gateway, store=SQLitePublishedContentRepository(runtime.database), write_gate=runtime.maintenance_gate)
