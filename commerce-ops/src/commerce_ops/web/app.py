@@ -595,6 +595,7 @@ def create_app(
     catalog_classification: Any | None = None,
     sales_packaging: Any | None = None,
     machine_identity: Any | None = None,
+    hero_shop_service: Any | None = None,
     published_content_service: Any | None = None,
     published_content_catalog: Any | None = None,
     paris_content_service: Any | None = None,
@@ -942,6 +943,9 @@ def create_app(
         app.include_router(create_costing_router(costing_service))
         if UI_RELEASE_TYPE == "legacy":
             app.include_router(create_costing_pages())
+    if hero_shop_service is not None:
+        from .api.hero_shop_update import create_hero_shop_router
+        app.include_router(create_hero_shop_router(hero_shop_service))
     if published_content_service is not None:
         from .api.channel_content import create_channel_content_router
         app.include_router(create_channel_content_router(published_content_service, published_content_catalog))

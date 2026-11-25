@@ -1,3 +1,4 @@
+import { currentHeroListings } from "./heroShopUpdates";
 import { Link } from "react-router-dom";
 import type { useHeroShopUsage } from "./useHeroShopUsage";
 const historyStates = new Set(["stopped", "archived", "external_deleted"]);
@@ -6,10 +7,10 @@ export function HeroShopUsage({ heroId, usage }: { heroId: string; usage: Return
   if (!usage.index) return <p className="pm-shop-usage" role="status">正在读取使用店铺…</p>;
   const replacements = usage.index.listings.filter(row => row.media_replacements?.some(record => record.hero_version_id === heroId));
   const matches = usage.index.listings.filter(row => row.frozen_hero_version_refs?.includes(heroId));
-  const current = matches.filter(row => row.external_listing_id && row.lifecycle_status === "active");
-  const history = matches.filter(row => historyStates.has(row.lifecycle_status));
+  const current = currentHeroListings(usage.index, heroId);
+  const history = matches.filter(row => historyStates.has(row.lifecycle_status) || (!current.includes(row) && usage.index!.hero_updates?.some(r => r.listing_key === row.listing_key && r.account_key === row.channel_account_key && r.status === "SUCCEEDED")));
   const uncertain = matches.filter(row => !current.includes(row) && !history.includes(row));
-  const unknown = usage.index.listings.filter(row => !historyStates.has(row.lifecycle_status) && (!row.frozen_hero_version_refs?.length));
+  const unknown = usage.index.listings.filter(row => !historyStates.has(row.lifecycle_status) && (!row.frozen_hero_version_refs?.length) && !usage.index!.hero_updates?.some(r => r.listing_key === row.listing_key && r.account_key === row.channel_account_key && r.status === "SUCCEEDED"));
   const group = (rows: typeof matches) => [...new Set(rows.map(row => row.channel_account_key))].map(key => {
     const account = usage.index!.accounts.find(row => row.channel_account_key === key);
     const listings = rows.filter(row => row.channel_account_key === key);
@@ -22,6 +23,6 @@ export function HeroShopUsage({ heroId, usage }: { heroId: string; usage: Return
     {uncertain.length > 0 && <details><summary>待核对的关联 · {uncertain.length}</summary>{group(uncertain)}</details>}
     {history.length > 0 && <details><summary>历史关联 · {history.length}</summary>{group(history)}</details>}
     {unknown.length > 0 && <p>另有 {unknown.length} 条渠道链接缺少主图版本记录，无法判断是否使用此版本。</p>}
-    <small>本地发布记录 · 未实时核验店铺图片</small>
+    <small>{current.length > 0 && current.every(row => usage.index!.hero_updates?.some(r => r.account_key === row.channel_account_key && r.listing_key === row.listing_key && r.hero_version_id === heroId && r.status === "SUCCEEDED" && r.verified_at)) ? "店铺图片已回读核验" : "依据本地发布及更新记录"}</small>
   </section>;
 }

@@ -12,9 +12,12 @@ from .gallery_service import MediaContent
 class PublicPublishMediaService:
     def __init__(self, store, gallery_query, clock=None):
         self._store, self._gallery = store, gallery_query
+        self.hero_updates = None
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
     def read(self, plan_id, sha256, extension):
+        if plan_id.startswith('hmu-') and self.hero_updates is not None:
+            return self.hero_updates.public_media(plan_id, sha256, extension)
         try:
             plan = self._store.get_plan(plan_id)
             if (plan is None or plan.plan_id != plan_id or plan.channel is not Channel.PARIS

@@ -98,6 +98,44 @@ class SQLitePublishedContentRepository:
         finally:
             conn.close()
 
+    def hero_plans(self, product_key: str) -> list[dict]:
+        """Complete local usage history; never truncate to the latest 100 plans."""
+        conn = self._database.connect()
+        try:
+            rows = conn.execute(
+                "SELECT plan_json FROM published_content_plans WHERE json_extract(plan_json,'$.schema')=? "
+                "AND json_extract(plan_json,'$.product_key')=? ORDER BY rowid",
+                ('channel.hero_update.v1', product_key),
+            ).fetchall()
+            return [json.loads(row[0]) for row in rows]
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def prepare_hero_row(self, context, plan_id, row_id, *, prepared, write_gate):
+        """Persist an exact upload receipt under the existing durable claim."""
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                write_gate.require_write_allowed_in_transaction(context, "channel.write", conn)
+                plan = self._load(conn, plan_id)
+                row = next((r for r in plan['rows'] if r['row_id'] == row_id), None)
+                if plan.get('schema') != 'channel.hero_update.v1' or row is None or row['status'] != 'SENDING' or 'prepared' in row:
+                    raise InvalidStateError('image preparation is not claimable')
+                claim = conn.execute("SELECT state FROM published_content_locks WHERE plan_id=? AND row_id=?", (plan_id,row_id)).fetchone()
+                if claim is None or claim[0] != 'SENDING':
+                    raise InvalidStateError('image update claim is missing')
+                row['prepared'] = json.loads(self._json(prepared))
+                plan['version'] += 1
+                self._save(conn, plan)
+                self._audit(conn, context, plan, 'hero_prepared', row, 'SENDING', row['prepared'])
+                return dict(row)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
     def confirm_plan(self, context: ExecutionContext, plan_id: str, *, expected_version: int, fingerprint: str, now: str, write_gate: Any) -> dict:
         conn = self._database.connect()
         try:

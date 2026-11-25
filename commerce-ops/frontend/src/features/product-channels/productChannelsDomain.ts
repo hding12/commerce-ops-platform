@@ -1,3 +1,4 @@
+import type { HeroUpdateRecord } from "../product-media/heroShopUpdates";
 export type UnknownRecord = Record<string, unknown>;
 export type ListingMember = UnknownRecord & {
   member_key: string;
@@ -23,7 +24,7 @@ export type ChannelListing = UnknownRecord & {
   effective_members?: UnknownRecord[];
 };
 export type ChannelAccount = UnknownRecord & { channel_account_key: string; channel: string; display_name: string; status: string };
-export type ProductChannelIndex = { product_key: string; listings: ChannelListing[]; accounts: ChannelAccount[]; visible_accounts: ChannelAccount[] };
+export type ProductChannelIndex = { hero_updates?: HeroUpdateRecord[]; product_key: string; listings: ChannelListing[]; accounts: ChannelAccount[]; visible_accounts: ChannelAccount[] };
 export type ListingDetail = { listing: ChannelListing; query: UnknownRecord | null; plan: UnknownRecord | null; submissions: unknown };
 
 const record = (value: unknown): value is UnknownRecord => Boolean(value && typeof value === "object" && !Array.isArray(value));

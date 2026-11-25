@@ -719,6 +719,10 @@ def serve(
         app_kwargs["published_content_service"], app_kwargs["published_content_catalog"] = (
             build_published_content_services(runtime)
         )
+        from commerce_ops.cli.hero_shop_composition import build_hero_shop_service
+        hero_shop = build_hero_shop_service(runtime)
+        app_kwargs['hero_shop_service'] = hero_shop
+        app_kwargs['public_publish_media_service'].hero_updates = hero_shop
         from commerce_ops.cli.paris_content_composition import build_paris_content_service
         app_kwargs["paris_content_service"] = build_paris_content_service(runtime)
     if is_production_runtime and intake_settings is not None:

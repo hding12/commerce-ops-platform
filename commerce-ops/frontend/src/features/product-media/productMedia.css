@@ -130,3 +130,9 @@
 .pm-shop-row > span { font-size: 12px; color: var(--muted); }
 .pm-shop-row > div { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
 .pm-shop-row a { font-size: 12px; overflow-wrap: anywhere; }
+
+.pm-shop-update { margin: 12px 0; }
+.pm-shop-update > section { margin-top: 12px; padding: 16px; border: 1px solid var(--border, #ddd); border-radius: 8px; }
+.pm-shop-choice, .pm-shop-result { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 0; }
+.pm-shop-choice input { width: auto; }
+.pm-shop-result p { flex-basis: 100%; margin: 0; }

@@ -28,14 +28,14 @@ it("rejects malformed hero references and cross-product payloads", () => {
 function Harness() { const usage = useHeroShopUsage("p", true); return <HeroShopUsage heroId="h1" usage={usage} />; }
 it("does not turn failed or denied queries into zero usage and retries read-only", async () => {
  let denied = true;
- const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => { expect(init?.method ?? "GET").toBe("GET"); return denied ? new Response(JSON.stringify({ error: { code: "forbidden" } }), {status:403}) : new Response(JSON.stringify(payload)); });
+ const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => { expect(init?.method ?? "GET").toBe("GET"); return denied ? new Response(JSON.stringify({ error: { code: "forbidden" } }), {status:403}) : new Response(JSON.stringify(String(_url).endsWith("/usage") ? {data:{records:[]}} : payload)); });
  vi.stubGlobal("fetch", fetchMock);
  render(<MemoryRouter><Harness /></MemoryRouter>);
  await screen.findByText("没有查看店铺关联的权限");
  expect(screen.queryByText("暂无可确认的有效店铺关联")).not.toBeInTheDocument();
  denied = false; fireEvent.click(screen.getByRole("button",{name:"重试店铺查询"}));
  await screen.findByText("合成店铺 A");
- await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+ await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
 });
 it("shows a derivative replacement separately without claiming verified live images", () => {
  const changed = {...payload.data.listings[0], media_replacements: [{hero_version_id:"paris-version", submission_id:"dmr-synthetic", status:"succeeded"}]};

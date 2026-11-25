@@ -1,0 +1,34 @@
+# 主图版本更新到店铺
+
+## 已确认范围与操作
+
+已定稿主图版本在原商品媒体页增加「更新到店铺」：选择店铺、预览可更新刊登数量、明确确认，完成后原版本面板显示使用店铺。只替换主图，保留远端详情图顺序、文案、价格、库存及刊登身份。ML 仅 User Product，Paris 支持多尺码变体。不新增独立进度页，不要求历史主图版本先补关联。
+
+Viewer/Editor 可读使用记录；Publisher/Admin 经浏览器明确确认写入，复用 CHANNEL_PUBLISH、账号校验、CSRF、维护门禁与幂等。旧机器凭证及 machine alias 不扩展。本合同不授予任何具体生产刊登的更新授权。
+
+## 官方依据（2026-11-25 阅读）
+
+用户提供的四份官方网页 PDF 已读取相关全文；之前在线 403 是访问受阻，并非平台无文档。页码为 PDF 页码：
+
+- [User Products](https://developers.mercadolibre.com.ar/es_ar/user-products)，第5页：通过 PUT /items 修改，pictures 异步同步到同一 User Product 的全部 items；第8页：按 user_product_id 查询卖家的关联 items。传播范围是 User Product，不是整个 Family。
+- [Precio por variación](https://developers.mercadolibre.com.ar/precio-variacion)，第9–10页、第32页：确认 User Product 更新模式与关联刊登查询；新模式不能按旧 variations 模式更新。
+- [Imágenes](https://developers.mercadolibre.cl/trabajar-con-imagenes)，第4–6页：POST /pictures/items/upload 取得图片 ID；PUT /items/{id} 提交完整有序 pictures，新 ID 与需保留的旧 ID 一起提交。
+- [Sincroniza y modifica publicaciones](https://developers.mercadolibre.com.ar/producto-sincroniza-modifica-publicaciones)，第4–5页：item PUT 图片添加/替换，具体规则指向图片专题。
+- Paris 官方 [Developer Portal](https://developers.ecomm.cencosud.com/) 的 OpenAPI v1.0.11，缓存来源 `/private/tmp/paris-mats-20261121/official-documentations.json`（11月21日，可能滞后）：PATCH /v2/products/{id} 要求完整商品上下文；未规定幂等或 5xx 无副作用保证。
+
+上述资料未给出异步传播完成时限及安全自动重试保证。本实现不据 HTTP 接受响应宣称图片已生效，不对 UNKNOWN 重发。
+
+## 实现边界与不变量
+
+- Application 从该商品已有本地刊登及来源计划定位 SKU、颜色、包装，不依赖所选主图版本的旧发布关联。仅精确映射进入预览；历史未决 Submission、迁移重绑定、包装不一致或来源计划缺失均阻断。单件与明确绑定同款多件包装可处理；固定组合有独立整包媒体，不使用组件主图替换。
+- ML 再核实 user_product_listing、User Product ID、卖家归属、SKU、非 catalog 刊登；按官方搜索分页取得完整关联集合。只有全部关联均映射到本商品、使用同一目标主图且原详情图顺序一致，才每个 User Product 发送一次 PUT。
+- Paris 按 SKU 核对全部变体，冻结官方 schema 与完整商品上下文，只改 position=1 的媒体源；保留其他内容，不提交复审标志。
+- 复用已有 published_content 存储与事务审计，新增独立 schema `channel.hero_update.v1`，不新增数据库迁移。预览15分钟有效；CAS、持久 claim、跨计划互斥、上传回执持久化、再次远端指纹校验均保留。
+- ML 上传回执在 item PUT 前保存；Paris 主图仅通过已确认计划绑定的公开媒体地址供平台读取，来源字节经 SHA 校验，窗口30天。未确认计划、无关图片、错误后缀及过期地址均拒绝。
+- 明确的校验/认证 HTTP 拒绝保存 FAILED；408/429/5xx、断连、缺失响应或回读不一致保存 UNKNOWN 并保持锁。核对入口仅 GET，不上传、不 PUT/PATCH；中断未发送行标记 STALE。
+- 只有完整远端回读匹配才新增 SUCCEEDED 使用记录。ML 校验同一 UP 全部 items 的图片 ID 顺序及保护字段；Paris 核对原来源 URL，或官方固定 CDN 返回图片字节的 SHA，并核对完整上下文。平台重编码导致无法证明同图时保持待核验，不能以相似图冒充确认。
+- 使用记录按逐 listing 的最近核验时间覆盖当前版本归属，店铺去重；部分成功只记录已确认 listing。原发布快照与历史引用不改写。该显示是最近核验记录，不能检测用户之后在平台后台的独立修改。
+
+## 验收与交付
+
+见 [验证记录](evidence/2026-11-25-hero-shop-update.md)。开发使用临时合成环境，发布和真实店铺写入另按既有流程执行。

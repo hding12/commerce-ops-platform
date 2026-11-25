@@ -75,3 +75,5 @@ Paris 新内容计划和正常发布图片的官方 API 切换遵循 [2026-11-21
 2026-11-23 用户批准拒审修复限定补齐：Admin CLI 可为已发布单件商品补入官方 schema 中缺失的三个 PPUM 属性；旧内容机器接口不扩权。派生图支持单 SKU 同款多件包装，冻结包装数量与身份不变。保留完整上下文、CAS、审计、幂等与 UNKNOWN；见 [方案](../plans/2026-11-23-paris-rejection-repair.md)。
 
 2026-11-25 用户明确同款同色不同尺码共用图片：详情图与主图版本以款色组单份维护，新增尺码直接引用；禁止用逐 SKU 批量写入模拟共享。保留旧 Revision、READY 版本和发布快照，差异图片须明确选定；权限、CAS、幂等、原子审计与旧机器 scope 不扩权。见 [共享图片合同](../plans/media/2026-11-25-shared-color-media.md)。
+
+2026-11-25 用户批准已定稿主图版本更新已有 ML User Product / Paris 刊登：原界面选择店铺并明确确认，仅替换主图并保留详情图及其他业务字段；完整作用范围、SKU/包装、指纹、持久 claim、幂等、审计与 UNKNOWN 保护保留，回读核验后按 listing 记录使用版本、店铺去重。Publisher/Admin 浏览器入口，旧机器 scope 不扩展；见 [主图更新合同](../plans/2026-11-25-hero-shop-update.md)。
