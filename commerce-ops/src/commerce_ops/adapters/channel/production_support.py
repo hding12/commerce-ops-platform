@@ -437,15 +437,16 @@ class ProductCoreHeroSelectionChecker:
       fail-closed（不回显值）。
     """
 
-    __slots__ = ("_skus", "_heroes")
+    __slots__ = ("_skus", "_heroes", "_contexts")
 
     def __init__(
-        self, *, skus: SkuAssignmentSource, heroes: HeroVersionSource
+        self, *, skus: SkuAssignmentSource, heroes: HeroVersionSource, contexts: Any = None
     ) -> None:
         _require_dependency(skus, SkuAssignmentSource, "skus")
         _require_dependency(heroes, HeroVersionSource, "heroes")
         self._skus = skus
         self._heroes = heroes
+        self._contexts = contexts
 
     def check_members(
         self,
@@ -493,6 +494,14 @@ class ProductCoreHeroSelectionChecker:
             if version.product_key != assignment["product_key"]:
                 raise _state(
                     "heroes", _REASON_PRODUCT_DRIFT, _MSG_PRODUCT_DRIFT)
+            if version.group_bindings:
+                from dataclasses import replace
+                if self._contexts is None:
+                    raise _state("heroes", _REASON_DEPENDENCY_DRIFT, _MSG_DEPENDENCY_DRIFT)
+                context = self._contexts.get_context(version.product_key)
+                if context is None or context.product_key != version.product_key:
+                    raise _state("heroes", _REASON_DEPENDENCY_DRIFT, _MSG_DEPENDENCY_DRIFT)
+                version = replace(version, bindings=version.resolved_bindings(context.variant_groups))
             if not _variant_has_binding(version, assignment["variant_id"]):
                 missing.append(member.internal_sku)
         return HeroCheckResult(

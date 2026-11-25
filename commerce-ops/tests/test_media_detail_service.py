@@ -484,7 +484,7 @@ def test_public_symbols_and_operation_token() -> None:
 
 def test_actions_and_statuses_are_frozen_str_enums() -> None:
     assert {item.value for item in DetailMediaAction} == {
-        "set_ordered", "replace_at", "move", "apply_source_to_all",
+        "set_ordered", "replace_at", "move", "apply_source_to_all", "set_shared_ordered",
     }
     assert {item.value for item in DetailMediaApplyStatus} == {
         "no_change", "applied", "needs_review",

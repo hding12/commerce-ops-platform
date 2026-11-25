@@ -68,6 +68,8 @@ filename，顺序 = Product 原顺序）。
 
 from __future__ import annotations
 
+from core.v2.media_identity import media_group_id
+
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -474,6 +476,8 @@ class MediaWorkspaceVariantView:
     internal_sku: str | None
     detail_media: tuple[MediaWorkspaceMediaView, ...]
     name: str | None
+    media_group_id: str | None
+    shared_detail_media: bool
 
     def __init__(
         self,
@@ -485,6 +489,8 @@ class MediaWorkspaceVariantView:
         internal_sku: object = None,
         detail_media: object = (),
         name: object = None,
+        media_group_id: str | None = None,
+        shared_detail_media: bool = False,
     ) -> None:
         object.__setattr__(
             self, "variant_id",
@@ -528,6 +534,12 @@ class MediaWorkspaceVariantView:
                     f"detail_media[{index}]", _REASON_VIEW_INVALID,
                     "detail_media must contain only media views")
         object.__setattr__(self, "detail_media", items)
+        if media_group_id is not None and (not isinstance(media_group_id, str) or re.fullmatch(r"mg-[a-f0-9]{64}", media_group_id) is None):
+            raise _invalid("media_group_id", _REASON_VIEW_INVALID, "invalid media group identity")
+        if type(shared_detail_media) is not bool:
+            raise _invalid("shared_detail_media", _REASON_VIEW_INVALID, "invalid shared media flag")
+        object.__setattr__(self, "media_group_id", media_group_id)
+        object.__setattr__(self, "shared_detail_media", shared_detail_media)
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
@@ -542,6 +554,9 @@ class MediaWorkspaceVariantView:
             "internal_sku": self.internal_sku,
             "detail_media": [item.to_public() for item in self.detail_media],
         }
+        if self.media_group_id is not None:
+            result["media_group_id"] = self.media_group_id
+            result["shared_detail_media"] = self.shared_detail_media
         if self.name is not None:
             result["name"] = self.name
         return result
@@ -975,6 +990,8 @@ class MediaWorkspaceQueryService:
                     internal_sku=sku,
                     detail_media=media_views,
                     name=variant_name,
+                    media_group_id=media_group_id(style_id, variant),
+                    shared_detail_media=media_group_id(style_id, variant) in getattr(style, "shared_detail_media", {}),
                 ))
             style_views.append(MediaWorkspaceStyleView(
                 style_id=style_id,

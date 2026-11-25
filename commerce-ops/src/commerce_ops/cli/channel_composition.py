@@ -674,9 +674,12 @@ def _build_plan_checks(
         clock=clock_now,
         write_guard=_SkuRegistryAllocationGate(runtime),
     )
+    from commerce_ops.adapters.product_core.media_context_adapter import MediaProductContextAdapter
+    from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
     heroes = ProductCoreHeroSelectionChecker(
         skus=sku_registry,
         heroes=runtime.hero_versions,
+        contexts=MediaProductContextAdapter(metadata=runtime.revision_metadata_repository, products=ProductCoreRevisionAdapter(runtime.revision_files)),
     )
     prices = CurrentPriceReader(
         prices=SQLiteChannelPriceRepository(runtime.database)

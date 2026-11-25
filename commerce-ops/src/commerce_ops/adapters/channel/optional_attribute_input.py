@@ -292,7 +292,8 @@ def _variant_bindings(
     version: HeroVersion,
 ) -> dict[str, str]:
     """活动变体 → 主图 sha256（缺绑定拒绝；额外绑定不参与，不猜归属）。"""
-    bindings = {binding.variant_id: binding.sha256 for binding in version.bindings}
+    groups = {variant.variant_id: variant.media_group_id for _, variant in active if variant.media_group_id is not None}
+    bindings = {binding.variant_id: binding.sha256 for binding in version.resolved_bindings(groups)}
     result: dict[str, str] = {}
     for _style, variant in active:
         sha = bindings.get(variant.variant_id)

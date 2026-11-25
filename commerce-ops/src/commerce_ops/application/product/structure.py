@@ -590,7 +590,7 @@ class ProductStructureService:
             assert target is not None
             replacement = Style(target.style_id, target.style_key, name=target.name,
                                 status=target.status, fields=target.fields,
-                                variants=tuple(target.variants) + (variant,))
+                                variants=tuple(target.variants) + (variant,), shared_detail_media=target.shared_detail_media)
             styles = tuple(replacement if item.style_key == target.style_key else item for item in product.styles)
         updated = replace(product, styles=styles)
         self._validate_addition(updated, definition, style_id, variant)

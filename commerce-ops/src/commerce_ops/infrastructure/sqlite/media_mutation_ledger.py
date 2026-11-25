@@ -103,6 +103,8 @@ _ACTIONS_BY_OPERATION: dict[str, frozenset[str]] = {
             "clone_draft",
             "rename_draft",
             "set_binding",
+            "set_group_binding",
+            "remove_group_binding",
             "remove_binding",
             "promote",
             "archive",

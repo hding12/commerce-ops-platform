@@ -171,7 +171,9 @@ class GalleryRepairService:
                     "the hero repository returned a mismatched version",
                     details={"reason": "hero_identity_mismatch"},
                 )
-            for binding in hero.bindings:
+            for binding in (*hero.bindings, *hero.group_bindings):
+                if binding.sha256 is None:
+                    continue
                 by_sha.setdefault(binding.sha256, f"hero-{binding.sha256[:12]}.img")
         assets: list[GalleryAssetFact] = []
         missing: list[str] = []

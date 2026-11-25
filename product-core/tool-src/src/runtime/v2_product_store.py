@@ -163,6 +163,11 @@ def _collect_product_blob_filenames(
     """收集全部 Style/Variant（含归档）``detail_media_refs`` 的 filename 集合。"""
     grouped: dict[str, set[str]] = {}
     for style_item in product.styles:
+        for refs in style_item.shared_detail_media.values():
+            for ref in refs:
+                filenames = grouped.setdefault(ref.sha256, set())
+                if ref.filename is not None:
+                    filenames.add(ref.filename)
         for variant_item in style_item.variants:
             for ref in variant_item.detail_media_refs:
                 filenames = grouped.setdefault(ref.sha256, set())

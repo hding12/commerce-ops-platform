@@ -41,6 +41,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -383,7 +385,7 @@ class HeroQueryService:
         self._require_read(context)
         self._require_product_exists(key)
         versions = self._list_versions(key)
-        return tuple(HeroVersionView.from_hero(version)
+        return tuple(self._view(version)
                      for version in versions)
 
     # ------------------------------------------------------------ get
@@ -427,6 +429,15 @@ class HeroQueryService:
                 details={"field": "hero_version_id",
                          "reason": _REASON_VERSION_NOT_FOUND},
             )
+        return self._view(version)
+
+    def _view(self, version: HeroVersion) -> HeroVersionView:
+        if version.group_bindings:
+            get_context = getattr(self._existence, "get_context", None)
+            context = get_context(version.product_key) if callable(get_context) else None
+            if context is None:
+                raise _state(_REASON_PRODUCT_QUERY_INVALID, _MSG_PRODUCT_QUERY_TYPE, field="existence")
+            version = replace(version, bindings=version.resolved_bindings(context.variant_groups))
         return HeroVersionView.from_hero(version)
 
     # ------------------------------------------------------------ 校验

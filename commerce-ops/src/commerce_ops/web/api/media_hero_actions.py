@@ -260,6 +260,19 @@ class _SetBindingBody(_HeroActionBase):
     sha256: _Sha256
 
 
+class _SetGroupBindingBody(_HeroActionBase):
+    action: Literal["set_group_binding"]
+    hero_version_id: _Opaque
+    media_group_id: _Opaque
+    sha256: _Sha256
+
+
+class _RemoveGroupBindingBody(_HeroActionBase):
+    action: Literal["remove_group_binding"]
+    hero_version_id: _Opaque
+    media_group_id: _Opaque
+
+
 class _RemoveBindingBody(_HeroActionBase):
     """``remove_binding``：目标 DRAFT 移除单个 Variant 绑定。"""
 
@@ -295,6 +308,8 @@ _HeroActionBody = Annotated[
         _CloneDraftBody,
         _RenameDraftBody,
         _SetBindingBody,
+        _SetGroupBindingBody,
+        _RemoveGroupBindingBody,
         _RemoveBindingBody,
         _PromoteBody,
         _ArchiveBody,
@@ -320,7 +335,7 @@ def _parse_action_body(raw: dict[str, Any]) -> BaseModel:
         raise _validation_error_to_invalid(exc) from None
     if not isinstance(parsed, (
             _CreateDraftBody, _CloneDraftBody, _RenameDraftBody,
-            _SetBindingBody, _RemoveBindingBody, _PromoteBody, _ArchiveBody,
+            _SetBindingBody, _SetGroupBindingBody, _RemoveGroupBindingBody, _RemoveBindingBody, _PromoteBody, _ArchiveBody,
             _DeleteDraftBody)):
         # 防御：TypeAdapter 返回未知类型（正常不可达）。
         raise _invalid("action", _REASON_UNKNOWN_ACTION, _MSG_ACTION_UNKNOWN)
@@ -445,6 +460,13 @@ def _to_command(
                      mutation_id=mutation_id,
                      hero_version_id=body.hero_version_id),
             version_name=body.version_name,
+        )
+    if isinstance(body, (_SetGroupBindingBody, _RemoveGroupBindingBody)):
+        return HeroMutationCommand(
+            action=HeroMutationAction.SET_GROUP_BINDING if isinstance(body, _SetGroupBindingBody) else HeroMutationAction.REMOVE_GROUP_BINDING,
+            **common(ctx=ctx, product_key=product_key, mutation_id=mutation_id, hero_version_id=body.hero_version_id),
+            media_group_id=body.media_group_id,
+            group_sha256=body.sha256 if isinstance(body, _SetGroupBindingBody) else None,
         )
     if isinstance(body, _SetBindingBody):
         return HeroMutationCommand(

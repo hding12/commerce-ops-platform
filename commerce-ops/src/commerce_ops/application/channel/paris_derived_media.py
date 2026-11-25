@@ -125,9 +125,24 @@ class ParisDerivedMediaService:
                    version_name=('Paris换背景-商品像素保留-' if self.profile == 'paris-background-v1' else 'Paris扩图-原像素保留-')+source_name[:30])
             hero = self.media.hero_query.get(product, hero_id, ctx)
         if hero.status.value == 'draft':
+            workspace = self.media.workspace_query.query(product, ctx)
+            groups = {variant.variant_id: variant.media_group_id
+                      for style in workspace.styles for variant in style.variants
+                      if style.status == 'active' and variant.status == 'active'
+                      and getattr(variant, "media_group_id", None) is not None}
+            grouped = {}
             for variant, sha in bindings.items():
-                mutate(HeroMutationAction.SET_BINDING, ['bind', variant, sha],
-                       binding=HeroVersionBinding(variant_id=variant, sha256=sha))
+                grouped.setdefault(groups.get(variant), []).append((variant, sha))
+            for group, members in grouped.items():
+                hashes = {sha for _, sha in members}
+                if group is not None and len(hashes) == 1:
+                    sha = next(iter(hashes))
+                    mutate(HeroMutationAction.SET_GROUP_BINDING, ['bind-group', group, sha],
+                           media_group_id=group, group_sha256=sha)
+                else:
+                    for variant, sha in members:
+                        mutate(HeroMutationAction.SET_BINDING, ['bind', variant, sha],
+                               binding=HeroVersionBinding(variant_id=variant, sha256=sha))
             mutate(HeroMutationAction.PROMOTE, 'promote')
             hero = self.media.hero_query.get(product, hero_id, ctx)
         if hero.status.value != 'ready' or {b.variant_id:b.sha256 for b in hero.bindings} != bindings:

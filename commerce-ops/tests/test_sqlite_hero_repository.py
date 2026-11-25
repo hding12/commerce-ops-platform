@@ -2182,3 +2182,43 @@ def test_public_save_delete_regression_on_product_apply_rows(database, repo) -> 
     assert repo.get("hero-reg-1") == edited
     assert repo.delete_draft(edited) is None
     assert repo.get("hero-reg-1") is None
+
+
+def test_shared_binding_persists_once_and_ready_is_immutable(database, repo, db_path):
+    from dataclasses import replace
+    _seed_mutation(database, "mut-shared-create")
+    original = draft()
+    repo.create_draft(original, source_mutation_id="mut-shared-create")
+    key = "mg-" + "a" * 64
+    shared = original.set_group_binding(key, sha(1), {"v1", "v2"}, at=T1)
+    repo.save(previous=original, current=shared)
+    assert repo.get(original.hero_version_id) == shared
+    assert _count(db_path, "hero_color_media_bindings") == 1
+    assert _count(db_path, "hero_version_bindings") == 0
+    ready = replace(shared, status=HeroVersionStatus.READY, updated_at=T2)
+    repo.save(previous=shared, current=ready)
+    assert repo.get(original.hero_version_id) == ready
+    with _raw(db_path) as conn:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("DELETE FROM hero_color_media_bindings")
+    assert repo.get(original.hero_version_id) == ready
+
+
+def test_upgrade_shared_media_preserves_populated_legacy_hero(tmp_path, monkeypatch):
+    from commerce_ops.infrastructure.sqlite import migrations
+    registry = migrations.get_migrations()
+    database = SQLiteDatabase(str(tmp_path / "upgrade.sqlite3"))
+    with monkeypatch.context() as patch:
+        patch.setattr(migrations, "get_migrations", lambda: registry[:-1])
+        database.migrate()
+    _seed_mutation(database, "legacy-hero-source")
+    with database.connect() as conn:
+        conn.execute("INSERT INTO hero_versions (hero_version_id,product_key,version_name,name_key,status,created_at,updated_at,created_by,source_mutation_id) VALUES (?,?,?,?,?,?,?,?,?)",
+            ("legacy-hero",PRODUCT_KEY,"Legacy","legacy","draft",_T_ENCODED,_T_ENCODED,"alice","legacy-hero-source"))
+        conn.execute("INSERT INTO hero_version_bindings (hero_version_id,variant_id,sort_order,media_sha256,created_at) VALUES (?,?,?,?,?)", ("legacy-hero","v1",0,sha(1),_T_ENCODED))
+    assert database.migrate() == (55,)
+    version = SQLiteHeroVersionRepository(database).get("legacy-hero")
+    assert version.bindings == (binding("v1", 1),)
+    assert version.group_bindings == ()
+    with database.connect() as conn:
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []

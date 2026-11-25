@@ -3,7 +3,7 @@ import { z } from "zod";
 export const SHA256 = /^[a-f0-9]{64}$/;
 const opaque = z.string().min(1).max(256);
 const mediaRef = z.object({ sha256: z.string().regex(SHA256), filename: z.string().nullable() }).passthrough();
-const variant = z.object({ variant_id: opaque, variant_key: z.string(), status: z.string(), dimensions: z.record(z.string(), z.string()), internal_sku: z.string().nullable(), detail_media: z.array(mediaRef), name: z.string().optional() }).passthrough();
+const variant = z.object({ media_group_id: z.string().regex(/^mg-[a-f0-9]{64}$/).optional(), shared_detail_media: z.boolean().optional(), variant_id: opaque, variant_key: z.string(), status: z.string(), dimensions: z.record(z.string(), z.string()), internal_sku: z.string().nullable(), detail_media: z.array(mediaRef), name: z.string().optional() }).passthrough();
 const style = z.object({ style_id: opaque, style_key: z.string(), name: z.string(), status: z.string(), variants: z.array(variant) }).passthrough();
 export const workspaceEnvelope = z.object({ data: z.object({ product_key: z.string().min(1), product_name: z.string(), product_status: z.string(), product_type_key: z.string(), revision_id: opaque, revision_number: z.number().int().positive(), style_count: z.number().int().nonnegative(), variant_count: z.number().int().nonnegative(), active_variant_count: z.number().int().nonnegative(), styles: z.array(style), product_facts: z.record(z.string(), z.string()) }).passthrough() }).passthrough();
 export type Workspace = z.infer<typeof workspaceEnvelope>["data"];
@@ -61,4 +61,13 @@ export function mediaDiagnostics(workspace: Workspace, versions: HeroVersion[], 
   }
   for (const hero of versions) for (const ref of hero.bindings) if (!existing.has(ref.sha256)) issues.push({ key: `hero-media:${hero.hero_version_id}:${ref.variant_id}:${ref.sha256}`, variantId: ref.variant_id, severity: "高", impact: `主图版本「${hero.version_name || hero.hero_version_id}」`, fact: `图片引用 ${ref.sha256.slice(0, 12)}… 不在素材库中。`, suggestion: "在素材库重新上传对应图片并重新绑定。", view: "gallery" });
   return issues;
+}
+
+export function colorMediaGroups(rows: ReturnType<typeof activeVariants>) {
+  const groups = new Map<string, typeof rows>();
+  for (const row of rows) {
+    const key = row.variant.media_group_id ?? row.variant.variant_id;
+    groups.set(key, [...(groups.get(key) ?? []), row]);
+  }
+  return [...groups].map(([id, members]) => ({ id, members, ...members[0]! }));
 }

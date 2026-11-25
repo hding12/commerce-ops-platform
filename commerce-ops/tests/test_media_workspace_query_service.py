@@ -859,7 +859,7 @@ def test_public_projection_key_sets_are_frozen() -> None:
     variant = style["variants"][0]
     assert set(variant) == {
         "variant_id", "variant_key", "status", "dimensions", "internal_sku",
-        "detail_media",
+        "detail_media", "media_group_id", "shared_detail_media",
     }
     media = variant["detail_media"][0]
     assert set(media) == {"sha256", "filename"}

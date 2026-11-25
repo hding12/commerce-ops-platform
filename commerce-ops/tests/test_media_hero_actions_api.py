@@ -1423,3 +1423,17 @@ def test_valid_editor_write_is_not_rejected_by_middleware() -> None:
         resp = _post(client, promote_payload(), _headers(app, "bob"))
     assert resp.status_code == 200
     assert len(service.calls) == 1
+
+
+@pytest.mark.parametrize("action", ["set_group_binding", "remove_group_binding"])
+def test_shared_hero_maps_one_group_and_one_command(action):
+    service = RecordingMutationService(); app = _build_app(service)
+    group = "mg-" + "a" * 64
+    payload = {"action": action, "hero_version_id": _TARGET_VERSION, "media_group_id": group}
+    if action == "set_group_binding": payload["sha256"] = sha_tag(7)
+    with _client(app, "bob") as client:
+        resp = _post(client, payload, _headers(app, "bob"))
+    assert _ok_data(resp)["action"] == action
+    assert len(service.calls) == 1
+    assert service.calls[0].media_group_id == group
+    assert service.calls[0].variant_id is None

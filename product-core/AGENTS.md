@@ -121,3 +121,5 @@
 - 本目录文档不构成最终验收；严格验收由根工作区 Codex 主代理执行。
 
 商品 `size_measurements` 是经用户确认的渠道无关尺码/测量事实：属于 Product Revision，空字段不改变旧 canonical JSON；所有 Product 复制、媒体与生命周期操作保留。人体/成衣/平铺不自动换算，新增/修改记录的活动 SKU 归属由统一 Application 同锁复核。见 [合同](../plans/2026-10-13-product-size-measurements.md)。
+
+2026-11-25 用户明确同款同色不同尺码共用图片：详情图与主图版本以款色组单份维护，新增尺码直接引用；禁止用逐 SKU 批量写入模拟共享。保留旧 Revision、READY 版本和发布快照，差异图片须明确选定；权限、CAS、幂等、原子审计与旧机器 scope 不扩权。见 [共享图片合同](../plans/media/2026-11-25-shared-color-media.md)。

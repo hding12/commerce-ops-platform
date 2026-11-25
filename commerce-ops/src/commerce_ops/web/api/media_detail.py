@@ -238,6 +238,12 @@ class _SetOrderedBody(_DetailActionBase):
     sha256s: _OrderedShas
 
 
+class _SetSharedOrderedBody(_DetailActionBase):
+    action: Literal["set_shared_ordered"]
+    media_group_id: _Opaque
+    sha256s: _OrderedShas
+
+
 class _ReplaceAtBody(_DetailActionBase):
     """``replace_at``：按索引用单个 sha256 立即替换。"""
 
@@ -264,7 +270,7 @@ class _ApplyToAllBody(_DetailActionBase):
 
 
 _DetailActionBody = Annotated[
-    Union[_SetOrderedBody, _ReplaceAtBody, _MoveBody, _ApplyToAllBody],
+    Union[_SetOrderedBody, _SetSharedOrderedBody, _ReplaceAtBody, _MoveBody, _ApplyToAllBody],
     Field(discriminator="action"),
 ]
 
@@ -283,7 +289,7 @@ def _parse_action_body(raw: dict[str, Any]) -> BaseModel:
         parsed = _ACTION_ADAPTER.validate_python(raw)
     except ValidationError as exc:
         raise _validation_error_to_invalid(exc) from None
-    if not isinstance(parsed, (_SetOrderedBody, _ReplaceAtBody, _MoveBody,
+    if not isinstance(parsed, (_SetOrderedBody, _SetSharedOrderedBody, _ReplaceAtBody, _MoveBody,
                                _ApplyToAllBody)):
         # 防御：TypeAdapter 返回未知类型（正常不可达）。
         raise _invalid("action", _REASON_UNKNOWN_ACTION, _MSG_ACTION_UNKNOWN)
@@ -399,6 +405,10 @@ def _to_command(
         mutation_id=mutation_id,
         new_revision_id=new_revision_id,
     )
+    if isinstance(body, _SetSharedOrderedBody):
+        return DetailMediaCommand(action=DetailMediaAction.SET_SHARED_ORDERED, **identity,
+                                  media_group_id=body.media_group_id,
+                                  media_refs=tuple(_media_ref(sha) for sha in body.sha256s))
     if isinstance(body, _SetOrderedBody):
         return DetailMediaCommand(
             action=DetailMediaAction.SET_ORDERED,

@@ -880,7 +880,8 @@ class ProductCatalogQueryService:
         # matching product_detail.js ``readyVersionsNewestFirst``.
         ready.sort(key=lambda item: getattr(item, "updated_at", getattr(item, "created_at", None)), reverse=True)
         for version in ready:
-            bindings = tuple(getattr(version, "bindings", ()))
+            from core.v2.media_identity import product_media_groups
+            bindings = version.resolved_bindings(product_media_groups(product))
             for variant_id in active_ids:
                 for binding in bindings:
                     if getattr(binding, "variant_id", None) != variant_id:

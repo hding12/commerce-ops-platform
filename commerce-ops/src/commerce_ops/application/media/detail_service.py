@@ -251,6 +251,7 @@ class DetailMediaAction(StrEnum):
     """
 
     SET_ORDERED = "set_ordered"
+    SET_SHARED_ORDERED = "set_shared_ordered"
     REPLACE_AT = "replace_at"
     MOVE = "move"
     APPLY_SOURCE_TO_ALL = "apply_source_to_all"
@@ -373,6 +374,7 @@ class DetailMediaCommand:
     source_revision_number: int
     mutation_id: str
     new_revision_id: str
+    media_group_id: str | None = None
     variant_id: str | None = None
     source_variant_id: str | None = None
     media_refs: tuple[MediaRef, ...] = ()
@@ -392,6 +394,7 @@ class DetailMediaCommand:
         source_revision_number: object,
         mutation_id: object,
         new_revision_id: object,
+        media_group_id: object = None,
         variant_id: object = None,
         source_variant_id: object = None,
         media_refs: object = None,
@@ -437,6 +440,13 @@ class DetailMediaCommand:
             change_reason, field="change_reason")
 
         # -- 动作载荷（互斥形状校验，fail-closed） ---------------------------
+        cleaned_media_group_id = None
+        if parsed_action is DetailMediaAction.SET_SHARED_ORDERED:
+            cleaned_media_group_id = clean_required_token(media_group_id, field="media_group_id")
+            if variant_id is not None:
+                raise _invalid("variant_id", _REASON_EXTRA_FIELD, _MSG_EXTRA_FIELD)
+        elif media_group_id is not None:
+            raise _invalid("media_group_id", _REASON_EXTRA_FIELD, _MSG_EXTRA_FIELD)
         cleaned_variant_id: str | None = None
         cleaned_source_variant_id: str | None = None
         cleaned_media_refs: tuple[MediaRef, ...] = ()
@@ -470,8 +480,9 @@ class DetailMediaCommand:
                     raise _invalid(field_name, _REASON_EXTRA_FIELD,
                                    _MSG_EXTRA_FIELD)
 
-        if parsed_action is DetailMediaAction.SET_ORDERED:
-            cleaned_variant_id = _clean_variant(variant_id)
+        if parsed_action in (DetailMediaAction.SET_ORDERED, DetailMediaAction.SET_SHARED_ORDERED):
+            if parsed_action is DetailMediaAction.SET_ORDERED:
+                cleaned_variant_id = _clean_variant(variant_id)
             if media_refs is None:
                 raise _invalid("media_refs", _REASON_MISSING_FIELD,
                                _MSG_MEDIA_REFS_REQUIRED)
@@ -525,6 +536,7 @@ class DetailMediaCommand:
         object.__setattr__(self, "source_revision_number", source_revision_number)
         object.__setattr__(self, "mutation_id", cleaned_mutation_id)
         object.__setattr__(self, "new_revision_id", cleaned_new_revision)
+        object.__setattr__(self, "media_group_id", cleaned_media_group_id)
         object.__setattr__(self, "variant_id", cleaned_variant_id)
         object.__setattr__(self, "source_variant_id", cleaned_source_variant_id)
         object.__setattr__(self, "media_refs", cleaned_media_refs)
@@ -865,6 +877,8 @@ class DetailMediaService:
         """调用 ``core.v2.media`` 纯操作（返回新 Product；DomainError 已转换）。"""
         action = command.action
         try:
+            if action is DetailMediaAction.SET_SHARED_ORDERED:
+                return core_media.set_shared_detail_media(product, command.media_group_id, command.media_refs)
             if action is DetailMediaAction.SET_ORDERED:
                 return core_media.set_variant_detail_media(
                     product, command.variant_id, command.media_refs)

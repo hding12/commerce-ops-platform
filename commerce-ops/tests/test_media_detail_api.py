@@ -1139,3 +1139,15 @@ def test_valid_editor_write_is_not_rejected_by_middleware() -> None:
         resp = _post(client, move_payload(), _headers(app, "bob"))
     assert resp.status_code == 200
     assert len(service.calls) == 1
+
+
+def test_shared_order_maps_one_group_and_one_command():
+    service = RecordingActionService(); app = _build_app(service)
+    group = "mg-" + "a" * 64
+    payload = _common(action="set_shared_ordered", media_group_id=group, sha256s=[sha_tag(1), sha_tag(2)])
+    with _client(app, "bob") as client:
+        resp = _post(client, payload, _headers(app, "bob", idem="shared-detail"))
+    assert _ok_data(resp)["action"] == "set_shared_ordered"
+    assert len(service.calls) == 1
+    assert service.calls[0].media_group_id == group
+    assert service.calls[0].variant_id is None

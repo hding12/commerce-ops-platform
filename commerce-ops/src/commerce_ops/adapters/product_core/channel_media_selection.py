@@ -254,7 +254,8 @@ class ProductCorePlanMediaSelectionResolver:
             raise _invalid("plan", _REASON_PLAN_INVALID, _MSG_PLAN_TYPE)
         product = self._load_source_product(plan)
         variants = _index_variants(product)
-        assets = self._resolve_assets(plan, variants)
+        from core.v2.media_identity import product_media_groups
+        assets = self._resolve_assets(plan, variants, product_media_groups(product))
         return build_media_selection(plan=plan, assets=assets)
 
     # ------------------------------------------------------------ 读取链路
@@ -309,6 +310,7 @@ class ProductCorePlanMediaSelectionResolver:
         self,
         plan: ListingPlan,
         variants: dict[str, Variant],
+        variant_groups: dict[str, str],
     ) -> tuple[PlanMediaAssetRef, ...]:
         """逐 plan member（计划顺序）解析 hero + detail 素材（首个失败整体阻断）。
 
@@ -366,7 +368,9 @@ class ProductCorePlanMediaSelectionResolver:
         for member, hero_ref in zip(plan.members, refs_for_members):
             variant = self._member_variant(member, variants)
             version = self._load_hero_version(plan, hero_ref, loaded_versions)
-            hero_sha = self._hero_sha_for(variant, version)
+            from dataclasses import replace
+            resolved = replace(version, bindings=version.resolved_bindings(variant_groups))
+            hero_sha = self._hero_sha_for(variant, resolved)
             detail_refs = getattr(variant, "detail_media_refs", None)
             if not isinstance(detail_refs, tuple) or not detail_refs:
                 raise _state(

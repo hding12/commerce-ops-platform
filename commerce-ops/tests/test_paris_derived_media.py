@@ -36,6 +36,7 @@ class Store:
 class Media:
     def __init__(self, original, derivative_assets):
         self.original=original; self.derivative_assets=derivative_assets
+        self.workspace_query=SimpleNamespace(query=lambda *_: SimpleNamespace(styles=()))
         self.hero_query=SimpleNamespace(get=self.get_hero)
         self.gallery_query=SimpleNamespace(get=self.get_gallery, list=lambda *_:self.derivative_assets)
         self.hero_mutation=SimpleNamespace(execute=self.mutate)

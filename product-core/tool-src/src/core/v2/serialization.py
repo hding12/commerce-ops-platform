@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+from .media_identity import media_group_id
+
 import json
 import re
 from collections.abc import Mapping
@@ -159,15 +161,22 @@ def variant_to_dict(value: Variant) -> dict[str, object]:
 
 
 def style_to_dict(value: Style) -> dict[str, object]:
-    return {
-        "style_id": value.style_id,
-        "style_key": value.style_key,
-        "name": formal_text_to_dict(value.name),
-        "status": value.status.value,
-        "fields": {key: field_value_to_dict(fv)
-                   for key, fv in value.fields.items()},
-        "variants": [variant_to_dict(v) for v in value.variants],
+    variants = []
+    for variant in value.variants:
+        row = variant_to_dict(variant)
+        if variant.status is ItemStatus.ACTIVE and media_group_id(value.style_id, variant) in value.shared_detail_media:
+            row["detail_media_refs"] = []
+        variants.append(row)
+    result = {
+        "style_id": value.style_id, "style_key": value.style_key,
+        "name": formal_text_to_dict(value.name), "status": value.status.value,
+        "fields": {key: field_value_to_dict(fv) for key, fv in value.fields.items()},
+        "variants": variants,
     }
+    if value.shared_detail_media:
+        result["shared_detail_media"] = {key: [media_ref_to_dict(ref) for ref in refs]
+                                         for key, refs in value.shared_detail_media.items()}
+    return result
 
 
 def product_to_dict(value: Product) -> dict[str, object]:
@@ -390,7 +399,8 @@ def _parse_variant(node: object, path: str) -> Variant:
 
 
 def _parse_style(node: object, path: str) -> Style:
-    obj = _require_exact_keys(node, _STYLE_KEYS, path)
+    keys = _STYLE_KEYS + (("shared_detail_media",) if isinstance(node, dict) and "shared_detail_media" in node else ())
+    obj = _require_exact_keys(node, keys, path)
     name = _parse_formal_text(obj["name"], f"{path}.name")
     status = _parse_enum(obj["status"], f"{path}.status", _ITEM_STATUSES)
     fields = _parse_fields(obj["fields"], f"{path}.fields")
@@ -398,10 +408,17 @@ def _parse_style(node: object, path: str) -> Style:
         _fail(f"{path}.variants", "invalid_type", "expected a JSON array")
     variants = tuple(_parse_variant(item, f"{path}.variants[{index}]")
                      for index, item in enumerate(obj["variants"]))
+    raw_shared = obj.get("shared_detail_media", {})
+    if not isinstance(raw_shared, dict):
+        _fail(path, "invalid_type", "invalid shared media map")
+    shared = {key: _parse_media_refs(refs, f"{path}.shared_detail_media") for key, refs in raw_shared.items()}
+    for variant in variants:
+        if variant.status is ItemStatus.ACTIVE and media_group_id(obj["style_id"], variant) in shared and variant.detail_media_refs:
+            _fail(path, "invalid_value", "shared media must have one authoritative list")
     try:
         return Style(style_id=obj["style_id"], style_key=obj["style_key"],
                      name=name, status=status, fields=fields,
-                     variants=variants)
+                     variants=variants, shared_detail_media=shared)
     except InvalidArgumentError:
         _fail(path, "invalid_value", "invalid style")
 

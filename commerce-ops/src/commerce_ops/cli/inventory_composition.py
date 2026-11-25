@@ -242,6 +242,7 @@ class _InventoryWorkspaceSkuOverlay:
                     status=style.status,
                     fields=style.fields,
                     variants=tuple(variants),
+                    shared_detail_media=style.shared_detail_media,
                 )
             )
         return Product(

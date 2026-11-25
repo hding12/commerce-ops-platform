@@ -487,6 +487,7 @@ def test_actions_and_statuses_are_frozen_str_enums() -> None:
     assert {item.value for item in HeroMutationAction} == {
         "create_draft", "clone_draft", "rename_draft", "set_binding",
         "remove_binding", "promote", "archive", "delete_draft",
+        "set_group_binding", "remove_group_binding",
     }
     assert {item.value for item in HeroMutationApplyStatus} == {
         "no_change", "applied", "needs_review",
@@ -2376,3 +2377,45 @@ def test_product_context_dto_validation_and_redaction() -> None:
             variant_ids=frozenset({"v1"}),
             active_variant_ids=frozenset(),
         )
+
+
+def test_shared_hero_is_one_binding_and_resolves_future_size():
+    group = "mg-" + "a" * 64
+    context = HeroProductContext(product_key=PRODUCT_KEY, variant_ids={"v1", "v2"},
+        active_variant_ids={"v1", "v2"}, variant_groups={"v1": group, "v2": group})
+    target = draft(bindings=(binding("v1", 1), binding("v2", 2)))
+    service, fakes = build_ports(versions={"hero-9001": target}, contexts={PRODUCT_KEY: context}, clock=FixedClock([T1]))
+    fakes["blobs"].add(sha(3))
+    result = service.execute(base_command(action="set_group_binding", media_group_id=group, group_sha256=sha(3)))
+    assert result.status is HeroMutationApplyStatus.APPLIED
+    assert len(fakes["submitter"].requests) == 1
+    saved = fakes["submitter"].requests[0].current
+    assert saved.bindings == ()
+    assert len(saved.group_bindings) == 1
+    assert {b.variant_id: b.sha256 for b in saved.resolved_bindings({"v1": group, "v2": group, "v3": group})} == {"v1": sha(3), "v2": sha(3), "v3": sha(3)}
+    assert len(target.bindings) == 2
+
+
+def test_shared_hero_unknown_group_does_not_submit():
+    service, fakes = build_ports(versions={"hero-9001": draft()}, contexts={PRODUCT_KEY: product_context()})
+    with pytest.raises(NotFoundError):
+        service.execute(base_command(action="set_group_binding", media_group_id="mg-" + "f" * 64, group_sha256=sha(3)))
+    assert not fakes["submitter"].requests
+
+
+def test_cleared_shared_hero_still_rejects_legacy_size_override():
+    group = "mg-" + "a" * 64
+    target = draft().set_group_binding(group, None, {"v1", "v2"}, at=T0)
+    context = HeroProductContext(product_key=PRODUCT_KEY, variant_ids={"v1", "v2"}, active_variant_ids={"v1", "v2"}, variant_groups={"v1": group, "v2": group})
+    service, fakes = build_ports(versions={"hero-9001": target}, contexts={PRODUCT_KEY: context}, clock=FixedClock([T1]))
+    fakes["blobs"].add(sha(3))
+    with pytest.raises(InvalidStateError) as error:
+        service.execute(base_command(action="set_binding", binding=binding("v1", 3)))
+    assert error.value.details["reason"] == "shared_media_required"
+    assert not fakes["submitter"].requests
+    assert target.resolved_bindings(context.variant_groups) == ()
+
+
+def test_set_shared_hero_requires_image_instead_of_silently_clearing():
+    with pytest.raises(InvalidArgumentError):
+        base_command(action="set_group_binding", media_group_id="mg-" + "a" * 64)

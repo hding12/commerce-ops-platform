@@ -34,9 +34,11 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Final
+
+from .media_identity import media_group_id
 
 from .enums import (
     DIMENSION_ORDER,
@@ -561,12 +563,14 @@ class Style:
     status: ItemStatus
     fields: Mapping[str, FieldValue]
     variants: tuple[Variant, ...]
+    shared_detail_media: Mapping[str, tuple[MediaRef, ...]]
 
     def __init__(self, style_id: str, style_key: str, *,
                  name: str | FormalText,
                  status: ItemStatus = ItemStatus.ACTIVE,
                  fields: Mapping[str, FieldValue] | None = None,
-                 variants: Sequence[Variant] = ()) -> None:
+                 variants: Sequence[Variant] = (),
+                 shared_detail_media: Mapping[str, Sequence[MediaRef]] | None = None) -> None:
         cleaned_id = _clean_identity_token(style_id, field="style_id",
                                            max_length=_ID_MAX)
         cleaned_key = _clean_identity_token(style_key, field="style_key",
@@ -590,6 +594,21 @@ class Style:
                                            field="variants",
                                            details={"reason": "invalid_type"})
             variant_items.append(item)
+        shared: dict[str, tuple[MediaRef, ...]] = {}
+        if shared_detail_media is not None and not isinstance(shared_detail_media, Mapping):
+            raise InvalidArgumentError("invalid shared detail media", field="shared_detail_media")
+        for key, refs in (shared_detail_media or {}).items():
+            if not isinstance(key, str) or re.fullmatch(r"mg-[a-f0-9]{64}", key) is None:
+                raise InvalidArgumentError("invalid media group identity", field="shared_detail_media")
+            if not isinstance(refs, (tuple, list)) or any(not isinstance(ref, MediaRef) for ref in refs):
+                raise InvalidArgumentError("invalid shared media references", field="shared_detail_media")
+            shared[key] = tuple(refs)
+        # Project the one authoritative group list for existing readers. The codec
+        # stores the list only once on Style, never duplicated on each size SKU.
+        variant_items = [replace(v, detail_media_refs=shared[media_group_id(cleaned_id, v)])
+                         if v.status is ItemStatus.ACTIVE and media_group_id(cleaned_id, v) in shared else v
+                         for v in variant_items]
+        object.__setattr__(self, "shared_detail_media", MappingProxyType(dict(sorted(shared.items()))))
         object.__setattr__(self, "style_id", cleaned_id)
         object.__setattr__(self, "style_key", cleaned_key)
         object.__setattr__(self, "name", formal_name)
@@ -782,7 +801,7 @@ class Product:
         return Style(style_item.style_id, style_item.style_key,
                      name=style_item.name,
                      status=style_item.status, fields=style_item.fields,
-                     variants=new_variants)
+                     variants=new_variants, shared_detail_media=style_item.shared_detail_media)
 
     @staticmethod
     def _swap_style(styles: tuple[Style, ...], style_item: Style,
@@ -881,7 +900,7 @@ class Product:
             style_item.style_id, style_item.style_key,
             name=style_item.name,
             status=ItemStatus.ARCHIVED, fields=style_item.fields,
-            variants=style_item.variants)
+            variants=style_item.variants, shared_detail_media=style_item.shared_detail_media)
         return self._rebuilt(styles=self._swap_style(self.styles, style_item,
                                                      replacement))
 
@@ -915,7 +934,7 @@ class Product:
             style_item.style_id, style_item.style_key,
             name=style_item.name,
             status=ItemStatus.ACTIVE, fields=style_item.fields,
-            variants=style_item.variants)
+            variants=style_item.variants, shared_detail_media=style_item.shared_detail_media)
         return self._rebuilt(styles=self._swap_style(self.styles, style_item,
                                                      replacement))
 
@@ -939,7 +958,7 @@ class Product:
         replacement = Style(
             style_item.style_id, style_item.style_key, name=formal_name,
             status=style_item.status, fields=style_item.fields,
-            variants=style_item.variants)
+            variants=style_item.variants, shared_detail_media=style_item.shared_detail_media)
         return self._rebuilt(styles=self._swap_style(self.styles, style_item,
                                                      replacement))
 

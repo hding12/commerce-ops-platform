@@ -84,6 +84,10 @@ adapters / infrastructure / web / cli / worker / SQLite / 路径 / 环境变量 
 
 from __future__ import annotations
 
+from dataclasses import replace
+from types import MappingProxyType
+from commerce_ops.application.media.hero import HeroGroupBinding
+
 import hashlib
 import json
 import re
@@ -238,6 +242,8 @@ class HeroMutationAction(StrEnum):
     CLONE_DRAFT = "clone_draft"
     RENAME_DRAFT = "rename_draft"
     SET_BINDING = "set_binding"
+    SET_GROUP_BINDING = "set_group_binding"
+    REMOVE_GROUP_BINDING = "remove_group_binding"
     REMOVE_BINDING = "remove_binding"
     PROMOTE = "promote"
     ARCHIVE = "archive"
@@ -289,6 +295,7 @@ class HeroProductContext:
     product_key: str
     variant_ids: frozenset[str]
     active_variant_ids: frozenset[str]
+    variant_groups: dict[str, str]
 
     def __init__(
         self,
@@ -296,6 +303,7 @@ class HeroProductContext:
         product_key: object,
         variant_ids: object,
         active_variant_ids: object,
+        variant_groups: dict[str, str] | None = None,
     ) -> None:
         cleaned_product = _clean_identity(product_key, "product_key")
         known = _clean_identity_set(variant_ids, "variant_ids")
@@ -309,6 +317,10 @@ class HeroProductContext:
             )
         object.__setattr__(self, "product_key", cleaned_product)
         object.__setattr__(self, "variant_ids", known)
+        groups = dict(variant_groups or {})
+        if set(groups) - known or any(not isinstance(v, str) or re.fullmatch(r"mg-[a-f0-9]{64}", v) is None for v in groups.values()):
+            raise _invalid("variant_groups", "invalid_type", "invalid media group mapping")
+        object.__setattr__(self, "variant_groups", MappingProxyType(groups))
         object.__setattr__(self, "active_variant_ids", active)
 
     def __repr__(self) -> str:
@@ -495,6 +507,8 @@ class HeroMutationCommand:
     source_version_id: str | None = None
     variant_id: str | None = None
     binding: HeroVersionBinding | None = None
+    media_group_id: str | None = None
+    group_sha256: str | None = None
 
     def __init__(
         self,
@@ -508,6 +522,8 @@ class HeroMutationCommand:
         source_version_id: object = None,
         variant_id: object = None,
         binding: object = None,
+        media_group_id: object = None,
+        group_sha256: object = None,
     ) -> None:
         if isinstance(action, HeroMutationAction):
             parsed_action = action
@@ -539,6 +555,8 @@ class HeroMutationCommand:
             "source_version_id": source_version_id,
             "variant_id": variant_id,
             "binding": binding,
+            "media_group_id": media_group_id,
+            "group_sha256": group_sha256,
         }
 
         def _present(field_name: str) -> bool:
@@ -549,7 +567,19 @@ class HeroMutationCommand:
                 if name not in allowed and value is not None:
                     raise _invalid(name, _REASON_EXTRA_FIELD, _MSG_EXTRA_FIELD)
 
-        if parsed_action is HeroMutationAction.CREATE_DRAFT:
+        cleaned_group = None
+        cleaned_group_sha = None
+        if parsed_action in (HeroMutationAction.SET_GROUP_BINDING, HeroMutationAction.REMOVE_GROUP_BINDING):
+            if parsed_action is HeroMutationAction.SET_GROUP_BINDING and group_sha256 is None:
+                raise _invalid("group_sha256", "missing_required", "shared hero image is required")
+            checked = HeroGroupBinding(media_group_id, group_sha256 if parsed_action is HeroMutationAction.SET_GROUP_BINDING else "0" * 64)
+            cleaned_group = checked.media_group_id
+            if parsed_action is HeroMutationAction.SET_GROUP_BINDING:
+                cleaned_group_sha = checked.sha256
+                _reject_extra({"media_group_id", "group_sha256"})
+            else:
+                _reject_extra({"media_group_id"})
+        elif parsed_action is HeroMutationAction.CREATE_DRAFT:
             if not _present("version_name"):
                 raise _invalid("version_name", _REASON_MISSING_FIELD,
                                _MSG_NAME_REQUIRED)
@@ -606,6 +636,8 @@ class HeroMutationCommand:
         object.__setattr__(self, "source_version_id", cleaned_source)
         object.__setattr__(self, "variant_id", cleaned_variant)
         object.__setattr__(self, "binding", cleaned_binding)
+        object.__setattr__(self, "media_group_id", cleaned_group)
+        object.__setattr__(self, "group_sha256", cleaned_group_sha)
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
@@ -729,6 +761,8 @@ class HeroMutationRequest:
                                   cleaned_source)
         elif action in (HeroMutationAction.RENAME_DRAFT,
                         HeroMutationAction.SET_BINDING,
+                        HeroMutationAction.SET_GROUP_BINDING,
+                        HeroMutationAction.REMOVE_GROUP_BINDING,
                         HeroMutationAction.REMOVE_BINDING,
                         HeroMutationAction.PROMOTE,
                         HeroMutationAction.ARCHIVE):
@@ -880,6 +914,10 @@ def _derive_request_fingerprint(command: HeroMutationCommand) -> str:
         semantic["version_name"] = command.version_name
     if action is HeroMutationAction.CLONE_DRAFT:
         semantic["source_version_id"] = command.source_version_id
+    elif action in (HeroMutationAction.SET_GROUP_BINDING, HeroMutationAction.REMOVE_GROUP_BINDING):
+        semantic["media_group_id"] = command.media_group_id
+        if action is HeroMutationAction.SET_GROUP_BINDING:
+            semantic["sha256"] = command.group_sha256
     elif action is HeroMutationAction.SET_BINDING:
         bound = _require_binding(command)
         semantic["binding"] = {
@@ -1127,7 +1165,7 @@ def _same_version_content(left: HeroVersion, right: HeroVersion) -> bool:
         return False
     if left.version_name != right.version_name:
         return False
-    return left.bindings == right.bindings
+    return (left.bindings, left.group_bindings) == (right.bindings, right.group_bindings)
 
 
 # ---------------------------------------------------------------------------
@@ -1219,6 +1257,8 @@ class HeroMutationService:
             return self._execute_clone_draft(command, request_fingerprint)
         if action is HeroMutationAction.RENAME_DRAFT:
             return self._execute_rename(command, request_fingerprint)
+        if action in (HeroMutationAction.SET_GROUP_BINDING, HeroMutationAction.REMOVE_GROUP_BINDING):
+            return self._execute_group_binding(command, request_fingerprint)
         if action is HeroMutationAction.SET_BINDING:
             return self._execute_set_binding(command, request_fingerprint)
         if action is HeroMutationAction.REMOVE_BINDING:
@@ -1417,6 +1457,19 @@ class HeroMutationService:
                                                         renamed,
                                                         request_fingerprint))
 
+    def _execute_group_binding(self, command: HeroMutationCommand, request_fingerprint: str) -> HeroMutationResult:
+        target = self._load_version(command, command.hero_version_id)
+        context = self._require_product_context(command)
+        members = frozenset(v for v in context.active_variant_ids if context.variant_groups.get(v) == command.media_group_id)
+        if not members:
+            raise NotFoundError("unknown active media group", details={"reason": "unknown_media_group"})
+        if command.group_sha256 is not None and not self._media_blobs.contains(command.group_sha256):
+            raise NotFoundError(_MSG_BLOB_MISSING, details={"reason": _REASON_MEDIA_BLOB_MISSING})
+        bound = target.set_group_binding(command.media_group_id, command.group_sha256, members, at=self._clock_now())
+        if _same_version_content(target, bound):
+            return self._no_change(command)
+        return self._submit(command, self._save_request(command, target, bound, request_fingerprint))
+
     def _execute_set_binding(
         self, command: HeroMutationCommand, request_fingerprint: str,
     ) -> HeroMutationResult:
@@ -1433,6 +1486,8 @@ class HeroMutationService:
         binding = _require_binding(command)
         bound = target.set_binding(binding, at=now)
         context = self._require_product_context(command)
+        if context.variant_groups.get(binding.variant_id) in {item.media_group_id for item in target.group_bindings}:
+            raise _invalid_state("binding", "shared_media_required", "edit the shared colour image")
         if not context.is_known(binding.variant_id):
             raise NotFoundError(
                 _MSG_UNKNOWN_VARIANT,
@@ -1462,6 +1517,10 @@ class HeroMutationService:
         """
         target = self._load_version(command, command.hero_version_id)
         now = self._clock_now()
+        if target.group_bindings:
+            context = self._require_product_context(command)
+            if context.variant_groups.get(command.variant_id) in {item.media_group_id for item in target.group_bindings}:
+                raise _invalid_state("binding", "shared_media_required", "edit the shared colour image")
         unbound = target.remove_binding(_require_variant_id(command), at=now)
         if _same_version_content(target, unbound):
             return self._no_change(command)
@@ -1478,7 +1537,9 @@ class HeroMutationService:
         context = self._require_product_context(command)
         now = self._clock_now()
         active_ids = tuple(sorted(context.active_variant_ids))
-        promoted = target.promote(active_variant_ids=active_ids, at=now)
+        resolved = replace(target, bindings=target.resolved_bindings(context.variant_groups))
+        promoted = resolved.promote(active_variant_ids=active_ids, at=now)
+        promoted = replace(promoted, bindings=target.bindings)
         return self._submit(command, self._save_request(command, target,
                                                         promoted,
                                                         request_fingerprint))

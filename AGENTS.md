@@ -210,3 +210,5 @@ avoid unnecessary secondary labels and descriptions. let the layout do the expla
 2026-10-29 用户批准商品库文本维护 API 与机机能力：已有 Product 层 TEXT 字段按 Product Type 约束逐字段修改，内部来源描述复用既有独立服务；新增 Admin 显式 `product.text.write` / `product.source.write` scope，旧凭证不扩权。两者共用 Mutation/Revision、维护门禁、CAS、幂等和审计，不自动修改渠道；正式事实查询补齐补充事实及尺码测量。见 [商品文本维护合同](plans/machine-access/2026-10-29-product-text-write.md)。
 
 2026-11-23 用户批准拒审修复限定补齐：Admin CLI 可为已发布单件商品补入官方 schema 中缺失的三个 PPUM 属性；旧内容机器接口不扩权。派生图支持单 SKU 同款多件包装，冻结包装数量与身份不变。保留完整上下文、CAS、审计、幂等与 UNKNOWN；见 [方案](plans/2026-11-23-paris-rejection-repair.md)。
+
+2026-11-25 用户明确同款同色不同尺码共用图片：详情图与主图版本以款色组单份维护，新增尺码直接引用；禁止用逐 SKU 批量写入模拟共享。保留旧 Revision、READY 版本和发布快照，差异图片须明确选定；权限、CAS、幂等、原子审计与旧机器 scope 不扩权。见 [共享图片合同](plans/media/2026-11-25-shared-color-media.md)。

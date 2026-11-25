@@ -1498,3 +1498,27 @@ def test_connections_closed_on_success_replay_and_failures(
             current=_draft(hero_version_id="hv-cc4", version_name="cc-four"),
         ))
     _assert_all_closed(tracked6)
+
+
+def test_shared_binding_transaction_replay_and_failure_rollback(database, ledger, hero, audit):
+    from commerce_ops.application.contracts import CommerceOpsError
+    submitter = _submitter(database, ledger, hero, audit, _ClockRecorder(T0, T1, T2))
+    submitter.execute(_create_request(mutation_id="shared-create", context=_context(key="shared-create"), current=_draft(hero_version_id="hv-shared")))
+    source = hero.get("hv-shared")
+    group = "mg-" + "a" * 64
+    saved = source.set_group_binding(group, _sha(4), {"v-1", "v-2"}, at=T1)
+    request = _save_request(mutation_id="shared-save", context=_context(key="shared-save"), previous=source, current=saved, action=HeroMutationAction.SET_GROUP_BINDING)
+    submitter.execute(request)
+    counts = _counts(database.path)
+    assert submitter.execute(request).replayed
+    assert _counts(database.path) == counts
+    assert hero.get("hv-shared") == saved
+    assert ledger.get_by_mutation_id("shared-save").identity.action == "set_group_binding"
+    with database.connect() as conn:
+        conn.execute("CREATE TRIGGER fail_shared_insert BEFORE INSERT ON hero_color_media_bindings BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END")
+    changed = saved.set_group_binding(group, _sha(5), {"v-1", "v-2"}, at=T2)
+    with pytest.raises(CommerceOpsError):
+        submitter.execute(_save_request(mutation_id="shared-failure", context=_context(key="shared-failure"), previous=saved, current=changed, action=HeroMutationAction.SET_GROUP_BINDING))
+    assert hero.get("hv-shared") == saved
+    assert ledger.get_by_mutation_id("shared-failure") is None
+    assert _counts(database.path) == counts

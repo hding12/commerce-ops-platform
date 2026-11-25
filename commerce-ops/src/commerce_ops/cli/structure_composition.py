@@ -65,12 +65,17 @@ class _RuntimeHeroCoverage:
             for variant in style.variants
             if getattr(variant.status, "value", variant.status) == "active"
         )
-        if version.coverage_gap(active_ids):
+        from core.v2.media_identity import product_media_groups
+        groups = product_media_groups(product)
+        resolved = replace(version, bindings=version.resolved_bindings(groups))
+        if resolved.coverage_gap(active_ids):
             raise InvalidStateError("the selected hero version does not cover the product", details={"field": "hero_version_id", "reason": "hero_coverage_missing"})
-        bindings = {binding.variant_id: binding.sha256 for binding in version.bindings}
+        bindings = {binding.variant_id: binding.sha256 for binding in resolved.bindings}
         if any(item not in bindings for item in source_variant_ids):
             raise InvalidStateError("the selected hero version does not cover a source variant", details={"field": "source_variant_ids", "reason": "hero_coverage_missing"})
-        return SimpleNamespace(version=version, bindings=bindings)
+        shared = {binding.media_group_id for binding in version.group_bindings}
+        return SimpleNamespace(version=version, bindings=bindings,
+                               shared_sources=frozenset(key for key, group in groups.items() if group in shared))
 
     def apply(self, *, product_key: str, hero_version_id: str,
               source_variant_ids: tuple[str, ...], new_variant_ids: tuple[str, ...],
@@ -84,6 +89,8 @@ class _RuntimeHeroCoverage:
         bindings = getattr(prepared, "bindings", None)
         if version is None or not isinstance(bindings, dict):
             raise InvalidStateError("hero coverage preparation is invalid", details={"reason": "hero_coverage_invalid"})
+        if set(source_variant_ids).issubset(getattr(prepared, "shared_sources", frozenset())):
+            return hero_version_id
         seed = f"{product_key}:{hero_version_id}:{context.idempotency_key or ''}"
         digest = hashlib.sha256(seed.encode()).hexdigest()
         new_id = "hero-size-" + digest[:24]
@@ -101,7 +108,7 @@ class _RuntimeHeroCoverage:
         ))
         if active_variant_ids is not None:
             active = set(active_variant_ids)
-            for index, variant_id in enumerate(sorted(set(bindings) - active)):
+            for index, variant_id in enumerate(sorted({b.variant_id for b in version.bindings} - active)):
                 self._hero_service.execute(HeroMutationCommand(
                     action=HeroMutationAction.REMOVE_BINDING, context=child(f"remove-{index}"),
                     product_key=product_key, hero_version_id=new_id,
@@ -116,6 +123,8 @@ class _RuntimeHeroCoverage:
             raise InvalidStateError("hero source mapping is invalid", details={"reason": "hero_coverage_invalid"})
         for index, variant_id in enumerate(new_variant_ids):
             source_id = source_for_variant[index]
+            if source_id in getattr(prepared, "shared_sources", frozenset()):
+                continue
             self._hero_service.execute(HeroMutationCommand(
                 action=HeroMutationAction.SET_BINDING, context=child(f"bind-{index}"),
                 product_key=product_key, hero_version_id=new_id,

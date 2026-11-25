@@ -426,15 +426,15 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 ### 10.2 Gallery、详情图与绑定
 
 - Product → Gallery：只浏览全部素材，不表达发布顺序。
-- 每个 Variant → 独立有序详情图列表（显式绑定，无隐藏继承）；Product 无唯一公共详情图列表。
-- “应用到全部 Variant”生成各 Variant 的显式绑定，不复制媒体文件。
+- 2026-11-25 用户明确改为同款同色共享图片：同 Product/Style/color 维护一份有序详情图，size 不参与图片身份；各尺码解析共享引用，不逐 SKU 复制。历史独立列表保持兼容，首次共享编辑出现差异须明确选择；见 [共享图片合同](media/2026-11-25-shared-color-media.md)。
+- 共享组清空仍保留共享归属，旧单 Variant 写入口不得制造分叉；Product 无唯一公共详情图列表。
 - 详情图独立于主图版本，不随 Hero Version 切换。
 - 同一原始媒体可复用于多个 Variant；主图与详情图可用同一原始媒体但界面警告素材重复（不阻断）。
 
 ### 10.3 主图版本（Hero Version）
 
-- 主图版本数据合同：`version_id`、`product_key`、用户自定义名称、状态、每个 Variant 的主图素材与顺序、创建者、创建时间；不含平台概念。
-- 状态机：`DRAFT → READY → ARCHIVED`；`DRAFT` 可不完整保存；覆盖全部可售 Variant 才 `READY`；READY 后不可变，改动 = 克隆新版本；新增 Variant 后旧 READY 失去新计划资格但保留历史。
+- 主图版本数据合同：`version_id`、`product_key`、用户自定义名称、状态、款色图片组的主图绑定及历史 Variant 绑定、创建者、创建时间；不含平台概念。
+- 状态机：`DRAFT → READY → ARCHIVED`；`DRAFT` 可不完整保存；覆盖全部可售 Variant 才 `READY`；READY 后不可变，改动 = 克隆新版本；新增同款同色尺码直接解析已有共享绑定；新增未覆盖款色或旧独立绑定模型缺图时，仍须补齐后才有新计划资格。历史版本及发布快照不改写。
 - 无“当前/默认主图”概念；每个 Listing Plan 显式选择 `READY` 版本（计划可明确选择已归档版本，见 D57 约束）。
 - 初始主图版本随 Product 首次 Apply 原子创建；每个活动 Variant 在该版本恰好绑定一张主图。
 - 名称规则：单 Product 内不区分大小写唯一；归档后名称保留；克隆自动建议“原名称 - 2”（可改）；不允许任何空白字符（半/全角空格、Tab、换行）；允许中文、西班牙语字母、数字、`-`、`_`；建议长度 1–60；READY 后不可改名；关系以稳定 `hero_version_id` 建立。

@@ -65,6 +65,8 @@ SKU/Intake Repository 或任何 Application 合同。Repository 的 standalone �
 
 from __future__ import annotations
 
+from commerce_ops.application.media.hero import HeroGroupBinding
+
 import sqlite3
 from collections.abc import Sequence
 
@@ -91,6 +93,7 @@ from .database import SQLiteDatabase
 _REPO_TABLES = (
     "hero_versions",
     "hero_version_bindings",
+    "hero_color_media_bindings",
     "mutation_intents",
     "media_mutations",
 )
@@ -354,8 +357,10 @@ def _decode_version(conn: sqlite3.Connection, row: sqlite3.Row,
             )
         # 终态 READY/ARCHIVED 至少绑定一个 Variant（初始 Apply 与 promote 不变量；
         # 零绑定只允许出现在 DRAFT）。
+        groups = tuple(HeroGroupBinding(media_group_id=r[0], sha256=r[1]) for r in conn.execute(
+            "SELECT media_group_id, media_sha256 FROM hero_color_media_bindings WHERE hero_version_id=? ORDER BY media_group_id", (hero_version_id,)))
         if status in (HeroVersionStatus.READY, HeroVersionStatus.ARCHIVED):
-            if not bindings:
+            if not bindings and not any(b.sha256 is not None for b in groups):
                 raise ValueError("terminal hero version without bindings")
         return HeroVersion(
             hero_version_id=hero_version_id,
@@ -365,6 +370,7 @@ def _decode_version(conn: sqlite3.Connection, row: sqlite3.Row,
             created_at=created_at,
             status=status,
             bindings=bindings,
+            group_bindings=groups,
             updated_at=updated_at,
         )
     except ConfigurationError:
@@ -598,6 +604,10 @@ def _replace_bindings(conn: sqlite3.Connection, version: HeroVersion) -> None:
                 encoded_at,
             ),
         )
+    conn.execute("DELETE FROM hero_color_media_bindings WHERE hero_version_id=?", (version.hero_version_id,))
+    for binding in version.group_bindings:
+        conn.execute("INSERT INTO hero_color_media_bindings(hero_version_id,media_group_id,media_sha256) VALUES (?,?,?)",
+                     (version.hero_version_id, binding.media_group_id, binding.sha256))
 
 
 def _update_version_row(conn: sqlite3.Connection, current: HeroVersion,
@@ -941,13 +951,13 @@ class SQLiteHeroVersionRepository:
                     "a hero version name can only change while the version"
                     " is a draft",
                 )
-            if current.bindings != previous.bindings:
+            if (current.bindings, current.group_bindings) != (previous.bindings, previous.group_bindings):
                 raise _invalid_state(
                     "bindings", "edit_requires_draft",
                     "hero version bindings can only change while the version"
                     " is a draft",
                 )
-        if current.status is HeroVersionStatus.READY and not current.bindings:
+        if current.status is HeroVersionStatus.READY and not current.bindings and not any(b.sha256 is not None for b in current.group_bindings):
             # 防止产生不可解码的"空 READY"行（有效 Product 至少一个活动 Variant）。
             raise _invalid_state(
                 "bindings", "empty_bindings",
@@ -965,7 +975,7 @@ class SQLiteHeroVersionRepository:
             raise _version_changed()
         if current == previous:
             return  # 无变化 CAS：幂等无操作，零写入。
-        bindings_changed = current.bindings != previous.bindings
+        bindings_changed = (current.bindings, current.group_bindings) != (previous.bindings, previous.group_bindings)
         row_changed = (
             current.version_name != previous.version_name
             or current.status != previous.status
@@ -1039,6 +1049,7 @@ class SQLiteHeroVersionRepository:
                 raise _version_not_found()
             if snapshot != previous:
                 raise _version_changed()
+            conn.execute("DELETE FROM hero_color_media_bindings WHERE hero_version_id=?", (previous.hero_version_id,))
             # 先删绑定（解除 FK 引用），再删版本行（DRAFT 可删）。
             conn.execute(
                 "DELETE FROM hero_version_bindings"

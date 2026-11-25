@@ -56,6 +56,7 @@ from typing import Final
 from .enums import ItemStatus
 from .errors import InvalidArgumentError, InvalidStateError
 from .models import MediaRef, Product, Style, Variant
+from .media_identity import media_group_id
 
 # ---------------------------------------------------------------------------
 # 固定 reason 受控词表（details["reason"]；新增须 Codex 审核）
@@ -200,7 +201,7 @@ def _style_with_variants(style: Style,
                          variants: tuple[Variant, ...]) -> Style:
     return Style(
         style.style_id, style.style_key, name=style.name,
-        status=style.status, fields=style.fields, variants=variants,
+        status=style.status, fields=style.fields, variants=variants, shared_detail_media=style.shared_detail_media,
     )
 
 
@@ -227,6 +228,8 @@ def _product_with_variant_media(
     """重建只含目标 Variant 新详情图列表的 Product（目标须有效活动）。"""
     style_item, variant_item = _locate(product, variant_id)
     _require_editable(style_item, variant_item)
+    if media_group_id(style_item.style_id, variant_item) in style_item.shared_detail_media:
+        raise InvalidStateError("edit the shared colour image set", field="variant_id", details={"reason": "shared_media_required"})
     replacement = _variant_with_media(variant_item, media_refs)
     new_styles: list[Style] = []
     for style in product.styles:
@@ -360,6 +363,8 @@ def apply_detail_media_to_active_variants(
             _require_editable(style_item, variant_item)
             targets.append((style_item, variant_item))
     # 重复已在上方拒绝：variant_id 在 Product 内唯一，映射不再依赖去重。
+    if any(media_group_id(style.style_id, variant) in style.shared_detail_media for style, variant in targets):
+        raise InvalidStateError("edit the shared colour image set", field="variant_ids", details={"reason": "shared_media_required"})
     replacement_by_id = {
         variant.variant_id: _variant_with_media(variant, media)
         for _style, variant in targets
@@ -392,3 +397,19 @@ __all__ = [
     "replace_detail_media_at",
     "set_variant_detail_media",
 ]
+
+
+def set_shared_detail_media(product: Product, group_id: str, media_refs: Iterable[MediaRef]) -> Product:
+    """Save one authoritative colour image set in one Product revision."""
+    _require_product(product)
+    refs = _clean_media_refs(media_refs)
+    owners = [style for style in product.styles if style.status is ItemStatus.ACTIVE
+              and any(v.status is ItemStatus.ACTIVE and media_group_id(style.style_id, v) == group_id for v in style.variants)]
+    if len(owners) != 1:
+        raise InvalidArgumentError("unknown active media group", field="media_group_id", details={"reason": "unknown_media_group"})
+    owner = owners[0]
+    shared = dict(owner.shared_detail_media)
+    shared[group_id] = refs
+    replacement = Style(owner.style_id, owner.style_key, name=owner.name, status=owner.status,
+                        fields=owner.fields, variants=owner.variants, shared_detail_media=shared)
+    return _rebuilt_product(product, tuple(replacement if style.style_id == owner.style_id else style for style in product.styles))

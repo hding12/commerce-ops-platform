@@ -37,6 +37,8 @@
 
 from __future__ import annotations
 
+from core.v2.media_identity import media_group_id
+
 import re
 from typing import Any, Final, Protocol, runtime_checkable
 
@@ -317,10 +319,13 @@ def _build_context(product: Product) -> HeroProductContext:
             if style.status is ItemStatus.ACTIVE \
                     and variant.status is ItemStatus.ACTIVE:
                 active.append(variant_id)
+    if any(not isinstance(getattr(style, "style_id", None), str) or any(not hasattr(v, "dimensions") for v in style.variants) for style in product.styles):
+        raise _state("product", _REASON_INVALID_STRUCTURE, _MSG_STRUCTURE)
     return HeroProductContext(
         product_key=product.product_key,
         variant_ids=frozenset(known),
         active_variant_ids=frozenset(active),
+        variant_groups={v.variant_id: media_group_id(style.style_id, v) for style in product.styles if style.status is ItemStatus.ACTIVE for v in style.variants if v.status is ItemStatus.ACTIVE},
     )
 
 

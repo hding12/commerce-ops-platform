@@ -36,7 +36,8 @@ class _RuntimeMediaEvidence:
         ready.sort(key=lambda item: item.updated_at, reverse=True)
         heroes: dict[str, str] = {}
         for version in ready:
-            for binding in version.bindings:
+            from core.v2.media_identity import product_media_groups
+            for binding in version.resolved_bindings(product_media_groups(product)):
                 if any(binding.variant_id == variant.variant_id for variant in variants):
                     heroes.setdefault(binding.variant_id, binding.sha256)
 

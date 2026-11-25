@@ -267,6 +267,8 @@ draft/approved）**且从未入队任何 occupancy change** 时删除：occupanc
 
 from __future__ import annotations
 
+from .shared_color_media_migration import SHARED_COLOR_MEDIA_MIGRATION
+
 import hashlib
 import sqlite3
 from collections.abc import Callable, Sequence
@@ -4526,6 +4528,24 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(version=52, name="create-existing-listing-packaging-bindings", statements=PACKAGING_BINDING_MIGRATION),
     SchemaMigration(version=53, name="create-explicit-fixed-bundle-binding-batches", statements=FIXED_BUNDLE_BINDING_BATCH_MIGRATION),
     SchemaMigration(version=54, name="create-explicit-public-media-references", statements=PUBLIC_MEDIA_REFERENCE_MIGRATION),
+    SchemaMigration(version=55, name="create-shared-colour-media", statements=(
+        "PRAGMA defer_foreign_keys = ON",
+        "DROP TRIGGER hero_versions_hero_source_identity_insert",
+        "DROP TRIGGER hero_versions_hero_source_identity_update",
+        _MEDIA_MUTATIONS_DDL.replace("CREATE TABLE media_mutations (", "CREATE TABLE media_mutations_shared_new (").replace("'set_binding', 'remove_binding', 'promote'", "'set_binding', 'remove_binding', 'set_group_binding', 'remove_group_binding', 'promote'"),
+        "INSERT INTO media_mutations_shared_new SELECT * FROM media_mutations",
+        "DROP TABLE media_mutations",
+        "ALTER TABLE media_mutations_shared_new RENAME TO media_mutations",
+        _MEDIA_MUTATIONS_NO_UPDATE_DDL,
+        _MEDIA_MUTATIONS_NO_DELETE_DDL,
+        _HERO_VERSIONS_HERO_SOURCE_IDENTITY_INSERT_DDL,
+        _HERO_VERSIONS_HERO_SOURCE_IDENTITY_UPDATE_DDL,
+        "CREATE TEMP TABLE shared_media_fk_guard (violations INTEGER CHECK (violations = 0))",
+        "INSERT INTO shared_media_fk_guard SELECT COUNT(*) FROM pragma_foreign_key_check",
+        "DROP TABLE shared_media_fk_guard",
+        "PRAGMA defer_foreign_keys = OFF",
+        *SHARED_COLOR_MEDIA_MIGRATION,
+    )) ,
 )
 
 

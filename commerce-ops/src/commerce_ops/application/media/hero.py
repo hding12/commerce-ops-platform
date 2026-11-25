@@ -211,6 +211,21 @@ class HeroVersionStatus(StrEnum):
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class HeroGroupBinding:
+    media_group_id: str
+    sha256: str | None
+
+    def __post_init__(self):
+        if not isinstance(self.media_group_id, str) or re.fullmatch(r"mg-[a-f0-9]{64}", self.media_group_id) is None:
+            raise _invalid("media_group_id", "invalid_type", "invalid media group identity")
+        if self.sha256 is not None and (not isinstance(self.sha256, str) or re.fullmatch(r"[a-f0-9]{64}", self.sha256) is None):
+            raise _invalid("sha256", "invalid_type", "invalid media hash")
+
+    def __repr__(self):
+        return "<HeroGroupBinding redacted>"
+
+
 @dataclass(frozen=True, slots=True, repr=False, kw_only=True)
 class HeroVersion:
     """主图版本的不可变快照（V2 10.3 数据合同 + S4-01b 三值状态机）。
@@ -243,6 +258,7 @@ class HeroVersion:
     created_at: datetime
     status: HeroVersionStatus = HeroVersionStatus.DRAFT
     bindings: tuple[HeroVersionBinding, ...] = ()
+    group_bindings: tuple[HeroGroupBinding, ...] = ()
     updated_at: datetime | None = None
 
     def __post_init__(self) -> None:
@@ -266,6 +282,11 @@ class HeroVersion:
                 "HeroVersionBinding values with unique variant_ids",
             ),
         )
+        if not isinstance(self.group_bindings, (tuple, list)) or any(not isinstance(item, HeroGroupBinding) for item in self.group_bindings):
+            raise _invalid("group_bindings", "invalid_type", "invalid shared hero bindings")
+        if len({item.media_group_id for item in self.group_bindings}) != len(self.group_bindings):
+            raise _invalid("group_bindings", "duplicate_group", "duplicate shared hero binding")
+        object.__setattr__(self, "group_bindings", tuple(sorted(self.group_bindings, key=lambda item: item.media_group_id)))
         _require_identity(self.created_by, "created_by")
         created_at = _require_utc(
             self.created_at, field="created_at",
@@ -357,6 +378,26 @@ class HeroVersion:
         by_variant = {item.variant_id: item for item in self.bindings}
         by_variant[binding.variant_id] = binding
         return replace(self, bindings=tuple(by_variant.values()), updated_at=at)
+
+    def set_group_binding(self, group_id: str, sha256: str | None, member_ids: frozenset[str], *, at: object) -> "HeroVersion":
+        if self.status is not HeroVersionStatus.DRAFT:
+            raise _invalid_state("hero_version", _REASON_EDIT_REQUIRES_DRAFT, "shared hero edits require a draft")
+        # Remove obsolete legacy ownership for this colour; one group owns the image.
+        kept = tuple(item for item in self.bindings if item.variant_id not in member_ids)
+        groups = {item.media_group_id: item for item in self.group_bindings}
+        # An empty group retains shared ownership; legacy SKU writes stay blocked.
+        groups[group_id] = HeroGroupBinding(group_id, sha256)
+        return replace(self, bindings=kept, group_bindings=tuple(groups.values()), updated_at=self._require_at(at))
+
+    def resolved_bindings(self, variant_groups: dict[str, str]) -> tuple[HeroVersionBinding, ...]:
+        groups = {item.media_group_id: item.sha256 for item in self.group_bindings}
+        result = {item.variant_id: item for item in self.bindings}
+        for variant_id, group_id in variant_groups.items():
+            if group_id in groups:
+                result.pop(variant_id, None)
+                if groups[group_id] is not None:
+                    result[variant_id] = HeroVersionBinding(variant_id=variant_id, sha256=groups[group_id])
+        return tuple(result[key] for key in sorted(result))
 
     def remove_binding(self, variant_id: object, *,
                        at: object) -> "HeroVersion":
@@ -461,6 +502,7 @@ class HeroVersion:
             created_at=new_created_at,
             status=HeroVersionStatus.DRAFT,
             bindings=self.bindings,
+            group_bindings=self.group_bindings,
             updated_at=new_created_at,
         )
 
