@@ -79,3 +79,5 @@ Paris 新内容计划和正常发布图片的官方 API 切换遵循 [2026-11-21
 2026-11-25 用户批准已定稿主图版本更新已有 ML User Product / Paris 刊登：原界面选择店铺并明确确认，仅替换主图并保留详情图及其他业务字段；完整作用范围、SKU/包装、指纹、持久 claim、幂等、审计与 UNKNOWN 保护保留，回读核验后按 listing 记录使用版本、店铺去重。Publisher/Admin 浏览器入口，旧机器 scope 不扩展；见 [主图更新合同](../plans/2026-11-25-hero-shop-update.md)。
 
 2026-11-25 用户进一步批准主图更新机机能力及部署：独立 channel.hero.read/draft/execute，读取 Viewer 以上、预览与执行 Publisher/Admin；共用原界面 Application、受限机器代理、CAS、幂等、审计和 UNKNOWN，旧凭证不扩权，独立签发受限凭证。见 [机机对照](../plans/machine-access/2026-11-25-hero-shop-update.md)。
+
+2026-11-26 用户批准单条 ML 主图 UNKNOWN 人工恢复：独立 CLI Admin 预览/确认，绑定原请求与最新完整 UP 快照，原子转交锁并保留历史，最多新增一次发送；已生效跳过，异常仍锁定。旧机器 scope 与通用 UNKNOWN 保护不变，见[主图合同](../plans/2026-11-25-hero-shop-update.md#2026-11-26-已批准的单条人工恢复)。

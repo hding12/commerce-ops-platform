@@ -148,6 +148,8 @@ class SQLitePublishedContentRepository:
                         raise ConflictError("Confirmation idempotency key was already used", details={"reason": "idempotency_conflict"})
                     plan = self._load(conn, plan_id); plan["_confirm_replay"] = True; return plan
                 plan = self._load(conn, plan_id)
+                if plan.get('hero_recovery_source'):
+                    raise InvalidStateError('Hero recovery requires the Admin recovery entry point')
                 if plan["version"] != expected_version:
                     raise ConflictError("Published content plan version changed", details={"reason": "version_conflict", "current_version": plan["version"]})
                 if plan["status"] != "PREVIEW" or not any(r["status"] == "READY" for r in plan["rows"]):
@@ -161,6 +163,66 @@ class SQLitePublishedContentRepository:
             return plan
         except (ConflictError, InvalidArgumentError, InvalidStateError, NotFoundError):
             raise
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def hero_recovery_preview_replay(self, context, *, fingerprint):
+        conn = self._database.connect()
+        try:
+            prior = conn.execute('SELECT request_fingerprint,plan_id FROM published_content_idempotency WHERE actor=? AND idempotency_key=?', (context.actor,context.idempotency_key)).fetchone()
+            if prior is None: return None
+            if prior[0] != fingerprint: raise ConflictError('Recovery preview key conflict')
+            plan = self._load(conn, prior[1])
+            if not plan.get('hero_recovery_source'): raise ConflictError('Recovery preview source mismatch')
+            return plan
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def claim_hero_recovery(self, context, plan_id, *, expected_version, fingerprint, now, write_gate):
+        """Atomically consume one approval and transfer the exact UNKNOWN lock, never unlock first."""
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                write_gate.require_write_allowed_in_transaction(context, 'channel.write', conn)
+                prior = conn.execute('SELECT request_fingerprint,plan_id FROM published_content_confirmation_idempotency WHERE actor=? AND idempotency_key=?', (context.actor, context.idempotency_key)).fetchone()
+                if prior:
+                    if prior[0] != fingerprint or prior[1] != plan_id:
+                        raise ConflictError('Recovery confirmation key conflict')
+                    plan = self._load(conn, plan_id); plan['_confirm_replay'] = True; return plan
+                plan = self._load(conn, plan_id)
+                source = plan.get('hero_recovery_source')
+                if (not source or plan.get('schema') != 'channel.hero_update.v1'
+                        or plan.get('channel') != 'mercado_libre' or plan['status'] != 'PREVIEW'
+                        or len(plan['rows']) != 1 or plan['rows'][0]['status'] != 'READY'):
+                    raise InvalidStateError('Recovery is not confirmable')
+                if plan['version'] != expected_version or now >= plan['expires_at']:
+                    raise ConflictError('Recovery preview changed or expired')
+                parent = self._load(conn, source['plan_id'])
+                old = next((r for r in parent['rows'] if r['row_id'] == source['row_id']), None)
+                row = plan['rows'][0]
+                if (parent['version'] != source['version'] or not old or old['status'] != 'UNKNOWN'
+                        or old.get('hero_recovery_plan_id') or parent.get('hero_recovery_source')
+                        or any(parent.get(k) != plan.get(k) for k in ('schema','channel','account_key','product_key','hero_version_id'))
+                        or hashlib.sha256(self._json(old).encode()).hexdigest() != source['row_fingerprint']
+                        or any(old.get(k) != row.get(k) for k in ('item_id','external_ids','listing_keys','content_identity','sha256','user_product_id','affected_item_ids'))):
+                    raise ConflictError('Original recovery source changed')
+                changed = conn.execute("UPDATE published_content_locks SET plan_id=?,row_id=?,state='SENDING',claimed_at=? WHERE account_key=? AND content_identity=? AND plan_id=? AND row_id=? AND state='UNKNOWN'", (plan_id,row['row_id'],now,plan['account_key'],row['content_identity'],parent['plan_id'],old['row_id'])).rowcount
+                if changed != 1:
+                    raise ConflictError('Original UNKNOWN lock ownership changed')
+                old['hero_recovery_plan_id'] = plan_id
+                parent['version'] += 1; self._save(conn, parent)
+                row.update(status='SENDING', claimed_at=now)
+                plan.update(status='RUNNING',version=plan['version']+1,confirmed_at=now,confirmed_by=context.actor)
+                plan['unknown_risk_acknowledged'] = True
+                self._save(conn, plan)
+                conn.execute('INSERT INTO published_content_confirmation_idempotency(actor,idempotency_key,request_fingerprint,plan_id) VALUES(?,?,?,?)', (context.actor,context.idempotency_key,fingerprint,plan_id))
+                self._audit(conn, context, parent, 'hero_recovery_link', old, 'UNKNOWN', {'recovery_plan_id':plan_id})
+                self._audit(conn, context, plan, 'hero_recovery_claim', row, 'SENDING', {'source':source,'reason':plan['recovery_reason'],'risk_acknowledged':True})
+                return plan
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:

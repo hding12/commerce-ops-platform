@@ -270,33 +270,46 @@ class HeroShopUpdateService:
                 claim = self.store.claim_next(ctx, plan_id, write_gate=self.gate)
                 if claim is None:
                     break
-                row = claim['row']
-                try:
-                    targets, _ = self.catalog.targets(ctx, product_key, plan['hero_version_id'], plan['account_key'])
-                    mapping = {t['listing'].listing_key: t for t in targets}
-                    chosen = [mapping[k] for k in row['listing_keys']]
-                    if {t['listing'].listing_key: t['local_fingerprint'] for t in chosen} != row['local_fingerprints']:
-                        blocked('local_mapping_changed')
-                    self.gateway.preflight(account, row, chosen)
-                    self.gate.require_write_allowed(ctx, 'channel.write')
-                except Exception:
-                    self._finish(ctx, plan_id, row, 'STALE', '商品、包装或店铺图片已变化，请重新预览。', None, True)
-                    continue
-                try:
-                    prepared = self.gateway.prepare(ctx, account, row, product_key)
-                    # Persist upload receipt before listing PUT; crash never causes an automatic resend.
-                    row = self.store.prepare_hero_row(ctx, plan_id, row['row_id'], prepared=prepared, write_gate=self.gate)
-                    self.gate.require_write_allowed(ctx, 'channel.write')
-                    self.gateway.write(account, row, chosen)
-                    verified = self.gateway.verify(account, row, chosen)
-                except Exception as exc:
-                    rejected = isinstance(exc, InvalidStateError) and exc.details.get('reason') == 'hero_request_rejected'
-                    self._finish(ctx, plan_id, row, 'FAILED' if rejected else 'UNKNOWN',
-                        '渠道拒绝此次图片更新，请核对图片或店铺权限后重新预览。' if rejected else '结果待核验，请使用核对结果。', None, rejected)
-                    continue
-                ok = verified.get('matches') is True
-                self._finish(ctx, plan_id, row, 'SUCCEEDED' if ok else 'UNKNOWN', None if ok else '渠道图片尚未全部生效。', verified, ok)
+                self._execute_claimed(ctx, plan, account, claim['row'])
             return self.public(self._plan(ctx, product_key, plan_id))
+
+    def _execute_claimed(self, ctx, plan, account, row, *, recovery=False):
+        """Shared execution after a durable claim; recovery keeps original uncertainty locked."""
+        product_key, plan_id = plan['product_key'], plan['plan_id']
+        try:
+            targets, _ = self.catalog.targets(ctx, product_key, plan['hero_version_id'], plan['account_key'])
+            mapping = {t['listing'].listing_key: t for t in targets}
+            chosen = [mapping[k] for k in row['listing_keys']]
+            if {t['listing'].listing_key: t['local_fingerprint'] for t in chosen} != row['local_fingerprints']:
+                blocked('local_mapping_changed')
+            # A delayed original PUT may finish after preview. Prove it before any resend.
+            if recovery and row.get('recovery_prepared'):
+                verified = self.gateway.verify(account, {**row, 'prepared': row['recovery_prepared']}, chosen)
+                if verified.get('matches') is True:
+                    self._finish(ctx, plan_id, row, 'SUCCEEDED', None, verified, True)
+                    return
+            self.gateway.preflight(account, row, chosen)
+            self.gate.require_write_allowed(ctx, 'channel.write')
+        except Exception:
+            self._finish(ctx, plan_id, row, 'UNKNOWN' if recovery else 'STALE',
+                '恢复未发送，原请求仍待核验。' if recovery else '商品、包装或店铺图片已变化，请重新预览。', None, not recovery)
+            return
+        try:
+            prepared = row.get('recovery_prepared') if recovery else None
+            if prepared is None:
+                prepared = self.gateway.prepare(ctx, account, row, product_key)
+            row = self.store.prepare_hero_row(ctx, plan_id, row['row_id'], prepared=prepared, write_gate=self.gate)
+            self.gate.require_write_allowed(ctx, 'channel.write')
+            self.gateway.write(account, row, chosen)
+            verified = self.gateway.verify(account, row, chosen)
+        except Exception as exc:
+            rejected = not recovery and isinstance(exc, InvalidStateError) and exc.details.get('reason') == 'hero_request_rejected'
+            self._finish(ctx, plan_id, row, 'FAILED' if rejected else 'UNKNOWN',
+                '渠道拒绝此次图片更新，请核对图片或店铺权限后重新预览。' if rejected else '结果待核验，请使用核对结果。', None, rejected)
+            return
+        ok = verified.get('matches') is True
+        self._finish(ctx, plan_id, row, 'SUCCEEDED' if ok else 'UNKNOWN',
+            None if ok else '渠道图片尚未全部生效。', verified, ok)
 
     def reconcile(self, ctx, product_key, plan_id):
         self.authorize(ctx, True)
