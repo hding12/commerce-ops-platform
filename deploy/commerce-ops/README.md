@@ -1,8 +1,123 @@
 # Commerce Ops Platform 一键部署资产（deploy/commerce-ops）
 
 > 文档角色：S7-01 可安装部署资产与纯静态渲染/preflight 内核的最小运维说明。冻结接口以
-> `plans/2026-09-08-v2-s7-01-deployment-runtime-contract.md` 为准；本目录只承载资产与
-> 模板，运行语义（生命周期命令、systemd/caddy 管理）由 `commerce-ops deploy` 命令族实现。
+> `plans/2026-09-08-v2-s7-01-deployment-runtime-contract.md` 为基础；2026-11-27日常发布分级以
+> [按风险分级发布合同](../../plans/2026-11-27-risk-based-release.md)为准。生命周期管理由`commerce-ops deploy`实现，纯React资源发布使用独立工具。
+
+
+## 0. 先选择发布路径（2026-11-27）
+
+| 本次实际变更 | 使用入口 | 是否全量数据备份 | 是否停写 |
+| --- | --- | --- | --- |
+| React页面、样式、交互，兼容现有API | `frontend-release.py` | 否；仅前端版本回滚记录 | 否 |
+| 后端兼容修复、为已有Application开放机机路由 | 完整release + `release-evidence.py` + 原`deploy update/enable-writes` | 不默认；无迁移/数据改写时不做全量恢复 | 仅切换所需的短窗口 |
+| schema、存储布局、批量不可逆历史数据修改 | 对应迁移方案 + 原发布入口 | 按受影响范围做一致备份与恢复验证 | 按迁移方案 |
+| 代理、证书、端口、机器规格等 | 对应运维入口 | 不自动；涉及数据迁移才叠加数据流程 | 按影响范围 |
+
+“后端”“机机接口”“安全敏感”不等同于“备份整库”。权限、scope、账号范围、CAS、幂等、审计及UNKNOWN测试继续保留，旧凭证不扩权。首次迁移和真实数据迁移不能走轻量路径。
+
+### 所有发布共同要求
+
+- 在隔离、干净的固定Git提交构建，记录来源、依赖锁、产物hash。先完成下载、构建、定向测试、浏览器验收及容量检查，最后才需要维护。
+- 同产物证据可以复用，不重复安装/测试已验收的相同内容。不能把失败测试、未执行检查或旧跨binding证据写成新passed。
+- 失败首先恢复原版健康与写入，再排查。不要让用户在维护窗口等待依赖下载或长时间开发。
+- 明确区分“代码合入”“产物构建”“正式切换”“健康与可写核验”。只有后两项完成才报告上线。
+
+### F：纯前端发布与回滚
+
+前端manifest由现有后端按请求读取；先安装校验后的哈希资源，再原子切换manifest即可生效，不重启Web或Worker，不触发数据根、schema或写授权变化。独立版本记录保存frontend source commit；`.git/HEAD`与`ui-release.json.source_commit`保持真实后台基线，禁止伪装后端提交。
+
+1. 从当前运行版本取得后台commit及前端manifest SHA（独立工具`status`）；确认本次API兼容性。
+2. 使用独立`build`构建；已具备经过验证的完整候选时可用`pack`提取，无需重建。工具检查Git变更白名单、资源/清单hash，不接受任意自称来源的目录。
+3. 跑受影响测试与真实浏览器主链路。上传整个artifact目录到受限发布目录，用相同工具执行默认dry-run；检查预期backend与当前manifest。
+4. 显式`--execute`切换。仅root发布；有跨进程锁、当前manifest CAS、pending journal，拒绝不安全路径、symlink、资源同名不同内容及未恢复中断。
+5. 验证前端版本和资源清单hash、healthz、后台PID、system status中的write_enabled。后台PID/commit及写入模式应保持不变。
+6. 异常时按本次deployment id回滚，仍需当前manifest CAS。中断出现pending时先执行recover恢复原清单；不能删除journal后盲目重发。
+
+旧哈希资源保留给已经打开的页面，不能部署新版本时直接清空assets；本轮不自动清理。后续完整后端release可重新装配React，但回滚目标必须包含当时实际生效的前端，不仅依赖旧版本标签。
+
+### 前端工具命令示例
+
+工具在受检源码的`deploy/commerce-ops/`目录；运行服务器可独立安装到`/opt/commerce-ops-release-tools/<工具提交>/`（root所有、不可被服务用户写入），同目录携带`verify-ui-release.py`。它们是管理工具，不需要改已安装后端代码或重启服务。以下变量须替换成实际固定提交与绝对路径，hash取工具输出，不手填猜测。
+
+```bash
+# 构建机：只安装前端依赖、类型检查、构建，不构建Python包
+python3 "$TOOLS/frontend-release.py" build --repo "$REPO" \
+  --source "$FRONTEND_COMMIT" --backend-base "$BACKEND_COMMIT" --output "$ARTIFACT"
+
+# 也可复用已经verify的完整候选中的前端，仍检查Git差异范围
+python3 "$TOOLS/frontend-release.py" pack --candidate "$CANDIDATE" --repo "$REPO" \
+  --backend-base "$BACKEND_COMMIT" --output "$ARTIFACT"
+
+# 服务器：读取当前版本；校验传输后的完整artifact
+python3 "$TOOLS/frontend-release.py" status --root /opt/commerce-ops
+python3 "$TOOLS/frontend-release.py" inspect --artifact "$ARTIFACT"
+
+# dry-run不改文件；ARTIFACT_SHA取构建输出，CURRENT_MANIFEST_SHA取status
+python3 "$TOOLS/frontend-release.py" apply --root /opt/commerce-ops \
+  --artifact "$ARTIFACT" --artifact-sha "$ARTIFACT_SHA" \
+  --expected-manifest-sha "$CURRENT_MANIFEST_SHA"
+
+# 上传后artifact应由root持有且不可被其他用户写；确认上步通过后执行
+sudo python3 "$TOOLS/frontend-release.py" apply --root /opt/commerce-ops \
+  --artifact "$ARTIFACT" --artifact-sha "$ARTIFACT_SHA" \
+  --expected-manifest-sha "$CURRENT_MANIFEST_SHA" --execute
+
+# 回滚指定本次deployment_id，SHA必须对应当前版本；先不加--execute预览
+sudo python3 "$TOOLS/frontend-release.py" rollback --root /opt/commerce-ops \
+  --deployment-id "$DEPLOYMENT_ID" --expected-manifest-sha "$CURRENT_MANIFEST_SHA" --execute
+
+# 若进程中断留下pending：先只读检查，再显式恢复到中断前状态
+python3 "$TOOLS/frontend-release.py" recover --root /opt/commerce-ops
+sudo python3 "$TOOLS/frontend-release.py" recover --root /opt/commerce-ops --execute
+```
+
+前端/后端发布禁止并发。前端工具持有安装目录旁的共享锁（正式路径`/opt/.commerce-ops-release.lock`）；后台切换窗口也必须持有同一锁，例如用`sudo flock -n /opt/.commerce-ops-release.lock bash <已审查切换脚本>`包住deploy、enable-writes和核验全过程。不要在另一个终端直接运行不持锁的完整发布。
+
+共享锁与`.frontend-deploy`中的pending/history仅记录代码发布，不含业务凭证。正常发布会保留旧资源；恢复只回滚清单和UI元数据。看到pending不可手工删除文件强行重试。
+
+### C：兼容后端/机机接口发布
+
+**准入**：确认无schema/migration/data root变化、无启动数据改写、无不可逆历史转换；当前与回滚代码均兼容数据。增加写接口须按真实业务风险测权限与幂等等，不能用整库备份代替这些测试。
+
+**在线准备阶段（保持生产可写）**：
+
+1. `build-release.sh --ui react <候选绝对路径>`构建一次完整包；不要重复构建已验收的同一产物。
+2. 执行风险定向测试、安全测试及需要的真实浏览器验收；未改项目只核对依赖/差异和既有证据，按AGENTS分层门禁复用。
+3. 通过现有Admin入口采集当前`system status --json`和必要的`system doctor --json`，检查schema/migration head、pending与SQLite完整性。只保存状态/计数/哈希，禁止复制正式业务数据作为fixture。
+4. 准备13维审查证据和回滚包。data维使用当前只读检查+本次无数据行为变化审查；不自动新建全量backup/restore。生成绑定**候选**的报告，不能直接套用旧commit的写授权。
+5. `deploy doctor`和候选`deploy update --release-dir ... --release-id ... --dry-run`先通过。保留当前实际安装包（包含独立前端更新）及原证据，核对空间足以容纳候选/回滚。配置快照继续由deploy内核自动保存，它不是全量业务备份。
+
+**短时切换阶段**：
+
+1. 停止会写入的定时调度；等待正在执行的业务任务安全结束，不能取消UNKNOWN或强杀渠道请求。需要时进入原维护入口。
+2. 执行原`commerce-ops deploy update --release-dir <候选> --release-id <新ID>`。该入口负责代码/配置切换与失败回滚。
+3. 经原`commerce-ops system enable-writes --bundle <新证据目录> --source-root /opt/commerce-ops --reason <本次发布原因>`恢复写入。不得直接修改模式/授权表、伪造source_commit。
+4. 验证healthz、deploy doctor、system status；按风险进行启动授权复验，恢复Worker、广告和销售等原先启用的任务。
+5. 任一步失败，优先恢复原实际release、原证据及服务状态；不恢复旧数据库覆盖新订单/库存。恢复正常后再排查。
+
+`release-evidence.py`仅组装和验证操作者提供的真实13维材料，不跑测试、不自行填passed、不切换服务、不直接启用写入；旧bundle永不覆盖。命令输入与例子见该工具`--help`及下方证据说明。
+
+### 候选发布证据命令
+
+使用候选包的Python（不是旧版本解释器），通过既有管理员环境加载方式提供正式数据根配置；工具只经既有binding probe读取绑定信息，不读取凭证正文。
+
+```bash
+"$CANDIDATE/venv/bin/python" "$TOOLS/release-evidence.py" \
+  --review "$REVIEW_JSON" --artifact-root "$REVIEW_ARTIFACTS" \
+  --release-root "$CANDIDATE" --output "$NEW_BUNDLE"
+```
+
+`review.json`顶层严格为`report_id`、`actor`、`evidence`。每项必须包含真实审查的`evidence_id`、`dimension`、`contract_ref`、`test_type`、`command`、`exit_code`、`status`、`duration_ms`、`note`及`artifacts`（每个文件的相对`path`、`sha256`、`kind`）。完整格式可看工具文件开头的合成示例。必须覆盖git、data、consistency、product、ai、media、inventory、channel、security、deploy、compat、web、rollback全部13维；不得把一个示例机械复制成13项通过。
+
+证据可引用一致补丁和环境的已有测试，但本次要明确审查适用性并绑定候选；工具不接受旧报告的`reused_from`跨绑定捷径。文件只放脱敏命令结果和审查说明，不含订单、凭证或正式数据副本。失败、未知、hash不一致、路径越界或已有输出目录均拒绝；该命令不自动启用写入。纯前端F路径无需重新生成这份后端报告。
+
+### D/I：数据与基础设施
+
+- D按实际受影响数据设计一致备份、恢复及不可逆风险控制；若需要正式全量备份，沿用原Admin backup/verify/restore，不直接复制运行中SQLite。
+- 容量和内存预算覆盖**backup create内置校验、独立verify、restore**，不能只在恢复前补资源。先预算再维护；不满足则不开始停机。
+- 首次迁移和具体迁移合同继续生效。恢复演练只在隔离根，不启Worker、不调用渠道。
+- I仅修改代理/域名/端口时做配置验证和回滚；主机/数据盘迁移有数据风险时按D。不因基础设施标签强制每次备份全库。
 
 ## 1. 目录与安装形态
 
@@ -11,7 +126,9 @@
 ```text
 deploy/commerce-ops/
   README.md                      # 本文件（安装/升级/回滚/风险最小运维说明）
-  build-release.sh               # S7-01ag：唯一可迁移 release 构建器（见 §9）
+  build-release.sh               # 完整后端release构建器（见 §9）
+  frontend-release.py            # 独立前端构建/提取/切换/回滚/中断恢复
+  release-evidence.py            # 从已审查真实材料组装候选13维报告
   install.sh                     # 唯一 shell bootstrap（前置校验后交棒 deploy install；
                                  #   S7-01ag：--release-dir 伪 release/旧式绝对 shebang 受控拒绝）
   env/commerce-ops.env.template  # 环境文件模板：冻结键集 + 占位符，不含真实值
