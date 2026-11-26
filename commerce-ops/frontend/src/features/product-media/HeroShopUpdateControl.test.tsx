@@ -8,6 +8,50 @@ afterEach(()=>vi.unstubAllGlobals());
 const shop={account_key:'a',name:'测试店铺',channel:'mercado_libre',listing_count:2,skipped:[]};
 const plan={plan_id:'hmu-test',hero_version_id:'new',product_key:'p',account_key:'a',status:'PREVIEW',version:1,
  rows:[{row_id:'r',item_id:'MLC1',listing_keys:['l1','l2'],affected_item_ids:['MLC1','MLC2'],status:'READY',reason:null}]};
+it.each([
+ ['hero_shop_access_denied','Paris 拒绝读取店铺商品，请检查渠道连接权限。尚未提交图片更新。'],
+ ['hero_shop_rate_limited','渠道查询受到限流，请稍后重新预览。尚未提交图片更新。'],
+ ['hero_shop_read_unavailable','渠道暂时无法读取，请稍后重新预览。尚未提交图片更新。'],
+ ['hero_shop_images_incomplete','店铺图片缺少主图或位置重复，请先核对店铺图片。'],
+ ['no_ready_rows','没有可更新的刊登，请检查渠道连接和商品图片后重新预览。'],
+])('explains blocked preview %s without losing selection or confirming',async(reason,expected)=>{
+ const calls:string[]=[];
+ vi.stubGlobal('fetch',vi.fn(async(input:unknown)=>{
+  const url=String(input);calls.push(url);
+  return url.includes('/shops')?new Response(JSON.stringify({data:{shops:[{...shop,channel:'paris'}]}})):
+   new Response(JSON.stringify({error:{code:'invalid_state',details:{reason},message:'secret upstream text'}}),{status:409});
+ }));
+ render(<HeroShopUpdateControl productKey="p" heroId="new" versionName="v2" onUpdated={()=>{}}/>);
+ fireEvent.click(screen.getByRole('button',{name:'更新到店铺'}));fireEvent.click(await screen.findByRole('checkbox'));
+ fireEvent.click(screen.getByRole('button',{name:'预览更新'}));
+ expect(await screen.findByRole('alert')).toHaveTextContent(expected);
+ expect(screen.getByRole('checkbox')).toBeChecked();
+ expect(screen.queryByRole('button',{name:'确认更新'})).not.toBeInTheDocument();
+ expect(calls.filter(c=>c.endsWith('/preview'))).toHaveLength(1);
+ expect(calls.some(c=>c.endsWith('/confirm'))).toBe(false);
+ expect(screen.queryByText(/secret upstream text/)).not.toBeInTheDocument();
+});
+
+it('groups pending checks by shop and reconciles every original plan without confirming',async()=>{
+ const calls:string[]=[];const updated=vi.fn();
+ const records=['one','two'].map(id=>({listing_key:`listing-${id}`,account_key:'a',hero_version_id:'new',
+  plan_id:id,status:'UNKNOWN' as const,verified_at:null,confirmed_at:'2026-11-26T00:00:00Z'}));
+ vi.stubGlobal('fetch',vi.fn(async(input:unknown)=>{
+  const url=String(input);calls.push(url);
+  if(url.includes('/shops'))return new Response(JSON.stringify({data:{shops:[shop]}}));
+  const id=url.includes('/one/')?'one':'two';
+  return new Response(JSON.stringify({data:{...plan,plan_id:id,status:'UNKNOWN',rows:plan.rows.map(r=>({...r,status:'UNKNOWN'}))}}));
+ }));
+ render(<HeroShopUpdateControl productKey="p" heroId="new" versionName="v2" records={records} onUpdated={updated}/>);
+ fireEvent.click(screen.getByRole('button',{name:'更新到店铺'}));
+ const button=await screen.findByRole('button',{name:'核对 测试店铺 待确认结果（2 条）'});
+ expect(screen.getAllByRole('button',{name:/待确认结果/})).toHaveLength(1);
+ fireEvent.click(button);
+ await waitFor(()=>expect(updated).toHaveBeenCalledOnce());
+ expect(calls.filter(c=>c.endsWith('/reconcile')).map(c=>c.split('/plans/')[1])).toEqual(['one/reconcile','two/reconcile']);
+ expect(calls.some(c=>c.endsWith('/confirm'))).toBe(false);
+});
+
 it('selects shop, previews, requires explicit confirmation, then refreshes usage',async()=>{
  const calls:string[]=[];const updated=vi.fn();
  vi.stubGlobal('fetch',vi.fn(async(input:unknown,init?:RequestInit)=>{

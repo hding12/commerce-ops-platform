@@ -232,7 +232,20 @@ class HeroShopUpdateService:
         plan_id = 'hmu-' + uuid.uuid4().hex
         rows = self.gateway.preview(ctx, account, targets, plan_id, product_key)
         if not any(r['status'] == 'READY' for r in rows):
-            raise InvalidStateError(rows[0].get('reason') or '没有可更新的刊登', details={'reason': 'no_ready_rows'})
+            causes = {
+                'http_401': ('hero_shop_access_denied', 'Paris 拒绝读取店铺商品，请检查渠道连接权限。'),
+                'http_403': ('hero_shop_access_denied', 'Paris 拒绝读取店铺商品，请检查渠道连接权限。'),
+                'http_429': ('hero_shop_rate_limited', '渠道查询受到限流，请稍后重新预览。'),
+                'http_502': ('hero_shop_read_unavailable', '渠道暂时无法读取，请稍后重新预览。'),
+                'http_503': ('hero_shop_read_unavailable', '渠道暂时无法读取，请稍后重新预览。'),
+                'http_504': ('hero_shop_read_unavailable', '渠道暂时无法读取，请稍后重新预览。'),
+                'channel_transport_error': ('hero_shop_read_unavailable', '渠道暂时无法读取，请稍后重新预览。'),
+                'remote_images_incomplete': ('hero_shop_images_incomplete', '店铺图片缺少主图或位置重复，请先核对店铺图片。'),
+            }
+            fallback = ('hero_shop_preview_unavailable', '没有可更新的刊登，请检查渠道连接和商品图片后重新预览。')
+            reasons = {causes.get(row.get('reason_code'), fallback) for row in rows}
+            reason, message = next(iter(reasons)) if len(reasons) == 1 else fallback
+            raise InvalidStateError(message, details={'reason': reason})
         plan = {'schema': SCHEMA, 'plan_id': plan_id, 'product_key': product_key, 'hero_version_id': hero_id,
                 'account_key': account_key, 'channel': account.channel.value, 'status': 'PREVIEW', 'version': 1,
                 'created_at': now.isoformat(), 'expires_at': (now + timedelta(minutes=15)).isoformat(),

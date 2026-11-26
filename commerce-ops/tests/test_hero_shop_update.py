@@ -138,6 +138,26 @@ def confirm(env, plan, key='confirm'):
     return env.service.confirm(ctx(key), 'product', plan['plan_id'], plan['version'])
 
 
+@pytest.mark.parametrize('codes,reason', [
+    (['http_401', 'http_403'], 'hero_shop_access_denied'),
+    (['http_429'], 'hero_shop_rate_limited'),
+    (['http_502', 'channel_transport_error'], 'hero_shop_read_unavailable'),
+    (['remote_images_incomplete'], 'hero_shop_images_incomplete'),
+    (['http_401', 'remote_images_incomplete'], 'hero_shop_preview_unavailable'),
+    (['untrusted-platform-message'], 'hero_shop_preview_unavailable'),
+])
+def test_all_blocked_preview_keeps_actionable_safe_cause_without_saving_or_writing(tmp_path, codes, reason):
+    e = setup(tmp_path)
+    e.service.gateway.preview = lambda *args: [dict(status='BLOCKED', reason_code=code,
+        reason='untrusted detail must not escape') for code in codes]
+    with pytest.raises(InvalidStateError) as error:
+        preview(e)
+    assert error.value.details == {'reason': reason}
+    assert 'untrusted' not in str(error.value)
+    assert e.repo.hero_plans('product') == []
+    assert e.ml.calls == [] and e.uploader.calls == 0
+
+
 def test_up_one_put_for_all_siblings_preserves_details_price_inventory_and_history(tmp_path):
     e = setup(tmp_path); before = deepcopy(e.ml.items)
     p = preview(e); assert len(p['rows']) == 1

@@ -2,7 +2,15 @@ import { useEffect, useRef, useState } from 'react';
 import { ApiError, apiRequest } from '../../shared/api/client';
 import { secureMutationKey } from '../../shared/api/secureMutationKey';
 import { heroUpdatePath, shopsEnvelope, updateEnvelope, type HeroShop, type HeroUpdatePlan, type HeroUpdateRecord } from './heroShopUpdates';
-const message=(error:unknown)=>error instanceof ApiError?error.message:'请求未完成，请核对结果后再操作。';
+const previewMessages:Record<string,string>={
+  hero_shop_access_denied:'Paris 拒绝读取店铺商品，请检查渠道连接权限。尚未提交图片更新。',
+  hero_shop_rate_limited:'渠道查询受到限流，请稍后重新预览。尚未提交图片更新。',
+  hero_shop_read_unavailable:'渠道暂时无法读取，请稍后重新预览。尚未提交图片更新。',
+  hero_shop_images_incomplete:'店铺图片缺少主图或位置重复，请先核对店铺图片。',
+  hero_shop_preview_unavailable:'没有可更新的刊登，请检查渠道连接和商品图片后重新预览。',
+  no_ready_rows:'没有可更新的刊登，请检查渠道连接和商品图片后重新预览。',
+};
+const message=(error:unknown)=>error instanceof ApiError?(previewMessages[error.reason??'']??error.message):'请求未完成，请核对结果后再操作。';
 const networkFailure=(error:unknown)=>error instanceof ApiError&&(error.code==='network_error'||(error.status??0)>=500);
 const progressNotice='确认连接中断，原任务仍在执行，正在读取进度；不会重复提交。';
 function resultLabel(plan:HeroUpdatePlan) {
@@ -26,6 +34,10 @@ export function HeroShopUpdateControl({productKey,heroId,versionName,records=[],
   useEffect(()=>{updatedRef.current=onUpdated;},[onUpdated]);
   const runningIds=plans.filter(p=>p.status==='RUNNING').map(p=>p.plan_id).join(',');
   const pending=[...new Set(records.filter(r=>r.hero_version_id===heroId&&['UNKNOWN','SENDING','READY'].includes(r.status)).map(r=>r.plan_id))];
+  const pendingShops=[...new Set(records.filter(r=>pending.includes(r.plan_id)).map(r=>r.account_key))].map(account=>{
+    const rows=records.filter(r=>r.account_key===account&&pending.includes(r.plan_id)&&['UNKNOWN','SENDING','READY'].includes(r.status));
+    return {account,ids:[...new Set(rows.map(r=>r.plan_id))],count:new Set(rows.map(r=>r.listing_key)).size};
+  });
   useEffect(()=>{
     if(!open)return;
     const abort=new AbortController();
@@ -94,9 +106,9 @@ export function HeroShopUpdateControl({productKey,heroId,versionName,records=[],
     }catch(e){setError(message(e));}
     finally{setBusy(false);onUpdated();}
   }
-  async function reconcile(id:string) {
+  async function reconcile(ids:string|string[]) {
     setBusy(true);setError('');
-    try{const r=await apiRequest(`${base}/plans/${encodeURIComponent(id)}/reconcile`,{method:'POST',body:{},schema:updateEnvelope,idempotencyKey:secureMutationKey()});setPlans(previous=>[...previous.filter(p=>p.plan_id!==id),r.data]);}
+    try{for(const id of typeof ids==='string'?[ids]:ids){const r=await apiRequest(`${base}/plans/${encodeURIComponent(id)}/reconcile`,{method:'POST',body:{},schema:updateEnvelope,idempotencyKey:secureMutationKey()});setPlans(previous=>[...previous.filter(p=>p.plan_id!==id),r.data]);}}
     catch(e){setError(message(e));}finally{setBusy(false);onUpdated();}
   }
   return <div className="pm-shop-update"><button type="button" disabled={busy} aria-expanded={open} onClick={()=>setOpen(v=>!v)}>更新到店铺</button>
@@ -110,7 +122,7 @@ export function HeroShopUpdateControl({productKey,heroId,versionName,records=[],
       {plans.map(plan=><div key={plan.plan_id} className="pm-shop-result"><strong>{shops?.find(s=>s.account_key===plan.account_key)?.name??plan.account_key}</strong><span role="status">{resultLabel(plan)}</span>{plan.rows.filter(r=>r.reason||r.scope_note).map(row=><p key={row.row_id}>{row.item_id}：{row.reason??row.scope_note}</p>)}{!pending.includes(plan.plan_id)&&plan.status==='UNKNOWN'&&<button disabled={busy} onClick={()=>void reconcile(plan.plan_id)}>核对结果</button>}</div>)}
       {plans.some(p=>p.status==='PREVIEW')&&<div className="pm-actions"><button disabled={busy||Boolean(runningIds)} onClick={()=>setPlans([])}>重新选择</button><button type="button" className="pm-primary" disabled={busy||Boolean(runningIds)} onClick={()=>void confirm()}>确认更新</button></div>}
       {plans.length>0&&!plans.some(p=>['PREVIEW','RUNNING'].includes(p.status))&&<button type="button" disabled={busy} onClick={()=>{setPlans([]);setSelected([]);setError('');}}>选择其他店铺</button>}
-      {pending.map(id=><button type="button" key={id} disabled={busy} onClick={()=>void reconcile(id)}>核对待确认结果</button>)}
+      {pendingShops.map(group=><button type="button" key={group.account} disabled={busy} onClick={()=>void reconcile(group.ids)}>核对 {shops?.find(s=>s.account_key===group.account)?.name??group.account} 待确认结果（{group.count} 条）</button>)}
       {busy&&<p role="status">{previewing?`正在预览 ${previewing}…`:'正在处理，请稍候…'}</p>}{error&&<p role="alert">{error}</p>}
     </section>}
   </div>;
