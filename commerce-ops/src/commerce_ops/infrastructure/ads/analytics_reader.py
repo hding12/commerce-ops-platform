@@ -515,6 +515,44 @@ class MercadoAdsAnalyticsReader:
                             run["warnings"].append("item_campaign_metrics_mismatch")
                             items_complete = False
 
+        # Conservatively gate replacement on the additive hierarchy agreeing
+        # for each date. These equalities are local coverage checks, not claims
+        # about a platform guarantee. Missing values remain unknown.
+        daily_by_key = {(row["entity_key"], row["date"]): row["metrics"] for row in daily}
+        entities_by_key = {row["key"]: row for row in entities}
+        for (campaign_id, day_text), expected in [
+            ((key.removeprefix("campaign:"), day_text), metrics)
+            for (key, day_text), metrics in daily_by_key.items() if key.startswith("campaign:")
+        ]:
+            campaign_key = f"campaign:{campaign_id}"
+            children = [entity["key"] for entity in entities
+                        if entity.get("level") == "group" and entity.get("parent_key") == campaign_key]
+            parts = [daily_by_key[(key, day_text)] for key in children
+                     if (key, day_text) in daily_by_key]
+            if len(parts) != len(children) or not _normalized_metric_sums_match(expected, parts):
+                run["warnings"].append("campaign_group_metrics_mismatch")
+                campaigns_complete = False
+
+        for (group_key, day_text), expected in list(daily_by_key.items()):
+            if not group_key.startswith("group:"):
+                continue
+            if group_key.startswith("group:unassigned:"):
+                continue
+            entity = entities_by_key.get(group_key)
+            if entity is None:
+                continue
+            if group_key.count(":") == 2:
+                _, campaign_id, group_id = group_key.split(":", 2)
+                item_prefix = f"item:{campaign_id}:{group_id}:"
+            else:
+                _, group_id = group_key.split(":", 1)
+                item_prefix = f"item:{group_id}:"
+            parts = [metrics for (key, day), metrics in daily_by_key.items()
+                     if day == day_text and key.startswith(item_prefix)]
+            if not _normalized_metric_sums_match(expected, parts):
+                run["warnings"].append("group_item_metrics_mismatch")
+                groups_complete = False
+
         if not campaigns_complete:
             run["warnings"].append("campaign_coverage_incomplete")
         if not groups_complete:

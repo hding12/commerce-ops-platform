@@ -431,7 +431,7 @@ class SQLiteAdsAnalyticsRepository:
     def is_due(self, account_key: str, *, date_from: str, date_to: str, cutoff: str) -> bool:
         conn = self._database.connect()
         try:
-            row = conn.execute("SELECT MAX(finished_at) FROM ads_analytics_runs WHERE channel_account_key=? AND date_from=? AND date_to=? AND status='complete'", (account_key, date_from, date_to)).fetchone()
+            row = conn.execute("SELECT MAX(finished_at) FROM ads_analytics_runs WHERE channel_account_key=? AND date_from=? AND date_to=? AND status IN ('complete','partial','failed')", (account_key, date_from, date_to)).fetchone()
             return row is None or row[0] is None or str(row[0]) <= cutoff
         except sqlite3.Error as exc:
             raise _storage_error() from exc

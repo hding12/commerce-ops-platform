@@ -246,7 +246,7 @@ class AdsAnalyticsService:
             run = {**run, "status": _public_sync_status(run["status"])}
         expected_days = (end - start).days + 1
         available_dates = {r["date"] for r in daily if start.isoformat() <= r["date"] <= end.isoformat() and r.get("metrics") is not None}
-        partial = (run and run["status"] == "PARTIAL") or (dataset and dataset["coverage"].get("failed_segments"))
+        partial = (run and run["status"] in {"PARTIAL", "FAILED"}) or (dataset and dataset["coverage"].get("failed_segments"))
         observed_at = self._store.last_check(account_key, date_from=start.isoformat(), date_to=end.isoformat())
         status = "partial" if partial or len(available_dates) < expected_days and bool(records) else ("empty" if not available_dates else "ready")
         return {"account_key": account_key, "version": selected_version, "latest_version": latest_version,
