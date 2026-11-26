@@ -169,3 +169,101 @@ def test_preview_rejects_campaign_group_mismatch(tmp_path):
     recovery,_=service(db)
     with pytest.raises(InvalidStateError) as exc: recovery.preview(ADMIN,"ml-test",DAY,1,3,["group:c1:g1"])
     assert exc.value.details["reason"]=="campaign_total_mismatch"
+
+
+def test_asof_source_without_item_row_and_confirmation_binding(tmp_path):
+    db,store,collector,analytics,now=setup(tmp_path)
+    publish(store,analytics,now)
+    original=collector.fetch_segment
+    def renamed(*args,**kwargs):
+        payload=original(*args,**kwargs)
+        payload['entities'][0]['name']='Renamed synthetic campaign'
+        return payload
+    collector.fetch_segment=renamed
+    publish(store,analytics,now)
+    assert store.latest_version('ml-test')==2
+    assert scalar(db,"SELECT COUNT(*) FROM ads_daily_versions WHERE entity_key='item:i1' AND dataset_version=2")==0
+    collector.omit_a=True
+    publish(store,analytics,now)
+    recovery,_=service(db)
+    preview=recovery.preview(ADMIN,'ml-test',DAY,2,3,['group:c1:g1'])
+    assert preview['recovery_keys']==['item:i1']
+    with pytest.raises(ConflictError) as error:
+        recovery.execute(ADMIN,'ml-test',DAY,2,3,['group:c1:g1'],'wrong-hash','bound',confirm=True)
+    assert error.value.details['reason']=='preview_conflict'
+    assert store.latest_version('ml-test')==3
+    result=recovery.execute(ADMIN,'ml-test',DAY,2,3,['group:c1:g1'],preview['preview_hash'],'bound',confirm=True)
+    assert result['version']==4
+    with pytest.raises(ConflictError) as error:
+        recovery.execute(ADMIN,'ml-test',DAY,1,3,['group:c1:g1'],preview['preview_hash'],'bound',confirm=True)
+    assert error.value.details['reason']=='idempotency_conflict'
+    rows=store.records('ml-test',4,date_from=DAY,date_to=DAY)
+    assert metric_total([r for r in rows if r['entity']['level']=='item'])==metric_total([r for r in rows if r['entity']['level']=='group'])
+    assert scalar(db,"SELECT time_zone FROM ads_daily_versions WHERE entity_key='item:i1' AND dataset_version=4")=='America/Santiago'
+    assert scalar(db,"SELECT currency_id FROM ads_daily_versions WHERE entity_key='item:i1' AND dataset_version=4")=='CLP'
+
+
+@pytest.mark.parametrize('dimension,value',[('currency_id','USD'),('time_zone','UTC')])
+def test_recovery_rejects_changed_metric_dimensions(tmp_path,dimension,value):
+    db,store,collector,analytics,now=setup(tmp_path)
+    publish(store,analytics,now)
+    original=collector.fetch_segment
+    collector.omit_a=True
+    def changed(*args,**kwargs):
+        payload=original(*args,**kwargs)
+        payload['metadata'][dimension]=value
+        return payload
+    collector.fetch_segment=changed
+    publish(store,analytics,now)
+    recovery,_=service(db)
+    with pytest.raises(InvalidStateError) as error:
+        recovery.preview(ADMIN,'ml-test',DAY,1,2,['group:c1:g1'])
+    assert error.value.details['reason']=='metric_dimensions_changed'
+    assert store.latest_version('ml-test')==2
+
+
+def test_preview_scope_is_read_only_and_rejects_other_date_or_group(tmp_path):
+    db,store,collector,analytics,now=setup(tmp_path)
+    publish(store,analytics,now);collector.omit_a=True;publish(store,analytics,now)
+    recovery,_=service(db)
+    before=scalar(db,'SELECT COUNT(*) FROM ads_daily_versions')
+    for day,group in [(DAY,'group:other'),('2026-10-17','group:c1:g1')]:
+        with pytest.raises(InvalidStateError):
+            recovery.preview(ADMIN,'ml-test',day,1,2,[group])
+    recovery.preview(ADMIN,'ml-test',DAY,1,2,['group:c1:g1'])
+    assert scalar(db,'SELECT COUNT(*) FROM ads_daily_versions')==before
+    assert store.latest_version('ml-test')==2
+
+
+def test_recovery_keeps_new_current_items_in_reconciliation(tmp_path):
+    db,store,collector,analytics,now=setup(tmp_path);publish(store,analytics,now)
+    collector.omit_a=True;original=collector.fetch_segment
+    def expanded(*args,**kwargs):
+        payload=original(*args,**kwargs)
+        payload['entities'].append({'key':'item:i3','level':'item','id':'i3','parent_key':'group:c1:g1','name':'new','status':'active'})
+        extra={'impressions':10,'clicks':1,'units':1,'revenue':10,'spend':1}
+        payload['daily'].append({'entity_key':'item:i3','date':kwargs['date_from'],'metrics':extra})
+        for row in payload['daily']:
+            if row['entity_key'] in {'campaign:c1','group:c1:g1'}:
+                row['metrics']={**row['metrics'],**{k:row['metrics'][k]+v for k,v in extra.items()}}
+        return payload
+    collector.fetch_segment=expanded;publish(store,analytics,now)
+    recovery,_=service(db)
+    preview=recovery.preview(ADMIN,'ml-test',DAY,1,2,['group:c1:g1'])
+    assert preview['recovery_keys']==['item:i1']
+    recovery.execute(ADMIN,'ml-test',DAY,1,2,['group:c1:g1'],preview['preview_hash'],'new-current',confirm=True)
+    items=[r for r in store.records('ml-test',3,date_from=DAY,date_to=DAY) if r['entity']['level']=='item']
+    assert {r['entity']['id'] for r in items}=={'i1','i2','i3'}
+    assert metric_total(items)['impressions']==110
+
+
+@pytest.mark.parametrize('context',[
+    ExecutionContext('viewer',Source.CLI,capabilities_for_role(Role.VIEWER)),
+    ExecutionContext('admin',Source.WEB,capabilities_for_role(Role.ADMIN)),
+    WORKER,
+])
+def test_recovery_rejects_non_admin_cli_entry(context):
+    class Never:
+        def __getattr__(self,name): raise AssertionError('unauthorized dependency access')
+    svc=AdsHistoryRecoveryService(accounts=Never(),store=Never(),write_gate=Never())
+    with pytest.raises(PermissionDeniedError): svc.preview(context,'ml-test',DAY,1,2,['group:c1:g1'])

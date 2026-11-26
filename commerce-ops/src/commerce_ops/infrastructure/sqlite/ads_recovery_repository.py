@@ -26,9 +26,11 @@ class SQLiteAdsRecoveryRepository:
             self._require_enabled_account(conn,account_key)
             latest = conn.execute("SELECT COALESCE(MAX(version),0) FROM ads_dataset_versions WHERE channel_account_key=?", (account_key,)).fetchone()[0]
             if int(latest) != expected_version: raise ConflictError("Ads dataset version changed", details={"reason":"version_conflict"})
-            source_ds=conn.execute("SELECT identity_metadata_json FROM ads_dataset_versions WHERE channel_account_key=? AND version=?",(account_key,source_version)).fetchone()
-            current_ds=conn.execute("SELECT identity_metadata_json FROM ads_dataset_versions WHERE channel_account_key=? AND version=?",(account_key,expected_version)).fetchone()
+            source_ds=conn.execute("SELECT identity_metadata_json,time_zone,currency_id FROM ads_dataset_versions WHERE channel_account_key=? AND version=?",(account_key,source_version)).fetchone()
+            current_ds=conn.execute("SELECT identity_metadata_json,time_zone,currency_id FROM ads_dataset_versions WHERE channel_account_key=? AND version=?",(account_key,expected_version)).fetchone()
             if source_ds is None or current_ds is None: raise InvalidStateError("Recovery source version is unavailable",details={"reason":"source_unavailable"})
+            if tuple(source_ds[1:]) != tuple(current_ds[1:]):
+                raise InvalidStateError("Ads metric dimensions differ",details={"reason":"metric_dimensions_changed"})
             source_identity=json.loads(source_ds[0]);current_identity=json.loads(current_ds[0])
             if any(not isinstance(source_identity.get(k),str) or source_identity.get(k)!=current_identity.get(k) for k in ("advertiser_id","site_id","ad_product")):
                 raise InvalidStateError("Ads account identity changed",details={"reason":"account_identity_changed"})
@@ -51,7 +53,6 @@ class SQLiteAdsRecoveryRepository:
                 current_items=self._children_asof(conn,account_key,group_key,metric_date,expected_version)
                 if not old_items: raise InvalidStateError("Source version does not contain recoverable items",details={"reason":"source_incomplete"})
                 live_items=[]; missing=[]
-                old_by_key={x["key"]:x for x in old_items}
                 for current_item in current_items:
                     head=self._head(conn,account_key,current_item["key"],metric_date)
                     if head is None or _tombstone(head["entity"]): continue
@@ -59,15 +60,29 @@ class SQLiteAdsRecoveryRepository:
                     live_items.append(head)
                 for old in old_items:
                     head=self._head(conn,account_key,old["key"],metric_date)
-                    if head and _tombstone(head["entity"]): missing.append(old)
-                    elif head and head["entity"].get("parent_key") != group_key: raise InvalidStateError("Current item identity changed",details={"reason":"identity_changed"})
+                    if head is None:
+                        raise InvalidStateError("Current item history is unavailable",details={"reason":"item_history_missing"})
+                    if _tombstone(head["entity"]):
+                        previous = conn.execute("SELECT entity_json FROM ads_daily_versions WHERE version_id=(SELECT previous_version_id FROM ads_daily_versions WHERE version_id=?)", (head["version_id"],)).fetchone()
+                        if previous is None or not _same_identity(json.loads(previous[0]),old["entity"]):
+                            raise InvalidStateError("Item identity changed before removal",details={"reason":"identity_changed"})
+                        missing.append(old)
+                    elif not _same_identity(head["entity"],old["entity"]):
+                        raise InvalidStateError("Current item identity changed",details={"reason":"identity_changed"})
                 if not missing: raise InvalidStateError("Selected group has no tombstoned items",details={"reason":"no_missing_items"})
+                dimensions=(current_group["time_zone"],current_group["currency_id"])
+                if dimensions != tuple(current_ds[1:]):
+                    raise InvalidStateError("Ads metric dimensions differ",details={"reason":"metric_dimensions_changed"})
+                if any((fact["time_zone"],fact["currency_id"]) != dimensions for fact in [hist_group,campaign,old_campaign,*live_items,*missing]):
+                    raise InvalidStateError("Ads metric dimensions differ",details={"reason":"metric_dimensions_changed"})
                 if metric_total(live_items + missing) != metric_total([current_group]):
                     raise InvalidStateError("Group metrics do not reconcile",details={"reason":"group_total_mismatch"})
                 candidates.extend(missing)
                 # Campaign summaries must reconcile to current group summaries, including groups
                 # whose items will be repaired in a later source-version batch.
                 groups=self._children_asof(conn,account_key,parent_key,metric_date,expected_version,level="group")
+                if any((fact["time_zone"],fact["currency_id"]) != dimensions for fact in groups):
+                    raise InvalidStateError("Ads metric dimensions differ",details={"reason":"metric_dimensions_changed"})
                 if metric_total(groups) != metric_total([campaign]):
                     raise InvalidStateError("Campaign metrics do not reconcile to groups",details={"reason":"campaign_total_mismatch"})
             candidates.sort(key=lambda x:x["key"])
