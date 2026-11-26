@@ -529,7 +529,7 @@ class MercadoAdsAnalyticsReader:
                         if entity.get("level") == "group" and entity.get("parent_key") == campaign_key]
             parts = [daily_by_key[(key, day_text)] for key in children
                      if (key, day_text) in daily_by_key]
-            if len(parts) != len(children) or not _normalized_metric_sums_match(expected, parts):
+            if not _normalized_metric_sums_match(expected, parts):
                 run["warnings"].append("campaign_group_metrics_mismatch")
                 campaigns_complete = False
 
@@ -541,14 +541,10 @@ class MercadoAdsAnalyticsReader:
             entity = entities_by_key.get(group_key)
             if entity is None:
                 continue
-            if group_key.count(":") == 2:
-                _, campaign_id, group_id = group_key.split(":", 2)
-                item_prefix = f"item:{campaign_id}:{group_id}:"
-            else:
-                _, group_id = group_key.split(":", 1)
-                item_prefix = f"item:{group_id}:"
-            parts = [metrics for (key, day), metrics in daily_by_key.items()
-                     if day == day_text and key.startswith(item_prefix)]
+            item_keys = [child["key"] for child in entities
+                         if child.get("level") == "item" and child.get("parent_key") == group_key]
+            parts = [daily_by_key[(key, day_text)] for key in item_keys
+                     if (key, day_text) in daily_by_key]
             if not _normalized_metric_sums_match(expected, parts):
                 run["warnings"].append("group_item_metrics_mismatch")
                 groups_complete = False

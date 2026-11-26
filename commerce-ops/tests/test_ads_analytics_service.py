@@ -267,7 +267,9 @@ def test_failed_segment_keeps_prior_published_version_and_worker_is_fenced(tmp_p
     failure = refresh(service, worker, "2026-10-15")
     assert failure["status"] == "failed"
     assert store.latest_version("ml-test") == 7
-    assert service.report(viewer, "ml-test", "2026-10-15", "2026-10-15")["daily"][-1]["metrics"]["revenue"] == 100
+    report = service.report(viewer, "ml-test", "2026-10-15", "2026-10-15")
+    assert report["daily"][-1]["metrics"]["revenue"] == 100
+    assert report["status"] == "partial"  # retained data is visible as stale after a failed refresh
 
 
 def test_reports_are_local_and_authorization_is_rechecked(tmp_path):
@@ -717,6 +719,33 @@ def test_schedule_only_recent_seven_days_every_twelve_hours(tmp_path):
     assert len(queued) == 1
     assert queued[0]["date_from"] == "2026-10-11"
     assert queued[0]["date_to"] == "2026-10-17"
+
+
+@pytest.mark.parametrize("outcome", ["failed", "partial"])
+def test_incomplete_scheduled_run_observes_twelve_hour_cooldown(tmp_path, outcome):
+    from datetime import timedelta
+    _, store, reader, service, _, worker = setup(tmp_path)
+    now = datetime(2026, 10, 18, 3, tzinfo=timezone.utc)
+    service._clock = lambda: now
+    if outcome == "failed":
+        reader.fail = True
+    else:
+        reader.incomplete_date = "2026-10-11"
+    queued = service.schedule_due(worker)
+    assert len(queued) == 1
+    failed = refresh(service, worker, None)
+    assert failed["status"] == outcome
+    assert service.schedule_due(worker) == []
+    bounds = {key: queued[0][key] for key in ("date_from", "date_to")}
+    finished = datetime.fromisoformat(store.run_status("ml-test")["finished_at"])
+    before_now = finished + timedelta(hours=11, minutes=59)
+    before_cutoff = (before_now - timedelta(hours=12)).isoformat()
+    assert not store.is_due("ml-test", **bounds,
+                            cutoff=before_cutoff)
+    after_now = finished + timedelta(hours=12, seconds=1)
+    after_cutoff = (after_now - timedelta(hours=12)).isoformat()
+    assert store.is_due("ml-test", **bounds,
+                        cutoff=after_cutoff)
 
 
 def test_derived_ratios_without_raw_ratio_keys_match_report_and_exports():
