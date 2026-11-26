@@ -182,17 +182,21 @@ export function ProductInventoryPage({ productKey }: { productKey: string }) {
     const seq = ++requestSeq.current;
     if (showLoading) setLoading(true);
     setError("");
-    try {
-      const [data, channelResult] = await Promise.allSettled([
-        fetchInventoryWorkspace(productKey, { signal: activeController.signal }),
-        fetchChannelSnapshot(productKey, { signal: activeController.signal }),
-      ]);
+    // Clear stale channel facts before refreshing; local edits do not depend on remote reads.
+    setChannelData(null); setChannelProductKey(productKey); setChannelError("");
+    void fetchChannelSnapshot(productKey, { signal: activeController.signal }).then((data) => {
       if (activeController.signal.aborted || seq !== requestSeq.current) return;
-      if (data.status === "rejected") throw data.reason;
-      setWorkspaceData(data.value); setWorkspaceProductKey(productKey);
-      if (channelResult.status === "fulfilled") { setChannelData(channelResult.value); setChannelProductKey(productKey); setChannelError(""); }
-      else { setChannelData(null); setChannelProductKey(productKey); setChannelError(channelResult.reason instanceof Error ? channelResult.reason.message : "渠道库存查询失败。"); }
-      setSelected((current) => current.filter((sku) => array(data.value.skus).some((row) => row.internal_sku === sku && row.status !== "archived")));
+      setChannelData(data); setChannelProductKey(productKey); setChannelError("");
+    }).catch((cause) => {
+      if (activeController.signal.aborted || seq !== requestSeq.current) return;
+      setChannelData(null); setChannelProductKey(productKey);
+      setChannelError(cause instanceof Error ? cause.message : "渠道库存查询失败。");
+    });
+    try {
+      const data = await fetchInventoryWorkspace(productKey, { signal: activeController.signal });
+      if (activeController.signal.aborted || seq !== requestSeq.current) return;
+      setWorkspaceData(data); setWorkspaceProductKey(productKey);
+      setSelected((current) => current.filter((sku) => array(data.skus).some((row) => row.internal_sku === sku && row.status !== "archived")));
       setNotice("工作区已从服务端重新读取。");
     } catch (cause) {
       if (activeController.signal.aborted || seq !== requestSeq.current) return;

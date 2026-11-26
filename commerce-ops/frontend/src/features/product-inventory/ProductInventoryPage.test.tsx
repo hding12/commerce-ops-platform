@@ -50,6 +50,14 @@ describe("ProductInventoryPage", () => {
   });
   afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
+  it("shows local inventory and cost actions while channel reads remain pending", async () => {
+    api.fetchChannelSnapshot.mockImplementation(() => new Promise(() => {}));
+    render(<MemoryRouter><ProductInventoryPage productKey="prod-1" /></MemoryRouter>);
+    expect((await screen.findAllByText("Negro · M")).length).toBeGreaterThan(0);
+    expect(screen.queryByText("正在读取库存事实…")).not.toBeInTheDocument();
+    expect(screen.getByText("正在读取渠道账号和链接快照…")).toBeInTheDocument();
+  });
+
   it("shows fixed bundle current/target sets and component facts without inventing missing values", async () => {
     api.fetchChannelSnapshot.mockResolvedValue({ ...channels, distributions: [{ distribution_id: "bundle-dist", status: "SUCCEEDED", target_kind: "fixed_bundle" }] });
     api.fetchDistribution.mockResolvedValue({ distribution_id: "bundle-dist", status: "SUCCEEDED", target_kind: "fixed_bundle",
