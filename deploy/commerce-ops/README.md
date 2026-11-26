@@ -74,6 +74,8 @@ sudo python3 "$TOOLS/frontend-release.py" recover --root /opt/commerce-ops --exe
 
 前端/后端发布禁止并发。前端工具持有安装目录旁的共享锁（正式路径`/opt/.commerce-ops-release.lock`）；后台切换窗口也必须持有同一锁，例如用`sudo flock -n /opt/.commerce-ops-release.lock bash <已审查切换脚本>`包住deploy、enable-writes和核验全过程。不要在另一个终端直接运行不持锁的完整发布。
 
+若execute报告`unsafe installed ownership`，先核对安装根、frontend目录及ui-release.json的所有者和权限；旧安装可能保留775/664。仅对已确认root所有的代码目录/清单移除组及其他用户写位，勿递归修改数据根或secrets；重新核对status后按原CAS执行。拒绝发生在切换前，不代表发布成功。
+
 共享锁与`.frontend-deploy`中的pending/history仅记录代码发布，不含业务凭证。正常发布会保留旧资源；恢复只回滚清单和UI元数据。看到pending不可手工删除文件强行重试。
 
 ### C：兼容后端/机机接口发布
