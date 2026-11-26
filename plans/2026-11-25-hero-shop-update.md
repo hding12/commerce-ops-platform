@@ -47,3 +47,5 @@ Viewer/Editor 可读使用记录；Publisher/Admin 经浏览器明确确认写�
 恢复异常或预检变化仍锁定 UNKNOWN，即使新请求被明确拒绝，也不能据此解除原请求的不确定性。旧计划核对仅处理自己持有的锁，不能释放子计划锁。原始行已有恢复子计划时不再创建第二次执行，不对恢复子计划递归恢复。两个关闭同UP刊登未同步的案例保持原完整核验口径，不随此次恢复放宽。
 
 CLI：`python -m commerce_ops.cli.hero_shop_recovery preview|confirm`；必须显式指定商品、账号、计划、刊登、版本和幂等键；预览还需原行与审批原因，确认需 `--accept-unknown-risk`。执行后复用既有 `hero_plan` / `hero_reconcile` / `hero_usage` 只读核验与使用记录。官方资料仍未保证异步完成期限或安全重发，此入口依赖逐次明确人工授权，不能自动调度。
+
+恢复预览使用专属行状态 `RECOVERY_READY`，普通新旧版本都没有可确认的 READY 行；即使回滚代码且原请求随后核验成功释放旧锁，也不能从旧普通确认入口执行恢复。

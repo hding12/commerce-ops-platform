@@ -197,7 +197,7 @@ class SQLitePublishedContentRepository:
                 source = plan.get('hero_recovery_source')
                 if (not source or plan.get('schema') != 'channel.hero_update.v1'
                         or plan.get('channel') != 'mercado_libre' or plan['status'] != 'PREVIEW'
-                        or len(plan['rows']) != 1 or plan['rows'][0]['status'] != 'READY'):
+                        or len(plan['rows']) != 1 or plan['rows'][0]['status'] != 'RECOVERY_READY'):
                     raise InvalidStateError('Recovery is not confirmable')
                 if plan['version'] != expected_version or now >= plan['expires_at']:
                     raise ConflictError('Recovery preview changed or expired')

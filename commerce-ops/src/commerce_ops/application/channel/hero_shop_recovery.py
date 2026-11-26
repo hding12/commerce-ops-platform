@@ -74,6 +74,8 @@ class HeroShopRecoveryService:
                 verified = h.gateway.verify(account,{**row,'prepared':row['recovery_prepared']},targets)
                 if verified.get('matches') is True:
                     return {'status':'ALREADY_APPLIED','plan_id':plan_id,'item_id':item_id,'sent':False}
+            # Old releases only confirm READY rows; recovery previews must remain inert after rollback.
+            row['status'] = 'RECOVERY_READY'
             now = h.clock()
             child = {'schema':SCHEMA,'plan_id':child_id,'product_key':product_key,'hero_version_id':original['hero_version_id'],
                 'account_key':account_key,'channel':'mercado_libre','status':'PREVIEW','version':1,

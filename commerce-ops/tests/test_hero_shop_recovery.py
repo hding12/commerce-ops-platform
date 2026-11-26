@@ -91,6 +91,7 @@ def test_drift_never_sends_or_releases_original_uncertainty(tmp_path,change):
 
 def test_second_preview_cannot_consume_second_recovery_or_normal_confirm(tmp_path):
     e, old, r=fixture(tmp_path); a=draft(e,old,r); b=draft(e,old,r,'preview-two')
+    assert a['rows'][0]['status']=='RECOVERY_READY'  # Old generic confirmations only accept READY.
     with pytest.raises(InvalidStateError): confirm(e,a,'normal-confirm')
     execute(r,a)
     with pytest.raises(ConflictError): execute(r,b,'confirm-two')
