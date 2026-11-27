@@ -13,13 +13,13 @@
 
 ## 实际连接地址与开通前提
 
-当前部署的机器API有意与公网浏览器入口隔离。公网HTTPS的`/machine/v1/*`返回404是预期行为；不要使用`https://commerce-ops.hding.uk/machine/v1/...`。通过既有SSH隧道访问本机`http://127.0.0.1:18081`，由隧道加密转发到服务器回环8081，仍是直接HTTP API，不需要浏览器。
+2026-11-27 用户授权开放公网HTTPS机器API，现已启用。直接HTTP调用使用：
 
 ```bash
-BASE_URL='http://127.0.0.1:18081'
+BASE_URL='https://commerce-ops.hding.uk'
 ```
 
-隧道建立与权限边界见[机器访问运行说明](operations.md#运营闭环)。保持隧道开启；不要将18081绑定到0.0.0.0，也不要直接转发FastAPI端口。
+公网`/machine/v1/*`经外层TLS代理转发至原回环机器代理，继续校验Bearer、角色、scope、幂等和写门禁；不使用网页登录Cookie或Basic Auth。旧SSH隧道`http://127.0.0.1:18081`仍可用，公网HTTP 8080不开放机器入口。现有`commerce-ops ops`命令仍限制回环URL；公网请使用curl或自己的HTTP客户端。
 
 接口部署不扩权现有Token。调用者需要一枚明确授权签发的Admin机器凭证，仅完成本页读写时需要`product.facts.read`、`product.facts.write`、`product.dimensions.write`三个scope。Admin角色本身不能替代scope；capabilities按凭证权限过滤，缺少两个写操作不代表代码未部署。新增凭证的签发结果和安全保存路径以实际交付为准，不能用部署记录代替签发记录。
 

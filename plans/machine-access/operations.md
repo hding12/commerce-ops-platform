@@ -1,5 +1,29 @@
 # 商品分类、渠道与库存机器访问操作
 
+## 2026-11-27：公网HTTPS机器入口（用户授权扩展）
+
+用户明确授权直接开放公网API。正式HTTPS站点的`/machine/v1/*`现可直接使用Bearer Token访问；本文后续“公网返回404/仅隧道”描述是初版边界，对本次批准的HTTPS站点不再适用。HTTP 8080保持404、8081保持回环监听，SSH限制不变，浏览器入口仍使用原登录认证。不新增scope，不签发或扩大旧凭证。
+
+外层系统Caddy（`/etc/caddy/Caddyfile`）在应用站点内使用以下结构，应用自己的Caddy模板不变；不得把机器路由转发到不带机器认证代理的FastAPI端口：
+
+```caddyfile
+@machine_api path /machine/v1/*
+handle @machine_api {
+    reverse_proxy 127.0.0.1:8081 {
+        header_up Host 127.0.0.1:8081
+        header_up -X-Authenticated-User
+        header_up -X-Commerce-Machine-Transport
+    }
+}
+handle {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+内部8081代理再次覆盖Host/transport并清除身份头，后端仍拒绝缺失/无效Bearer以及Cookie/Origin混入。只reload外层Caddy，不重启应用、不更改数据。变更前保存配置并运行caddy validate；回退移除上述机器分支，恢复原站点的`reverse_proxy 127.0.0.1:8080`，validate后reload。
+
+验收：正式HTTPS有效既有Token的capabilities成功；无Token和伪造身份头均401，有效Token混入Cookie返回403，浏览器页面未登录401。未发送商品或渠道写入。旧Token仍缺新写scope，这是权限状态，不是网络故障。现有ops客户端仅支持回环URL，公网直接使用curl/HTTP客户端；旧隧道继续可用。
+
 ## 能力边界
 
 详见 [界面与机器能力对照](catalog-ui-machine-parity.md)。本页示例名称、路径和地址均为无效占位或合成数据，不含真实凭证。客户端不读取生产数据根，不需要维护 CLI 的服务器权限。
