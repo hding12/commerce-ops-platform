@@ -61,8 +61,6 @@ def frontend_entry() -> dict[str, Any]:
         raise FrontendAssetsUnavailable
 
     visited: set[str] = set()
-    preloads: list[str] = []
-    styles: list[str] = []
 
     def visit(key: str) -> None:
         if key in visited:
@@ -81,22 +79,40 @@ def frontend_entry() -> dict[str, Any]:
         for asset in assets:
             _asset_path(root, asset)
         for item in css:
-            style = _asset_path(root, item)
-            if style not in styles:
-                styles.append(style)
+            _asset_path(root, item)
         for imported in imports:
             if not isinstance(imported, str):
                 raise FrontendAssetsUnavailable
             visit(imported)
-            imported_file = _asset_path(root, manifest[imported].get("file"))
-            if imported_file not in preloads:
-                preloads.append(imported_file)
+
         for imported in dynamic_imports:
             if not isinstance(imported, str):
                 raise FrontendAssetsUnavailable
             visit(imported)
 
+    # All reachable routes remain validated, but only static imports are eager.
+    # Vite loads dynamic chunks and their styles when the corresponding route opens.
     visit("index.html")
+    eager_seen: set[str] = set()
+    preloads: list[str] = []
+    styles: list[str] = []
+    entry_file = entry["file"]
+
+    def collect_eager(key: str) -> None:
+        if key in eager_seen:
+            return
+        eager_seen.add(key)
+        record = manifest[key]
+        for style in record.get("css", []):
+            if style not in styles:
+                styles.append(style)
+        for imported in record.get("imports", []):
+            collect_eager(imported)
+            imported_file = manifest[imported]["file"]
+            if imported_file != entry_file and imported_file not in preloads:
+                preloads.append(imported_file)
+
+    collect_eager("index.html")
     return {
         "entry": _asset_path(root, entry.get("file")),
         "styles": styles,

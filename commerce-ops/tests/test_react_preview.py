@@ -102,3 +102,35 @@ def test_react_preview_rejects_frontend_directory_symlink_escape(monkeypatch, tm
     with _client() as client:
         response = client.get("/preview/react", headers={X_AUTHENTICATED_USER: "viewer"})
     assert response.status_code == 503
+
+
+def test_lazy_route_assets_are_validated_but_not_loaded_in_initial_shell(monkeypatch, tmp_path: Path) -> None:
+    root = _build(tmp_path, {
+        "index.html": {"file": "assets/main.js", "isEntry": True, "css": ["assets/main.css"],
+                       "dynamicImports": ["page.js"]},
+        "page.js": {"file": "assets/page.js", "css": ["assets/page.css"], "imports": ["vendor.js"]},
+        "vendor.js": {"file": "assets/vendor.js", "css": ["assets/vendor.css"]},
+    })
+    for name in ("page.js", "page.css"):
+        (root / "frontend/assets" / name).write_text("/* synthetic lazy route */")
+    monkeypatch.setattr(frontend_assets, "STATIC_DIR", root)
+    assets = frontend_assets.frontend_entry()
+    assert assets["styles"] == ["assets/main.css"]
+    assert assets["preloads"] == []
+    # Lazy loading must not remove validation of missing or unsafe route files.
+    (root / "frontend/assets/page.js").unlink()
+    with _client() as client:
+        assert client.get("/preview/react", headers={X_AUTHENTICATED_USER: "viewer"}).status_code == 503
+
+
+def test_shared_import_is_eager_even_if_seen_first_under_lazy_route(monkeypatch, tmp_path: Path) -> None:
+    root = _build(tmp_path, {
+        "index.html": {"file": "assets/main.js", "isEntry": True, "imports": ["vendor.js"],
+                       "dynamicImports": ["page.js"]},
+        "page.js": {"file": "assets/main.js", "imports": ["vendor.js"]},
+        "vendor.js": {"file": "assets/vendor.js", "css": ["assets/vendor.css"], "imports": ["index.html"]},
+    })
+    monkeypatch.setattr(frontend_assets, "STATIC_DIR", root)
+    assets = frontend_assets.frontend_entry()
+    assert assets["styles"] == ["assets/vendor.css"]
+    assert assets["preloads"] == ["assets/vendor.js"]
