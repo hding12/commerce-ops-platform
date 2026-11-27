@@ -17,6 +17,7 @@ import dataclasses
 import json
 
 import pytest
+import runtime.v2_product_store as revision_store
 
 from core.v2 import (
     DEFAULT_KEY,
@@ -999,6 +1000,44 @@ def test_decode_product_revision_documents_roundtrip() -> None:
         assert again.media_manifest_json == content.media_manifest_json
         assert again.referenced_blob_sha256s == \
             content.referenced_blob_sha256s
+
+
+def test_decode_documents_validates_each_document_once(monkeypatch) -> None:
+    content = encode_product_revision(media_product())
+    calls = {"product": 0, "manifest": 0, "cross": 0}
+    original_product = revision_store._validate_product_document
+    original_manifest = revision_store._validate_manifest_document
+    original_cross = revision_store._check_cross_consistency
+
+    def validate_product(raw):
+        calls["product"] += 1
+        return original_product(raw)
+
+    def validate_manifest(raw):
+        calls["manifest"] += 1
+        return original_manifest(raw)
+
+    def check_cross(*args):
+        calls["cross"] += 1
+        return original_cross(*args)
+
+    monkeypatch.setattr(revision_store, "_validate_product_document",
+                        validate_product)
+    monkeypatch.setattr(revision_store, "_validate_manifest_document",
+                        validate_manifest)
+    monkeypatch.setattr(revision_store, "_check_cross_consistency", check_cross)
+
+    assert decode_product_revision_documents(
+        content.product_json, content.media_manifest_json) == media_product()
+    assert calls == {"product": 1, "manifest": 1, "cross": 1}
+
+
+def test_decode_documents_preserves_manifest_error_priority() -> None:
+    # 两份输入都坏时，维持旧路径先解析 manifest 的既有错误优先级。
+    with pytest.raises(InvalidArgumentError) as exc:
+        decode_product_revision_documents(b"not-json", b"not-json")
+    assert exc.value.field == "media_manifest_json"
+    assert reason_of(exc.value) == "malformed_json"
 
 
 def test_decode_documents_no_media_empty_referenced() -> None:

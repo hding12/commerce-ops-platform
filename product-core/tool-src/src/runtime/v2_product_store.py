@@ -52,8 +52,8 @@ S2-03B 追加**存储读取入口**（仍纯内存，无 I/O）：
   **由已严格校验 manifest 的排序去重 blob 键派生**，不接受调用方提供或覆盖，
   commerce-ops 侧不得重复解析 manifest 或信任调用方引用列表。
 - ``decode_product_revision_documents(product_json, media_manifest_json)``：
-  文档直接 decode 为 ``core.v2 Product``（重建后走与 ``decode_product_revision``
-  相同的防御性重校验）。
+  文档直接 decode 为 ``core.v2 Product``；manifest 优先校验，再各验证一次
+  Product 与两份文档的一致性，不构造中间 Revision 内容对象。
 """
 
 from __future__ import annotations
@@ -485,13 +485,17 @@ def decode_product_revision_documents(
         product_json: bytes, media_manifest_json: bytes) -> Product:
     """只凭 product.json 与 media-manifest.json 两份文档 decode 为 Product。
 
-    先经 ``revision_content_from_documents`` 重建内容（manifest 派生
-    referenced），再走 ``decode_product_revision`` 的防御性重校验；任何
-    坏文档 / product_key / blob 集合 / 逐 sha filename 不一致 fail-closed。
+    按既有错误优先级先校验 manifest，再严格校验 Product 文档并核对
+    product_key、blob 集合及逐 sha filename 一致性。manifest 的有序 blob 键
+    直接作为 referenced 参与一致性校验，避免为该只读入口重复解析 Product。
+    Revision 内容构造器及 ``decode_product_revision`` 保持各自完整的防御校验。
     """
-    content = revision_content_from_documents(
-        product_json, media_manifest_json)
-    return decode_product_revision(content)
+    manifest_key, filenames_by_sha = _validate_manifest_document(
+        media_manifest_json)
+    product = _validate_product_document(product_json)
+    _check_cross_consistency(product, manifest_key, filenames_by_sha,
+                             tuple(filenames_by_sha))
+    return product
 
 
 __all__ = [
