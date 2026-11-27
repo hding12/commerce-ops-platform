@@ -225,3 +225,5 @@ avoid unnecessary secondary labels and descriptions. let the layout do the expla
 2026-11-25 用户批准已定稿主图版本更新已有 ML User Product / Paris 刊登：原界面选择店铺并明确确认，仅替换主图并保留详情图及其他业务字段；完整作用范围、SKU/包装、指纹、持久 claim、幂等、审计与 UNKNOWN 保护保留，回读核验后按 listing 记录使用版本、店铺去重。Publisher/Admin 浏览器入口，旧机器 scope 不扩展；见 [主图更新合同](plans/2026-11-25-hero-shop-update.md)。
 
 2026-11-25 用户进一步批准主图更新机机能力及部署：独立 channel.hero.read/draft/execute，读取 Viewer 以上、预览与执行 Publisher/Admin；共用原界面 Application、受限机器代理、CAS、幂等、审计和 UNKNOWN，旧凭证不扩权，独立签发受限凭证。见 [机机对照](plans/machine-access/2026-11-25-hero-shop-update.md)。
+
+2026-11-27 用户批准正式商品 Product/Style 的13项事实写入及现有 Variant 的 color/size 原地纠正：独立 Admin `product.facts.write` / `product.dimensions.write` scope，旧凭证不扩权；保留稳定ID、SKU及生成basis快照，当前维度可与生成快照不同，维度唯一性、CAS、Mutation/Revision、幂等、维护门禁与审计保持。只纠正同一实物商品资料，不自动改库存或渠道。见 [限定合同与调用说明](plans/machine-access/2026-11-27-product-facts-dimensions-write.md)。

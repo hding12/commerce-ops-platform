@@ -1117,10 +1117,10 @@ class ProductStructureService:
                 source_basis = source_assignment.basis
                 basis = SkuGenerationBasis(
                     style_key=source_basis.style_key,
-                    color=source_basis.color,
+                    color=source.dimensions.color,
                     size=size,
                     style_code=source_basis.style_code,
-                    color_code=source_basis.color_code,
+                    color_code=_code(source.dimensions.color, "color", tuple(basis_holders)),
                     size_code=_code(size, "size", tuple(basis_holders)),
                 )
                 basis_holders.append(SimpleNamespace(basis=basis))

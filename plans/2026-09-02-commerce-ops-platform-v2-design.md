@@ -257,6 +257,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 - 2026-09-21 用户确认的显示名称补充：Variant 可保存独立的 es-CL 显示名称，审核名经人工确认后进入新 Revision；历史 Revision 缺省该字段时回退维度标签，不重写历史 JSON。显示名称与永久 variant_key/internal_sku 分离。同一 Product 内 Style 名称唯一，同一 Style 内 Variant 显示名称唯一（Unicode NFKC、去首尾与合并空白、casefold 后比较，保留重音区别）；编辑提交实施校验，历史数据仍可读取。名称不同不能绕过既有 Style+Color+Size 身份唯一规则。
 - 已入库商品可从详情页新增 Style/Variant：新款式连同首个 Variant 提交，新增 SKU 与新 Revision、Mutation journal、审计原子保存并可启动恢复。现有 SKU/库存/渠道关联不变，新 SKU 初始库存为零。VLM 只提供选定图片的可编辑命名建议，用户确认后才创建。
 
+- 2026-11-27 用户批准同一实物商品的 color/size 资料原地纠正：稳定 Variant/SKU 身份及首次生成 sku_basis 不变，当前 dimensions 写入新 Revision；生成快照不再要求等于当前颜色/尺码，仍校验活动维度唯一性。该例外不代表可把不同实物库存替换到旧SKU，不自动修改渠道或库存；受控API与新scope见 [事实与维度写入合同](machine-access/2026-11-27-product-facts-dimensions-write.md)。
 - 身份纠错：Style/Color/Size 实际值变化视为新的可库存商品；原 Variant/SKU 归档并新建正确 Variant/SKU；库存用成对 `SKU_RECLASSIFY_OUT` / `SKU_RECLASSIFY_IN` 流水转移，数量相等并共享同一操作号；已发布渠道记录不自动迁移，须新建渠道更新计划。翻译、显示标签、别名修正不改变身份与 SKU。
 - 归档后重新销售相同 Style+Color+Size 时恢复原 Variant 与原 SKU（保留库存流水、成本历史、渠道 Listing 与审计关系）；同一 Product 内禁止同时存在两个相同活动 Variant；首个基础 Style 永久保持基础身份。
 

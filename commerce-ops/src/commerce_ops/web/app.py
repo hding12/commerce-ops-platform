@@ -172,6 +172,8 @@ from .api.product_text_fields import (
     ProductTextFieldsApiService,
     create_product_text_fields_router,
 )
+from .api.product_facts_write import ProductFactsWriteApiService, create_product_facts_write_router
+from .api.product_variant_dimensions import ProductVariantDimensionsApiService, create_product_variant_dimensions_router
 from .api.size_measurements import (
     SizeMeasurementsApiService,
     create_size_measurements_router,
@@ -589,6 +591,8 @@ def create_app(
     product_structure: ProductStructureApiService | None = None,
     source_description: SourceDescriptionApiService | None = None,
     product_text_fields: ProductTextFieldsApiService | None = None,
+    product_facts_write: ProductFactsWriteApiService | None = None,
+    product_variant_dimensions: ProductVariantDimensionsApiService | None = None,
     size_measurements: SizeMeasurementsApiService | None = None,
     product_management: Any | None = None,
     intake_notes: Any | None = None,
@@ -730,6 +734,14 @@ def create_app(
     _validate_product_structure_composition(product_structure)
     _validate_source_description_composition(source_description)
     _validate_product_text_fields_composition(product_text_fields)
+    for field, service, protocol in (
+        ("product_facts_write", product_facts_write, ProductFactsWriteApiService),
+        ("product_variant_dimensions", product_variant_dimensions, ProductVariantDimensionsApiService),
+    ):
+        if service is not None and not isinstance(service, protocol):
+            raise ConfigurationError("invalid product mutation service",
+                details={"field": field, "reason": "dependency_invalid"})
+
     _validate_size_measurements_composition(size_measurements)
     for service_name, service in (("product_management", product_management), ("intake_notes", intake_notes)):
         if service is not None and not all(callable(getattr(service, method, None)) for method in ("get", "update")):
@@ -793,6 +805,8 @@ def create_app(
     app.state.product_structure = product_structure
     app.state.source_description = source_description
     app.state.product_text_fields = product_text_fields
+    app.state.product_facts_write = product_facts_write
+    app.state.product_variant_dimensions = product_variant_dimensions
     app.state.size_measurements = size_measurements
     app.state.product_management = product_management
     app.state.intake_notes = intake_notes
@@ -807,6 +821,10 @@ def create_app(
         app.include_router(create_product_structure_router(product_structure))
     if source_description is not None:
         app.include_router(create_source_description_router(source_description))
+    if product_facts_write is not None:
+        app.include_router(create_product_facts_write_router(product_facts_write))
+    if product_variant_dimensions is not None:
+        app.include_router(create_product_variant_dimensions_router(product_variant_dimensions))
     if product_text_fields is not None:
         app.include_router(create_product_text_fields_router(product_text_fields))
     if size_measurements is not None:

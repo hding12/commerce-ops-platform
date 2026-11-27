@@ -92,6 +92,35 @@ def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | N
             "source_description": {"type": ["string", "null"]},
             "change_reason": {"type": "string", "minLength": 1},
         }, "required": ["expected_revision_id", "source_description", "change_reason"]}
+    if operation.name == "products.facts_update":
+        from commerce_ops.application.intake.generic_adapter import GENERIC_FACT_PRIMARY_FIELDS
+        common = {
+            "expected_revision_id": {"type": "string", "minLength": 1},
+            "key": {"type": "string", "enum": [row[0] for row in GENERIC_FACT_PRIMARY_FIELDS]},
+            "state": {"type": "string", "const": "value"},
+            "value": {"type": "object", "additionalProperties": False,
+                "properties": {"value": {"type": "string", "minLength": 1},
+                               "locale": {"type": "string", "const": "es-CL"}},
+                "required": ["value", "locale"]},
+            "change_reason": {"type": "string", "minLength": 1},
+        }
+        return {"oneOf": [
+            {"type": "object", "additionalProperties": False,
+             "properties": {**common, "target": {"const": "product", "type": "string"}},
+             "required": [*common, "target"]},
+            {"type": "object", "additionalProperties": False,
+             "properties": {**common, "target": {"const": "style", "type": "string"},
+                            "style_id": {"type": "string", "minLength": 1}},
+             "required": [*common, "target", "style_id"]},
+        ]}
+    if operation.name == "products.variant_dimensions_update":
+        return {"type": "object", "additionalProperties": False, "properties": {
+            "expected_revision_id": {"type": "string", "minLength": 1},
+            "dimensions": {"type": "object", "additionalProperties": False, "minProperties": 1,
+                "properties": {"color": {"type": ["string", "null"], "minLength": 1},
+                               "size": {"type": ["string", "null"], "minLength": 1}}},
+            "change_reason": {"type": "string", "minLength": 1},
+        }, "required": ["expected_revision_id", "dimensions", "change_reason"]}
     if operation.name == "products.text_fields_update":
         return {"type": "object", "additionalProperties": False, "properties": {
             "expected_revision_id": {"type": "string", "minLength": 1},

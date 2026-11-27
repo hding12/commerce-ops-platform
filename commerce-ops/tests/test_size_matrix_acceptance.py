@@ -7,6 +7,9 @@ import pytest
 from commerce_ops.application.contracts.errors import CommerceOpsError, InvalidStateError
 from commerce_ops.application.inventory import InventoryAdjustmentLine, InventoryAdjustmentRequest, MovementType
 from commerce_ops.application.product.structure import SizeConfigurationCommand, SizeVariantsCommand
+from commerce_ops.application.product.variant_dimensions import VariantDimensionsCommand
+from commerce_ops.cli.product_fact_mutations_composition import build_product_fact_mutation_services
+from commerce_ops.cli.intake_settings import load_intake_product_types
 from core.v2 import Product, Style, Variant, VariantDims, MediaRef
 from test_product_size_variants import _fixture, _context
 from support.product_catalog_browser_fixture import (
@@ -52,6 +55,30 @@ def matrix_fixture(tmp_path, monkeypatch, *, real_hero=False):
         sizes=("s-m", "l-xl"), hero_version_id="hero-source",
     ), _context("seed-old-24"))
     return runtime, service, variants, expanded
+
+
+def test_expand_sizes_uses_corrected_current_color_not_sku_basis(tmp_path, monkeypatch):
+    runtime, service, sources, expanded = matrix_fixture(tmp_path, monkeypatch)
+    _, dimensions_service = build_product_fact_mutation_services(runtime, load_intake_product_types())
+    source = sources[0]
+    result = dimensions_service.update(VariantDimensionsCommand(
+        product_key="grid-shirt", variant_id=source.variant_id,
+        expected_revision_id=expanded.mutation.revision_id,
+        dimensions={"color": "morado"}, change_reason="Corregir color sintético",
+    ), _context("correct-color-before-expand"))
+    expanded_again = service.expand_sizes(SizeVariantsCommand(
+        product_key="grid-shirt", expected_revision_id=result.mutation.revision_id,
+        source_variant_ids=(source.variant_id,), sizes=("xxl",),
+        hero_version_id=expanded.hero_version_id,
+    ), _context("expand-after-color-correction"))
+    created = [item for item in expanded_again.assignments if item.source_variant_id == source.variant_id]
+    assert len(created) == 1
+    current = service._reader.get("grid-shirt", expanded_again.mutation.revision_id)
+    new_variant = next(v for s in current.styles for v in s.variants if v.variant_id == created[0].variant_id)
+    assert new_variant.dimensions.color == "morado"
+    allocation = service._sku.get_product_allocation("grid-shirt")
+    basis = next(item.basis for item in allocation.assignments if item.variant_id == created[0].variant_id)
+    assert basis.color == "morado"
 
 
 def one_size_fixture(tmp_path, monkeypatch):

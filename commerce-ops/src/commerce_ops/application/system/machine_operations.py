@@ -374,6 +374,8 @@ MACHINE_OPERATIONS: tuple[MachineOperation, ...] = (
         effect="business_write"),
     _op("products.source_description", "GET", "/products/{product_key}/source-description", "product-source-description:get", "product.source.read", Capability.READ),
     _op("products.source_description_update", "POST", "/products/{product_key}/source-description", "product-source-description:update", "product.source.write", Capability.ADMIN, effect="business_write"),
+    _op("products.facts_update", "POST", "/products/{product_key}/structure/facts", "product-facts:write", "product.facts.write", Capability.ADMIN, effect="business_write"),
+    _op("products.variant_dimensions_update", "POST", "/products/{product_key}/variants/{variant_id}/dimensions", "product-variant-dimensions:update", "product.dimensions.write", Capability.ADMIN, effect="business_write"),
     _op("products.text_fields_update", "POST", "/products/{product_key}/text-fields", "product-text-fields:update", "product.text.write", Capability.ADMIN, effect="business_write"),
     _op("products.management_get", "GET", "/products/{product_key}/management", "product-management:get", "product.archive", Capability.READ),
     _op("products.management_archive", "POST", "/products/{product_key}/management", "product-management:update", "product.archive", Capability.PRODUCT_WRITE,

@@ -62,6 +62,8 @@ def web_execution_context(request: Request) -> ExecutionContext:
             "product.media.write": frozenset({Capability.PRODUCT_WRITE}),
             "product.source.write": frozenset({Capability.PRODUCT_WRITE, Capability.ADMIN}),
             "product.text.write": frozenset({Capability.PRODUCT_WRITE, Capability.ADMIN}),
+            "product.facts.write": frozenset({Capability.PRODUCT_WRITE, Capability.ADMIN}),
+            "product.dimensions.write": frozenset({Capability.PRODUCT_WRITE, Capability.ADMIN}),
             "product.archive": frozenset({Capability.PRODUCT_WRITE}),
             "inventory.cost.write": frozenset({Capability.PRICING_WRITE}),
             "channel.link.read": frozenset({Capability.ADMIN}),

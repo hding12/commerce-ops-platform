@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from decimal import Decimal
 from hashlib import sha256
 
@@ -1625,19 +1625,24 @@ def test_barrier_internal_sku_is_never_generated_nor_reverse_derived() -> None:
     # (1) 只给 internal_sku 字符串不足以构造 SkuRef：basis 是必填事实快照。
     with pytest.raises(TypeError):
         SkuRef(internal_sku="CZD-0001-AZUL-S")  # type: ignore[call-arg]
-    # (2) basis 与 Variant 身份不一致 → 构造期 sku_basis_mismatch（fail-closed）。
+    # (2) basis 保存生成时快照；当前颜色可修正而不改 SKU 或 basis。
     variant = Variant(
         "v-x", "x-azul-s", dimensions=dims(color="azul", size="s"),
         fields={"nivel_compresion": fv(
             FieldState.VALUE, EnumValue("media", "Compresión media"))},
         sku=SkuRef("CZD-0001-AZUL-S",
-                   basis=SkuBasis(style_key="corto", color="rojo",
+                   basis=SkuBasis(style_key=DEFAULT_KEY, color="rojo",
                                   size="s")))
-    style = Style("s-x", "corto", name=es("Corte corto"), variants=(variant,))
+    style_fixture = Style("s-x", DEFAULT_KEY, name=es("Corte corto"), variants=(variant,))
+    product_with_historical_basis = Product(product_id="p-x", product_key="x",
+        product_type_key="ai-unclassified", adapter_version="0.3.0", name=es("X"), styles=(style_fixture,))
+    assert product_with_historical_basis.styles[0].variants[0].sku.basis.color == "rojo"
+    wrong_style_variant = replace(variant, sku=SkuRef("CZD-0001-AZUL-S",
+        basis=SkuBasis(style_key="corto", color="rojo", size="s")))
     with pytest.raises(ValidationFailedError) as exc:
-        Product(product_id="p-x", product_key="x",
-                product_type_key="calzas_deportivas",
-                adapter_version="1.0.0", name=es("X"), styles=(style,))
+        Product(product_id="p-x", product_key="x", product_type_key="ai-unclassified",
+            adapter_version="0.3.0", name=es("X"),
+            styles=(Style("s-x", DEFAULT_KEY, name=es("Corte corto"), variants=(wrong_style_variant,)),))
     codes = [issue.code for issue in exc.value.issues]
     assert "sku_basis_mismatch" in codes
     # (3) canonical 反序列化：缺 basis 的 sku 节点（纯字符串）fail-closed。

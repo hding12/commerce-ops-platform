@@ -79,3 +79,6 @@
 - `variant_keys` dict 仍由调用方（上游）决定映射策略，product-core 不感知
 - `media` 参数中带 `variant_key` 的图片会被 publish_create 分组为不同的 COLOR 变体
 - `--media` 格式：`path|variant_key|sub_role`，variant_key 为 None 时图片归属 listing 级别
+
+## 正式变体维度纠正
+2026-11-27 用户批准同一实物商品在保留 variant_id、variant_key、internal_sku 和首次 SKU basis 快照的情况下更新当前 color/size。旧 Revision 不改，当前维度与历史basis允许不同，style_key一致性及活动维度唯一性继续校验。仅经平台窄Mutation入口执行，不直接写存储；见 [合同](../plans/machine-access/2026-11-27-product-facts-dimensions-write.md)。

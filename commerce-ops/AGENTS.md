@@ -81,3 +81,5 @@ Paris 新内容计划和正常发布图片的官方 API 切换遵循 [2026-11-21
 2026-11-25 用户进一步批准主图更新机机能力及部署：独立 channel.hero.read/draft/execute，读取 Viewer 以上、预览与执行 Publisher/Admin；共用原界面 Application、受限机器代理、CAS、幂等、审计和 UNKNOWN，旧凭证不扩权，独立签发受限凭证。见 [机机对照](../plans/machine-access/2026-11-25-hero-shop-update.md)。
 
 2026-11-26 用户批准单条 ML 主图 UNKNOWN 人工恢复：独立 CLI Admin 预览/确认，绑定原请求与最新完整 UP 快照，原子转交锁并保留历史，最多新增一次发送；已生效跳过，异常仍锁定。旧机器 scope 与通用 UNKNOWN 保护不变，见[主图合同](../plans/2026-11-25-hero-shop-update.md#2026-11-26-已批准的单条人工恢复)。
+
+2026-11-27 用户批准正式商品 Product/Style 的13项事实写入及现有 Variant 的 color/size 原地纠正：独立 Admin `product.facts.write` / `product.dimensions.write` scope，旧凭证不扩权；保留稳定ID、SKU及生成basis快照，当前维度可与生成快照不同，维度唯一性、CAS、Mutation/Revision、幂等、维护门禁与审计保持。只纠正同一实物商品资料，不自动改库存或渠道。见 [限定合同与调用说明](../plans/machine-access/2026-11-27-product-facts-dimensions-write.md)。

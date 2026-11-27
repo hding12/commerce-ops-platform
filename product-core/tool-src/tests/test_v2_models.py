@@ -691,7 +691,7 @@ def test_sku_reference_is_frozen_and_readonly() -> None:
     assert isinstance(ref.basis, SkuBasis)
 
 
-def test_sku_basis_must_match_variant_identity() -> None:
+def test_sku_basis_is_historical_snapshot_and_style_key_still_matches() -> None:
     p = product(styles=(style(
         variants=(variant(
             "v-1", "v1", dimensions=dims(color="azul", size="m"),
@@ -701,20 +701,27 @@ def test_sku_basis_must_match_variant_identity() -> None:
     ),))
     assert p.styles[0].variants[0].sku is not None
 
+    # A dimensions correction does not rewrite the SKU identity or its basis.
+    corrected = product(styles=(style(
+        variants=(variant(
+            "v-1", "v1", dimensions=dims(color="negro", size="m"),
+            sku_ref=sku("CAL-0001-AZO-UNI", style_key=DEFAULT_KEY,
+                        color="azul", size="m"),
+        ),),
+    ),))
+    assert corrected.styles[0].variants[0].sku.basis.color == "azul"
     err = None
     try:
-        product(styles=(style(
-            variants=(variant(
-                "v-1", "v1", dimensions=dims(color="azul", size="m"),
-                sku_ref=sku("CAL-0001-AZO-UNI", style_key=DEFAULT_KEY,
-                            color="negro", size="m"),
-            ),),
-        ),))
+        product(styles=(style(variants=(variant(
+            "v-1", "v1", dimensions=dims(color="azul", size="m"),
+            sku_ref=sku("CAL-0001-AZO-UNI", style_key="not-default",
+                        color="azul", size="m"),
+        ),)),))
     except ValidationFailedError as exc:
         err = exc
     assert err is not None
     assert "sku_basis_mismatch" in issue_codes(err)
-    assert issue_fields(err)[0] == "styles[0].variants[0].sku.basis.color"
+    assert issue_fields(err)[0] == "styles[0].variants[0].sku.basis.style_key"
 
 
 def test_sku_reference_does_not_participate_in_identity_generation() -> None:

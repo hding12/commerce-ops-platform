@@ -1088,12 +1088,9 @@ def _validate_structure(
                 if basis.style_key != s.style_key:
                     add(f"{v_path}.sku.basis.style_key", "sku_basis_mismatch",
                         "sku basis style key must match the owning style")
-                if basis.color != v.dimensions.color:
-                    add(f"{v_path}.sku.basis.color", "sku_basis_mismatch",
-                        "sku basis color must match the variant dimension")
-                if basis.size != v.dimensions.size:
-                    add(f"{v_path}.sku.basis.size", "sku_basis_mismatch",
-                        "sku basis size must match the variant dimension")
+                # SKU basis records the facts used when the stable SKU identity
+                # was first generated. Dimensions may be corrected in place;
+                # keep the historical basis as an immutable snapshot.
         # 层级覆盖：活动 Style 必须有 ≥1 活动 Variant；归档 Style 的子状态由
         # 父级遮蔽，不受此约束。
         if (s.status is ItemStatus.ACTIVE and s.variants
