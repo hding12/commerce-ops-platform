@@ -67,8 +67,17 @@ def _check_media_regroup(product, style, old, new, hero_repository):
     if old_group == new_group:
         return
     groups={old_group,new_group}
-    if groups.intersection(style.shared_detail_media):
-        raise ConflictError("color change requires shared media regrouping",details={"reason":"shared_media_regroup_required"})
+    # Style projects the effective shared list onto each Variant. Carry that
+    # immutable ordered list into the corrected colour; the original group and
+    # all its other members stay untouched. Never overwrite a destination list.
+    destination = style.shared_detail_media.get(new_group)
+    neighbours = tuple(v for v in style.variants
+        if v.variant_id != old.variant_id and v.status is ItemStatus.ACTIVE
+        and media_group_id(style.style_id, v) == new_group)
+    if ((destination is not None and destination != old.detail_media_refs)
+            or any(v.detail_media_refs != old.detail_media_refs for v in neighbours)):
+        raise ConflictError("target colour group has different detail images",
+            details={"reason":"shared_media_target_conflict"})
     for hero in hero_repository.list(product.product_key):
         if any(getattr(binding,"media_group_id",None) in groups for binding in getattr(hero,"group_bindings",())):
             raise ConflictError("color change requires hero media regrouping",details={"reason":"shared_media_regroup_required"})

@@ -3,7 +3,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
-from core.v2 import ProductStatus, VariantDims
+from core.v2 import ProductStatus, VariantDims, MediaRef
 from core.v2.media_identity import media_group_id
 from commerce_ops.application.contracts import Role, PermissionDeniedError
 from commerce_ops.application.contracts.errors import CommerceOpsError
@@ -71,11 +71,12 @@ def test_shared_hero_added_after_preflight_blocks_at_lock_time(tmp_path, monkeyp
     assert runtime.revision_metadata_repository.latest(product.product_key).revision_id == "dimensions-r1"
 
 
-@pytest.mark.parametrize("tamper", ["name", "sku"])
+@pytest.mark.parametrize("tamper", ["name", "sku", "detail_media_refs"])
 def test_dimensions_precondition_rejects_non_dimension_changes(tmp_path, monkeypatch, tamper):
     runtime, service, product, old = _fixture(tmp_path, monkeypatch)
     changed = replace(old, dimensions=VariantDims("verde", "s"))
     malicious = replace(changed, name="Nombre ajeno") if tamper == "name" else replace(changed, sku=None)
+    if tamper == "detail_media_refs": malicious = replace(changed, detail_media_refs=(MediaRef("c"*64),))
     variant_list = tuple(malicious if v.variant_id == old.variant_id else v for v in product.styles[0].variants)
     bad_product = replace(product, styles=(replace(product.styles[0], variants=variant_list),))
     snapshot = service.snapshots.make_snapshot(bad_product, "malicious-snapshot")
@@ -86,16 +87,14 @@ def test_dimensions_precondition_rejects_non_dimension_changes(tmp_path, monkeyp
     assert error.value.details["reason"] == "dimensions_scope_violation"
 
 
-def test_size_only_change_with_no_color_protects_shared_group(tmp_path, monkeypatch):
+def test_size_only_change_with_no_color_preserves_empty_shared_images(tmp_path, monkeypatch):
     _, _, product, old = _fixture(tmp_path, monkeypatch)
     style = product.styles[0]
     before = replace(old, dimensions=VariantDims(None, "s"))
     after = replace(before, dimensions=VariantDims())
     group = media_group_id(style.style_id, before)
     style = replace(style, shared_detail_media={group: ()})
-    with pytest.raises(CommerceOpsError) as error:
-        _check_media_regroup(product, style, before, after, SimpleNamespace(list=lambda key: ()))
-    assert error.value.details["reason"] == "shared_media_regroup_required"
+    _check_media_regroup(product, style, before, after, SimpleNamespace(list=lambda key: ()))
 
 
 def test_completed_dimensions_replay_survives_later_shared_media_changes(tmp_path, monkeypatch):

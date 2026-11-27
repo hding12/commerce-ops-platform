@@ -69,7 +69,8 @@ facts `color` 只修改文字事实，不修改变体维度；facts `medidas` �
 - 使用同一个variant_id，不新增变体，不重命名variant_key或internal_sku，不调整库存或既有渠道刊登。
 - SKU basis是首次生成时的快照，原样保留；当前维度在新Revision中修改，旧Revision不改。域模型不再要求当前color/size与历史basis相同，但style_key一致性、DEFAULT限制、维度校验和同款活动身份唯一约束仍保留。
 - 这是同一实物商品的资料纠正；不是用现有SKU替换另一种实物库存。实物换货/库存重分类仍走原流程。
-- 安全限制：如果维度改变会改变图片分组，且原组或目标组存在共享详情图/任一版本共享主图绑定，返回409 `shared_media_regroup_required`，整笔不写入。需要先经媒体管理入口明确处理分组，不能通过新建SKU绕过；本次不自动重绑或改写历史主图版本。普通按variant_id绑定的图片不受影响。
+- 2026-11-27 用户要求的A3共享详情图自动拆组：改色时保留目标变体当前有效详情图的全部引用和顺序，原共享组及其他变体不变。新颜色没有共享图集时，详情图成为该变体独立引用，`shared_detail_media=false`；不复制图片文件、不重新上传。若目标颜色已有共享图且列表完全一致，沿用目标组；若目标组或同色活动变体的图片列表不同，409 `shared_media_target_conflict`，整笔不写入。
+- 共享主图保护仍保留：任何主图版本在原组/目标组存在共享绑定时，409 `shared_media_regroup_required`。此次仅处理共享详情图，不修改主图版本或店铺图片。普通按variant_id绑定的主图不受影响。
 - 组合、按variant_id绑定的主图等稳定引用保留；旧发布计划快照保持冻结，渠道内容不会自动更新。当前维度变更会使依赖旧Product Revision的计划需要重新核对。
 
 ## 机器调用示例
@@ -92,3 +93,18 @@ curl --fail-with-body --silent --show-error \
 ## 发布兼容性
 
 代码不迁移或重写已有数据。但首次成功维度纠正后，当前维度可能不同于SKU生成basis，本次之前的严格校验版本不能读取这样的新Revision。因此不能将后续回滚视作任意旧代码的兼容回滚；发布时须保留支持此快照语义的回滚代码，或先制定受控前向修复，不得用旧备份覆盖新业务数据。本次实现提交不等于已上线或已给现有机器凭证新增scope。
+
+
+## 已有共享详情图的改色调用
+
+仍使用上述dimensions POST及`product.dimensions.write`，不需要新增scope或先调用detail-media/actions。单次Mutation同时保存维度和保留后的详情图引用，CAS/幂等/审计/维护门禁不变。每次成功读取新的revision_id后再修改下一变体。颜色组身份仍按款式与颜色计算；本次没有增加永久独立分组字段，也不提供A1单独detach接口。
+
+```json
+{
+  "expected_revision_id": "<最新revision_id>",
+  "dimensions": {"color": "azul marino"},
+  "change_reason": "Corrección de color conservando las imágenes actuales"
+}
+```
+
+不会自动重跑之前失败的业务请求。只有安装此补丁的服务才支持上述自动保留行为；部署验收记录与代码提交分开记录。

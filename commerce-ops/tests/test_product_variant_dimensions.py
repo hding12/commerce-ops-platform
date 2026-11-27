@@ -90,3 +90,58 @@ def test_color_change_rejects_shared_media_group_binding_but_allows_variant_medi
         _check_media_regroup(p,style,old,changed,SimpleNamespace(list=lambda key:(hero,)))
     assert err.value.details["reason"]=="shared_media_regroup_required"
     _check_media_regroup(p,style,old,changed,SimpleNamespace(list=lambda key:()))
+
+
+@pytest.mark.parametrize("with_sibling", [False, True])
+def test_shared_detail_color_correction_detaches_without_changing_images(tmp_path,monkeypatch,with_sibling):
+    from core.v2 import MediaRef
+    runtime,service,p,old=_fixture(tmp_path,monkeypatch)
+    refs=(MediaRef('a'*64,'one.png'),MediaRef('b'*64,'two.png'))
+    group=media_group_id('st',old)
+    sibling=Variant('v3','rojo-m',dimensions=VariantDims('rojo','m'))
+    shared=replace(p,styles=(replace(p.styles[0],variants=(*p.styles[0].variants,*((sibling,) if with_sibling else ())),shared_detail_media={group:refs}),))
+    _seed_revision(runtime,shared,revision_id='shared-r1',revision_number=2,parent_revision_id='dimensions-r1')
+    command=_cmd(shared,{'color':'verde'},'shared-r1')
+    result=service.update(command,_ctx('shared-correct-once'))
+    reader=ProductCoreRevisionAdapter(runtime.revision_files)
+    current=reader.get(p.product_key,result.mutation.revision_id)
+    before=reader.get(p.product_key,'shared-r1')
+    changed=next(v for v in current.styles[0].variants if v.variant_id=='v1')
+    assert changed.detail_media_refs==refs and changed.sku==old.sku
+    assert changed.dimensions==VariantDims('verde','s')
+    assert media_group_id('st',changed) not in current.styles[0].shared_detail_media
+    assert current.styles[0].shared_detail_media==before.styles[0].shared_detail_media
+    assert tuple(v for v in current.styles[0].variants if v.variant_id!='v1')==tuple(v for v in before.styles[0].variants if v.variant_id!='v1')
+    assert service.update(command,_ctx('shared-correct-once')).mutation.replayed
+    assert reader.get(p.product_key,'shared-r1')==before
+
+
+@pytest.mark.parametrize('target_shared',[False,True])
+def test_target_colour_images_conflict_is_not_overwritten(tmp_path,monkeypatch,target_shared):
+    from core.v2 import MediaRef
+    runtime,service,p,old=_fixture(tmp_path,monkeypatch)
+    source=(MediaRef('a'*64),);target=(MediaRef('b'*64),)
+    other=replace(p.styles[0].variants[2],dimensions=VariantDims('verde','m'),detail_media_refs=target)
+    groups={media_group_id('st',old):source}
+    if target_shared:groups[media_group_id('st',other)]=target
+    shared=replace(p,styles=(replace(p.styles[0],variants=(p.styles[0].variants[0],old,other),shared_detail_media=groups),))
+    _seed_revision(runtime,shared,revision_id='target-r1',revision_number=2,parent_revision_id='dimensions-r1')
+    with pytest.raises(CommerceOpsError) as error:
+        service.update(_cmd(shared,{'color':'verde'},'target-r1'),_ctx('conflicting-group'))
+    assert error.value.details['reason']=='shared_media_target_conflict'
+    assert runtime.revision_metadata_repository.latest(p.product_key).revision_id=='target-r1'
+
+
+def test_equal_target_shared_images_are_preserved(tmp_path,monkeypatch):
+    from core.v2 import MediaRef
+    runtime,service,p,old=_fixture(tmp_path,monkeypatch)
+    refs=(MediaRef('a'*64),MediaRef('b'*64))
+    other=replace(p.styles[0].variants[2],dimensions=VariantDims('verde','m'))
+    groups={media_group_id('st',old):refs,media_group_id('st',other):refs}
+    shared=replace(p,styles=(replace(p.styles[0],variants=(p.styles[0].variants[0],old,other),shared_detail_media=groups),))
+    _seed_revision(runtime,shared,revision_id='equal-r1',revision_number=2,parent_revision_id='dimensions-r1')
+    result=service.update(_cmd(shared,{'color':'verde'},'equal-r1'),_ctx('equal-group'))
+    updated=ProductCoreRevisionAdapter(runtime.revision_files).get(p.product_key,result.mutation.revision_id)
+    assert updated.styles[0].shared_detail_media==groups
+    assert all(v.detail_media_refs==refs for v in updated.styles[0].variants[1:])
+    assert updated.styles[0].variants[2]==shared.styles[0].variants[2]
