@@ -61,6 +61,35 @@ def test_initial_revision_time_is_batched_and_ignores_later_revision(tmp_path: P
     assert [item.product_key for item in listing.items] == ["cal-a", "cal-b", "cal-c"]
 
 
+def test_hero_batch_reader_matches_single_product_reads(tmp_path: Path) -> None:
+    runtime = _seeded_runtime(tmp_path)
+    seeder = _RevisionSeeder(runtime)
+    for key in ("hero-a", "hero-b"):
+        seeder.seed(_product(key, key), revision_id=f"{key}-r1", revision_number=1, mutation_id=f"{key}-m1")
+    repo = runtime.hero_versions
+    keys = ("hero-a", "hero-b")
+    batch = repo.list_for_products(keys)
+    assert tuple(batch) == keys
+    assert batch == {key: repo.list(key) for key in keys}
+
+
+def test_classification_projection_is_fresh_and_skips_hero_reader(tmp_path: Path) -> None:
+    runtime = _seeded_runtime(tmp_path)
+    seeder = _RevisionSeeder(runtime)
+    seeder.seed(_product("classify-fresh", "Old name"), revision_id="fresh-r1", revision_number=1, mutation_id="fresh-m1")
+    seeder.seed(_product("classify-fresh", "Newest name"), revision_id="fresh-r2", revision_number=2, mutation_id="fresh-m2", parent_revision_id="fresh-r1")
+
+    class HeroSpy:
+        def list(self, product_key):
+            raise AssertionError("classification projection must not read Hero versions")
+
+    query = ProductCatalogQueryService(metadata=runtime.revision_metadata_repository,
+        catalog=runtime.product_catalog_repository, products=ProductCoreRevisionAdapter(runtime.revision_files),
+        hero_versions=HeroSpy())
+    result = query.list_classification_products(_read_context())
+    assert result == (type(result[0])("classify-fresh", "Newest name", "calzado-deportivo"),)
+
+
 def test_legacy_catalog_without_optional_batch_port_keeps_missing_time(tmp_path: Path) -> None:
     runtime = _seeded_runtime(tmp_path)
     _RevisionSeeder(runtime).seed(

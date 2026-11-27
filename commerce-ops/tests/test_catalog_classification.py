@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
 from commerce_ops.application.contracts.errors import ConflictError, IdempotencyConflictError, PermissionDeniedError
+from commerce_ops.application.product.catalog import CatalogClassificationProduct
 from commerce_ops.application.product.catalog_classification import CatalogClassificationService
 from commerce_ops.infrastructure.sqlite.catalog_classification import SQLiteCatalogClassificationStore
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
@@ -51,6 +52,22 @@ def test_service_projection_and_manual_null(tmp_path):
     result = service.apply_classifications(updates=[{"product_key": "p1", "category_id": None, "expected_version": 0}], change_reason="manual review", context=editor)
     assert result["items"][0]["classification_source"] == "manual"
     assert result["items"][0]["needs_refinement"] is True
+
+
+def test_classification_read_uses_minimal_product_projection(tmp_path):
+    service = _service(tmp_path)
+    calls = {"minimal": 0, "full": 0}
+    def minimal(context):
+        calls["minimal"] += 1
+        return (CatalogClassificationProduct("p1", "Mat", None),)
+    def full(context):
+        calls["full"] += 1
+        raise AssertionError("full catalog projection must not be used")
+    service._products.list_classification_products = minimal
+    service._products.list_products = full
+    context = ExecutionContext(actor="viewer", source=Source.WEB, capabilities=frozenset({Capability.READ}))
+    assert service.list_classifications(context)["items"][0]["product_key"] == "p1"
+    assert calls == {"minimal": 1, "full": 0}
 
 
 def test_viewer_cannot_write_and_admin_can_manage_only(tmp_path):

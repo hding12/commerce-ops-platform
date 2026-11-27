@@ -706,6 +706,41 @@ class SQLiteHeroVersionRepository:
         finally:
             conn.close()
 
+    def list_for_products(self, product_keys: Sequence[str]) -> dict[str, Sequence[HeroVersion]]:
+        """批量读取商品全部 Hero 快照；共用连接，保留 list 的排序与严格解码。"""
+        keys = tuple(dict.fromkeys(_clean_key(key, field="product_key") for key in product_keys))
+        result: dict[str, list[HeroVersion]] = {key: [] for key in keys}
+        if not keys:
+            return result
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            conn.execute("BEGIN")
+            for offset in range(0, len(keys), 800):
+                chunk = keys[offset:offset + 800]
+                marks = ",".join("?" for _ in chunk)
+                rows = conn.execute(_VERSION_SELECT + f" WHERE product_key IN ({marks}) ORDER BY product_key ASC, created_at ASC, hero_version_id ASC", chunk).fetchall()
+                for row in rows:
+                    version_id = str(row["hero_version_id"])
+                    bindings = _fetch_binding_rows(conn, version_id)
+                    result[str(row["product_key"])].append(_decode_version(conn, row, bindings))
+            conn.execute("COMMIT")
+            return {key: tuple(values) for key, values in result.items()}
+        except sqlite3.Error as exc:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise _storage_error() from exc
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
     # ------------------------------------------------------------ create_draft
 
     def create_draft(self, version: HeroVersion, *,

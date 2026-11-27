@@ -228,6 +228,23 @@ class CatalogHeroVersionRepository(Protocol):
         ...
 
 
+class CatalogHeroVersionBatchRepository(Protocol):
+    """可选批量 Hero Port；不扩展旧的必需读取合同。"""
+
+    def list_for_products(self, product_keys: Sequence[str]) -> Mapping[str, Sequence[object]]:
+        ...
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class CatalogClassificationProduct:
+    product_key: str
+    name: str
+    product_type_key: str | None
+
+    def __repr__(self) -> str:
+        return "<redacted>"
+
+
 # ---------------------------------------------------------------------------
 # 不可变公开投影 DTO（模板/入口安全消费；构造即校验；repr 恒为 <redacted>）
 # ---------------------------------------------------------------------------
@@ -649,14 +666,42 @@ class ProductCatalogQueryService:
             raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE)
         initial_created_at = self._list_initial_revision_created_at()
         items: list[CatalogProductSummary] = []
+        hero_rows: Mapping[str, Sequence[object]] | None = None
+        if self._hero_versions is not None:
+            batch = getattr(self._hero_versions, "list_for_products", None)
+            if callable(batch):
+                keys = tuple(raw.product_key for raw in revisions if isinstance(raw, RevisionMetadata))
+                hero_rows = self._call(batch, keys, field="hero_versions")
+                if not isinstance(hero_rows, Mapping):
+                    raise _state("hero_versions", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)
+                if set(hero_rows) != set(keys) or any(
+                    not isinstance(value, Sequence) or isinstance(value, (str, bytes))
+                    for value in hero_rows.values()
+                ):
+                    raise _state("hero_versions", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)
         for raw in revisions:
             if not isinstance(raw, RevisionMetadata):
                 raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE)
             product = self._decode_product(raw)
-            items.append(
-                self._build_summary(raw, product, intake_created_at=initial_created_at.get(raw.product_key))
-            )
+            if hero_rows is not None:
+                items.append(self._build_summary(raw, product, intake_created_at=initial_created_at.get(raw.product_key), hero_versions=hero_rows.get(raw.product_key, ())))
+            else:
+                items.append(self._build_summary(raw, product, intake_created_at=initial_created_at.get(raw.product_key)))
         return CatalogListing(items=tuple(items))
+
+    def list_classification_products(self, context: object) -> tuple[CatalogClassificationProduct, ...]:
+        """分类列表需要的最小投影；仍严格读取并核验每个活动 Revision。"""
+        self._require_read(context)
+        revisions = self._call(self._catalog.list_active_revisions, field="catalog")
+        if not isinstance(revisions, Sequence) or isinstance(revisions, (str, bytes)):
+            raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE)
+        result = []
+        for raw in revisions:
+            if not isinstance(raw, RevisionMetadata):
+                raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE)
+            product = self._decode_product(raw)
+            result.append(CatalogClassificationProduct(raw.product_key, product.name.value, product.product_type_key))
+        return tuple(result)
 
     def get_product(self, product_key: object, context: object) -> CatalogProductDetail:
         """单个商品活动 Revision 的落地页投影。
@@ -752,14 +797,15 @@ class ProductCatalogQueryService:
     # ------------------------------------------------------------ 结构投影
 
     def _build_summary(
-        self, metadata: RevisionMetadata, product: Product, *, intake_created_at: datetime | None = None
+        self, metadata: RevisionMetadata, product: Product, *, intake_created_at: datetime | None = None,
+        hero_versions: Sequence[object] | None = None,
     ) -> CatalogProductSummary:
         """严格投影为列表项（结构违约 fail-closed）。"""
         try:
             styles = tuple(self._build_style(style) for style in product.styles)
             _require_unique(styles, product_key=metadata.product_key)
             thumbnail_sha256, thumbnail_name = self._select_thumbnail_info(
-                product, metadata.product_key
+                product, metadata.product_key, versions_override=hero_versions
             )
             return CatalogProductSummary(
                 product_key=metadata.product_key,
@@ -846,7 +892,7 @@ class ProductCatalogQueryService:
         return self._select_thumbnail_info(product, product_key)[0]
 
     def _select_thumbnail_info(
-        self, product: Product, product_key: str
+        self, product: Product, product_key: str, *, versions_override: Sequence[object] | None = None
     ) -> tuple[str | None, str | None]:
         """按 V2 10.4 选择最近完成 READY 主图版本的首张有效绑定。
 
@@ -860,7 +906,7 @@ class ProductCatalogQueryService:
         # 惰性导入避免 media.hero → product 包导出 → catalog 的初始化环。
         from ..media.hero import HeroVersion, HeroVersionStatus
 
-        versions = self._call(self._hero_versions.list, product_key, field="hero_versions")
+        versions = versions_override if versions_override is not None else self._call(self._hero_versions.list, product_key, field="hero_versions")
         if not isinstance(versions, Sequence) or isinstance(versions, (str, bytes)):
             raise _state("hero_versions", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)
         active_ids = tuple(

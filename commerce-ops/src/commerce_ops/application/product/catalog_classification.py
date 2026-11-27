@@ -63,6 +63,8 @@ class CatalogClassificationStore(Protocol):
 class ProductCatalogReader(Protocol):
     def list_products(self, context: ExecutionContext) -> Any: ...
 
+    def list_classification_products(self, context: ExecutionContext) -> Any: ...
+
 
 def _token(value: object, field: str) -> str:
     if not isinstance(value, str) or not value.strip() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
@@ -82,8 +84,12 @@ class CatalogClassificationService:
 
     def list_classifications(self, context: ExecutionContext) -> dict[str, object]:
         self._require_read(context)
-        listing = self._products.list_products(context)
-        product_items = getattr(listing, "items", ())
+        minimal = getattr(self._products, "list_classification_products", None)
+        if callable(minimal):
+            product_items = minimal(context)
+        else:
+            listing = self._products.list_products(context)
+            product_items = getattr(listing, "items", ())
         keys = tuple(_token(getattr(item, "product_key", None), "product_key") for item in product_items)
         taxonomy_version, categories, assignments = self._store.snapshot(keys)
         tree = TaxonomyTree(TaxonomyNode(c.category_id, c.parent_id, c.label, c.sort_order) for c in categories)

@@ -407,6 +407,24 @@ def test_create_draft_partial_empty_binding_round_trips(
                   "hero_version_id = ?", (version.hero_version_id,)) == 0
 
 
+def test_batch_list_reads_populated_versions_with_one_connection(database, repo, monkeypatch) -> None:
+    _seed_mutation(database, "mut-batch-1")
+    version = draft(hero_version_id="hero-batch-1", bindings=(binding("v-batch", 1),))
+    repo.create_draft(version, source_mutation_id="mut-batch-1")
+    original = database.connect
+    calls = 0
+    def connect_once():
+        nonlocal calls
+        calls += 1
+        return original()
+    monkeypatch.setattr(database, "connect", connect_once)
+    batch = repo.list_for_products((PRODUCT_KEY, "missing-product"))
+    assert calls == 1
+    assert batch[PRODUCT_KEY] == repo.list(PRODUCT_KEY)
+    assert batch[PRODUCT_KEY] == (version,)
+    assert batch["missing-product"] == ()
+
+
 def test_create_draft_persists_version_and_bindings_in_one_row_set(
     database, repo, db_path,
 ) -> None:
@@ -1878,6 +1896,9 @@ def test_hero_sourced_row_fails_closed_when_media_source_disappears(
         repo.get("hero-prov-1")
     _assert_corrupt(exc.value)
     with pytest.raises(ConfigurationError) as exc:
+        repo.list_for_products((PRODUCT_KEY,))
+    _assert_corrupt(exc.value)
+    with pytest.raises(ConfigurationError) as exc:
         repo.list(PRODUCT_KEY)
     _assert_corrupt(exc.value)
 
@@ -2198,6 +2219,8 @@ def test_shared_binding_persists_once_and_ready_is_immutable(database, repo, db_
     ready = replace(shared, status=HeroVersionStatus.READY, updated_at=T2)
     repo.save(previous=shared, current=ready)
     assert repo.get(original.hero_version_id) == ready
+    assert repo.list_for_products((PRODUCT_KEY,))[PRODUCT_KEY] == repo.list(PRODUCT_KEY)
+    assert repo.list_for_products((PRODUCT_KEY,))[PRODUCT_KEY] == (ready,)
     with _raw(db_path) as conn:
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("DELETE FROM hero_color_media_bindings")
