@@ -11,6 +11,18 @@
 3. `cli/product_fact_mutations_composition.py`、Web 装配、机器 scope/operation/schema 和机器边界测试：端到端共享受控入口。
 4. 定向测试及核心域回归、文档与补丁审查。该任务只增加 API，不改页面。
 
+## 实际连接地址与开通前提
+
+当前部署的机器API有意与公网浏览器入口隔离。公网HTTPS的`/machine/v1/*`返回404是预期行为；不要使用`https://commerce-ops.hding.uk/machine/v1/...`。通过既有SSH隧道访问本机`http://127.0.0.1:18081`，由隧道加密转发到服务器回环8081，仍是直接HTTP API，不需要浏览器。
+
+```bash
+BASE_URL='http://127.0.0.1:18081'
+```
+
+隧道建立与权限边界见[机器访问运行说明](operations.md#运营闭环)。保持隧道开启；不要将18081绑定到0.0.0.0，也不要直接转发FastAPI端口。
+
+接口部署不扩权现有Token。调用者需要一枚明确授权签发的Admin机器凭证，仅完成本页读写时需要`product.facts.read`、`product.facts.write`、`product.dimensions.write`三个scope。Admin角色本身不能替代scope；capabilities按凭证权限过滤，缺少两个写操作不代表代码未部署。新增凭证的签发结果和安全保存路径以实际交付为准，不能用部署记录代替签发记录。
+
 ## 权限与共同要求
 
 - Web `/api/v1` 沿用已登录身份、PRODUCT_WRITE、CSRF/Origin 与幂等门禁。
