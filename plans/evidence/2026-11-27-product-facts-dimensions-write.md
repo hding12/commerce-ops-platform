@@ -34,4 +34,15 @@
 
 完整请求、权限及错误处理见 [合同与调用文档](../machine-access/2026-11-27-product-facts-dimensions-write.md)。这是API功能，没有页面改动；通过真实FastAPI handler HTTP测试，不宣称浏览器点击验收。
 
-当前尚未部署、尚未签发包含新scope的生产机器凭证。首次维度纠正后，新Revision可能无法被旧的basis严格匹配版本读取，后续发布必须按文档处理回滚兼容性，不能任意回退旧代码或恢复旧备份覆盖业务数据。
+实现提交 `691644f3` 已部署；尚未签发包含新scope的生产机器凭证。首次维度纠正后，新Revision可能无法被旧的basis严格匹配版本读取，后续发布必须按文档处理回滚兼容性，不能任意回退旧代码或恢复旧备份覆盖业务数据。
+
+
+## 生产发布验收（2026-11-27）
+
+- 线上代码：`691644f3a23ab02aa2d1c4ec90b6e6a0da3061f7`；兼容回滚：`fcdd94b5fd5f5ed3d5ce4c9d1364c01580afae4a`。回滚保留旧功能，但可读取纠正维度后的Revision，且扩尺码使用当前颜色；核心159项与扩尺码1项测试通过。不得改用未适配旧版本。
+- 按C类兼容代码发布：无schema迁移、无启动业务数据改写、无业务备份恢复、无生产商品测试写入、无渠道请求。主包与回滚包依赖和前端保持一致，保留旧哈希资源。
+- 两份13维证据经原工具绑定候选；主包报告SHA256：`9bdf403cbb377e128ffb8def9484248e154ce1c2c0272bfb33629d3795483987`；回滚报告：`718dfbabfc9b7dbf46c1dc359332ebcb08b2f4f5b9a47001e7239608267f5640`。
+- 首次维护审计COMMIT遇到SQLite锁竞争，自动回滚后仍受锁影响；停止Web/Worker后schema和pending检查恢复正常，通过原enable-writes恢复兼容版本，healthz正常。重试先暂停调度并停止占锁进程；deploy后暂停启动进程完成原enable-writes，再启动服务。未修改数据库、journal或授权表绕过门禁。
+- 成功重试切换耗时124秒（不含此前构建、失败和恢复时间）；安装代码、healthz、启动后的write_enabled、4项system status及10项deploy doctor全部通过。Web/Worker零重启循环，广告和销售任务已恢复。安装包确认两个机器操作及Admin-only scope，检查不发送业务写入。
+- 本次未签发/扩大任何生产机器凭证；调用方仍须显式获得`product.facts.write`、`product.dimensions.write`。
+- 日志：服务器`/var/tmp/commerce-facts-release-20261127/switch-v2.log`、`switch-seconds`；证据bundle：`/var/lib/commerce-ops-release-evidence/691644f3/react`与`fcdd94b5/react`。仅清理本次未使用的中间构建`7cea6d01`，保留最终主包及兼容回滚包。
