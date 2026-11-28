@@ -59,6 +59,20 @@ EMPTY_GTIN_REASON_ATTRIBUTE_ID = "EMPTY_GTIN_REASON"
 FREE_TEXT_TOLERANT_ATTRIBUTE_IDS: frozenset[str] = frozenset({"COLOR"})
 # 固定/只读属性 tag（类目固定值：计划不得覆盖）
 _FIXED_TAGS = frozenset({"fixed", "read_only", "hidden"})
+# Seller-declared shipping measurements may be hidden in generic category forms.
+# Only these four fields receive the exception; true fixed/read_only still wins.
+_SELLER_PACKAGE_MEASUREMENTS = frozenset({
+    "SELLER_PACKAGE_HEIGHT", "SELLER_PACKAGE_LENGTH",
+    "SELLER_PACKAGE_WIDTH", "SELLER_PACKAGE_WEIGHT",
+})
+
+
+def _blocks_attribute_write(attribute: Any) -> bool:
+    tags = _attr_tags(attribute)
+    blocking = _FIXED_TAGS - {"hidden"} if _attr_id(attribute) in _SELLER_PACKAGE_MEASUREMENTS else _FIXED_TAGS
+    return bool(tags & blocking)
+
+
 _REQUIRED_TAG = "required"
 _VARIATION_TAGS = frozenset({"allow_variations", "variation_attribute"})
 # 已确认的类目发布要求；不将启用尺码表的所有 domain 推断为强制。
@@ -190,7 +204,7 @@ def required_attribute_ids(attributes: Sequence[Any]) -> tuple[str, ...]:
         tags = _attr_tags(attribute)
         if attr_id is None or _REQUIRED_TAG not in tags:
             continue
-        if tags & _FIXED_TAGS:
+        if _blocks_attribute_write(attribute):
             continue
         if attr_id not in result:
             result.append(attr_id)
@@ -205,7 +219,7 @@ def fixed_attribute_ids(attributes: Sequence[Any]) -> tuple[str, ...]:
         tags = _attr_tags(attribute)
         if attr_id is None:
             continue
-        if tags & _FIXED_TAGS and attr_id not in result:
+        if _blocks_attribute_write(attribute) and attr_id not in result:
             result.append(attr_id)
     return tuple(result)
 

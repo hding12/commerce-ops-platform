@@ -2151,3 +2151,19 @@ def test_size_grid_query_rejects_path_components_before_http(category, grid) -> 
     with pytest.raises(ChannelError):
         make_adapter(transport).get_size_grid_schema(FakeAccount(), category, grid_id=grid)
     assert transport.calls == []
+
+@pytest.mark.parametrize('attribute_id', ['SELLER_PACKAGE_WIDTH', 'SELLER_PACKAGE_LENGTH', 'SELLER_PACKAGE_HEIGHT', 'SELLER_PACKAGE_WEIGHT'])
+@pytest.mark.parametrize('extra,blocked', [({}, False), ({'read_only': True}, True), ({'fixed': True}, True)])
+def test_seller_package_hidden_is_not_write_protection(attribute_id, extra, blocked):
+    raw = [{'id': attribute_id, 'name': attribute_id, 'value_type': 'number_unit',
+            'tags': {'hidden': True, **extra}}]
+    assert (attribute_id in rules.fixed_attribute_ids(raw)) is blocked
+    schema = make_adapter(make_transport(responses=[(200, {}, raw)])).get_attribute_schema(FakeAccount(), 'MLC412499')
+    assert schema.attributes[0].read_only is blocked
+    plan = default_plan(content=FakeContent(category_id='MLC412499', title='Test', description='Test', attributes={attribute_id: '246 g' if attribute_id.endswith('WEIGHT') else '8 cm'}))
+    findings = rules.check_required_attributes(plan, raw)
+    assert any(f.code == 'fixed_attribute_conflict' for f in findings) is blocked
+
+@pytest.mark.parametrize('attribute_id', ['SELLER_PACKAGE_DATA_SOURCE', 'PACKAGE_WIDTH', 'OTHER_HIDDEN'])
+def test_other_hidden_attributes_remain_protected(attribute_id):
+    assert rules.fixed_attribute_ids([{'id': attribute_id, 'tags': {'hidden': True}}]) == (attribute_id,)
