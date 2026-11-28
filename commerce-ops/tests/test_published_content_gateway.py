@@ -15,7 +15,7 @@ class Fake:
         self.write_status = 200
         self.partial = False
         self.family = {"family_id": 987, "user_id": 123, "family_name": "Old name", "domain_id": "MLC-CLOTHES", "attributes": []}
-        self.items = {f"MLC{i}": {"id": f"MLC{i}", "site_id": "MLC", "seller_id": 123, "status": "active", "sold_quantity": 7 if up else 0,
+        self.items = {f"MLC{i}": {"id": f"MLC{i}", "site_id": "MLC", "seller_id": 123, "status": "active", "sold_quantity": 0,
             "category_id": "MLC111", "title": "Old name color", "family_name": "Old name", "pictures": [{"id": "P", "secure_url": "https://http2.mlstatic.com/p.jpg"}],
             "user_product_id": f"MLCU{i}", "tags": ["user_product_listing"] if up else [], "price": 3990, "available_quantity": 10} for i in (100, 101)}
         self.descriptions = {k: "Old description " + k for k in self.items}
@@ -74,7 +74,7 @@ def row(live, field, value):
             'title_scope_id': live['title_scope_id'], 'affected_item_ids': live['affected_item_ids']}
 
 
-def test_family_scope_and_field_only_update_even_when_item_has_sales():
+def test_family_scope_and_field_only_update_when_all_sale_conditions_have_no_sales():
     g,a,t = setup()
     first, second = g.read(a,'MLC100'),g.read(a,'MLC101')
     assert first['title_scope_id'] == 'family:987'
@@ -86,6 +86,22 @@ def test_family_scope_and_field_only_update_even_when_item_has_sales():
     assert g.verify(a,change)['matches']
     assert [c for c in t.calls if c[0] == 'PUT'] == [('PUT','/user-products-families/987',{'family_name':'New name'})]
     assert protected == [(i['price'],i['available_quantity'],i['pictures']) for i in t.items.values()]
+
+
+@pytest.mark.parametrize('sales_state', [2, None, 'missing'])
+def test_any_family_sale_condition_with_sales_or_unknown_blocks_title_but_not_description(sales_state):
+    g,a,t = setup()
+    if sales_state == 'missing':
+        t.items['MLC101'].pop('sold_quantity')
+    else:
+        t.items['MLC101']['sold_quantity'] = sales_state
+    live = g.read(a,'MLC100')
+    assert not live['title_editable'] and live['description_editable']
+    assert '任一销售条件已有销量或销量状态无法确认' in live['title_reason']
+    assert g.write(a,row(live,'title','New name'))['status'] == 'rejected'
+    assert not [c for c in t.calls if c[0] == 'PUT']
+    assert g.write(a,row(live,'description','Changed'))['status'] == 'accepted'
+    assert ('PUT','/items/MLC100/description',{'plain_text':'Changed'}) in t.calls
 
 
 def test_description_independent_and_fingerprint_not_invalidated_by_title():

@@ -237,12 +237,16 @@ class MercadoPublishedContentGateway:
                     max_length = candidate
             except ContentGatewayError:
                 pass
+        up_sales_clear = result["mode"] != "user_product" or all(
+            type(s.get("sold_quantity")) is int and s["sold_quantity"] == 0
+            for s in siblings
+        )
         title_editable = bool(allowed and scope_complete and max_length and all(
             not s.get("catalog_listing")
             and (result["mode"] == "user_product" or (s.get("status") in {"active", "paused"}
                 and "deleted" not in (s.get("sub_status") or [])
                 and type(s.get("sold_quantity")) is int and s["sold_quantity"] == 0))
-            for s in siblings))
+            for s in siblings) and up_sales_clear)
         title_facts = [{k: s.get(k) for k in ("id", "seller_id", "title", "family_name", "user_product_id", "status", "sub_status", "sold_quantity", "category_id", "catalog_listing")} for s in siblings]
         title_fingerprint = _digest({"scope": title_scope, "members": title_facts, "complete": scope_complete, "max_length": max_length, "family": None if family is None else {k: family.get(k) for k in ("family_id", "user_id", "family_name", "domain_id", "attributes")}})
         description_fingerprint = _digest({"id": item_id, "seller": seller, "status": item.get("status"),
@@ -252,7 +256,7 @@ class MercadoPublishedContentGateway:
             title_editable=title_editable, description_editable=allowed, max_title_length=max_length,
             title_fingerprint=title_fingerprint, description_fingerprint=description_fingerprint,
             fingerprint=_digest([title_fingerprint, description_fingerprint]), observed_at=datetime.now(timezone.utc).isoformat(),
-            title_reason=None if title_editable else ("链接当前状态不允许修改。" if not allowed else "无法完整确认 Family 成员或该家族不支持改名，请先核对平台商品组织。" if not scope_complete else "无法读取类目的标题长度限制，请重新查询。" if not max_length else "目录商品名称由平台管理，不能在此修改。" if any(s.get("catalog_listing") for s in siblings) else "传统链接已有销量或销量状态无法确认，不能修改标题；描述仍可编辑。"))
+            title_reason=None if title_editable else ("链接当前状态不允许修改。" if not allowed else "无法完整确认 Family 成员或该家族不支持改名，请先核对平台商品组织。" if not scope_complete else "无法读取类目的标题长度限制，请重新查询。" if not max_length else "目录商品名称由平台管理，不能在此修改。" if any(s.get("catalog_listing") for s in siblings) else "该 User Product 的任一销售条件已有销量或销量状态无法确认，不能修改 Family 名称；描述仍可编辑。" if result["mode"] == "user_product" and not up_sales_clear else "传统链接已有销量或销量状态无法确认，不能修改标题；描述仍可编辑。"))
         return result
 
     def write(self, account, row):
