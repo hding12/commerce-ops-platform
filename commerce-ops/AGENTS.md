@@ -83,3 +83,5 @@ Paris 新内容计划和正常发布图片的官方 API 切换遵循 [2026-11-21
 2026-11-26 用户批准单条 ML 主图 UNKNOWN 人工恢复：独立 CLI Admin 预览/确认，绑定原请求与最新完整 UP 快照，原子转交锁并保留历史，最多新增一次发送；已生效跳过，异常仍锁定。旧机器 scope 与通用 UNKNOWN 保护不变，见[主图合同](../plans/2026-11-25-hero-shop-update.md#2026-11-26-已批准的单条人工恢复)。
 
 2026-11-27 用户批准正式商品 Product/Style 的13项事实写入及现有 Variant 的 color/size 原地纠正：独立 Admin `product.facts.write` / `product.dimensions.write` scope，旧凭证不扩权；保留稳定ID、SKU及生成basis快照，当前维度可与生成快照不同，维度唯一性、CAS、Mutation/Revision、幂等、维护门禁与审计保持。只纠正同一实物商品资料，不自动改库存或渠道。见 [限定合同与调用说明](../plans/machine-access/2026-11-27-product-facts-dimensions-write.md)。
+
+2026-11-28 已关闭 ML 刊登占用核销复用 Application、既有 SQLite 事务、幂等、审计及维护门禁。只支持可精确证明原生单件来源、无销量且完整 UP 条件均关闭的链接；独立 Admin `inventory.closed_release`，不修改实物库存或渠道。STOPPED 只有同时存在受控核销证明时才可用于后续替代发布，见[使用说明](../docs/operations/closed-listing-release.md)。

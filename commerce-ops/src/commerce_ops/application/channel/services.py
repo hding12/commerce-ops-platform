@@ -3075,6 +3075,28 @@ class ChannelCommandService:
             old = self._store.get_listing(row.channel_account_key, row.listing_key)
             if old is not None and member.internal_sku in old.member_skus:
                 return old.listing_key
+        # A remotely closed, zero-sale listing has no delete submission. Preserve its
+        # identity as supersedes only when the SQLite audit event proves that this
+        # exact stopped listing was accepted through the closed-release workflow.
+        if (plan.channel.value == "mercado_libre" and plan.listing_mode == "one_listing_per_sku"
+                and member.packaging_kind == "uniform" and member.units_per_sale == 1):
+            account_listings = tuple(self._store.list_listings_for_account(plan.channel_account_key))
+            superseded = {old.supersedes_listing_key for old in account_listings
+                          if old.created_from_plan_id != plan.plan_id and old.supersedes_listing_key is not None}
+            candidates = [old for old in account_listings
+                          if old.product_key == plan.product_key
+                          and old.channel is plan.channel
+                          and old.listing_mode == "one_listing_per_sku"
+                          and old.lifecycle_status is ListingLifecycleStatus.STOPPED
+                          and old.listing_key not in superseded
+                          and member.internal_sku in old.member_skus
+                          and callable(getattr(self._store, "is_closed_listing_release_proven", None))
+                          and self._store.is_closed_listing_release_proven(plan.channel_account_key, old.listing_key)]
+            if len(candidates) > 1:
+                raise _state("listing", "closed_release_source_ambiguous",
+                             "more than one verified closed listing matches this SKU")
+            if candidates:
+                return candidates[0].listing_key
         return None
 
     def _persist_confirm_publish(

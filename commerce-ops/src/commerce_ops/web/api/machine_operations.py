@@ -205,6 +205,8 @@ def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | N
         "channel.paris_content_preview": ("_Preview",),
         "channel.paris_content_confirm": ("_Confirm",),
         "channel.paris_content_reconcile": ("_Empty",),
+        "inventory.closed_release_preview": ("_Preview",),
+        "inventory.closed_release_confirm": ("_Confirm",),
         "inventory.reallocations": ("_REALLOC_ADAPTER",),
         "inventory.distribution_preview": ("_DistributionPreviewBody",),
         "inventory.distribution_confirm": ("_DistributionEmptyBody",),

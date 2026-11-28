@@ -338,6 +338,8 @@ MACHINE_OPERATIONS: tuple[MachineOperation, ...] = (
         actions=(BodyActionRule("action", ("reconcile",),),
                  BodyActionRule("action", ("cancel", "requeue", "resubmit"), frozenset({"channel.publish"}), frozenset({Capability.CHANNEL_PUBLISH})))),
     _op("channel.job", "GET", "/channel/jobs/{job_id}", "channel:job", "channel.read", Capability.READ),
+    _op("inventory.closed_release_preview", "POST", "/channel/accounts/{account_key}/closed-listing-releases/preview", "closed_listing_release_preview", "inventory.closed_release", Capability.ADMIN, effect="external_read"),
+    _op("inventory.closed_release_confirm", "POST", "/channel/accounts/{account_key}/closed-listing-releases/confirm", "closed_listing_release_confirm", "inventory.closed_release", Capability.ADMIN, effect="local_write"),
     _op("inventory.workspace", "GET", "/products/{product_key}/inventory-workspace", "inventory:workspace", "inventory.read", Capability.READ),
     _op("inventory.sku_movements", "GET", "/products/{product_key}/inventory/skus/{internal_sku}/movements", "inventory:sku_movements", "inventory.read", Capability.READ, query_fields=("limit",)),
     _op("inventory.actions", "POST", "/products/{product_key}/inventory/actions", "inventory:actions", "inventory.write", Capability.PRODUCT_WRITE,

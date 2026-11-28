@@ -734,6 +734,157 @@ def _append_audit_event_locked(
     SQLiteAuditEventRepository(database).append_locked(conn, event)
 
 
+def _closed_listing_release_is_proven_locked(conn: sqlite3.Connection, listing_key: str) -> bool:
+    rows = conn.execute(
+        "SELECT change_summary FROM audit_events WHERE action='channel.closed_listing.release.confirm'"
+        " AND object_type='channel.listing' AND object_id=? AND result='success'",
+        (listing_key,),
+    ).fetchall()
+    for row in rows:
+        try:
+            summary = json.loads(row["change_summary"] or "{}")
+        except (ValueError, TypeError):
+            continue
+        if (isinstance(summary, dict) and summary.get("remote_status") == "closed"
+                and summary.get("released_units", 0) > 0
+                and isinstance(summary.get("remote_fingerprint"), str)):
+            return True
+    return False
+
+
+def _closed_listing_release_state_locked(
+    conn: sqlite3.Connection, channel_account_key: str, listing_key: str,
+    remote_item_ids: Sequence[str] = (),
+) -> dict[str, object]:
+    """Strict local provenance for one native single-SKU listing release."""
+    listing = _load_listing(conn, channel_account_key, listing_key)
+    if listing is None:
+        raise _not_found("listing_key", "listing_not_found")
+    if (listing.channel is not Channel.MERCADO_LIBRE or listing.listing_mode != "one_listing_per_sku"
+            or len(listing.members) != 1 or listing.external_listing_id is None):
+        raise _conflict("closed_listing_release_listing_unsupported")
+    member = listing.members[0]
+    if member.packaging_kind != "uniform":
+        raise _conflict("closed_listing_release_packaging_unsupported")
+    if listing.lifecycle_status is ListingLifecycleStatus.STOPPED and _closed_listing_release_is_proven_locked(conn, listing_key):
+        raise _conflict("closed_listing_already_released")
+    if listing.lifecycle_status is not ListingLifecycleStatus.ACTIVE:
+        raise _conflict("closed_listing_release_requires_active_listing")
+    plan = _load_latest_plan_snapshot(conn, listing.created_from_plan_id)
+    source_rows = conn.execute(
+        _SUBMISSION_SELECT + " WHERE channel_account_key=? AND listing_key=?",
+        (channel_account_key, listing_key),
+    ).fetchall()
+    sources = [_decode_submission_row(conn, row) for row in source_rows
+               if row["operation"] == SubmissionOperation.PUBLISH.value
+               and row["status"] == SubmissionStatus.SUCCEEDED.value
+               and row["plan_id"] == listing.created_from_plan_id]
+    if plan is None or len(sources) != 1:
+        raise _conflict("closed_listing_release_source_missing")
+    plan_member = next((candidate for candidate in plan.members if candidate.internal_sku == member.internal_sku), None)
+    if plan_member is None or plan_member.required_base_units <= 0 or plan_member.units_per_sale != 1:
+        raise _conflict("closed_listing_release_source_mismatch")
+    source = sources[0]
+    source_change_id, _ = _store_occupancy_change_id(source.submission_id, member.internal_sku, channel_account_key)
+    source_history = conn.execute(
+        "SELECT quantity_delta,confirmed_after,unknown_after,status FROM occupancy_change_history WHERE change_id=? ORDER BY rowid",
+        (source_change_id,),
+    ).fetchall()
+    units = plan_member.required_base_units
+    valid_source_history = (
+        len(source_history) == 2
+        and source_history[0]["status"] == "reserved"
+        and _int_column(source_history[0], "quantity_delta") == units
+        and _int_column(source_history[0], "confirmed_after") == 0
+        and _int_column(source_history[0], "unknown_after") == units
+        and source_history[1]["status"] == "succeeded"
+        and _int_column(source_history[1], "quantity_delta") == units
+        and _int_column(source_history[1], "confirmed_after") == units
+        and _int_column(source_history[1], "unknown_after") == 0
+    )
+    if not valid_source_history:
+        raise _conflict("closed_listing_release_publish_proof_invalid")
+    allocation = conn.execute(
+        "SELECT confirmed_quantity,unknown_exposure_quantity,writer_type,writer_id,writer_state"
+        " FROM channel_allocations WHERE internal_sku=? AND channel_account_key=?",
+        (member.internal_sku, channel_account_key),
+    ).fetchone()
+    if (allocation is None or _int_column(allocation, "confirmed_quantity") != plan_member.required_base_units
+            or _int_column(allocation, "unknown_exposure_quantity") != 0
+            or allocation["writer_type"] != "change" or allocation["writer_id"] != source_change_id
+            or allocation["writer_state"] != "succeeded"):
+        raise _conflict("closed_listing_release_allocation_changed")
+    from commerce_ops.infrastructure.sqlite.packaging_occupancy import get_packaging_link_occupancy_locked
+    link_exposure = get_packaging_link_occupancy_locked(
+        conn, account_key=channel_account_key, listing_key=listing_key, member_key=member.member_key,
+    )
+    if link_exposure != (plan_member.required_base_units, 0):
+        raise _conflict("closed_listing_release_link_occupancy_changed")
+    sibling_rows = conn.execute(
+        _LISTING_SELECT + " WHERE channel_account_key=? ORDER BY listing_key", (channel_account_key,)
+    ).fetchall()
+    siblings = [_decode_listing_row(conn, row) for row in sibling_rows]
+    for sibling in siblings:
+        if sibling.listing_key == listing_key or member.internal_sku not in sibling.member_skus:
+            continue
+        if sibling.lifecycle_status is ListingLifecycleStatus.EXTERNAL_DELETED:
+            continue
+        if sibling.lifecycle_status is ListingLifecycleStatus.STOPPED and _closed_listing_release_is_proven_locked(conn, sibling.listing_key):
+            continue
+        raise _conflict("closed_listing_release_other_listing_exists")
+    relevant_siblings = [row for row in siblings if member.internal_sku in row.member_skus]
+    unresolved = conn.execute(
+        "SELECT 1 FROM submissions s JOIN channel_jobs j ON j.submission_id=s.submission_id"
+        " LEFT JOIN channel_listing_members m ON m.channel_account_key=s.channel_account_key AND m.listing_key=s.listing_key"
+        " WHERE s.channel_account_key=? AND m.internal_sku=? AND"
+        " (s.status IN ('queued','sending','reconciling','unknown') OR j.status IN ('pending','running','unknown')) LIMIT 1",
+        (channel_account_key, member.internal_sku),
+    ).fetchone()
+    if unresolved is not None:
+        raise _conflict("closed_listing_release_has_inflight_job")
+    if _inventory_distribution_blocks_skus(conn, (member.internal_sku,)):
+        raise _conflict("closed_listing_release_has_pending_inventory_distribution")
+    reallocation = conn.execute(
+        "SELECT 1 FROM reallocation_plans p JOIN reallocation_plan_steps s ON s.plan_id=p.plan_id"
+        " WHERE p.internal_sku=? AND s.channel_account_key=?"
+        " AND p.status IN ('draft','approved','decreasing','increasing','unknown','needs_review') LIMIT 1",
+        (member.internal_sku, channel_account_key),
+    ).fetchone()
+    if reallocation is not None:
+        raise _conflict("closed_listing_release_has_pending_reallocation")
+    item_ids = tuple(sorted(set(remote_item_ids)))
+    if item_ids:
+        placeholders = ",".join("?" for _ in item_ids)
+        prior_sale = conn.execute(
+            f"SELECT 1 FROM sales_inventory_order_items WHERE account_key=? AND item_id IN ({placeholders})"
+            " AND source_quantity>0 LIMIT 1",
+            (channel_account_key, *item_ids),
+        ).fetchone()
+        raw_order = conn.execute(
+            "SELECT 1 FROM sales_orders o, json_each(o.item_rows_json) item"
+            f" WHERE o.account_key=? AND json_extract(item.value,'$.item_id') IN ({placeholders}) LIMIT 1",
+            (channel_account_key, *item_ids),
+        ).fetchone()
+        if prior_sale is not None or raw_order is not None:
+            raise _conflict("closed_listing_release_local_sales_exist")
+    payload = {
+        "account": channel_account_key, "listing": listing_key,
+        "external_listing_id": listing.external_listing_id, "sku": member.internal_sku,
+        "seller_sku": member.effective_seller_sku, "plan_id": plan.plan_id,
+        "plan_member_units": plan_member.required_base_units, "source_submission_id": source.submission_id,
+        "source_change_id": source_change_id, "confirmed": _int_column(allocation, "confirmed_quantity"),
+        "unknown": _int_column(allocation, "unknown_exposure_quantity"), "writer_id": allocation["writer_id"],
+        "link_confirmed": link_exposure[0], "link_unknown": link_exposure[1],
+        "remote_item_ids": item_ids,
+        "siblings": [(row.listing_key, row.lifecycle_status.value, sorted(row.member_skus)) for row in relevant_siblings],
+    }
+    fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {"listing": listing, "internal_sku": member.internal_sku,
+            "seller_sku": member.effective_seller_sku, "release_units": plan_member.required_base_units,
+            "packaging_id": plan.packaging_id,
+            "fingerprint": fingerprint, "source_submission_id": source.submission_id}
+
+
 class SQLiteChannelAccountRepository:
     """Channel Account 持久化（migration 13 ``channel_accounts``）。
 
@@ -4862,6 +5013,144 @@ class SQLiteChannelStore:
         self, channel_account_key: str, listing_key: str
     ) -> ChannelListing | None:
         return self._listings.get(channel_account_key, listing_key)
+
+    def is_closed_listing_release_proven(self, channel_account_key: object, listing_key: object) -> bool:
+        account = _clean_key(channel_account_key, field="channel_account_key")
+        key = _clean_key(listing_key, field="listing_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                listing = _load_listing(conn, account, key)
+                return bool(listing is not None and listing.lifecycle_status is ListingLifecycleStatus.STOPPED
+                            and _closed_listing_release_is_proven_locked(conn, key))
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def inspect_closed_listing_release(self, channel_account_key: object, listing_key: object,
+                                       remote_item_ids: Sequence[str] = ()) -> dict[str, object]:
+        """Return a stable local proof snapshot for a strict closed-listing release."""
+        account = _clean_key(channel_account_key, field="channel_account_key")
+        key = _clean_key(listing_key, field="listing_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                return _closed_listing_release_state_locked(conn, account, key, remote_item_ids)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def get_closed_listing_release_receipt(self, event_id: object, request_fingerprint: object) -> dict[str, object] | None:
+        event = _clean_key(event_id, field="event_id")
+        fingerprint = _clean_key(request_fingerprint, field="request_fingerprint")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                row = conn.execute("SELECT action,object_id,change_summary,result FROM audit_events WHERE event_id=?", (event,)).fetchone()
+                if row is None:
+                    return None
+                try:
+                    summary = json.loads(row["change_summary"] or "{}")
+                except (ValueError, TypeError):
+                    raise _conflict("closed_listing_release_receipt_corrupt") from None
+                if (row["action"] != "channel.closed_listing.release.confirm" or row["result"] != "success"
+                        or not isinstance(summary, dict) or summary.get("request_fingerprint") != fingerprint):
+                    raise _conflict("closed_listing_release_idempotency_drift")
+                return {"listing_key": row["object_id"], "released_units": summary.get("released_units"),
+                        "status": "released", "replayed": True}
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def confirm_closed_listing_release(
+        self, *, context: object, channel_account_key: object, listing_key: object,
+        expected_fingerprint: str, release_units: int, remote_item_ids: Sequence[str], event_id: str, audit_event: AuditEvent,
+        write_gate: object,
+    ) -> dict[str, object]:
+        """CAS and release confirmed allocation atomically, preserving on-hand inventory."""
+        account = _clean_key(channel_account_key, field="channel_account_key")
+        key = _clean_key(listing_key, field="listing_key")
+        if (not isinstance(expected_fingerprint, str) or not expected_fingerprint
+                or type(release_units) is not int or release_units <= 0
+                or not isinstance(audit_event, AuditEvent)
+                or not callable(getattr(write_gate, "require_write_allowed_in_transaction", None))):
+            raise _invalid_state("closed_listing_release_request_invalid")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                prior = conn.execute("SELECT action,object_id,change_summary FROM audit_events WHERE event_id=?", (event_id,)).fetchone()
+                if prior is not None:
+                    try:
+                        prior_summary = json.loads(prior["change_summary"] or "{}")
+                    except (ValueError, TypeError):
+                        raise _conflict("closed_listing_release_receipt_corrupt") from None
+                    if (prior["action"] != "channel.closed_listing.release.confirm"
+                            or prior["object_id"] != key or prior_summary != audit_event.change_summary):
+                        raise _conflict("closed_listing_release_idempotency_drift")
+                    return {"listing_key": key, "released_units": release_units, "status": "released", "replayed": True}
+                write_gate.require_write_allowed_in_transaction(context, "channel.closed_listing.release", conn)
+                state = _closed_listing_release_state_locked(conn, account, key, remote_item_ids)
+                if state["fingerprint"] != expected_fingerprint or state["release_units"] != release_units:
+                    raise _conflict("closed_listing_release_snapshot_stale")
+                listing = state["listing"]
+                if not isinstance(listing, ChannelListing):
+                    raise _invalid_state("closed_listing_release_listing_invalid")
+                stopped = dataclasses.replace(listing, lifecycle_status=ListingLifecycleStatus.STOPPED)
+                _update_listing_row(conn, listing, stopped)
+                sku = str(state["internal_sku"])
+                base = _read_allocation_row(conn, sku, account)
+                if base is None:
+                    raise _conflict("closed_listing_release_allocation_missing")
+                validate_release_quantity(base, release_units)
+                change_id = "closed-release-" + hashlib.sha256(event_id.encode()).hexdigest()
+                change, resulting = _store_occupancy_result_locked(
+                    conn, change_id=change_id, operation_id=change_id,
+                    internal_sku=sku, channel_account_key=account,
+                    delta=-release_units, kind=OccupancyEffectKind.CONFIRM,
+                )
+                self._allocations._commit_change_locked(conn, change, resulting)
+                source = _load_submission(conn, str(state["source_submission_id"]))
+                if source is None:
+                    raise _conflict("closed_listing_release_source_missing")
+                from commerce_ops.infrastructure.sqlite.packaging_occupancy import (
+                    apply_packaging_occupancy_effect_locked,
+                    get_packaging_link_occupancy_locked,
+                )
+                link_member = next((row for row in listing.members if row.internal_sku == sku), None)
+                plan_identity = conn.execute(_PLAN_IDENTITY_SELECT + " WHERE plan_id=?", (listing.created_from_plan_id,)).fetchone()
+                confirmed_snapshots = conn.execute(
+                    _PLAN_SNAPSHOT_SELECT + " WHERE plan_id=? AND status='confirmed' ORDER BY snapshot_seq",
+                    (listing.created_from_plan_id,),
+                ).fetchall()
+                link_exposure = (get_packaging_link_occupancy_locked(
+                    conn, account_key=account, listing_key=key, member_key=link_member.member_key,
+                ) if link_member is not None else None)
+                if (link_member is None or plan_identity is None or len(confirmed_snapshots) != 1
+                        or link_exposure != (release_units, 0)):
+                    raise _conflict("closed_listing_release_link_occupancy_changed")
+                digest = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
+                apply_packaging_occupancy_effect_locked(
+                    conn, effect_id=f"link-occ-closed-release-{digest}",
+                    account_key=account, listing_key=key, member_key=link_member.member_key,
+                    internal_sku=sku, packaging_id=str(state["packaging_id"]) if state["packaging_id"] is not None else None,
+                    plan_id=listing.created_from_plan_id,
+                    snapshot_seq=_int_column(confirmed_snapshots[0], "snapshot_seq"),
+                    units_per_sale=1, effect_kind="RELEASE_CONFIRMED", base_units=release_units,
+                    occurred_at=audit_event.occurred_at,
+                )
+                _append_audit_event_locked(self._database, conn, audit_event)
+                return {"listing_key": key, "released_units": release_units, "status": "released", "replayed": False}
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
 
     def get_confirmed_bundle_mapping(
         self, channel_account_key: str, external_listing_id: str,

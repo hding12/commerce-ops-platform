@@ -600,6 +600,7 @@ def create_app(
     sales_packaging: Any | None = None,
     machine_identity: Any | None = None,
     hero_shop_service: Any | None = None,
+    closed_listing_release_service: Any | None = None,
     published_content_service: Any | None = None,
     published_content_catalog: Any | None = None,
     paris_content_service: Any | None = None,
@@ -964,6 +965,9 @@ def create_app(
     if hero_shop_service is not None:
         from .api.hero_shop_update import create_hero_shop_router
         app.include_router(create_hero_shop_router(hero_shop_service))
+    if closed_listing_release_service is not None:
+        from .api.closed_listing_release import create_closed_listing_release_router
+        app.include_router(create_closed_listing_release_router(closed_listing_release_service))
     if published_content_service is not None:
         from .api.channel_content import create_channel_content_router
         app.include_router(create_channel_content_router(published_content_service, published_content_catalog))

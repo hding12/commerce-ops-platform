@@ -231,3 +231,5 @@ avoid unnecessary secondary labels and descriptions. let the layout do the expla
 2026-11-27 用户批准公网HTTPS机器API：仅既有HTTPS应用站点的 `/machine/v1/*` 经外层TLS代理转发至回环8081机器认证代理；保留Bearer、角色/scope、账号范围、幂等、审计及生产写门禁。HTTP 8080继续关闭机器路径，8081仍仅监听回环，旧SSH隧道可用；不扩大旧凭证权限，不开放浏览器身份透传或直接FastAPI入口。此范围替代早期“机器只能通过隧道”的限制，部署与回退见 [运行说明](plans/machine-access/operations.md)。
 
 2026-11-27 用户批准共享详情图改色能力（所列A3）：既有dimensions Mutation在颜色身份改变时保留目标变体有效详情图引用和顺序，原共享组与其他变体不变；目标组图片不一致仍冲突，共享Hero绑定仍受保护。复用`product.dimensions.write`、CAS、幂等、Revision和审计，不重写主图版本或渠道图片；见 [事实与维度合同](plans/machine-access/2026-11-27-product-facts-dimensions-write.md)。
+
+2026-11-28 用户批准 ML 已关闭原生单件刊登的受控占用核销及机器接口：Admin 独立 `inventory.closed_release` scope，预览与确认均核验账号、SKU、完整 UP 销售条件和无销量事实，确认事务复核占用来源、指纹与未完成任务；只释放已证明的 confirmed 占用，不改实物库存、不释放 UNKNOWN、不写渠道。保留 STOPPED 与专属核销证据，后续新刊登保留替代关系；普通 STOPPED 不因此自动允许重发。旧凭证不扩权，见[使用说明](docs/operations/closed-listing-release.md)。

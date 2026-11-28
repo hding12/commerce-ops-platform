@@ -714,6 +714,8 @@ def serve(
     if is_production_runtime:
         # Published-content endpoints are composed from the same Runtime and remain
         # available to the ordinary browser and machine route registry.
+        from commerce_ops.cli.closed_listing_release_composition import build_closed_listing_release_service
+        app_kwargs["closed_listing_release_service"] = build_closed_listing_release_service(runtime)
         from commerce_ops.cli.published_content_composition import build_published_content_services
 
         app_kwargs["published_content_service"], app_kwargs["published_content_catalog"] = (
