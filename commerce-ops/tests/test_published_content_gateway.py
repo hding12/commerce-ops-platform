@@ -133,6 +133,57 @@ def test_family_async_propagation_not_misreported_success():
     assert not g.verify(a,change)['matches']
 
 
+@pytest.mark.parametrize(('after', 'observed', 'matches'), [
+    ('con', 'Con', True),
+    ('Con 2', 'con 2', True),
+    ('con', 'cón', False),
+    ('con', 'con!', False),
+    ('con', 'con ', False),
+    ('con 2', 'Con 3', False),
+    ('con flor', 'flor con', False),
+    ('straße', 'STRASSE', False),
+])
+def test_user_product_title_verification_ignores_ascii_letter_case_only(after, observed, matches):
+    g,a,t = setup()
+    change = row(g.read(a,'MLC100'),'title',after)
+    t.family['family_name'] = observed
+    for item in t.items.values():
+        item['family_name'] = observed
+    assert g.verify(a,change)['matches'] is matches
+
+
+def test_user_product_title_verification_requires_every_sibling_to_match():
+    g,a,t = setup()
+    change = row(g.read(a,'MLC100'),'title','con')
+    t.family['family_name'] = 'Con'
+    t.items['MLC100']['family_name'] = 'Con'
+    t.items['MLC101']['family_name'] = 'Old name'
+    assert not g.verify(a,change)['matches']
+
+
+def test_user_product_title_verification_keeps_scope_and_member_guards():
+    g,a,t = setup()
+    change = row(g.read(a,'MLC100'),'title','con')
+    t.family['family_name'] = 'Con'
+    for item in t.items.values():
+        item['family_name'] = 'Con'
+    wrong_scope = {**change, 'title_scope_id': 'family:other'}
+    wrong_members = {**change, 'affected_item_ids': ['MLC100']}
+    assert not g.verify(a,wrong_scope)['matches']
+    assert not g.verify(a,wrong_members)['matches']
+
+
+def test_traditional_title_and_description_verification_remain_case_sensitive():
+    g,a,t = setup(False)
+    live = g.read(a,'MLC100')
+    title_change = row(live,'title','new name')
+    t.items['MLC100']['title'] = 'New name'
+    assert not g.verify(a,title_change)['matches']
+    description_change = row(live,'description','new description')
+    t.descriptions['MLC100'] = 'New description'
+    assert not g.verify(a,description_change)['matches']
+
+
 def test_unknown_and_rejection_never_retry():
     for status,outcome in [(500,'unknown'), (408,'unknown'), (400,'rejected')]:
         g,a,t = setup()

@@ -81,3 +81,29 @@ def test_real_service_http_accounts_contract_and_preview(tmp_path):
         response = client.post(path+'/preview', json={'targets':[{'item_id':'MLC100','expected_fingerprint':rows[0]['fingerprint'],'description':'Updated via HTTP'}], 'reason':'Synthetic HTTP contract'})
         assert response.status_code == 200
         assert response.json()['data']['rows'][0]['status'] == 'READY'
+
+
+def test_case_only_reconcile_releases_family_lock_without_resending(tmp_path):
+    service, t, db = fixture(tmp_path)
+    t.propagate = False
+    desired = 'Vibrador con Lengüeta'
+    original = service.preview(ctx('case-preview'), 'synthetic-store', changes(service, desired), 'synthetic')
+    result = service.confirm(ctx('case-confirm'), 'synthetic-store', original['plan_id'], original['version'])
+    assert result['status'] == 'UNKNOWN'
+    t.family['family_name'] = 'Vibrador Con Lengüeta'
+    for item in t.items.values():
+        item['family_name'] = 'Vibrador Con Lengüeta'
+        item['title'] = 'Vibrador Con Lengüeta color'
+    before_writes = len([c for c in t.calls if c[0] != 'GET'])
+    recovered = service.reconcile(ctx('case-reconcile'), 'synthetic-store', original['plan_id'])
+    assert recovered['status'] == 'SUCCEEDED'
+    assert next(r for r in recovered['rows'] if r['field'] == 'title')['after'] == desired
+    assert len([c for c in t.calls if c[0] != 'GET']) == before_writes
+    with db.connect() as connection:
+        assert connection.execute('SELECT COUNT(*) FROM published_content_locks').fetchone()[0] == 0
+    assert service.reconcile(ctx('case-reconcile-again'), 'synthetic-store', original['plan_id'])['status'] == 'SUCCEEDED'
+    assert len([c for c in t.calls if c[0] != 'GET']) == before_writes
+    t.propagate = True
+    new = service.preview(ctx('next-preview'), 'synthetic-store', changes(service, 'Vibrador Cabezal Flor'), 'synthetic')
+    done = service.confirm(ctx('next-confirm'), 'synthetic-store', new['plan_id'], new['version'])
+    assert done['status'] == 'SUCCEEDED'

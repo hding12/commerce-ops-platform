@@ -21,6 +21,16 @@ _ITEM = re.compile(r"MLC[0-9]{1,24}\Z")
 _UP = re.compile(r"MLCU[0-9]{1,24}\Z")
 _FAMILY = re.compile(r"[0-9]{1,30}\Z")
 _CATEGORY = re.compile(r"MLC[0-9]{1,24}\Z")
+_ASCII_CASE_TABLE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _same_ascii_case_insensitive(left, right):
+    """Compare User Product names while ignoring ASCII letter capitalization."""
+    return (
+        isinstance(left, str)
+        and isinstance(right, str)
+        and left.translate(_ASCII_CASE_TABLE) == right.translate(_ASCII_CASE_TABLE)
+    )
 
 
 def _digest(value):
@@ -293,13 +303,17 @@ class MercadoPublishedContentGateway:
         else:
             matches = current["shared_scope_complete"] and current["title_scope_id"] == row.get("title_scope_id", row.get("identity")) and current["affected_item_ids"] == sorted(row["affected_item_ids"])
             if matches and current["mode"] == "user_product":
-                matches = current["family_name"] == row["after"]
+                matches = _same_ascii_case_insensitive(current["family_name"], row["after"])
             if matches:
                 headers, seller = self._identity(account)
                 for item_id in current["affected_item_ids"]:
                     item = self._item(item_id, headers, seller)
                     key = "family_name" if current["mode"] == "user_product" else "title"
-                    if item.get(key) != row["after"]:
-                        matches = False
+                    item_name = item.get(key)
+                    if current["mode"] == "user_product":
+                        matches = _same_ascii_case_insensitive(item_name, row["after"])
+                    else:
+                        matches = item_name == row["after"]
+                    if not matches:
                         break
         return {"matches": bool(matches), "observed": current}
