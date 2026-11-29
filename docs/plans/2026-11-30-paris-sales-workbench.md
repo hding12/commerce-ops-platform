@@ -81,3 +81,7 @@ https://ayuda.marketplace.paris.cl/actualizaciones-en-nuestras-apis-impresion-de
 5. 按真实变更分类发布；如新增schema需D类方案，不把持久化变更伪装成纯前端发布。上线报告列出已支持操作和仍需去平台处理的操作。
 
 设计取舍：统一工作台为推荐方案；按店拼接仅适合临时演示，不能保证全局统计；独立Paris页面违背用户集中查看诉求。
+
+## 补充边界核对
+
+只读代码复核确认历史同步及库存Repository均有ML限定，不能为接入Paris统一删除这些保护。现有订单表已按(account_key,order_id)做主键隔离；现有查询仅按单账号统计，统一聚合须在Application授权后交给Repository全局分页，不能用浏览器拼页。Paris `/v2/shipments` 在旧工具中仅为探测，未证明可用于稳定履约同步，实施应先核实官方子订单合同。
