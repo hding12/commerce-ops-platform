@@ -1414,7 +1414,7 @@ def _validate_filters(statuses: Sequence[str] | None, search: str | None, page: 
     if search is not None and (not isinstance(search, str) or len(search.strip()) > 128):
         raise InvalidArgumentError("search must be at most 128 characters", details={"field": "search", "reason": "invalid_value"})
     query = search.strip() if search and search.strip() else None
-    if bucket is not None and bucket not in {"all", "awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"}:
+    if bucket is not None and bucket not in {"all", "pending", "awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"}:
         raise InvalidArgumentError("bucket is invalid", details={"field": "bucket", "reason": "invalid_value"})
     _validate_int(page, "page", 1, 100_000)
     _validate_int(page_size, "page_size", 1, _MAX_PAGE_SIZE)

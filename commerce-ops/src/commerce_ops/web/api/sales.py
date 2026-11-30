@@ -39,7 +39,7 @@ class ShipmentLabelsRequest(BaseModel):
 
 
 _DateField = Literal["date_created", "date_closed"]
-_Bucket = Literal["all", "awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"]
+_Bucket = Literal["all", "pending", "awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"]
 _ExportKind = Literal["orders", "items", "shipments", "aftersales"]
 _MACHINE_CREDENTIAL_RE = re.compile(r"^mc_[A-Za-z0-9_-]+$")
 

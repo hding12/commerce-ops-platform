@@ -502,7 +502,7 @@ class SQLiteSalesRepository:
             where.append("EXISTS (SELECT 1 FROM sales_shipments sh WHERE sh.account_key=sales_orders.account_key AND sh.shipment_id=sales_orders.shipment_id AND sh.logistic_type=?)")
             params.append(logistic_type)
         if bucket and bucket != "all":
-            if bucket not in {"awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"}:
+            if bucket not in {"pending", "awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"}:
                 raise InvalidArgumentError("bucket is invalid", details={"field": "bucket", "reason": "invalid_value"})
             where.append(_order_bucket_sql(bucket, query_now)); params.extend(_bucket_params(bucket, query_now))
         if search:
@@ -671,7 +671,7 @@ class SQLiteSalesRepository:
             where.append("logistic_type=?"); params.append(logistic_type)
         query_now = now or datetime.now(timezone.utc)
         if bucket and bucket != "all":
-            if bucket not in {"awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"}:
+            if bucket not in {"pending", "awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"}:
                 raise InvalidArgumentError("bucket is invalid", details={"field": "bucket", "reason": "invalid_value"})
             where.append(_shipment_bucket_sql(bucket, query_now)); params.extend(_bucket_params(bucket, query_now))
         if search:
@@ -1467,6 +1467,8 @@ def _shipment_stage_sql(now: datetime, alias: str | None = None) -> str:
 
 
 def _shipment_bucket_sql(bucket: str, now: datetime, alias: str | None = None) -> str:
+    if bucket == "pending":
+        return "(" + _awaiting_merchant_sql(now, alias) + " OR " + _shipment_bucket_sql("unknown", now, alias) + ")"
     if bucket == "awaiting_shipment":
         return _awaiting_merchant_sql(now, alias)
     if bucket == "in_transit":
@@ -1485,6 +1487,8 @@ def _shipment_bucket_sql(bucket: str, now: datetime, alias: str | None = None) -
 
 
 def _order_bucket_sql(bucket: str, now: datetime) -> str:
+    if bucket == "pending":
+        return "EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _shipment_bucket_sql("pending", now, "b") + ")"
     if bucket == "awaiting_shipment":
         return "EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _awaiting_merchant_sql(now, "b") + ")"
     if bucket == "in_transit":

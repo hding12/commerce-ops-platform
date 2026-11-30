@@ -13,7 +13,7 @@ from commerce_ops.application.contracts.errors import CommerceOpsError, Configur
 def configure(parser):
     actions = parser.add_subparsers(dest="sales_action")
     sync = actions.add_parser("sync", help="同步启用账号的订单与物流归档")
-    sync.add_argument("--account-key", help="省略时遍历已启用美客多账号")
+    sync.add_argument("--account-key", help="省略时遍历已启用销售账号")
     sync.add_argument("--include-history", action="store_true", help="续跑已经创建的历史补查任务")
     sync.add_argument("--reconcile-inventory", action="store_true", help="刷新详情后安全核对并扣除销售库存")
     export = actions.add_parser("export", help="导出售后查询投影 CSV")
@@ -70,7 +70,8 @@ def sync_lock(paths):
 
 
 def dispatch(args, *, service=None, authorization=None, data_paths=None,
-             history_service=None, inventory_service=None, order_refresh_service=None):
+             history_service=None, inventory_service=None, order_refresh_service=None,
+             paris_service=None, paris_account_keys=None):
     if not args.sales_action:
         return 0
     if authorization is None:
@@ -86,6 +87,10 @@ def dispatch(args, *, service=None, authorization=None, data_paths=None,
                    else build_sales_service(runtime))
         data_paths = runtime.data_paths
         if args.sales_action == "sync":
+            from .paris_sales_composition import build_paris_sales_sync
+            paris_service = build_paris_sales_sync(runtime, service)
+            paris_account_keys = [a.channel_account_key for a in runtime.channel_store.list_accounts()
+                                  if a.channel.value == "paris" and a.status.value == "enabled"]
             if getattr(args, "include_history", False):
                 history_service = build_sales_history_service(runtime)
             if getattr(args, "reconcile_inventory", False):
@@ -143,7 +148,8 @@ def dispatch(args, *, service=None, authorization=None, data_paths=None,
     results = []
     with sync_lock(data_paths):
         accounts = service.accounts(ctx)
-        keys = [args.account_key] if args.account_key else [a["channel_account_key"] for a in accounts]
+        paris_keys = list(paris_account_keys or [])
+        keys = ([args.account_key] if args.account_key not in paris_keys else []) if args.account_key else [a["channel_account_key"] for a in accounts]
         for key in keys:
             try:
                 result = service.sync_account(ctx, key)
@@ -170,6 +176,15 @@ def dispatch(args, *, service=None, authorization=None, data_paths=None,
                 results.append({"account_key": key, "status": "failed", "reason": exc.details.get("reason", "sync_failed")})
             except Exception:
                 results.append({"account_key": key, "status": "failed", "reason": "sync_failed"})
+        # Paris has its own projections and never enters ML history/stock processing.
+        for key in paris_keys:
+            if args.account_key and args.account_key != key:
+                continue
+            try:
+                result = paris_service.sync_account(ctx, key)
+                results.append({"account_key": key, "channel": "paris", "status": result.get("status", "unknown")})
+            except Exception:
+                results.append({"account_key": key, "channel": "paris", "status": "failed", "reason": "sync_failed"})
     print(json.dumps({"accounts": results}, ensure_ascii=False))
     return 1 if any(row["status"] == "failed" for row in results) else 0
 

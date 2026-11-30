@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
-from .sales_repository import _santiago_boundary, _shipment_bucket_sql, _awaiting_merchant_sql
+from .sales_repository import _bucket_params, _santiago_boundary, _shipment_bucket_sql, _awaiting_merchant_sql
 from .sales_repository import SQLiteSalesRepository
 
 
@@ -59,6 +59,8 @@ class SQLiteSalesWorkbenchRepository:
             ids = [k for k, a in acc.items() if a["channel"] == "mercado_libre"]
             candidate_limit = (page - 1) * page_size + page_size
             total = 0
+            bucket_params = []
+            query_now = now or datetime.now(timezone.utc)
             if not ids:
                 ids = []
             marks = ",".join("?" for _ in ids) or "NULL"
@@ -66,42 +68,54 @@ class SQLiteSalesWorkbenchRepository:
                 table, datecol = "sales_aftersales_cases", "last_updated"
                 sql = f"SELECT account_key,claim_id,status,date_created,last_updated,needs_attention,projection_json FROM {table} WHERE account_key IN ({marks})"
                 if needs_attention: sql += " AND needs_attention=1"
-                order = "last_updated DESC,claim_id"
+                order = "julianday(last_updated) DESC,account_key DESC,claim_id DESC"
             elif view == "shipments":
                 table, datecol = "sales_shipments", "date_created"
                 from .sales_repository import _shipment_stage_sql
                 sql = f"SELECT account_key,shipment_id,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json,{_shipment_stage_sql(now or datetime.now(timezone.utc))} FROM {table} WHERE account_key IN ({marks})"
-                order = "date_created DESC,shipment_id"
+                order = "(SELECT MAX(julianday(o.date_created)) FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id) DESC,account_key DESC,shipment_id DESC"
                 if bucket and bucket != "all":
-                    if bucket == "overdue": sql += " AND sla_status='overdue'"
-                    elif bucket == "due_soon": sql += " AND sla_status='due_soon'"
-                    elif bucket == "pending":
-                        sql += f" AND ({_awaiting_merchant_sql(now or datetime.now(timezone.utc),'sales_shipments')} OR {_shipment_bucket_sql('unknown',now or datetime.now(timezone.utc),'sales_shipments')})"
+                    if bucket == "pending":
+                        sql += f" AND ({_awaiting_merchant_sql(query_now,'sales_shipments')} OR {_shipment_bucket_sql('unknown',query_now,'sales_shipments')})"
+                    else:
+                        sql += " AND (" + _shipment_bucket_sql(bucket,query_now) + ")"
+                        bucket_params.extend(_bucket_params(bucket,query_now))
             else:
                 datecol=date_field
                 if datecol not in {"date_created","date_closed"}: raise ValueError("invalid date field")
                 sql = f"SELECT account_key,order_id,status,date_created,date_closed,date_last_updated,total_amount,currency_id,shipment_id,pack_id,item_rows_json FROM sales_orders WHERE account_key IN ({marks})"
-                order = f"{datecol} DESC,order_id"
+                order = f"julianday({datecol}) DESC,account_key DESC,order_id DESC"
                 if needs_attention: sql += " AND status NOT IN ('delivered','cancelled','canceled','returned')"
                 if bucket == "pending":
                     qnow=now or datetime.now(timezone.utc)
                     sql += f" AND (EXISTS (SELECT 1 FROM sales_shipments sh WHERE sh.account_key=sales_orders.account_key AND sh.shipment_id=sales_orders.shipment_id AND {_awaiting_merchant_sql(qnow,'sh')}) OR EXISTS (SELECT 1 FROM sales_shipments sh WHERE sh.account_key=sales_orders.account_key AND sh.shipment_id=sales_orders.shipment_id AND {_shipment_bucket_sql('unknown',qnow,'sh')}) OR EXISTS (SELECT 1 FROM json_each(sales_orders.warnings_json) w WHERE w.value='shipment_association_unavailable'))"
-            params: list[Any] = list(ids)
+            params: list[Any] = [*ids, *bucket_params]
+            date_terms=[]
+            target=f"date_order.{date_field}" if view=="shipments" else datecol
             if date_from:
-                if view=="shipments": sql += " AND EXISTS (SELECT 1 FROM sales_orders date_order WHERE date_order.account_key=sales_shipments.account_key AND date_order.shipment_id=sales_shipments.shipment_id AND julianday(date_order."+date_field+")>=julianday(?))"
-                else: sql += f" AND julianday({datecol})>=julianday(?)"
+                date_terms.append(f"julianday({target})>=julianday(?)")
                 params.append(_santiago_boundary(date_from,end=False))
             if date_to:
-                if view=="shipments": sql += " AND EXISTS (SELECT 1 FROM sales_orders date_order WHERE date_order.account_key=sales_shipments.account_key AND date_order.shipment_id=sales_shipments.shipment_id AND julianday(date_order."+date_field+")<julianday(?))"
-                else: sql += f" AND julianday({datecol})<julianday(?)"
+                date_terms.append(f"julianday({target})<julianday(?)")
                 params.append(_santiago_boundary(date_to,end=True))
+            if date_terms:
+                condition=" AND ".join(date_terms)
+                if view=="shipments":
+                    sql += " AND EXISTS (SELECT 1 FROM sales_orders date_order WHERE date_order.account_key=sales_shipments.account_key AND date_order.shipment_id=sales_shipments.shipment_id AND "+condition+")"
+                else: sql += " AND "+condition
             if statuses:
                 sql += " AND status IN (" + ",".join("?" for _ in statuses) + ")"; params.extend(statuses)
             if search:
                 if view == "orders": sql += " AND (order_id LIKE ? OR item_rows_json LIKE ?)"; params.extend((f"%{search}%",f"%{search}%"))
                 elif view == "aftersales": sql += " AND (claim_id LIKE ? OR projection_json LIKE ?)"; params.extend((f"%{search}%",f"%{search}%"))
-                else: sql += " AND shipment_id LIKE ?"; params.append(f"%{search}%")
-            if logistic_type and view == "shipments": sql += " AND logistic_type=?"; params.append(logistic_type)
+                else:
+                    sql += " AND (shipment_id LIKE ? OR tracking_number LIKE ? OR EXISTS (SELECT 1 FROM sales_orders so WHERE so.account_key=sales_shipments.account_key AND so.shipment_id=sales_shipments.shipment_id AND (so.order_id LIKE ? OR so.item_rows_json LIKE ? OR so.pack_id LIKE ?)))"
+                    params.extend([f"%{search}%"]*5)
+            if logistic_type:
+                if view == "shipments": sql += " AND logistic_type=?"; params.append(logistic_type)
+                elif view == "orders":
+                    sql += " AND EXISTS (SELECT 1 FROM sales_shipments sh WHERE sh.account_key=sales_orders.account_key AND sh.shipment_id=sales_orders.shipment_id AND sh.logistic_type=?)"
+                    params.append(logistic_type)
             if payment_status and view == "orders": sql += " AND payments_json LIKE ?"; params.append(f"%{payment_status}%")
             if ids:
                 total += int(conn.execute(f"SELECT count(*) FROM ({sql})", params).fetchone()[0])
@@ -154,13 +168,18 @@ class SQLiteSalesWorkbenchRepository:
                 if search: pwhere.append("(origin_order_number LIKE ? OR suborder_number LIKE ? OR items_json LIKE ?)"); pparams.extend((f"%{search}%",f"%{search}%",f"%{search}%"))
                 if bucket=="pending": pwhere.append(f"{category_expr} IN ('needs_action','unknown')")
                 if (view=="orders" and payment_status) or (view in {"orders","shipments"} and date_field=="date_closed"): pwhere.append("1=0")
-                if view=="shipments" and logistic_type: pwhere.append("1=0")
+                if logistic_type: pwhere.append("1=0")
+                categories={"awaiting_shipment":("needs_action",),"in_transit":("in_transit",),"completed":("completed","cancelled"),"unknown":("unknown",),"attention":("unknown",)}
+                if bucket in categories:
+                    values=categories[bucket]
+                    pwhere.append(f"{category_expr} IN ("+','.join('?' for _ in values)+")")
+                    pparams.extend(values)
                 if view=="shipments" and bucket in {"overdue","due_soon"}: pwhere.append("1=0")
                 pfilter=" AND ".join(pwhere)
                 if view=="orders":
                     grouped_count=conn.execute(f"SELECT count(*) FROM (SELECT account_key,origin_order_number FROM paris_sales_suborders WHERE {pfilter} GROUP BY account_key,origin_order_number)",pparams).fetchone()[0]
                     total+=int(grouped_count)
-                    grouped=conn.execute(f"SELECT account_key,origin_order_number FROM paris_sales_suborders WHERE {pfilter} GROUP BY account_key,origin_order_number ORDER BY min(created_at) DESC,account_key,origin_order_number LIMIT ?",[*pparams,candidate_limit]).fetchall()
+                    grouped=conn.execute(f"SELECT account_key,origin_order_number FROM paris_sales_suborders WHERE {pfilter} GROUP BY account_key,origin_order_number ORDER BY min(julianday(created_at)) DESC,account_key DESC,origin_order_number DESC LIMIT ?",[*pparams,candidate_limit]).fetchall()
                     selected=[(r[0],r[1]) for r in grouped]
                     if selected:
                         clauses=" OR ".join("(account_key=? AND origin_order_number=?)" for _ in selected)
@@ -171,7 +190,7 @@ class SQLiteSalesWorkbenchRepository:
                     paris_filter=pfilter
                     grouped_count=conn.execute(f"SELECT count(*) FROM paris_sales_suborders WHERE {paris_filter}",pparams).fetchone()[0]
                     total+=int(grouped_count)
-                    subrows=conn.execute(f"SELECT account_key,origin_order_number,suborder_number,remote_suborder_id,status_raw,status_mapping,{category_expr},{label_expr},{dispatch_expr},created_at,updated_at,items_json,fetched_at FROM paris_sales_suborders WHERE {paris_filter} ORDER BY created_at DESC,account_key,suborder_number LIMIT ?",[*pparams,candidate_limit]).fetchall()
+                    subrows=conn.execute(f"SELECT account_key,origin_order_number,suborder_number,remote_suborder_id,status_raw,status_mapping,{category_expr},{label_expr},{dispatch_expr},created_at,updated_at,items_json,fetched_at FROM paris_sales_suborders WHERE {paris_filter} ORDER BY julianday(created_at) DESC,account_key DESC,origin_order_number DESC,suborder_number DESC LIMIT ?",[*pparams,candidate_limit]).fetchall()
                 grouped: dict[tuple[str,str],list[dict[str,Any]]]={}
                 for sr in subrows:
                     sk,origin,subid,remote,status_raw,status_map,status_category,status_label,dispatch,created,updated,items_json,fetched=sr
@@ -198,11 +217,20 @@ class SQLiteSalesWorkbenchRepository:
                             v={"account_key":sk,"shipment_id":s["suborder_number"],"order_id":origin,
                                "status":s["status"],"status_raw":s["status_raw"],"date_created":s["date_created"],
                                "last_updated":s["date_updated"],"dispatch_date":s["dispatch_date"],"expected_dispatch_date":None,"sla_status":"unknown",
-                               "item_rows":s["item_rows"],"suborder_number":s["suborder_number"]}
+                               "item_rows":s["item_rows"],"suborder_number":s["suborder_number"],
+                               "order_ids":[origin],"orders":[{"order_id":origin,"date_created":s["date_created"]}]}
                             v.update(channel="paris",account_display_name=a["display_name"],row_key=f"paris:{sk}:{origin}:{s['suborder_number']}")
                             items.append(v)
-            items.sort(key=lambda item:(str(item.get("date_created") or ""),str(item.get("row_key") or "")),reverse=True)
-            offset=(page-1)*page_size
+            def timestamp(value):
+                try: return datetime.fromisoformat(str(value).replace("Z","+00:00")).timestamp()
+                except (TypeError,ValueError,OverflowError): return float("-inf")
+            def sort_key(item):
+                value=item.get("last_updated") if view=="aftersales" else item.get(date_field if view=="orders" else "date_created")
+                if view=="shipments" and item.get("channel")=="mercado_libre":
+                    moments=[timestamp(o.get("date_created")) for o in item.get("orders",[]) if isinstance(o,dict)]
+                    return (max(moments,default=float("-inf")),str(item.get("row_key") or ""))
+                return (timestamp(value),str(item.get("row_key") or ""))
+            items.sort(key=sort_key,reverse=True)
             offset=(page-1)*page_size
             return {"items":items[offset:offset+page_size],"total":total}
         finally: conn.close()
@@ -229,9 +257,7 @@ class SQLiteSalesWorkbenchRepository:
                 pm=",".join("?" for _ in paris_ids)
                 pcols=self._columns(conn,"paris_sales_suborders")
                 category="COALESCE(status_category,'unknown')" if "status_category" in pcols else "'unknown'"
-                datecol="dispatch_date" if "dispatch_date" in pcols else "NULL"
-                query_now=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-                paris=conn.execute(f"WITH per_order AS (SELECT account_key,origin_order_number,max(CASE WHEN {category} IN ('needs_action','unknown') THEN 1 ELSE 0 END) AS pending,max(CASE WHEN {category}='unknown' THEN 1 ELSE 0 END) AS unknown,max(CASE WHEN {category}='needs_action' AND {datecol} IS NOT NULL AND julianday({datecol})<julianday(?) THEN 1 ELSE 0 END) AS overdue,max(CASE WHEN {category}='needs_action' AND {datecol} IS NOT NULL AND julianday({datecol})>=julianday(?) AND julianday({datecol})<julianday(?) THEN 1 ELSE 0 END) AS due_soon FROM paris_sales_suborders WHERE account_key IN ({pm}) GROUP BY account_key,origin_order_number) SELECT coalesce(sum(pending),0),coalesce(sum(unknown),0),coalesce(sum(overdue),0),coalesce(sum(due_soon),0) FROM per_order",[query_now.isoformat(),query_now.isoformat(),(query_now+timedelta(hours=24)).isoformat(),*paris_ids]).fetchone()
+                paris=conn.execute(f"WITH per_order AS (SELECT account_key,origin_order_number,max(CASE WHEN {category} IN ('needs_action','unknown') THEN 1 ELSE 0 END) AS pending,max(CASE WHEN {category}='unknown' THEN 1 ELSE 0 END) AS unknown FROM paris_sales_suborders WHERE account_key IN ({pm}) GROUP BY account_key,origin_order_number) SELECT coalesce(sum(pending),0),coalesce(sum(unknown),0) FROM per_order",paris_ids).fetchone()
                 counts["paris"]=int(paris[0]); pending+=int(paris[0]); unknown+=int(paris[1])
                 paris_has_deadlines=False
                 paris_overdue=paris_due_soon=None

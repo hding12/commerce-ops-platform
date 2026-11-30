@@ -926,6 +926,7 @@ class Runtime:
         promotions_service: Any | None = None,
         costing_service: Any | None = None,
         sales_services: Any | None = None,
+        sales_workbench: Any | None = None,
         product_catalog: Any | None = None,
         product_structure: Any | None = None,
         source_description: Any | None = None,
@@ -1099,6 +1100,9 @@ class Runtime:
         if sales_services is None and require_all_groups:
             from commerce_ops.cli.sales_composition import build_sales_service
             sales_services = build_sales_service(self)
+        if sales_workbench is None and require_all_groups and sales_services is not None:
+            from commerce_ops.cli.paris_sales_composition import build_sales_workbench
+            sales_workbench = build_sales_workbench(self, sales_services)
         if promotions_service is None and require_all_groups:
             from commerce_ops.cli.promotions_composition import build_promotions_service
             promotions_service = build_promotions_service(self)
@@ -1155,6 +1159,7 @@ class Runtime:
             promotions_service=promotions_service,
             costing_service=costing_service,
             sales_services=sales_services,
+            sales_workbench=sales_workbench,
             product_catalog=product_catalog,
             product_structure=product_structure,
             source_description=source_description,
@@ -1207,6 +1212,7 @@ class WebDependencies:
     promotions_service: Any | None = None
     costing_service: Any | None = None
     sales_services: Any | None = None
+    sales_workbench: Any | None = None
     # S7 商品库修复：商品目录页面组注入（production = ``Runtime.product_catalog_query``；
     # 确实注入时 ``create_app`` 同时注册列表页与 ``/products/{product_key}`` 落地页）。
     product_catalog: Any | None = None
@@ -1238,6 +1244,7 @@ class WebDependencies:
             "promotions_service": self.promotions_service,
             "costing_service": self.costing_service,
             "sales_services": self.sales_services,
+            "sales_workbench": self.sales_workbench,
             "product_catalog": self.product_catalog,
             "product_structure": self.product_structure,
             "source_description": self.source_description,

@@ -618,4 +618,15 @@ describe("SalesPage", () => {
       else delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState;
     }
   });
+  it("keeps the last pending count and rows when manual refresh fails", async () => {
+    render(<SalesPage/>);
+    await screen.findByText("合成商品");
+    expect(document.querySelector(".sales-workbench-counts")?.textContent).toContain("待处理 1 单");
+    fetchMock.mockImplementation(async () => json({}, 503));
+    fireEvent.click(screen.getByRole("button", { name: "刷新当前列表" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "刷新当前列表" })).not.toBeDisabled());
+    expect(screen.getByText("合成商品")).toBeTruthy();
+    expect(document.querySelector(".sales-workbench-counts")?.textContent).toContain("待处理 1 单");
+  });
+
 });

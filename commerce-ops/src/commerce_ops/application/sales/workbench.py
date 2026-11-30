@@ -65,13 +65,14 @@ class SalesWorkbenchService:
                 "coverage_end":state.get("coverage_end") if state else None}
 
     def query(self, context: ExecutionContext, *, view: str, channel: str | None = None,
-              account_key: str | None = None, bucket: str | None = "pending",
+              account_key: str | None = None, bucket: str | None = None,
               needs_attention: bool = False, page: int = 1, page_size: int = 50,
               date_from: str | None = None, date_to: str | None = None,
               statuses: list[str] | None = None, search: str | None = None,
               payment_status: str | None = None, logistic_type: str | None = None,
               date_field: str = "date_created",
               **filters: Any) -> dict[str, Any]:
+        if bucket is None: bucket = "pending" if view == "shipments" else "all"
         if view not in {"shipments","orders","aftersales"}: raise InvalidArgumentError("Invalid workbench view")
         if page < 1 or page_size < 1 or page_size > 200: raise InvalidArgumentError("Invalid paging")
         if not isinstance(needs_attention,bool): raise InvalidArgumentError("needs_attention must be boolean")

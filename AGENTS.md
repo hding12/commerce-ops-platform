@@ -233,3 +233,5 @@ avoid unnecessary secondary labels and descriptions. let the layout do the expla
 2026-11-27 用户批准共享详情图改色能力（所列A3）：既有dimensions Mutation在颜色身份改变时保留目标变体有效详情图引用和顺序，原共享组与其他变体不变；目标组图片不一致仍冲突，共享Hero绑定仍受保护。复用`product.dimensions.write`、CAS、幂等、Revision和审计，不重写主图版本或渠道图片；见 [事实与维度合同](plans/machine-access/2026-11-27-product-facts-dimensions-write.md)。
 
 2026-11-28 用户批准 ML 已关闭原生单件刊登的受控占用核销及机器接口：Admin 独立 `inventory.closed_release` scope，预览与确认均核验账号、SKU、完整 UP 销售条件和无销量事实，确认事务复核占用来源、指纹与未完成任务；只释放已证明的 confirmed 占用，不改实物库存、不释放 UNKNOWN、不写渠道。保留 STOPPED 与专属核销证据，后续新刊登保留替代关系；普通 STOPPED 不因此自动允许重发。旧凭证不扩权，见[使用说明](docs/operations/closed-listing-release.md)。
+
+2026-11-30 用户批准 Paris 订单接入现有销售工作台：后台经官方只读接口同步独立 SQLite 投影与水位，页面列表、筛选、详情和数量仅查本地；默认跨平台待处理，账号与复合订单身份隔离。同步不进入 ML 历史扣库链路，不扩旧机器 scope，不开放 Paris 退款、取消、面单或自动库存扣除。未知状态及过期覆盖不得当作零；来源状态须核对，派送日期不推定为未明确的截止时刻。见 [设计](docs/plans/2026-11-30-paris-sales-workbench.md) 与 [运行说明](docs/operations/paris-sales-workbench.md)。

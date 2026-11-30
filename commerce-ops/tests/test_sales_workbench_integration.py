@@ -65,3 +65,55 @@ def test_real_sales_service_workbench_preserves_ml_order_and_shipment_projection
     legacy=sales.shipments(context,"ml-one",bucket="all",workbench_only=True)["items"][0]
     for field in ("shipment_id","status","logistic_type","tracking_number","order_ids","contents_check"):
         assert shipment[field]==legacy[field]
+    # Preserve every existing logistics bucket and product search, not just IDs.
+    assert workbench.query(context,view="shipments",bucket="awaiting_shipment")["total"] == 1
+    assert workbench.query(context,view="shipments",bucket="completed")["total"] == 0
+    assert workbench.query(context,view="shipments",bucket="unknown")["total"] == 0
+    assert workbench.query(context,view="shipments",search="Synthetic item")["total"] == 1
+    assert "O-1" in sales.export_csv(context,"ml-one",kind="orders",bucket="pending")
+    assert "S-1" in sales.export_csv(context,"ml-one",kind="shipments",bucket="pending")
+    conn=db.connect()
+    try: conn.execute("UPDATE sales_shipments SET status='delivered' WHERE shipment_id='S-1'")
+    finally: conn.close()
+    assert workbench.query(context,view="orders")["total"] == 1
+    assert workbench.query(context,view="shipments")["total"] == 0
+    assert workbench.query(context,view="shipments",bucket="completed")["total"] == 1
+
+
+def test_registered_paris_schema_roundtrip_has_distinct_orders_and_visible_order_dates(tmp_path):
+    from commerce_ops.infrastructure.sqlite.paris_sales_repository import SQLiteParisSalesRepository
+    db=SQLiteDatabase(tmp_path/"mixed.sqlite"); db.migrate()
+    SQLiteChannelAccountRepository(db).create(ChannelAccount(Channel.PARIS,"paris-test","Synthetic Paris","invalid-ref",
+        status=ChannelAccountStatus.ENABLED,config_profile={"public_base_url":"https://example.invalid"}))
+    now=datetime.now(timezone.utc); timestamp=now.isoformat()
+    class WriteGate:
+        def require_write_allowed_in_transaction(self,*_args): pass
+    repo=SQLiteParisSalesRepository(db)
+    rows=[]
+    for sub,origin,category,status in [('sub-a','order-a','needs_action','ready_to_ship'),('sub-b','order-a','needs_action','ready_to_ship'),('sub-c','order-b','completed','delivered')]:
+        rows.append({'origin_order_number':origin,'suborder_number':sub,'remote_suborder_id':sub,
+            'status_raw':8 if category=='needs_action' else 9,'status_source':'legacy_v1','status_category':category,
+            'status_name':status,'created_at':timestamp,'updated_at':timestamp,'dispatch_date':'2026-01-01',
+            'fulfillment_items':[{'item_id':sub+'-item','name':'Synthetic Paris towel','sku':'SKU-TEST','quantity':1}]})
+    repo.upsert_suborders('paris-test',rows,now,context=object(),write_gate=WriteGate(),
+        sync_state={'status':'complete','last_success_at':timestamp,'next_offset':0})
+    accounts=SQLiteChannelStore(db)
+    service=SalesService(accounts=accounts,store=SQLiteSalesAftersalesRepository(db),gateway=Gateway(),write_gate=Gate(),clock=lambda:now)
+    workbench=SalesWorkbenchService(accounts=accounts,sales_service=service,repository=SQLiteSalesWorkbenchRepository(db),clock=lambda:now)
+    ctx=ExecutionContext('synthetic-editor',Source.WEB,capabilities_for_role(Role.EDITOR))
+    pending=workbench.query(ctx,view='shipments')
+    assert pending['total']==2 and pending['summary']['pending_orders']==1
+    assert pending['summary']['overdue_orders'] is None
+    assert pending['items'][0]['orders'][0]['date_created']==timestamp
+    assert pending['items'][0]['order_ids']==['order-a']
+    assert pending['items'][0]['item_rows'][0]['title']=='Synthetic Paris towel'
+    assert workbench.query(ctx,view='orders')['total']==2
+    assert workbench.query(ctx,view='shipments',bucket='completed')['total']==1
+    assert workbench.query(ctx,view='shipments',bucket='in_transit')['total']==0
+    assert workbench.query(ctx,view='shipments',bucket='unknown')['total']==0
+    assert workbench.query(ctx,view='orders',statuses=['delivered'])['total']==1
+    assert workbench.query(ctx,view='orders',payment_status='approved')['total']==0
+
+    all_rows=workbench.query(ctx,view="shipments",bucket="all")["items"]
+    paged=[workbench.query(ctx,view="shipments",bucket="all",page=i,page_size=1)["items"][0] for i in range(1,4)]
+    assert [r["row_key"] for r in paged]==[r["row_key"] for r in all_rows]

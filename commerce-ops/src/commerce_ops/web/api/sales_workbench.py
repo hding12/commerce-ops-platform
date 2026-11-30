@@ -29,14 +29,14 @@ def create_sales_workbench_router(service: SalesWorkbenchWebService) -> APIRoute
     @router.get("")
     def query(view: str=Query(...,pattern="^(shipments|orders|aftersales)$"),
               channel: str|None=Query(None,pattern="^(mercado_libre|paris)$"),
-              account_key: str|None=Query(None,min_length=1,max_length=256), bucket: str|None=Query("pending",max_length=64),
+              account_key: str|None=Query(None,min_length=1,max_length=256), bucket: str|None=Query(None,max_length=64),
               date_from: str|None=None, date_to: str|None=None,
               date_field: str=Query("date_created",pattern="^(date_created|date_closed)$"),
               statuses: list[str]|None=None, search: str|None=Query(None,max_length=128),
               payment_status: str|None=None, logistic_type: str|None=None,
               needs_attention: bool=False, page: int=Query(1,ge=1), page_size: int=Query(50,ge=1,le=200),
               context: ExecutionContext=Depends(sales_execution_context)) -> JSONResponse:
-        return response(service.query(context,view=view,channel=channel,account_key=account_key,bucket=bucket,
+        return response(service.query(context,view=view,channel=channel,account_key=account_key,bucket=bucket or ("pending" if view=="shipments" else "all"),
                                       date_from=date_from,date_to=date_to,statuses=statuses,search=search,
                                       date_field=date_field,
                                       payment_status=payment_status,logistic_type=logistic_type,

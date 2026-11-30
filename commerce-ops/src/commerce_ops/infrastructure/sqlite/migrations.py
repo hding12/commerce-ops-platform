@@ -4021,6 +4021,8 @@ from .ads_analytics_migration import ADS_ANALYTICS_MIGRATION
 from .packaging_binding_migration import PACKAGING_BINDING_MIGRATION
 from .fixed_bundle_binding_batch_migration import FIXED_BUNDLE_BINDING_BATCH_MIGRATION
 
+from .paris_sales_migration import PARIS_SALES_MIGRATION
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version=1,
@@ -4546,6 +4548,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         "PRAGMA defer_foreign_keys = OFF",
         *SHARED_COLOR_MEDIA_MIGRATION,
     )) ,
+    SchemaMigration(version=56, name="create-paris-sales-projections", statements=PARIS_SALES_MIGRATION),
 )
 
 

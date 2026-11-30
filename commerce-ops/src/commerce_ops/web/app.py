@@ -587,6 +587,7 @@ def create_app(
     promotions_service: Any | None = None,
     costing_service: Any | None = None,
     sales_services: Any | None = None,
+    sales_workbench: Any | None = None,
     product_catalog: CatalogQueryProtocol | None = None,
     product_structure: ProductStructureApiService | None = None,
     source_description: SourceDescriptionApiService | None = None,
@@ -697,6 +698,12 @@ def create_app(
     ):
         raise ConfigurationError("sales service is not configured",
                                  details={"field": "sales_services", "reason": "dependency_invalid"})
+    if sales_workbench is not None and not all(
+        callable(getattr(sales_workbench, method, None))
+        for method in ("accounts", "query", "order_detail")
+    ):
+        raise ConfigurationError("sales workbench is not configured",
+                                 details={"field": "sales_workbench", "reason": "dependency_invalid"})
     if ads_services is not None and not all(
         callable(getattr(ads_services, method, None))
         for method in ("accounts", "report", "export_csv")
@@ -950,6 +957,9 @@ def create_app(
         app.include_router(create_sales_router(sales_services))
         if UI_RELEASE_TYPE == "legacy":
             app.include_router(create_sales_pages())
+    if sales_workbench is not None:
+        from .api.sales_workbench import create_sales_workbench_router
+        app.include_router(create_sales_workbench_router(sales_workbench))
     if promotions_service is not None:
         from .api.promotions import create_promotions_router
         from .pages.promotions import create_promotions_pages
