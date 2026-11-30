@@ -168,7 +168,8 @@ class SQLiteParisSalesRepository:
         return (account_key, required("origin_order_number"), required("suborder_number"),
                 required("remote_suborder_id"), optional_text("bocbol_order_id",200),
                 None if status is None else str(status), source, category,
-                optional_text("status_label",100),optional_text("status_description",200),
+                optional_text("status_name",100) or optional_text("status_label",100),
+                optional_text("status_description",200),
                 optional_text("dispatch_date",40),optional_text("effective_dispatch_date",40),
                 optional_text("effective_manifest_date",40),row.get("created_at"), row.get("updated_at"),
                 json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":")), fetched_at)
