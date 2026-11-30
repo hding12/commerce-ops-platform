@@ -116,19 +116,20 @@ class SalesWorkbenchService:
                     else: projected.append(item)
                 rows={**rows,"items":projected}
         coverage=[{**a,"coverage":self._coverage(a["channel_account_key"])} for a in selected]
-        # Summary stays unknown unless every selected account has a successful local sync.
-        trustworthy={ch:all(a["coverage"]["status"]=="complete" and not a["coverage"]["last_error_code"]
+        # A refresh does not invalidate an existing local snapshot; coverage carries freshness.
+        trustworthy={ch:all(bool(a["coverage"]["last_success_at"])
                             for a in coverage if a["channel"]==ch)
                      for ch in ("mercado_libre","paris")}
         raw_summary=(self._repo.summary(selected,now=self._clock()) if callable(getattr(self._repo,"summary",None)) else {})
-        platform_counts={ch:(raw_summary.get("platform_counts",{}).get(ch) if trustworthy[ch] else None)
+        platform_counts={ch:(raw_summary.get("platform_counts",{}).get(ch) if trustworthy[ch] and any(a["channel"]==ch for a in selected) else None)
                          for ch in ("mercado_libre","paris")}
         all_trustworthy=all(trustworthy[ch] for ch in {a["channel"] for a in selected})
         summary={"pending_orders":raw_summary.get("pending_orders") if all_trustworthy else None,
                  "platform_counts":platform_counts,
-                 "overdue_orders":raw_summary.get("overdue_orders") if all_trustworthy else None,
-                 "due_soon_orders":raw_summary.get("due_soon_orders") if all_trustworthy else None,
-                 "unknown_orders":raw_summary.get("unknown_orders") if all_trustworthy else None}
+                 "overdue_orders":raw_summary.get("overdue_orders") if trustworthy["mercado_libre"] else None,
+                 "due_soon_orders":raw_summary.get("due_soon_orders") if trustworthy["mercado_libre"] else None,
+                 "unknown_orders":raw_summary.get("unknown_orders") if all_trustworthy else None,
+                 "deadline_scope":raw_summary.get("deadline_scope","none")}
         return {**rows,"page":page,"page_size":page_size,"coverage":coverage,"summary":summary}
 
     def order_detail(self, context: ExecutionContext, order_id: str, *, account_key: str) -> dict[str, Any]:

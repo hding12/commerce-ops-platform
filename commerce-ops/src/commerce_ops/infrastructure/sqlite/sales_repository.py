@@ -1415,8 +1415,8 @@ __all__ = ["SQLiteSalesRepository"]
 
 _COMPLETED = "lower(status) IN ('delivered','cancelled','canceled','returned','closed')"
 _KNOWN_ORDERS = "lower(status) IN ('confirmed','payment_required','payment_in_process','paid','partially_paid','partially_refunded','cancelled','canceled','invalid','closed')"
-_KNOWN_SHIPMENTS = "lower(status) IN ('ready_to_ship','handling','shipped','in_transit','out_for_delivery','delayed','delivered','cancelled','canceled','not_delivered','returned')"
-_TERMINAL_SHIPMENT = "lower(status) IN ('delivered','cancelled','canceled','returned')"
+_KNOWN_SHIPMENTS = "lower(status) IN ('ready_to_ship','handling','shipped','in_transit','out_for_delivery','delayed','delivered','cancelled','canceled','not_delivered','returned','closed')"
+_TERMINAL_SHIPMENT = "lower(status) IN ('delivered','cancelled','canceled','returned','closed')"
 _CURRENT_HANDOFF_SUBSTATUSES = "'picked_up','authorized_by_carrier','in_hub','dropped_off'"
 
 
@@ -1468,7 +1468,7 @@ def _shipment_stage_sql(now: datetime, alias: str | None = None) -> str:
 
 def _shipment_bucket_sql(bucket: str, now: datetime, alias: str | None = None) -> str:
     if bucket == "pending":
-        return "(" + _awaiting_merchant_sql(now, alias) + " OR " + _shipment_bucket_sql("unknown", now, alias) + ")"
+        return _awaiting_merchant_sql(now, alias)
     if bucket == "awaiting_shipment":
         return _awaiting_merchant_sql(now, alias)
     if bucket == "in_transit":
@@ -1480,9 +1480,9 @@ def _shipment_bucket_sql(bucket: str, now: datetime, alias: str | None = None) -
     if bucket == "attention":
         return "(lower(status) IN ('failed','unknown','error','not_delivered') OR NOT " + _KNOWN_SHIPMENTS + ")"
     if bucket == "completed":
-        return _TERMINAL_SHIPMENT
+        return _TERMINAL_SHIPMENT.replace("lower(status)", f"lower({_column('status', alias)})")
     if bucket == "unknown":
-        return "NOT " + _KNOWN_SHIPMENTS
+        return "NOT " + _KNOWN_SHIPMENTS.replace("lower(status)", f"lower({_column('status', alias)})")
     raise InvalidArgumentError("bucket is invalid", details={"field": "bucket", "reason": "invalid_value"})
 
 

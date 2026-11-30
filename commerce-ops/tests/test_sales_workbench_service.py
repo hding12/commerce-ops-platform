@@ -74,3 +74,14 @@ def test_partial_sync_keeps_fresh_platform_count_and_marks_other_unknown():
     result=service.query(context,view="orders",bucket="all")
     assert result["summary"]["pending_orders"] is None
     assert result["summary"]["platform_counts"]=={"mercado_libre":3,"paris":None}
+
+@pytest.mark.parametrize('status', ['running','failed','stale'])
+def test_existing_snapshot_keeps_counts_during_sync_or_staleness(status):
+    class SnapshotRepo(Repo):
+        def paris_sync_state(self,key):
+            return {'status':status,'last_success_at':'2026-01-01T00:00:00Z','last_error_code':'temporary' if status=='failed' else None}
+    service=SalesWorkbenchService(accounts=Accounts(),sales_service=Sales(),repository=SnapshotRepo())
+    result=service.query(ExecutionContext('editor',Source.WEB,capabilities_for_role(Role.EDITOR)),view='shipments')
+    assert result['summary']['pending_orders']==4
+    assert result['summary']['platform_counts']['paris']==1
+    assert result['coverage'][1]['coverage']['status']==status

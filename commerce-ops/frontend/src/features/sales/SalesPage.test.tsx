@@ -629,4 +629,32 @@ describe("SalesPage", () => {
     expect(document.querySelector(".sales-workbench-counts")?.textContent).toContain("待处理 1 单");
   });
 
+  it("keeps snapshot counts during sync and hides platforms outside the selection", async () => {
+    window.history.replaceState({}, "", "/sales");
+    const shops = [{ ...account, channel: "mercado_libre" }, { channel_account_key: "paris-test", channel: "paris", display_name: "Paris test" }];
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input), window.location.origin);
+      if (url.pathname.endsWith("/accounts")) return json(shops);
+      const channel = url.searchParams.get("channel");
+      const selected = shops.filter((shop) => !channel || shop.channel === channel);
+      return json({ items: [], total: 0, page: 1, page_size: 50,
+        coverage: selected.map((shop) => ({ ...shop, coverage: { status: "running", last_success_at: "2026-11-30T10:00:00Z" } })),
+        summary: { pending_orders: channel === "paris" ? 1 : channel === "mercado_libre" ? 2 : 3,
+          platform_counts: { mercado_libre: channel === "paris" ? null : 2, paris: channel === "mercado_libre" ? null : 1 },
+          overdue_orders: channel === "paris" ? null : 1, due_soon_orders: channel === "paris" ? null : 0,
+          unknown_orders: 1, deadline_scope: channel === "paris" ? "none" : "mercado_libre" } });
+    });
+    render(<SalesPage/>);
+    await screen.findByText("待处理 3 单");
+    expect(screen.getByText("已逾期（ML） 1")).toBeTruthy();
+    expect(screen.queryByText("等待首次同步")).toBeNull();
+    fireEvent.change(screen.getByLabelText("平台"), { target: { value: "mercado_libre" } });
+    await screen.findByText("待处理 2 单");
+    expect(document.querySelector(".sales-workbench-counts")?.textContent).not.toContain("Paris");
+    fireEvent.change(screen.getByLabelText("平台"), { target: { value: "paris" } });
+    await screen.findByText("待处理 1 单");
+    expect(screen.getByText("已逾期 未提供")).toBeTruthy();
+    expect(document.querySelector(".sales-workbench-counts")?.textContent).not.toContain("Mercado Libre");
+  });
+
 });

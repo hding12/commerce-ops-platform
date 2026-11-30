@@ -45,11 +45,15 @@ function coverageSummary(value: unknown): { text: string; complete: boolean } {
   const details = entries.map((entry) => ({ ...entry, ...obj(entry.coverage) }));
   const timestamps = details.map((entry) => entry.last_success_at).filter((item): item is string => typeof item === "string" && Number.isFinite(Date.parse(item)));
   const latest = timestamps.sort((a, b) => Date.parse(b) - Date.parse(a))[0];
-  const completeEntries = details.filter((entry) => [entry.status, entry.sync_status, entry.coverage_status].some((status) => status === "complete" || status === "succeeded" || status === "success")).length;
-  const complete = completeEntries === entries.length;
-  const pending = entries.length - completeEntries;
-  const prefix = complete ? `已覆盖 ${entries.length} 家店铺` : `${pending} 家店铺待核实`;
-  return { complete, text: `${prefix}${latest ? ` · 最近成功同步：${shortDate(latest)}` : " · 尚无完整同步记录"}` };
+  const hasSnapshot = (entry: Record<string, unknown>) => (typeof entry.last_success_at === "string" && Number.isFinite(Date.parse(entry.last_success_at))) || [entry.status, entry.sync_status, entry.coverage_status].some((status) => ["complete", "succeeded", "success"].includes(String(status)));
+  const missing = details.filter((entry) => !hasSnapshot(entry)).length;
+  const complete = missing === 0;
+  const running = details.filter((entry) => entry.status === "running").length;
+  const failed = details.filter((entry) => entry.status === "failed").length;
+  const stale = details.filter((entry) => entry.status === "stale").length;
+  const partial = details.filter((entry) => entry.status === "partial").length;
+  const prefix = missing ? `${missing} 家店铺等待首次同步` : running ? `正在同步 ${running} 家店铺，显示本地快照` : failed ? `${failed} 家店铺同步失败，保留本地快照` : stale ? `${stale} 家店铺快照待更新` : partial ? `${partial} 家店铺待核实，显示本地快照` : `已覆盖 ${entries.length} 家店铺`;
+  return { complete, text: `${prefix}${latest ? ` · 最近成功同步：${shortDate(latest)}` : ""}` };
 }
 const itemRows = (row: SalesRow) => arr(row.item_rows);
 const shipmentSelectionKey = (row: SalesRow) => compositeRowKey(row, "pending");
@@ -134,6 +138,7 @@ export function SalesPage({ view = "fulfillment" }: SalesPageProps) {
   const [platformCounts, setPlatformCounts] = useState<Record<string, number | null>>({ mercado_libre: null, paris: null });
   const [countPulse, setCountPulse] = useState(false);
   const [newOrdersAnnouncement, setNewOrdersAnnouncement] = useState("");
+  const [deadlineScope, setDeadlineScope] = useState("none");
   const [bucketCounts, setBucketCounts] = useState<Record<string, number | null>>({});
   const [coverage, setCoverage] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
@@ -225,6 +230,7 @@ export function SalesPage({ view = "fulfillment" }: SalesPageProps) {
         lastPage = pageToLoad; lastTotal = result.data.total; lastPageSize = result.data.page_size;
         lastCoverage = result.data.coverage ?? null;
         const summary = obj(result.data.summary);
+        setDeadlineScope(String(summary.deadline_scope ?? "none"));
         const platformCounts = obj(summary.platform_counts);
         setPlatformCounts({ mercado_libre: typeof platformCounts.mercado_libre === "number" ? platformCounts.mercado_libre : null, paris: typeof platformCounts.paris === "number" ? platformCounts.paris : null });
 
@@ -337,6 +343,7 @@ export function SalesPage({ view = "fulfillment" }: SalesPageProps) {
     finally { setLabelBusy(false); }
   };
 
+  const visiblePlatforms = new Set(arr(coverage).map((entry) => String(entry.channel)));
   const coverageState = coverageSummary(coverage);
   const coverageText = coverageState.text;
   const shipmentIds = useMemo(() => rows.filter((row) => !labelDownloadReason(row)).map(shipmentSelectionKey), [rows]);
@@ -349,7 +356,7 @@ export function SalesPage({ view = "fulfillment" }: SalesPageProps) {
 
   return <main className="sales-react" id="main" tabIndex={-1}>
     <header className="sr-head"><div><h1>销售</h1></div><button className="sales-button secondary" type="button" onClick={refresh} disabled={loading}>刷新当前列表</button></header>
-    {activeView === "fulfillment" && <section className={`sales-workbench-counts${countPulse ? " is-pulsing" : ""}`} aria-live="polite"><strong>待处理 {counts.fulfillment ?? "—"} 单</strong><span>Mercado Libre {platformCounts.mercado_libre ?? "—"}</span><span>Paris {platformCounts.paris ?? "—"}</span><span>已逾期 {bucketCounts.overdue ?? "—"}</span><span>即将截止 {bucketCounts.due_soon ?? "—"}</span><span>状态待核对 {bucketCounts.unknown ?? "—"}</span></section>}<span className="sr-only" aria-live="polite">{newOrdersAnnouncement}</span>
+    {activeView === "fulfillment" && <section className={`sales-workbench-counts${countPulse ? " is-pulsing" : ""}`} aria-live="polite"><strong>{counts.fulfillment === null ? "待处理：待同步" : `待处理 ${counts.fulfillment} 单`}</strong>{visiblePlatforms.has("mercado_libre") && <span>Mercado Libre {platformCounts.mercado_libre ?? "待同步"}</span>}{visiblePlatforms.has("paris") && <span>Paris {platformCounts.paris ?? "待同步"}</span>}<span>已逾期{deadlineScope === "mercado_libre" ? "（ML）" : ""} {bucketCounts.overdue ?? (deadlineScope === "none" ? "未提供" : "待同步")}</span><span>即将截止{deadlineScope === "mercado_libre" ? "（ML）" : ""} {bucketCounts.due_soon ?? (deadlineScope === "none" ? "未提供" : "待同步")}</span><span>状态待核对 {bucketCounts.unknown ?? "待同步"}</span></section>}<span className="sr-only" aria-live="polite">{newOrdersAnnouncement}</span>
     {(accountState !== "ready" || accounts.length > 0) && <section className={`sales-sync ${error ? "is-error" : ""} ${!error && !loading ? "is-compact" : ""}`} aria-live="polite" aria-busy={loading}><span className="sync-dot"/><div><strong>{error ? "销售数据暂时无法读取" : loading ? "正在读取销售数据…" : "销售快照状态"}</strong><p>{error || coverageText}</p></div>{error && <button className="sales-button secondary" type="button" onClick={refresh}>重试读取</button>}</section>}
     {accountState === "ready" && accounts.length === 0 && <section className="sales-empty" role="status"><strong>没有可访问的销售账号</strong><p>请由管理员授予账号访问权限后再查看销售记录。</p></section>}
     <form className="sales-filters" onSubmit={submitFilters}>

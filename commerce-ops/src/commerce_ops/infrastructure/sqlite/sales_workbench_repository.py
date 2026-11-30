@@ -76,7 +76,7 @@ class SQLiteSalesWorkbenchRepository:
                 order = "(SELECT MAX(julianday(o.date_created)) FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id) DESC,account_key DESC,shipment_id DESC"
                 if bucket and bucket != "all":
                     if bucket == "pending":
-                        sql += f" AND ({_awaiting_merchant_sql(query_now,'sales_shipments')} OR {_shipment_bucket_sql('unknown',query_now,'sales_shipments')})"
+                        sql += f" AND {_awaiting_merchant_sql(query_now,'sales_shipments')}"
                     else:
                         sql += " AND (" + _shipment_bucket_sql(bucket,query_now) + ")"
                         bucket_params.extend(_bucket_params(bucket,query_now))
@@ -88,7 +88,7 @@ class SQLiteSalesWorkbenchRepository:
                 if needs_attention: sql += " AND status NOT IN ('delivered','cancelled','canceled','returned')"
                 if bucket == "pending":
                     qnow=now or datetime.now(timezone.utc)
-                    sql += f" AND (EXISTS (SELECT 1 FROM sales_shipments sh WHERE sh.account_key=sales_orders.account_key AND sh.shipment_id=sales_orders.shipment_id AND {_awaiting_merchant_sql(qnow,'sh')}) OR EXISTS (SELECT 1 FROM sales_shipments sh WHERE sh.account_key=sales_orders.account_key AND sh.shipment_id=sales_orders.shipment_id AND {_shipment_bucket_sql('unknown',qnow,'sh')}) OR EXISTS (SELECT 1 FROM json_each(sales_orders.warnings_json) w WHERE w.value='shipment_association_unavailable'))"
+                    sql += f" AND EXISTS (SELECT 1 FROM sales_shipments sh WHERE sh.account_key=sales_orders.account_key AND sh.shipment_id=sales_orders.shipment_id AND {_awaiting_merchant_sql(qnow,'sh')})"
             params: list[Any] = [*ids, *bucket_params]
             date_terms=[]
             target=f"date_order.{date_field}" if view=="shipments" else datecol
@@ -166,7 +166,7 @@ class SQLiteSalesWorkbenchRepository:
                             pparams.extend(statuses)
                     pwhere.append("("+" OR ".join(status_terms)+")")
                 if search: pwhere.append("(origin_order_number LIKE ? OR suborder_number LIKE ? OR items_json LIKE ?)"); pparams.extend((f"%{search}%",f"%{search}%",f"%{search}%"))
-                if bucket=="pending": pwhere.append(f"{category_expr} IN ('needs_action','unknown')")
+                if bucket=="pending": pwhere.append(f"{category_expr}='needs_action'")
                 if (view=="orders" and payment_status) or (view in {"orders","shipments"} and date_field=="date_closed"): pwhere.append("1=0")
                 if logistic_type: pwhere.append("1=0")
                 categories={"awaiting_shipment":("needs_action",),"in_transit":("in_transit",),"completed":("completed","cancelled"),"unknown":("unknown",),"attention":("unknown",)}
@@ -236,41 +236,31 @@ class SQLiteSalesWorkbenchRepository:
         finally: conn.close()
 
     def summary(self, accounts: Sequence[dict[str, str]], *, now: datetime | None = None) -> dict[str, Any]:
-        ids=[a["channel_account_key"] for a in accounts]
-        if not ids: return {"pending_orders":0,"platform_counts":{"mercado_libre":0,"paris":0},"overdue_orders":0,"due_soon_orders":0,"unknown_orders":0}
-        marks=",".join("?" for _ in ids); conn=self._database.connect()
+        """Count the same fulfillment units as the picking list, not order lines."""
+        ml_ids=[a["channel_account_key"] for a in accounts if a["channel"]=="mercado_libre"]
+        paris_ids=[a["channel_account_key"] for a in accounts if a["channel"]=="paris"]
+        counts={"mercado_libre":0,"paris":0}; unknown=overdue=soon=0
+        qnow=now or datetime.now(timezone.utc)
+        conn=self._database.connect()
         try:
-            done={"delivered","cancelled","canceled","returned"}; known={"ready_to_ship","handling","shipped","in_transit","out_for_delivery","delayed",*done}
-            counts={"mercado_libre":0,"paris":0}; pending=unknown=0
-            # Database aggregates count identities directly; no full-order read for badges.
-            if any(a["channel"]=="mercado_libre" for a in accounts):
-                ml_ids=[a["channel_account_key"] for a in accounts if a["channel"]=="mercado_libre"]
-                mlmarks=",".join("?" for _ in ml_ids)
-                qnow=(now or datetime.now(timezone.utc))
-                awaiting=_awaiting_merchant_sql(qnow,"sh")
-                unknown_condition=_shipment_bucket_sql("unknown",qnow,"sh")
-                row=conn.execute(f"SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM sales_shipments sh WHERE sh.account_key=o.account_key AND sh.shipment_id=o.shipment_id AND ({awaiting} OR {unknown_condition})) OR EXISTS (SELECT 1 FROM json_each(o.warnings_json) w WHERE w.value='shipment_association_unavailable')),count(*) FILTER (WHERE EXISTS (SELECT 1 FROM sales_shipments sh WHERE sh.account_key=o.account_key AND sh.shipment_id=o.shipment_id AND {unknown_condition}) OR EXISTS (SELECT 1 FROM json_each(o.warnings_json) w WHERE w.value='shipment_association_unavailable')) FROM sales_orders o WHERE account_key IN ({mlmarks})",ml_ids).fetchone()
-                counts["mercado_libre"]=int(row[0]); pending+=int(row[0]); unknown+=int(row[1])
-            paris_ids=[a["channel_account_key"] for a in accounts if a["channel"]=="paris"]
-            paris_has_deadlines=False
-            if paris_ids and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paris_sales_suborders'").fetchone():
-                pm=",".join("?" for _ in paris_ids)
-                pcols=self._columns(conn,"paris_sales_suborders")
-                category="COALESCE(status_category,'unknown')" if "status_category" in pcols else "'unknown'"
-                paris=conn.execute(f"WITH per_order AS (SELECT account_key,origin_order_number,max(CASE WHEN {category} IN ('needs_action','unknown') THEN 1 ELSE 0 END) AS pending,max(CASE WHEN {category}='unknown' THEN 1 ELSE 0 END) AS unknown FROM paris_sales_suborders WHERE account_key IN ({pm}) GROUP BY account_key,origin_order_number) SELECT coalesce(sum(pending),0),coalesce(sum(unknown),0) FROM per_order",paris_ids).fetchone()
-                counts["paris"]=int(paris[0]); pending+=int(paris[0]); unknown+=int(paris[1])
-                paris_has_deadlines=False
-                paris_overdue=paris_due_soon=None
-            ml_ids=[a["channel_account_key"] for a in accounts if a["channel"]=="mercado_libre"]
             if ml_ids:
-                mlmarks=",".join("?" for _ in ml_ids)
-                overdue=conn.execute(f"SELECT count(*) FROM (SELECT o.account_key,o.order_id FROM sales_orders o JOIN sales_shipments sh ON sh.account_key=o.account_key AND sh.shipment_id=o.shipment_id WHERE o.account_key IN ({mlmarks}) AND sh.sla_status='overdue' AND lower(sh.status) IN ('ready_to_ship','handling') GROUP BY o.account_key,o.order_id)",ml_ids).fetchone()[0]
-                soon=conn.execute(f"SELECT count(*) FROM (SELECT o.account_key,o.order_id FROM sales_orders o JOIN sales_shipments sh ON sh.account_key=o.account_key AND sh.shipment_id=o.shipment_id WHERE o.account_key IN ({mlmarks}) AND sh.sla_status='due_soon' AND lower(sh.status) IN ('ready_to_ship','handling') GROUP BY o.account_key,o.order_id)",ml_ids).fetchone()[0]
-            else: overdue=soon=0
-            paris_has_no_deadline=bool(paris_ids) and not paris_has_deadlines
-            return {"pending_orders":pending,"platform_counts":counts,
-                    "overdue_orders":None if paris_has_no_deadline else int(overdue),
-                    "due_soon_orders":None if paris_has_no_deadline else int(soon),"unknown_orders":unknown}
+                marks=",".join("?" for _ in ml_ids)
+                awaiting=_awaiting_merchant_sql(qnow,"sh")
+                unidentified=_shipment_bucket_sql("unknown",qnow,"sh")
+                late=_shipment_bucket_sql("overdue",qnow,"sh")
+                upcoming=_shipment_bucket_sql("due_soon",qnow,"sh")
+                row=conn.execute(f"SELECT count(*) FILTER (WHERE {awaiting}),count(*) FILTER (WHERE {unidentified}),count(*) FILTER (WHERE {late}),count(*) FILTER (WHERE {upcoming}) FROM sales_shipments sh WHERE sh.account_key IN ({marks})",[*_bucket_params("overdue",qnow),*_bucket_params("due_soon",qnow),*ml_ids]).fetchone()
+                counts["mercado_libre"],unknown,overdue,soon=map(int,row)
+                # Missing shipment links need investigation, never count as ready to fulfill.
+                unknown+=int(conn.execute(f"SELECT count(*) FROM sales_orders o WHERE o.account_key IN ({marks}) AND NOT EXISTS (SELECT 1 FROM sales_shipments sh WHERE sh.account_key=o.account_key AND sh.shipment_id=o.shipment_id) AND EXISTS (SELECT 1 FROM json_each(o.warnings_json) w WHERE w.value='shipment_association_unavailable')",ml_ids).fetchone()[0])
+            if paris_ids:
+                marks=",".join("?" for _ in paris_ids)
+                row=conn.execute(f"SELECT count(*) FILTER (WHERE status_category='needs_action'),count(*) FILTER (WHERE coalesce(status_category,'unknown')='unknown') FROM paris_sales_suborders WHERE account_key IN ({marks})",paris_ids).fetchone()
+                counts["paris"]=int(row[0]);unknown+=int(row[1])
+            return {"pending_orders":sum(counts.values()),"platform_counts":counts,
+                    "overdue_orders":overdue if ml_ids else None,
+                    "due_soon_orders":soon if ml_ids else None,"unknown_orders":unknown,
+                    "deadline_scope":"mercado_libre" if ml_ids else "none"}
         finally: conn.close()
 
     def order_detail(self, account_key: str, order_id: str) -> dict[str, Any] | None:

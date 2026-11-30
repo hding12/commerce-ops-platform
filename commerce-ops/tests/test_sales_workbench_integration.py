@@ -102,7 +102,7 @@ def test_registered_paris_schema_roundtrip_has_distinct_orders_and_visible_order
     workbench=SalesWorkbenchService(accounts=accounts,sales_service=service,repository=SQLiteSalesWorkbenchRepository(db),clock=lambda:now)
     ctx=ExecutionContext('synthetic-editor',Source.WEB,capabilities_for_role(Role.EDITOR))
     pending=workbench.query(ctx,view='shipments')
-    assert pending['total']==2 and pending['summary']['pending_orders']==1
+    assert pending['total']==2 and pending['summary']['pending_orders']==2
     assert pending['summary']['overdue_orders'] is None
     assert pending['items'][0]['orders'][0]['date_created']==timestamp
     assert pending['items'][0]['order_ids']==['order-a']
@@ -117,3 +117,22 @@ def test_registered_paris_schema_roundtrip_has_distinct_orders_and_visible_order
     all_rows=workbench.query(ctx,view="shipments",bucket="all")["items"]
     paged=[workbench.query(ctx,view="shipments",bucket="all",page=i,page_size=1)["items"][0] for i in range(1,4)]
     assert [r["row_key"] for r in paged]==[r["row_key"] for r in all_rows]
+
+
+def test_summary_counts_fulfillment_units_not_order_lines_and_excludes_unknown(tmp_path):
+    db=SQLiteDatabase(tmp_path/'count.sqlite');db.migrate()
+    SQLiteChannelAccountRepository(db).create(ChannelAccount(Channel.MERCADO_LIBRE,'ml-one','Synthetic','invalid-ref',status=ChannelAccountStatus.ENABLED,config_profile={'listing_type_id':'gold_special'}))
+    now=datetime(2026,11,30,12,tzinfo=timezone.utc)
+    with db.connect() as c:
+        for oid in ['A','B','C']:
+            c.execute("INSERT INTO sales_orders(account_key,order_id,status,date_created,currency_id,item_rows_json,payments_json,warnings_json,shipment_id,fetched_at) VALUES('ml-one',?,'paid',?,'CLP','[]','[]','[]','same-package',?)",(oid,now.isoformat(),now.isoformat()))
+        for sid,status in [('same-package','ready_to_ship'),('unknown-package','unknown'),('closed-package','closed')]:
+            c.execute("INSERT INTO sales_shipments(account_key,shipment_id,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,expected_dispatch_date,sla_status,history_json,fetched_at) VALUES('ml-one',?,?,'ready_to_print','xd_drop_off','me2','','',?,'2026-11-29T12:00:00+00:00','unknown','[]',?)",(sid,status,now.isoformat(),now.isoformat()))
+    repo=SQLiteSalesWorkbenchRepository(db)
+    accounts=[{'channel_account_key':'ml-one','channel':'mercado_libre','display_name':'Synthetic'}]
+    result=repo.summary(accounts,now=now)
+    assert result['pending_orders']==1
+    assert result['unknown_orders']==1
+    assert result['overdue_orders']==1
+    assert result['deadline_scope']=='mercado_libre'
+    assert repo.query(accounts,view='shipments',page=1,page_size=50,bucket='pending',now=now)['total']==1

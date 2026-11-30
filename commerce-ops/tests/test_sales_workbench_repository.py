@@ -54,5 +54,8 @@ def test_query_merges_paris_suborders_by_order_identity_and_paginates_globally(t
     assert summary["pending_orders"]==2
     assert summary["platform_counts"]=={"mercado_libre":1,"paris":1}
     assert summary["unknown_orders"]==1
-    assert summary["due_soon_orders"] is None
+    assert summary["due_soon_orders"] == 0
+    assert summary["deadline_scope"] == "mercado_libre"
+    assert repo.query(accounts[1:],view="shipments",page=1,page_size=20,bucket="pending")["total"] == 1
+    assert repo.query(accounts[1:],view="shipments",page=1,page_size=20,bucket="unknown")["total"] == 1
     assert repo.paris_sync_state("pa")["status"]=="complete"

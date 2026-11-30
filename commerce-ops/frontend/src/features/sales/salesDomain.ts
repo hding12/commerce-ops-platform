@@ -12,7 +12,7 @@ export const pageEnvelopeSchema = envelopeSchema(z.object({
   items: z.array(z.record(z.string(), z.unknown())),
   total: z.number().int().nonnegative(), page: z.number().int().positive(),
   page_size: z.number().int().positive(), coverage: z.union([z.array(z.record(z.string(), z.unknown())), z.record(z.string(), z.unknown())]).optional(),
-  summary: z.object({ pending_orders: z.number().int().nonnegative().nullable().optional(), platform_counts: z.record(z.string(), z.number().int().nonnegative().nullable()).optional(), overdue_orders: z.number().int().nonnegative().nullable().optional(), due_soon_orders: z.number().int().nonnegative().nullable().optional(), unknown_orders: z.number().int().nonnegative().nullable().optional() }).optional(),
+  summary: z.object({ deadline_scope: z.enum(["mercado_libre", "none"]).optional(), pending_orders: z.number().int().nonnegative().nullable().optional(), platform_counts: z.record(z.string(), z.number().int().nonnegative().nullable()).optional(), overdue_orders: z.number().int().nonnegative().nullable().optional(), due_soon_orders: z.number().int().nonnegative().nullable().optional(), unknown_orders: z.number().int().nonnegative().nullable().optional() }).optional(),
 }).passthrough());
 export const detailEnvelopeSchema = envelopeSchema(z.object({
   order: z.record(z.string(), z.unknown()),
