@@ -1443,12 +1443,18 @@ def _verified_historical_handoff_sql(now: datetime, alias: str | None = None) ->
             f"AND julianday(json_extract(CASE WHEN handoff.type='object' THEN handoff.value ELSE '{{}}' END,'$.date'))<=julianday('{cutoff}')))" )
 
 
+def _scheduled_merchant_sql(alias: str | None = None) -> str:
+    status, substatus, mode, logistic = (_column(name, alias) for name in ("status", "substatus", "mode", "logistic_type"))
+    return (f"(coalesce(lower({status}),'')='pending' AND coalesce(lower({substatus}),'')='buffered' "
+            f"AND coalesce(lower({mode}),'')='me2' AND coalesce(lower({logistic}),'') IN ('drop_off','xd_drop_off','cross_docking'))")
+
+
 def _awaiting_merchant_sql(now: datetime, alias: str | None = None) -> str:
     status, logistic_type, substatus = (_column(name, alias) for name in ("status", "logistic_type", "substatus"))
-    return (f"(lower({status}) IN ('ready_to_ship','handling') "
+    return (f"({_scheduled_merchant_sql(alias)} OR (lower({status}) IN ('ready_to_ship','handling') "
             f"AND coalesce(lower({logistic_type}),'')<>'fulfillment' "
             f"AND coalesce(lower({substatus}),'') NOT IN ({_CURRENT_HANDOFF_SUBSTATUSES}) "
-            f"AND NOT {_verified_historical_handoff_sql(now, alias)})")
+            f"AND NOT {_verified_historical_handoff_sql(now, alias)}))")
 
 
 def _shipment_in_transit_sql(now: datetime, alias: str | None = None) -> str:
@@ -1462,6 +1468,7 @@ def _shipment_in_transit_sql(now: datetime, alias: str | None = None) -> str:
 def _shipment_stage_sql(now: datetime, alias: str | None = None) -> str:
     status = _column("status", alias)
     return (f"CASE WHEN lower({status}) IN ('delivered','cancelled','canceled','returned','closed') THEN 'completed' "
+            f"WHEN {_scheduled_merchant_sql(alias)} THEN 'scheduled' "
             f"WHEN {_awaiting_merchant_sql(now, alias)} THEN 'awaiting_shipment' "
             f"WHEN {_shipment_in_transit_sql(now, alias)} THEN 'in_transit' ELSE NULL END AS logistics_stage")
 
@@ -1478,11 +1485,11 @@ def _shipment_bucket_sql(bucket: str, now: datetime, alias: str | None = None) -
     if bucket == "overdue":
         return _column("expected_dispatch_date", alias) + " < ? AND " + _awaiting_merchant_sql(now, alias)
     if bucket == "attention":
-        return "(lower(status) IN ('failed','unknown','error','not_delivered') OR NOT " + _KNOWN_SHIPMENTS + ")"
+        return "(lower(status) IN ('failed','unknown','error','not_delivered') OR (NOT " + _KNOWN_SHIPMENTS + " AND NOT " + _scheduled_merchant_sql(alias) + "))"
     if bucket == "completed":
         return _TERMINAL_SHIPMENT.replace("lower(status)", f"lower({_column('status', alias)})")
     if bucket == "unknown":
-        return "NOT " + _KNOWN_SHIPMENTS.replace("lower(status)", f"lower({_column('status', alias)})")
+        return "(NOT " + _KNOWN_SHIPMENTS.replace("lower(status)", f"lower({_column('status', alias)})") + " AND NOT " + _scheduled_merchant_sql(alias) + ")"
     raise InvalidArgumentError("bucket is invalid", details={"field": "bucket", "reason": "invalid_value"})
 
 

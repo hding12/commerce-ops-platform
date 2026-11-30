@@ -138,3 +138,26 @@ def test_summary_counts_fulfillment_units_not_order_lines_and_excludes_unknown(t
     assert result['overdue_orders']==1
     assert result['deadline_scope']=='mercado_libre'
     assert repo.query(accounts,view='shipments',page=1,page_size=50,bucket='pending',now=now)['total']==1
+
+
+def test_ml_buffered_workbench_classification_is_narrow_and_identical_across_scopes(tmp_path):
+    db=SQLiteDatabase(tmp_path/'buffered.sqlite');db.migrate()
+    SQLiteChannelAccountRepository(db).create(ChannelAccount(Channel.MERCADO_LIBRE,'ml-one','Synthetic','invalid-ref',status=ChannelAccountStatus.ENABLED,config_profile={'listing_type_id':'gold_special'}))
+    now=datetime(2026,11,30,12,tzinfo=timezone.utc)
+    cases=[('bag','pending','buffered','xd_drop_off','me2'),('drop','pending','buffered','drop_off','me2'),('cross','pending','buffered','cross_docking','me2'),('belt','ready_to_ship','printed','xd_drop_off','me2'),('other-pending','pending','ready_to_fix','xd_drop_off','me2'),('null-sub','pending','','xd_drop_off','me2'),('fulfillment','pending','buffered','fulfillment','me2'),('other-mode','pending','buffered','xd_drop_off','me1'),('invalid-status','buffered','buffered','xd_drop_off','me2')]
+    with db.connect() as c:
+        for sid,status,sub,logistic,mode in cases:
+            c.execute("INSERT INTO sales_shipments(account_key,shipment_id,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,expected_dispatch_date,sla_status,history_json,fetched_at) VALUES('ml-one',?,?,?,?,?, '', '', ?, '2026-12-01T12:00:00+00:00','on_time','[]',?)",(sid,status,sub,logistic,mode,now.isoformat(),now.isoformat()))
+    accounts=[{'channel_account_key':'ml-one','channel':'mercado_libre','display_name':'Synthetic ML'},{'channel_account_key':'pa','channel':'paris','display_name':'Synthetic Paris'}]
+    repo=SQLiteSalesWorkbenchRepository(db)
+    for scope in [accounts,accounts[:1]]:
+        pending=repo.query(scope,view='shipments',page=1,page_size=50,bucket='pending',now=now)
+        assert {r['shipment_id'] for r in pending['items']}=={'bag','drop','cross','belt'}
+        assert {r['shipment_id']:r['logistics_stage'] for r in pending['items']}=={'bag':'scheduled','drop':'scheduled','cross':'scheduled','belt':'awaiting_shipment'}
+        assert repo.query(scope,view='shipments',page=1,page_size=50,bucket='awaiting_shipment',now=now)['total']==4
+        for bucket in ['unknown','attention']:
+            unknown=repo.query(scope,view='shipments',page=1,page_size=50,bucket=bucket,now=now)
+            assert {r['shipment_id'] for r in unknown['items']}=={'other-pending','null-sub','fulfillment','other-mode','invalid-status'}
+        summary=repo.summary(scope,now=now)
+        assert summary['pending_orders']==pending['total']==4
+        assert summary['unknown_orders']==5
