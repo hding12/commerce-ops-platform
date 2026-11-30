@@ -249,3 +249,20 @@ def test_sync_rejects_missing_count_without_claiming_completion():
         service.sync_account(SimpleNamespace(actor="admin"),"paris-demo")
     assert repo.state["status"] == "failed"
     assert repo.state.get("last_success_at") is None
+
+
+def test_full_refresh_rereads_old_rows_without_resetting_incremental_default():
+    repo=_Repo();repo.state={'status':'complete','last_success_at':'2026-01-01T00:00:00Z','watermark':'2026-01-01T12:00:00Z'}
+    reader=_Reader([_page([_row()],1)])
+    service=_service(reader,repo)
+    result=service.sync_account(SimpleNamespace(actor='admin'),'paris-demo',full_refresh=True)
+    assert result['status']=='complete'
+    assert reader.calls[0][2] is None
+
+
+def test_full_refresh_does_not_discard_unfinished_window():
+    repo=_Repo();repo.state={'status':'running','last_success_at':'2026-01-01T00:00:00Z','window_end':'2026-01-02T00:00:00Z','next_offset':50,'updated_since':'2026-01-01T00:00:00Z','window_total':51}
+    reader=_Reader([_page([_row()],51)])
+    service=_service(reader,repo)
+    service.sync_account(SimpleNamespace(actor='admin'),'paris-demo',full_refresh=True)
+    assert reader.calls[0][0]==50 and reader.calls[0][2]=='2026-01-01T00:00:00Z'

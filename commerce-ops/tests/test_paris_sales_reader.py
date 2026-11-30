@@ -154,3 +154,15 @@ def test_official_paris_status_names(name,expected):
     from commerce_ops.infrastructure.sales.paris_reader import _map_status
     assert _map_status(7,name)==expected
     assert _map_status(7,None)=="unknown"
+
+@pytest.mark.parametrize('url,expected', [
+    ('https://images.example.invalid/'+'a'*180+'.jpg',True),
+    ('https://images.example.invalid/'+'a'*2100,False),
+    ('javascript:alert(1)',False),
+    ('https://user:pass@images.example.invalid/a.jpg',False),
+])
+def test_image_url_has_its_own_limit(url,expected):
+    payload=_payload();payload['data'][0]['items'][0]['imagePath']=url
+    reader=ParisSalesReader(_Tokens(),lambda _a:'seller-synthetic',_Transport(payload))
+    row=reader.fetch_suborders(SimpleNamespace(channel_account_key='paris-store-demo'),offset=0,limit=1)['items'][0]
+    assert row['fulfillment_items'][0]['image_path']==(url if expected else None)

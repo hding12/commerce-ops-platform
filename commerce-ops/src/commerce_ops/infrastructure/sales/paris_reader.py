@@ -301,6 +301,18 @@ def _text(value: object, max_len: int = 100) -> str | None:
     return value if isinstance(value, str) and len(value) <= max_len else None
 
 
+def _image_url(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 2048 or any(ord(c) <= 32 for c in value):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+            return None
+    except ValueError:
+        return None
+    return value
+
+
 def _opaque(value: object) -> str | int | None:
     if isinstance(value, bool) or not isinstance(value, (str, int)):
         return None
@@ -343,7 +355,7 @@ def _items(value: object, seller: str) -> list[dict[str, Any]]:
                        "sku": _text(item.get("sellerSku")),
                        "product_sku": _text(item.get("sku")), "name": _text(item.get("name")),
                        "size": _text(item.get("size")), "item_size": _text(item.get("itemSize")),
-                       "image_path": _text(item.get("imagePath")),
+                       "image_path": _image_url(item.get("imagePath")),
                        "base_price": _text(item.get("basePrice")),
                        "price_after_discounts": _text(item.get("priceAfterDiscounts")),
                        "status_raw": _opaque(item.get("statusId"))})

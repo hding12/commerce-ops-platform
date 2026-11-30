@@ -79,8 +79,10 @@ class ParisSalesSync:
         return {"items":list(result["items"]),"count":result["count"],
                 "complete":result["complete"],"persisted":False}
 
-    def sync_account(self, context: object, account_key: str, *, max_pages: int = _MAX_SYNC_PAGES) -> dict[str, Any]:
+    def sync_account(self, context: object, account_key: str, *, max_pages: int = _MAX_SYNC_PAGES, full_refresh: bool = False) -> dict[str, Any]:
         """Resume a full-history or incremental pass; page rows and cursor commit atomically."""
+        if not isinstance(full_refresh, bool):
+            raise InvalidArgumentError("full_refresh must be boolean")
         if self._repository is None or self._write_gate is None:
             raise InvalidArgumentError("Paris sales sync persistence is unavailable", details={"reason": "dependency_invalid"})
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or not 1 <= max_pages <= _MAX_SYNC_PAGES:
@@ -102,7 +104,7 @@ class ParisSalesSync:
         else:
             initial = not bool(state.get("last_success_at"))
             watermark = state.get("watermark")
-            updated_since = None if initial or not watermark else _subtract_overlap(str(watermark))
+            updated_since = None if full_refresh or initial or not watermark else _subtract_overlap(str(watermark))
             state = {**state, "status":"running", "initial_sync":initial, "next_offset":0,
                      "updated_since":updated_since, "window_start":None,"window_end":now_text,
                      "last_attempt_at":now_text,"watermark_candidate":None,
