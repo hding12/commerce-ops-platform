@@ -59,3 +59,31 @@ def test_query_merges_paris_suborders_by_order_identity_and_paginates_globally(t
     assert repo.query(accounts[1:],view="shipments",page=1,page_size=20,bucket="pending")["total"] == 1
     assert repo.query(accounts[1:],view="shipments",page=1,page_size=20,bucket="unknown")["total"] == 1
     assert repo.paris_sync_state("pa")["status"]=="complete"
+
+
+def test_verified_historical_paris_names_resolve_in_all_reads(tmp_path):
+    db=SQLiteDatabase(tmp_path/"historical.db")
+    conn=db.connect()
+    conn.executescript("""
+    CREATE TABLE paris_sales_suborders(account_key TEXT,origin_order_number TEXT,suborder_number TEXT,remote_suborder_id TEXT,status_raw TEXT,status_mapping TEXT,status_category TEXT,status_label TEXT,dispatch_date TEXT,created_at TEXT,updated_at TEXT,items_json TEXT,fetched_at TEXT);
+    CREATE TABLE sales_orders(account_key TEXT,order_id TEXT,status TEXT,date_created TEXT,date_closed TEXT,date_last_updated TEXT,total_amount TEXT,paid_amount TEXT,currency_id TEXT,shipment_id TEXT,pack_id TEXT,item_rows_json TEXT,payments_json TEXT);
+    """)
+    cases=[("printed_label","legacy_v1","needs_action"),("delivery_in_progress","legacy_v1","in_transit"),("address_not_found","legacy_v1","unknown"),("printed_label","unverified","unknown"),(None,"legacy_v1","unknown")]
+    for i,(name,mapping,expected) in enumerate(cases):
+        conn.execute("INSERT INTO paris_sales_suborders VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",("pa",f"order-{i}",f"sub-{i}",f"remote-{i}","7",mapping,"unknown",name,None,"2026-11-30",None,"[]","2026-11-30"))
+    conn.execute("INSERT INTO paris_sales_suborders VALUES('other','hidden','hidden','hidden','7','legacy_v1','unknown','printed_label',NULL,'2026-11-30',NULL,'[]','2026-11-30')")
+    conn.close()
+    repo=SQLiteSalesWorkbenchRepository(db)
+    accounts=[{"channel_account_key":"pa","channel":"paris","display_name":"Synthetic"}]
+    assert repo.summary(accounts)["platform_counts"]["paris"]==1
+    assert repo.summary(accounts)["unknown_orders"]==3
+    assert repo.query(accounts,view="orders",page=1,page_size=20,bucket="pending")["total"]==1
+    assert repo.query(accounts,view="shipments",page=1,page_size=20,bucket="all",statuses=["needs_action"])["total"]==1
+    for bucket,expected in [("pending",1),("in_transit",1),("unknown",3)]:
+        assert repo.query(accounts,view="shipments",page=1,page_size=20,bucket=bucket)["total"]==expected
+    for i,(_,_,expected) in enumerate(cases):
+        detail=repo.order_detail("pa",f"order-{i}")
+        assert detail["order"]["suborders"][0]["status"]==expected
+    conn=db.connect()
+    assert conn.execute("SELECT count(*) FROM paris_sales_suborders WHERE status_category='unknown'").fetchone()[0]==6
+    conn.close()

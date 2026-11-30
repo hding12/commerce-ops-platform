@@ -320,21 +320,9 @@ def _date_text(value: object) -> str | None:
 
 
 def _map_status(status_id: str | int | None, status_name: str | None) -> str:
-    # Numeric IDs have no semantic mapping here. Use the official nested v1
-    # status.name only; require the same identity in v1.status.id and v3 statusId
-    # before callers accept the enriched projection.
-    if not isinstance(status_name,str):
-        return "unknown"
-    return {
-        "ready_to_ship":"needs_action",
-        "handling":"needs_action",
-        "shipped":"in_transit",
-        "in_transit":"in_transit",
-        "out_for_delivery":"in_transit",
-        "delivered":"completed",
-        "cancelled":"cancelled",
-        "canceled":"cancelled",
-    }.get(status_name,"unknown")
+    from commerce_ops.application.sales.paris_status import paris_status_category
+    # Callers first verify the nested status identity against the source row.
+    return paris_status_category(status_name)
 
 
 def _items(value: object, seller: str) -> list[dict[str, Any]]:

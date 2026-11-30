@@ -5,6 +5,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
+from commerce_ops.application.sales.paris_status import PARIS_STATUS_CATEGORIES
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
 from .sales_repository import _bucket_params, _santiago_boundary, _shipment_bucket_sql, _awaiting_merchant_sql
 from .sales_repository import SQLiteSalesRepository
@@ -18,6 +19,15 @@ class SQLiteSalesWorkbenchRepository:
     @staticmethod
     def _columns(conn: object, table: str) -> set[str]:
         return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+    @staticmethod
+    def _paris_category_sql(columns: set[str]) -> str:
+        fallback = "COALESCE(status_category,'unknown')" if "status_category" in columns else "'unknown'"
+        if not {"status_mapping", "status_label"}.issubset(columns):
+            return fallback
+        # Only compile trusted source constants, never request or stored strings.
+        cases = " ".join(f"WHEN '{name}' THEN '{category}'" for name, category in PARIS_STATUS_CATEGORIES.items())
+        return f"(CASE WHEN status_mapping='legacy_v1' THEN CASE status_label {cases} ELSE {fallback} END ELSE {fallback} END)"
 
     @staticmethod
     def _paris_items(value: object) -> list[dict[str, Any]]:
@@ -149,7 +159,7 @@ class SQLiteSalesWorkbenchRepository:
             table_exists=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paris_sales_suborders'").fetchone()
             if paris_ids and table_exists and view in {"orders","shipments"}:
                 pcols=self._columns(conn,"paris_sales_suborders")
-                category_expr="COALESCE(status_category,'unknown')" if "status_category" in pcols else "'unknown'"
+                category_expr=self._paris_category_sql(pcols)
                 label_expr="status_label" if "status_label" in pcols else "NULL"
                 dispatch_expr="dispatch_date" if "dispatch_date" in pcols else "NULL"
                 query_now=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -255,7 +265,8 @@ class SQLiteSalesWorkbenchRepository:
                 unknown+=int(conn.execute(f"SELECT count(*) FROM sales_orders o WHERE o.account_key IN ({marks}) AND NOT EXISTS (SELECT 1 FROM sales_shipments sh WHERE sh.account_key=o.account_key AND sh.shipment_id=o.shipment_id) AND EXISTS (SELECT 1 FROM json_each(o.warnings_json) w WHERE w.value='shipment_association_unavailable')",ml_ids).fetchone()[0])
             if paris_ids:
                 marks=",".join("?" for _ in paris_ids)
-                row=conn.execute(f"SELECT count(*) FILTER (WHERE status_category='needs_action'),count(*) FILTER (WHERE coalesce(status_category,'unknown')='unknown') FROM paris_sales_suborders WHERE account_key IN ({marks})",paris_ids).fetchone()
+                category=self._paris_category_sql(self._columns(conn,"paris_sales_suborders"))
+                row=conn.execute(f"SELECT count(*) FILTER (WHERE {category}='needs_action'),count(*) FILTER (WHERE {category}='unknown') FROM paris_sales_suborders WHERE account_key IN ({marks})",paris_ids).fetchone()
                 counts["paris"]=int(row[0]);unknown+=int(row[1])
             return {"pending_orders":sum(counts.values()),"platform_counts":counts,
                     "overdue_orders":overdue if ml_ids else None,
@@ -271,7 +282,7 @@ class SQLiteSalesWorkbenchRepository:
                 exists=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paris_sales_suborders'").fetchone()
                 if not exists: return None
                 pcols=self._columns(conn,"paris_sales_suborders")
-                category="status_category" if "status_category" in pcols else "'unknown'"
+                category=self._paris_category_sql(pcols)
                 label="status_label" if "status_label" in pcols else "NULL"
                 dispatch="COALESCE(effective_dispatch_date,dispatch_date)" if "effective_dispatch_date" in pcols and "dispatch_date" in pcols else "NULL"
                 subs=conn.execute(f"SELECT suborder_number,remote_suborder_id,status_raw,status_mapping,{category},{label},{dispatch},created_at,updated_at,items_json,fetched_at FROM paris_sales_suborders WHERE account_key=? AND origin_order_number=? ORDER BY created_at,suborder_number",(account_key,order_id)).fetchall()

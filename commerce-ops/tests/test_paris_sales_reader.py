@@ -147,3 +147,10 @@ def test_upper_update_bound_always_has_lower_bound(since, expected):
     query = parse_qs(urlsplit(transport.url).query)
     assert query['gteUpdatedAt'] == [expected]
     assert query['lteUpdatedAt'] == ['2026-11-30T00:00:00Z']
+
+
+@pytest.mark.parametrize("name,expected", [("printed_label","needs_action"),("awaiting_fulfillment","needs_action"),("closed_summary","needs_action"),("pending_by_seller","needs_action"),("unprocessed_by_seller","needs_action"),("delivery_in_progress","in_transit"),("home_picked_up","in_transit"),("address_not_found","unknown")])
+def test_official_paris_status_names(name,expected):
+    from commerce_ops.infrastructure.sales.paris_reader import _map_status
+    assert _map_status(7,name)==expected
+    assert _map_status(7,None)=="unknown"
