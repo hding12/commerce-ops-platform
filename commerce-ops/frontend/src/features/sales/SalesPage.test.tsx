@@ -28,6 +28,15 @@ describe("SalesPage", () => {
       expect(screen.getByRole("dialog").querySelector("img")).toHaveAttribute("src", "https://cl-cenco-pim-static.ecomm.cencosud.com/prd-cl/product-medias/synthetic/photo.png");
     } finally { shipment.item_rows[0]!.picture_url = original; }
   });
+  it("shows Paris dispatch calendar date without inventing a deadline or timezone shift", async () => {
+    const row = shipment as typeof shipment & { channel?: string; dispatch_date?: string };
+    row.channel = "paris"; row.dispatch_date = "2026-12-01";
+    try {
+      render(<SalesPage />);
+      expect(await screen.findByText("预计交寄：2026-12-01")).toBeVisible();
+      expect(screen.queryByText(/交寄截止：/)).not.toBeInTheDocument();
+    } finally { delete row.channel; delete row.dispatch_date; }
+  });
   let fetchMock: ReturnType<typeof vi.fn>;
   let roleMeta: HTMLMetaElement;
   beforeEach(() => {
