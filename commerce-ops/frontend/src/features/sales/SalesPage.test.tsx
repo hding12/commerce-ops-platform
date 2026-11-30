@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SalesPage } from "./SalesPage";
 
 function legacyRouteUrl(input: RequestInfo | URL) {
@@ -49,6 +49,27 @@ describe("SalesPage", () => {
     expect(request?.searchParams.get("bucket")).toBe("pending");
     expect(request?.searchParams.has("account_key")).toBe(false);
     expect(request?.searchParams.has("needs_attention")).toBe(false);
+  });
+
+  it("keeps pending, unknown, awaiting-shipment and total-order counts distinct", async () => {
+    window.history.replaceState({}, "", "/preview/react/sales?view=pending");
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), window.location.origin);
+      if (url.pathname === "/api/v1/sales/workbench/accounts") return json([{ ...account, channel: "mercado_libre" }]);
+      if (url.pathname === "/api/v1/sales/workbench") {
+        const isShipments = url.searchParams.get("view") === "shipments";
+        return json({ items: [], total: isShipments ? 3 : 10, page: 1, page_size: 50, coverage: [{ channel_account_key: "synthetic-shop", channel: "mercado_libre", coverage: { status: "complete" } }], summary: { pending_orders: 2, platform_counts: { mercado_libre: 2, paris: 0 }, overdue_orders: 0, due_soon_orders: 0, unknown_orders: 1 } });
+      }
+      throw new Error(`unexpected request ${url.pathname}`);
+    });
+    render(<SalesPage/>);
+    await screen.findByText("待处理 2 单");
+    expect(screen.getByText("状态待核对 1")).toBeTruthy();
+    const buckets = screen.getByRole("group", { name: "发货进度" });
+    expect(within(buckets).getByRole("button", { name: "待处理2" })).toBeTruthy();
+    expect(within(buckets).getByRole("button", { name: "待发货" }).textContent).not.toContain("2");
+    fireEvent.click(screen.getByRole("tab", { name: "全部订单" }));
+    await waitFor(() => expect(screen.getByLabelText("当前订单查询结果数量").textContent).toBe("10"));
   });
 
   it("restores the Paris channel from the URL and removes it when switching back to all platforms", async () => {
@@ -305,16 +326,11 @@ describe("SalesPage", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("clears stale filters when a global needs-attention count is selected", async () => {
+  it("does not show an exception-only count when the summary has no such metric", async () => {
     window.history.replaceState({}, "", "/preview/react/sales?view=all&account_key=synthetic-shop&date_from=2026-10-01&date_to=2026-10-10&statuses=paid&payment_status=approved&search=stale&logistic_type=drop_off");
     render(<SalesPage/>);
     await screen.findByText("交易组 pack-1");
-    fireEvent.click(screen.getByRole("button", { name: "筛选需处理的订单" }));
-    await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => {
-      const url = legacyRouteUrl(input);
-      return url.pathname === "/api/v1/sales/orders" && url.searchParams.get("needs_attention") === "true" &&
-        !["date_from", "date_to", "statuses", "payment_status", "logistic_type", "search"].some((key) => url.searchParams.has(key));
-    })).toBe(true));
+    expect(screen.queryByRole("button", { name: "筛选需处理的订单" })).toBeNull();
   });
 
   it("shows account authorization failure separately and offers a retry", async () => {
@@ -373,10 +389,7 @@ describe("SalesPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "应用筛选" }));
     expect(await screen.findByText("包裹 ship-2")).toBeTruthy();
     expect(screen.getByRole("button", { name: /打印配货单/ })).toBeDisabled();
-    fireEvent.click(screen.getAllByRole("checkbox", { name: /选择配货打印/ })[0]!);
-    fireEvent.click(screen.getByRole("button", { name: "筛选需处理的配货与物流" }));
-    expect(await screen.findByText("包裹 ship-1")).toBeTruthy();
-    expect(screen.getByRole("button", { name: /打印配货单/ })).toBeDisabled();
+    expect(screen.getAllByRole("checkbox", { name: /选择配货打印/ })[0]).not.toBeChecked();
   });
 
   it("restores cumulative pages from the URL, clamps restoration to server total, and rejects invalid page numbers", async () => {
@@ -448,12 +461,11 @@ describe("SalesPage", () => {
       throw new Error(`unexpected request ${url.pathname}`);
     });
     render(<SalesPage/>);
-    const pendingCount = await screen.findByRole("button", { name: "筛选需处理的配货与物流" });
-    await waitFor(() => expect(pendingCount.textContent).toBe("—"));
+    await screen.findByText("包裹 ship-1");
+    expect(screen.queryByLabelText("当前待处理订单数量")).toBeNull();
     denied = true;
     fireEvent.click(screen.getByRole("button", { name: "刷新当前列表" }));
-    await waitFor(() => expect(pendingCount.textContent).toBe("—"));
-    expect(pendingCount.getAttribute("title")).toContain("未知或读取失败");
+    expect(screen.queryByLabelText("当前待处理订单数量")).toBeNull();
     expect(await screen.findByText("当前账号尚未授权给你查看。")).toBeTruthy();
   });
 
