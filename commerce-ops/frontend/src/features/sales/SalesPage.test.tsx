@@ -75,6 +75,17 @@ describe("SalesPage", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "确认下载运单" })).toBeNull());
     expect(requests.map((r) => r.account_key)).toEqual(["synthetic-shop", "shop-two", "shop-two"]);
   });
+  it("keeps scheduled ML shipments visible but does not enable their labels", async () => {
+    const original = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (legacyRouteUrl(input).pathname === "/api/v1/sales/shipments") return json({ items: [{ ...shipment, status: "pending", substatus: "buffered", logistics_stage: "scheduled", channel: "mercado_libre" }], total: 1, page: 1, page_size: 50, coverage: {} });
+      return original(input, init);
+    });
+    render(<SalesPage/>);
+    expect(await screen.findByText("等待平台开放发货", { exact: true })).toBeVisible();
+    expect(screen.getByRole("button", { name: "下载此包裹面单" })).toBeDisabled();
+    expect(screen.getByText(/等待平台开放发货后可下载面单/)).toBeVisible();
+  });
   let fetchMock: ReturnType<typeof vi.fn>;
   let roleMeta: HTMLMetaElement;
   beforeEach(() => {

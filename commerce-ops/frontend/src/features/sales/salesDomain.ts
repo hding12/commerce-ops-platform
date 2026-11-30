@@ -62,7 +62,7 @@ export function mergeSalesRows(previous: SalesRow[], incoming: SalesRow[], view:
 export const salesText = (value: unknown, fallback = "—") => value == null || value === "" ? fallback : String(value);
 export const statusNames: Record<string, string> = {
   paid: "已付款", confirmed: "已确认", payment_in_process: "付款处理中", partially_refunded: "部分退款",
-  cancelled: "已取消", canceled: "已取消", ready_to_ship: "待发货", awaiting_shipment: "待发货", handling: "处理中",
+  cancelled: "已取消", canceled: "已取消", ready_to_ship: "待发货", awaiting_shipment: "待发货", scheduled: "等待平台开放发货", buffered: "等待平台开放发货", handling: "处理中",
   shipped: "已发出", in_transit: "运输中", out_for_delivery: "派送中", delivered: "已送达", returned: "已退回",
   delayed: "运输延迟", closed: "已关闭", unknown: "未知状态", approved: "已批准", pending: "待处理",
   in_process: "处理中", rejected: "已拒绝", refunded: "已退款", fulfillment: "平台仓配", drop_off: "门店投递",

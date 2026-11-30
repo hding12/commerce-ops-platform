@@ -111,6 +111,7 @@ function labelDownloadReason(row: SalesRow): string {
   const status = String(row.status ?? "").toLowerCase();
   const substatus = String(row.substatus ?? "").toLowerCase();
   const logistics = String(row.logistic_type ?? "").toLowerCase();
+  if (status === "pending" && substatus === "buffered") return "等待平台开放发货后可下载面单";
   if (substatus === "dropped_off") return "已投递至网点，无法下载面单";
   if (row.label_downloadable === false) return text(row.label_error, "当前不能下载面单");
   if (status !== "ready_to_ship") return `${salesStatusLabel(status)}，当前不能下载面单`;
