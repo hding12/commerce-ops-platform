@@ -49,7 +49,7 @@ describe("SalesPage", () => {
 
   it("keeps same shipment ids scoped to their stores and retries only the failed store", async () => {
     window.history.replaceState({}, "", "/sales");
-    const original = fetchMock.getMockImplementation()!;
+    const original = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
     const requests: Array<{ account_key: string; shipment_ids: string[] }> = [];
     let fail = true;
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
