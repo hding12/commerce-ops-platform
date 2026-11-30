@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
 from commerce_ops.application.sales.paris_status import PARIS_STATUS_CATEGORIES
+from commerce_ops.application.sales.paris_dates import paris_order_datetime
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
 from .sales_repository import _bucket_params, _santiago_boundary, _shipment_bucket_sql, _awaiting_merchant_sql
 from .sales_repository import SQLiteSalesRepository
@@ -62,6 +63,7 @@ class SQLiteSalesWorkbenchRepository:
               payment_status: str | None = None, logistic_type: str | None = None,
               date_field: str = "date_created", now: datetime | None = None) -> dict[str, Any]:
         conn = self._database.connect()
+        conn.create_function("paris_order_datetime", 1, paris_order_datetime, deterministic=True)
         try:
             if date_field not in {"date_created","date_closed"}: raise ValueError("invalid date field")
             acc = {a["channel_account_key"]: a for a in accounts}
@@ -165,8 +167,8 @@ class SQLiteSalesWorkbenchRepository:
                 query_now=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
                 pmarks=",".join("?" for _ in paris_ids)
                 pwhere=[f"account_key IN ({pmarks})"]; pparams:list[Any]=list(paris_ids)
-                if date_from: pwhere.append("julianday(created_at)>=julianday(?)"); pparams.append(_santiago_boundary(date_from,end=False))
-                if date_to: pwhere.append("julianday(created_at)<julianday(?)"); pparams.append(_santiago_boundary(date_to,end=True))
+                if date_from: pwhere.append("julianday(paris_order_datetime(created_at))>=julianday(?)"); pparams.append(_santiago_boundary(date_from,end=False))
+                if date_to: pwhere.append("julianday(paris_order_datetime(created_at))<julianday(?)"); pparams.append(_santiago_boundary(date_to,end=True))
                 if statuses:
                     status_terms=[f"{category_expr} IN ("+','.join('?' for _ in statuses)+")"]
                     pparams.extend(statuses)
@@ -189,18 +191,18 @@ class SQLiteSalesWorkbenchRepository:
                 if view=="orders":
                     grouped_count=conn.execute(f"SELECT count(*) FROM (SELECT account_key,origin_order_number FROM paris_sales_suborders WHERE {pfilter} GROUP BY account_key,origin_order_number)",pparams).fetchone()[0]
                     total+=int(grouped_count)
-                    grouped=conn.execute(f"SELECT account_key,origin_order_number FROM paris_sales_suborders WHERE {pfilter} GROUP BY account_key,origin_order_number ORDER BY min(julianday(created_at)) DESC,account_key DESC,origin_order_number DESC LIMIT ?",[*pparams,candidate_limit]).fetchall()
+                    grouped=conn.execute(f"SELECT account_key,origin_order_number FROM paris_sales_suborders WHERE {pfilter} GROUP BY account_key,origin_order_number ORDER BY min(julianday(paris_order_datetime(created_at))) DESC,account_key DESC,origin_order_number DESC LIMIT ?",[*pparams,candidate_limit]).fetchall()
                     selected=[(r[0],r[1]) for r in grouped]
                     if selected:
                         clauses=" OR ".join("(account_key=? AND origin_order_number=?)" for _ in selected)
                         flat=[v for pair in selected for v in pair]
-                        subrows=conn.execute(f"SELECT account_key,origin_order_number,suborder_number,remote_suborder_id,status_raw,status_mapping,{category_expr},{label_expr},{dispatch_expr},created_at,updated_at,items_json,fetched_at FROM paris_sales_suborders WHERE {clauses} ORDER BY created_at,suborder_number",flat).fetchall()
+                        subrows=conn.execute(f"SELECT account_key,origin_order_number,suborder_number,remote_suborder_id,status_raw,status_mapping,{category_expr},{label_expr},{dispatch_expr},paris_order_datetime(created_at),updated_at,items_json,fetched_at FROM paris_sales_suborders WHERE {clauses} ORDER BY paris_order_datetime(created_at),suborder_number",flat).fetchall()
                     else: subrows=[]
                 else:
                     paris_filter=pfilter
                     grouped_count=conn.execute(f"SELECT count(*) FROM paris_sales_suborders WHERE {paris_filter}",pparams).fetchone()[0]
                     total+=int(grouped_count)
-                    subrows=conn.execute(f"SELECT account_key,origin_order_number,suborder_number,remote_suborder_id,status_raw,status_mapping,{category_expr},{label_expr},{dispatch_expr},created_at,updated_at,items_json,fetched_at FROM paris_sales_suborders WHERE {paris_filter} ORDER BY julianday(created_at) DESC,account_key DESC,origin_order_number DESC,suborder_number DESC LIMIT ?",[*pparams,candidate_limit]).fetchall()
+                    subrows=conn.execute(f"SELECT account_key,origin_order_number,suborder_number,remote_suborder_id,status_raw,status_mapping,{category_expr},{label_expr},{dispatch_expr},paris_order_datetime(created_at),updated_at,items_json,fetched_at FROM paris_sales_suborders WHERE {paris_filter} ORDER BY julianday(paris_order_datetime(created_at)) DESC,account_key DESC,origin_order_number DESC,suborder_number DESC LIMIT ?",[*pparams,candidate_limit]).fetchall()
                 grouped: dict[tuple[str,str],list[dict[str,Any]]]={}
                 for sr in subrows:
                     sk,origin,subid,remote,status_raw,status_map,status_category,status_label,dispatch,created,updated,items_json,fetched=sr
@@ -276,6 +278,7 @@ class SQLiteSalesWorkbenchRepository:
 
     def order_detail(self, account_key: str, order_id: str) -> dict[str, Any] | None:
         conn=self._database.connect()
+        conn.create_function("paris_order_datetime", 1, paris_order_datetime, deterministic=True)
         try:
             row=conn.execute("SELECT order_id,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,shipment_id,pack_id,item_rows_json,payments_json FROM sales_orders WHERE account_key=? AND order_id=?",(account_key,order_id)).fetchone()
             if row is None:
@@ -285,7 +288,7 @@ class SQLiteSalesWorkbenchRepository:
                 category=self._paris_category_sql(pcols)
                 label="status_label" if "status_label" in pcols else "NULL"
                 dispatch="COALESCE(effective_dispatch_date,dispatch_date)" if "effective_dispatch_date" in pcols and "dispatch_date" in pcols else "NULL"
-                subs=conn.execute(f"SELECT suborder_number,remote_suborder_id,status_raw,status_mapping,{category},{label},{dispatch},created_at,updated_at,items_json,fetched_at FROM paris_sales_suborders WHERE account_key=? AND origin_order_number=? ORDER BY created_at,suborder_number",(account_key,order_id)).fetchall()
+                subs=conn.execute(f"SELECT suborder_number,remote_suborder_id,status_raw,status_mapping,{category},{label},{dispatch},paris_order_datetime(created_at),updated_at,items_json,fetched_at FROM paris_sales_suborders WHERE account_key=? AND origin_order_number=? ORDER BY paris_order_datetime(created_at),suborder_number",(account_key,order_id)).fetchall()
                 if not subs: return None
                 suborders=[]; item_rows=[]
                 for sub in subs:

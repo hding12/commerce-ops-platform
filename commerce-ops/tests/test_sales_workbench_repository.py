@@ -49,7 +49,9 @@ def test_query_merges_paris_suborders_by_order_identity_and_paginates_globally(t
         conn.execute("INSERT INTO paris_sales_suborders(account_key,origin_order_number,suborder_number,remote_suborder_id,status_raw,status_mapping,status_category,status_label,created_at,items_json,fetched_at) VALUES('pa','P-after','S-after','r-after','7','legacy_v1','completed','delivered','2026-01-02T03:00:00Z','[]','2026-01-02T03:00:00Z')")
     finally: conn.close()
     chilean_day=repo.query(accounts,view="orders",page=1,page_size=20,bucket="all",date_from="2026-01-01",date_to="2026-01-01")
-    assert [item["order_id"] for item in chilean_day["items"]]==["P-before"]
+    assert [item["order_id"] for item in chilean_day["items"]]==[]
+    local_day=repo.query(accounts[1:],view="orders",page=1,page_size=20,bucket="all",date_from="2026-01-02",date_to="2026-01-02")
+    assert {item["order_id"] for item in local_day["items"]}=={"P-before","P-after"}
     summary=repo.summary(accounts,now=datetime(2026,1,3,tzinfo=timezone.utc))
     assert summary["pending_orders"]==2
     assert summary["platform_counts"]=={"mercado_libre":1,"paris":1}
@@ -87,3 +89,11 @@ def test_verified_historical_paris_names_resolve_in_all_reads(tmp_path):
     conn=db.connect()
     assert conn.execute("SELECT count(*) FROM paris_sales_suborders WHERE status_category='unknown'").fetchone()[0]==6
     conn.close()
+
+
+def test_paris_order_wall_time_uses_chilean_dst_without_changing_explicit_offset():
+    from commerce_ops.application.sales.paris_dates import paris_order_datetime
+    assert paris_order_datetime("2026-11-30T09:10:22.000Z")=="2026-11-30T12:10:22+00:00"
+    assert paris_order_datetime("2026-07-11T09:10:22.000Z")=="2026-07-11T13:10:22+00:00"
+    assert paris_order_datetime("2026-11-30T09:10:22-03:00")=="2026-11-30T12:10:22+00:00"
+    assert paris_order_datetime("not-a-date") is None
