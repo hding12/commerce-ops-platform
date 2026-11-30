@@ -4,7 +4,7 @@ import { useModalFocus } from "../../shared/hooks/useModalFocus";
 import { useTabListKeyboard } from "../../shared/hooks/useTabListKeyboard";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import {
-  accountEnvelopeSchema, buildQuery, detailEnvelopeSchema, mergeSalesRows, pageEnvelopeSchema,
+  accountEnvelopeSchema, buildQuery, compositeRowKey, detailEnvelopeSchema, mergeSalesRows, pageEnvelopeSchema,
   rowId, salesText, shortDate, statusLabel,
   type SalesAccount, type SalesFilters, type SalesRow,
 } from "./salesDomain";
@@ -14,11 +14,12 @@ type View = "fulfillment" | "orders" | "aftersales";
 type ListView = "pending" | "orders" | "aftersales";
 const SALES_TABS: readonly View[] = ["fulfillment", "orders", "aftersales"];
 const viewToList: Record<View, ListView> = { fulfillment: "pending", orders: "orders", aftersales: "aftersales" };
-const BUCKETS = ["awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"] as const;
-const bucketLabels: Record<string, string> = { awaiting_shipment: "待发货", in_transit: "运输中", due_soon: "即将超时", overdue: "已逾期", attention: "需处理", completed: "已完成", unknown: "未知状态", all: "全部" };
+const BUCKETS = ["pending", "awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"] as const;
+const bucketLabels: Record<string, string> = { pending: "待处理", awaiting_shipment: "待发货", in_transit: "运输中", due_soon: "即将超时", overdue: "已逾期", attention: "需处理", completed: "已完成", unknown: "未知状态", all: "全部" };
 const aftersalesTypes: Record<string, string> = { claim: "售后申请", return: "退货申请", returns: "退货申请", mediations: "投诉 / 争议", ml_case: "平台案件", refund: "退款记录" };
 const aftersalesStatuses: Record<string, string> = { opened: "已开启", open: "处理中", pending: "待处理", in_progress: "处理中", closed: "已关闭", resolved: "已解决", refunded: "已退款", partially_refunded: "部分退款", refund_in_process: "退款处理中", cancelled: "已取消", canceled: "已取消" };
-const DEFAULT_FILTERS = (): SalesFilters => ({ account_key: "", date_from: "", date_to: "", date_field: "date_created", statuses: "", payment_status: "", logistic_type: "", bucket: "awaiting_shipment", search: "", page: 1, page_size: 50, needs_attention: false });
+const DEFAULT_FILTERS = (): SalesFilters => ({ account_key: "", date_from: "", date_to: "", date_field: "date_created", statuses: "", payment_status: "", logistic_type: "", bucket: "pending", search: "", page: 1, page_size: 50, needs_attention: false });
+const validChannel = (value: string | null): string => value === "paris" || value === "mercado_libre" ? value : "";
 const positivePage = (value: string | null): number => {
   if (!value || !/^\d+$/.test(value)) return 1;
   const parsed = Number(value);
@@ -38,7 +39,20 @@ const salesEventStatusLabel = (event: Record<string, unknown>) => {
 };
 const obj = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const arr = (value: unknown): Record<string, unknown>[] => Array.isArray(value) ? value.map(obj) : [];
+function coverageSummary(value: unknown): { text: string; complete: boolean } {
+  const entries = Array.isArray(value) ? value.map(obj) : value && typeof value === "object" ? [obj(value)] : [];
+  if (!entries.length) return { text: "本地同步覆盖未知，空列表不能确认没有记录", complete: false };
+  const details = entries.map((entry) => ({ ...entry, ...obj(entry.coverage) }));
+  const timestamps = details.map((entry) => entry.last_success_at).filter((item): item is string => typeof item === "string" && Number.isFinite(Date.parse(item)));
+  const latest = timestamps.sort((a, b) => Date.parse(b) - Date.parse(a))[0];
+  const completeEntries = details.filter((entry) => [entry.status, entry.sync_status, entry.coverage_status].some((status) => status === "complete" || status === "succeeded" || status === "success")).length;
+  const complete = completeEntries === entries.length;
+  const pending = entries.length - completeEntries;
+  const prefix = complete ? `已覆盖 ${entries.length} 家店铺` : `${pending} 家店铺待核实`;
+  return { complete, text: `${prefix}${latest ? ` · 最近成功同步：${shortDate(latest)}` : " · 尚无完整同步记录"}` };
+}
 const itemRows = (row: SalesRow) => arr(row.item_rows);
+const shipmentSelectionKey = (row: SalesRow) => compositeRowKey(row, "pending");
 const linkedOrderTimes = (row: SalesRow) => {
   const orders = arr(row.orders);
   const orderIds = Array.isArray(row.order_ids) ? row.order_ids.map(String) : [];
@@ -89,6 +103,7 @@ function idempotencyKey() {
 export interface SalesPageProps { view?: View }
 
 function labelDownloadReason(row: SalesRow): string {
+  if (String(row.channel ?? "").toLowerCase().includes("paris")) return "Paris 面单下载暂不可用，请到 Paris 平台处理";
   const status = String(row.status ?? "").toLowerCase();
   const substatus = String(row.substatus ?? "").toLowerCase();
   const logistics = String(row.logistic_type ?? "").toLowerCase();
@@ -103,20 +118,24 @@ function labelDownloadReason(row: SalesRow): string {
 export function SalesPage({ view = "fulfillment" }: SalesPageProps) {
   const [activeView, setActiveView] = useState<View>(() => viewFromUrl(view));
   const [accounts, setAccounts] = useState<SalesAccount[]>([]);
+  const [channelFilter, setChannelFilter] = useState(() => validChannel(new URL(window.location.href).searchParams.get("channel")));
   const [accountState, setAccountState] = useState<"loading" | "ready" | "error">("loading");
   const [filters, setFilters] = useState<SalesFilters>(() => {
     const params = new URL(window.location.href).searchParams;
-    return { ...DEFAULT_FILTERS(), account_key: params.get("account_key") ?? "", search: params.get("search") ?? "", date_from: params.get("date_from") ?? "", date_to: params.get("date_to") ?? "", date_field: params.get("date_field") === "date_closed" ? "date_closed" : "date_created", statuses: params.get("statuses") ?? "", payment_status: params.get("payment_status") ?? "", logistic_type: params.get("logistic_type") ?? "", bucket: BUCKETS.includes(params.get("bucket") as typeof BUCKETS[number]) ? params.get("bucket") as string : "awaiting_shipment", needs_attention: params.get("needs_attention") === "true", page: positivePage(params.get("page")) };
+    return { ...DEFAULT_FILTERS(), account_key: params.get("account_key") ?? "", search: params.get("search") ?? "", date_from: params.get("date_from") ?? "", date_to: params.get("date_to") ?? "", date_field: params.get("date_field") === "date_closed" ? "date_closed" : "date_created", statuses: params.get("statuses") ?? "", payment_status: params.get("payment_status") ?? "", logistic_type: params.get("logistic_type") ?? "", bucket: BUCKETS.includes(params.get("bucket") as typeof BUCKETS[number]) ? params.get("bucket") as string : "pending", needs_attention: params.get("needs_attention") === "true", page: positivePage(params.get("page")) };
   });
   const [rows, setRows] = useState<SalesRow[]>([]);
   const rowsRef = useRef<SalesRow[]>([]);
+  const knownPendingIdsRef = useRef<Set<string> | null>(null);
   const appliedFiltersRef = useRef<SalesFilters>(filters);
   const [total, setTotal] = useState<number | null>(null);
   const [maxPage, setMaxPage] = useState(1);
   const [counts, setCounts] = useState<Record<View, number | null>>({ fulfillment: null, orders: null, aftersales: null });
+  const [platformCounts, setPlatformCounts] = useState<Record<string, number | null>>({ mercado_libre: null, paris: null });
+  const [countPulse, setCountPulse] = useState(false);
+  const [newOrdersAnnouncement, setNewOrdersAnnouncement] = useState("");
   const [bucketCounts, setBucketCounts] = useState<Record<string, number | null>>({});
-  const [countRefresh, setCountRefresh] = useState(0);
-  const [coverage, setCoverage] = useState<Record<string, unknown> | null>(null);
+  const [coverage, setCoverage] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -141,8 +160,6 @@ export function SalesPage({ view = "fulfillment" }: SalesPageProps) {
   const nextPageRef = useRef(2);
   const maxPageRef = useRef(1);
   const accountController = useRef<AbortController | null>(null);
-  const countController = useRef<AbortController | null>(null);
-  const bucketController = useRef<AbortController | null>(null);
   const detailControllers = useRef(new Map<string, AbortController>());
   const requestSequence = useRef(0);
   const latestAccountRef = useRef(filters.account_key);
@@ -159,13 +176,13 @@ export function SalesPage({ view = "fulfillment" }: SalesPageProps) {
   useEffect(() => {
     if (!isAuthorizedRole) return;
     const controller = new AbortController(); accountController.current?.abort(); accountController.current = controller;
-    void apiRequest("/api/v1/sales/accounts", { signal: controller.signal, schema: accountEnvelopeSchema }).then((response) => {
+    void apiRequest("/api/v1/sales/workbench/accounts", { signal: controller.signal, schema: accountEnvelopeSchema }).then((response) => {
       if (controller.signal.aborted) return;
       setAccounts(response.data);
       setAccountState("ready");
       setFilters((current) => {
         const urlKey = new URL(window.location.href).searchParams.get("account_key");
-        const account_key = response.data.some((account) => account.channel_account_key === current.account_key) ? current.account_key : response.data.find((account) => account.channel_account_key === urlKey)?.channel_account_key ?? response.data[0]?.channel_account_key ?? "";
+        const account_key = response.data.some((account) => account.channel_account_key === current.account_key) ? current.account_key : response.data.find((account) => account.channel_account_key === urlKey)?.channel_account_key ?? "";
         return { ...current, account_key };
       });
     }).catch((cause: unknown) => { if (!controller.signal.aborted) { setAccountState("error"); setError(message(cause)); } });
@@ -174,91 +191,89 @@ export function SalesPage({ view = "fulfillment" }: SalesPageProps) {
 
   const buildFilters = useCallback((targetPage: number, sourceFilters = filters, targetView = activeView): Record<string, string | number | boolean> => {
     const currentView = viewToList[targetView];
-    const common = { account_key: sourceFilters.account_key, search: sourceFilters.search.trim(), statuses: sourceFilters.statuses, page: targetPage, page_size: 50, needs_attention: sourceFilters.needs_attention };
+    const account = accounts.find((entry) => entry.channel_account_key === sourceFilters.account_key);
+    const common = { account_key: sourceFilters.account_key, channel: account?.channel ?? channelFilter, search: sourceFilters.search.trim(), statuses: sourceFilters.statuses, page: targetPage, page_size: 50, ...(sourceFilters.needs_attention ? { needs_attention: true } : {}) };
     if (currentView === "aftersales") return { ...common, date_from: sourceFilters.date_from, date_to: sourceFilters.date_to };
     return { ...common, date_from: sourceFilters.date_from, date_to: sourceFilters.date_to, date_field: sourceFilters.date_field, logistic_type: currentView === "orders" ? sourceFilters.logistic_type : "", payment_status: currentView === "orders" ? sourceFilters.payment_status : "", ...(currentView === "pending" && !sourceFilters.needs_attention ? { bucket: sourceFilters.bucket } : {}) };
-  }, [activeView, filters]);
+  }, [activeView, filters, accounts, channelFilter]);
 
-  const loadBucketCounts = useCallback((sourceFilters: SalesFilters, sequence: number) => {
-    bucketController.current?.abort(); const controller = new AbortController(); bucketController.current = controller;
-    const common = buildFilters(1, sourceFilters, "fulfillment"); delete common.bucket; delete common.page_size;
-    void Promise.allSettled(BUCKETS.map(async (bucket) => {
-      const result = await apiRequest(buildQuery("/api/v1/sales/shipments", { ...common, bucket, page: 1, page_size: 1 }), { signal: controller.signal, schema: pageEnvelopeSchema });
-      const coverageState = obj(result.data.coverage);
-      return [bucket, coverageState.last_success_at ? result.data.total : null] as const;
-    })).then((results) => {
-      if (controller.signal.aborted || requestSequence.current !== sequence || latestAccountRef.current !== sourceFilters.account_key) return;
-      setBucketCounts((current) => {
-        const next = { ...current };
-        results.forEach((result, index) => { const bucket = BUCKETS[index]; if (bucket) next[bucket] = result.status === "fulfilled" ? result.value[1] : null; });
-        return next;
-      });
-    });
-  }, [buildFilters]);
 
+  const pulseCount = useCallback(() => { setCountPulse(true); window.setTimeout(() => setCountPulse(false), 650); }, []);
   const loadRows = useCallback(async (targetPage = 1, append = false, override?: { filters?: Partial<SalesFilters>; view?: View; restoreThrough?: boolean; refresh?: boolean }) => {
     if (!isAuthorizedRole) return;
     const sourceFilters = { ...filters, ...override?.filters };
     const requestView = override?.view ?? activeView;
-    if (!sourceFilters.account_key) return;
     listController.current?.abort(); const controller = new AbortController(); listController.current = controller;
     const sequence = ++requestSequence.current; const kind = viewToList[requestView];
     const restoreThrough = override?.restoreThrough === true;
     const requestedPage = Number.isSafeInteger(targetPage) && targetPage > 0 ? targetPage : 1;
-    setLoading(true); setError(""); if (!append) { rowsRef.current = []; setRows([]); setTotal(null); setExpanded(new Set()); setMaxPage(1); if (restoreThrough) { nextPageRef.current = 2; maxPageRef.current = 1; } }
-    const endpoint = kind === "pending" ? "shipments" : kind === "aftersales" ? "aftersales" : "orders";
+    setLoading(true); setError(""); if (!append) { setExpanded(new Set()); setMaxPage(1); if (restoreThrough) { nextPageRef.current = 2; maxPageRef.current = 1; } }
+    const endpointView = kind === "pending" ? "shipments" : kind;
     try {
       let pageToLoad = restoreThrough ? 1 : requestedPage;
       let lastPage = pageToLoad;
       let lastTotal = 0;
       let lastPageSize = 50;
-      let lastCoverage: Record<string, unknown> | null = null;
+      let lastCoverage: unknown = null;
       let restoredRows: SalesRow[] = [];
       let shouldLoadPage = true;
       while (shouldLoadPage) {
-        const result = await apiRequest(buildQuery(`/api/v1/sales/${endpoint}`, buildFilters(pageToLoad, sourceFilters, requestView)), { signal: controller.signal, schema: pageEnvelopeSchema });
+        const result = await apiRequest(buildQuery(`/api/v1/sales/workbench`, { ...buildFilters(pageToLoad, sourceFilters, requestView), view: endpointView }), { signal: controller.signal, schema: pageEnvelopeSchema });
         if (controller.signal.aborted || requestSequence.current !== sequence) return;
-        if (result.data.items.some((row) => row.account_key != null && String(row.account_key) !== sourceFilters.account_key)) throw new Error("响应中的销售账号与当前账号不一致，已停止显示这些记录。");
+        if (sourceFilters.account_key && result.data.items.some((row) => row.account_key != null && String(row.account_key) !== sourceFilters.account_key)) throw new Error("响应中的销售账号与当前账号不一致，已停止显示这些记录。");
         restoredRows = mergeSalesRows(restoredRows, result.data.items, kind);
         lastPage = pageToLoad; lastTotal = result.data.total; lastPageSize = result.data.page_size;
-        lastCoverage = result.data.coverage ? obj(result.data.coverage) : null;
+        lastCoverage = result.data.coverage ?? null;
+        const summary = obj(result.data.summary);
+        const platformCounts = obj(summary.platform_counts);
+        setPlatformCounts({ mercado_libre: typeof platformCounts.mercado_libre === "number" ? platformCounts.mercado_libre : null, paris: typeof platformCounts.paris === "number" ? platformCounts.paris : null });
+
+        setCounts({ fulfillment: typeof summary.pending_orders === "number" ? summary.pending_orders : null, orders: typeof summary.pending_orders === "number" ? summary.pending_orders : null, aftersales: null });
+        setBucketCounts({ overdue: typeof summary.overdue_orders === "number" ? summary.overdue_orders : null, pending: typeof summary.pending_orders === "number" ? summary.pending_orders : null, due_soon: typeof summary.due_soon_orders === "number" ? summary.due_soon_orders : null, unknown: typeof summary.unknown_orders === "number" ? summary.unknown_orders : null, awaiting_shipment: typeof summary.pending_orders === "number" ? summary.pending_orders : null });
         maxPageRef.current = Math.max(1, Math.ceil(lastTotal / lastPageSize));
         setMaxPage(maxPageRef.current);
         shouldLoadPage = restoreThrough && pageToLoad < Math.min(requestedPage, maxPageRef.current);
         if (shouldLoadPage) pageToLoad += 1;
       }
       const mergedRows = append && !override?.refresh ? mergeSalesRows(rowsRef.current, restoredRows, kind) : restoredRows;
+      if (kind === "pending") {
+        const incoming = new Set(mergedRows.map(shipmentSelectionKey));
+        const previous = knownPendingIdsRef.current;
+          if (previous === null) { knownPendingIdsRef.current = incoming; if (incoming.size > 0) pulseCount(); }
+        else if (override?.refresh) { const added = [...incoming].filter((id) => !previous.has(id)).length; knownPendingIdsRef.current = incoming; if (added > 0) { setNewOrdersAnnouncement(`新增 ${added} 单待处理订单`); pulseCount(); } }
+        else knownPendingIdsRef.current = new Set([...previous, ...incoming]);
+      }
       rowsRef.current = mergedRows;
       setRows(mergedRows);
       appliedFiltersRef.current = { ...sourceFilters, page: lastPage };
       if (kind === "pending") {
-        const visibleIds = new Set(mergedRows.map((row) => rowId(row, "pending")).filter(Boolean));
-        const downloadableIds = new Set(mergedRows.filter((row) => !labelDownloadReason(row)).map((row) => rowId(row, "pending")).filter(Boolean));
+        const visibleIds = new Set(mergedRows.map(shipmentSelectionKey));
+        const downloadableIds = new Set(mergedRows.filter((row) => !labelDownloadReason(row)).map(shipmentSelectionKey));
         setSelectedPicking((current) => new Set([...current].filter((id) => visibleIds.has(id))));
         setSelectedShipments((current) => new Set([...current].filter((id) => downloadableIds.has(id))));
         setConfirmLabels((current) => current && current.every((id) => downloadableIds.has(id)) ? current : null);
       }
       setTotal(lastTotal); setCoverage(lastCoverage);
       nextPageRef.current = lastPage + 1;
-      if (kind === "pending") loadBucketCounts(sourceFilters, sequence);
       setFilters((current) => ({ ...current, page: lastPage }));
       const url = new URL(window.location.href);
-      for (const key of ["account_key", "search", "date_from", "date_to", "date_field", "statuses", "payment_status", "logistic_type", "bucket", "needs_attention", "page", "view"]) url.searchParams.delete(key);
+      for (const key of ["account_key", "channel", "search", "date_from", "date_to", "date_field", "statuses", "payment_status", "logistic_type", "bucket", "needs_attention", "page", "view"]) url.searchParams.delete(key);
       const params = buildFilters(lastPage, sourceFilters, requestView);
       Object.entries(params).forEach(([key, value]) => { if (value !== "" && value !== false && !(key === "page" && value === 1) && !(key === "page_size")) url.searchParams.set(key, String(value)); });
       url.pathname = salesPathFor(url.pathname, requestView);
       url.searchParams.set("view", requestView === "fulfillment" ? "pending" : requestView === "orders" ? "all" : "aftersales"); window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
-    } catch (cause) { if (!controller.signal.aborted && requestSequence.current === sequence) { setError(message(cause)); setCounts({ fulfillment: null, orders: null, aftersales: null }); setBucketCounts({}); if (kind === "pending") { setSelectedPicking(new Set()); setSelectedShipments(new Set()); setConfirmLabels(null); } } }
+    } catch (cause) { if (!controller.signal.aborted && requestSequence.current === sequence) setError(message(cause)); }
     finally { if (!controller.signal.aborted && requestSequence.current === sequence) setLoading(false); }
-  }, [activeView, buildFilters, filters, isAuthorizedRole, loadBucketCounts]);
+  }, [activeView, buildFilters, filters, isAuthorizedRole, pulseCount]);
 
   useEffect(() => {
     const onPop = () => {
       const params = new URL(window.location.href).searchParams;
       const nextView = viewFromUrl(view);
       setActiveView(nextView);
+      setChannelFilter(validChannel(params.get("channel")));
       setLayout(params.get("layout") === "table" ? "table" : "picking");
-      const nextFilters: SalesFilters = { ...DEFAULT_FILTERS(), account_key: params.get("account_key") ?? filters.account_key, search: params.get("search") ?? "", date_from: params.get("date_from") ?? "", date_to: params.get("date_to") ?? "", date_field: params.get("date_field") === "date_closed" ? "date_closed" : "date_created", statuses: params.get("statuses") ?? "", payment_status: params.get("payment_status") ?? "", logistic_type: params.get("logistic_type") ?? "", bucket: params.get("bucket") ?? "awaiting_shipment", needs_attention: params.get("needs_attention") === "true", page: positivePage(params.get("page")) };
+      const nextFilters: SalesFilters = { ...DEFAULT_FILTERS(), account_key: params.get("account_key") ?? filters.account_key, search: params.get("search") ?? "", date_from: params.get("date_from") ?? "", date_to: params.get("date_to") ?? "", date_field: params.get("date_field") === "date_closed" ? "date_closed" : "date_created", statuses: params.get("statuses") ?? "", payment_status: params.get("payment_status") ?? "", logistic_type: params.get("logistic_type") ?? "", bucket: params.get("bucket") ?? "pending", needs_attention: params.get("needs_attention") === "true", page: positivePage(params.get("page")) };
       setFilters(nextFilters);
       setSelectedShipments(new Set()); setSelectedPicking(new Set());
       void loadRows(nextFilters.page, false, { filters: nextFilters, view: nextView, restoreThrough: true });
@@ -270,30 +285,19 @@ export function SalesPage({ view = "fulfillment" }: SalesPageProps) {
   // Requery only on account/view transitions. Filter edits remain drafts until
   // the user submits the form, so loadRows intentionally uses that render's filters.
   // eslint-disable-next-line react-hooks/set-state-in-effect, react-hooks/exhaustive-deps
-  useEffect(() => { if (filters.account_key) void loadRows(filters.page, false, { restoreThrough: true }); return () => listController.current?.abort(); }, [filters.account_key, activeView]);
+  useEffect(() => { if (accountState === "ready" && accounts.length > 0) void loadRows(filters.page, false, { restoreThrough: true }); return () => listController.current?.abort(); }, [accountState, accounts.length, filters.account_key, activeView, channelFilter]);
   const refreshCurrent = useCallback(() => {
     const appliedFilters = { ...appliedFiltersRef.current, account_key: filters.account_key };
     void loadRows(appliedFilters.page, true, { filters: appliedFilters, view: activeView, restoreThrough: true, refresh: true });
-    setCounts({ fulfillment: null, orders: null, aftersales: null }); setBucketCounts({}); setCountRefresh((current) => current + 1);
+    setCounts({ fulfillment: null, orders: null, aftersales: null }); setBucketCounts({});
   }, [activeView, filters.account_key, loadRows]);
   // Refresh only while the sales page is visible; background tabs do not poll.
   useEffect(() => {
-    const timer = window.setInterval(() => { if (document.visibilityState === "visible" && filters.account_key) refreshCurrent(); }, 60_000);
+    const timer = window.setInterval(() => { if (document.visibilityState === "visible") refreshCurrent(); }, 60_000);
     return () => window.clearInterval(timer);
   }, [filters.account_key, activeView, refreshCurrent]);
-  useEffect(() => { if (!filters.account_key || !isAuthorizedRole) return;
-    countController.current?.abort(); const controller = new AbortController(); countController.current = controller;
-    const entries: [View, string, string][] = [["fulfillment", "shipments", "all"], ["orders", "orders", "all"], ["aftersales", "aftersales", ""]];
-    void Promise.allSettled(entries.map(async ([key, endpoint, bucket]) => {
-      const result = await apiRequest(buildQuery(`/api/v1/sales/${endpoint}`, { account_key: filters.account_key, page: 1, page_size: 1, needs_attention: true, ...(bucket ? { bucket } : {}) }), { signal: controller.signal, schema: pageEnvelopeSchema });
-      const state = obj(result.data.coverage);
-      const complete = key === "aftersales" ? state.status === "complete" : Boolean(state.last_success_at);
-      return [key, complete ? result.data.total : null] as const;
-    })).then((results) => { if (controller.signal.aborted) return; setCounts((current) => { const next = { ...current }; results.forEach((result, index) => { const key = entries[index]?.[0]; if (key) next[key] = result.status === "fulfilled" ? result.value[1] : null; }); return next; }); });
-    return () => controller.abort();
-  }, [filters.account_key, isAuthorizedRole, countRefresh]);
 
-  const pickView = (next: View) => { syncSalesLocation(next, "push"); setActiveView(next); setFilters((current) => ({ ...current, page: 1, needs_attention: false, bucket: "awaiting_shipment" })); setSelectedShipments(new Set()); setSelectedPicking(new Set()); };
+  const pickView = (next: View) => { syncSalesLocation(next, "push"); setActiveView(next); setFilters((current) => ({ ...current, page: 1, needs_attention: false, bucket: "pending" })); setSelectedShipments(new Set()); setSelectedPicking(new Set()); };
   const salesTabs = useTabListKeyboard(SALES_TABS, activeView, pickView);
   const applyQuickFilters = (changes: Partial<SalesFilters>, targetView = activeView) => {
     const next = { ...filters, ...changes, page: 1 };
@@ -308,66 +312,76 @@ export function SalesPage({ view = "fulfillment" }: SalesPageProps) {
   const submitFilters = (event: FormEvent) => { event.preventDefault(); setFilters((current) => ({ ...current, page: 1 })); setSelectedShipments(new Set()); setSelectedPicking(new Set()); void loadRows(1); };
   const refresh = refreshCurrent;
   const toggleExpanded = async (row: SalesRow) => {
-    const id = rowId(row, pageView); const key = `${pageView}:${id}`;
+    const id = rowId(row, pageView); const key = `${pageView}:${compositeRowKey(row, pageView)}`;
     if (expanded.has(key)) { setExpanded((current) => { const next = new Set(current); next.delete(key); return next; }); detailControllers.current.get(key)?.abort(); return; }
     setExpanded((current) => new Set(current).add(key));
-    if (pageView !== "orders" || !id || detailByOrder[id]) return;
-    const controller = new AbortController(); detailControllers.current.set(key, controller); setDetailBusy(id);
-    const requestedAccount = filters.account_key;
-    try { const detail = await apiRequest(buildQuery(`/api/v1/sales/orders/${encodeURIComponent(id)}`, { account_key: requestedAccount }), { signal: controller.signal, schema: detailEnvelopeSchema }); if (detail.data.order.account_key != null && String(detail.data.order.account_key) !== requestedAccount) throw new Error("订单详情账号与当前账号不一致，已停止显示。"); if (!controller.signal.aborted && latestAccountRef.current === requestedAccount && requestedAccount === String(row.account_key ?? requestedAccount)) setDetailByOrder((current) => ({ ...current, [id]: detail.data as unknown as Record<string, unknown> })); }
+    if (pageView !== "orders" || !id) return;
+    const controller = new AbortController(); detailControllers.current.set(key, controller); setDetailBusy(key);
+    const requestedAccount = String(row.account_key ?? filters.account_key);
+    if (detailByOrder[compositeRowKey(row, "orders")]) return;
+    try { const detail = await apiRequest(buildQuery(`/api/v1/sales/workbench/orders/${encodeURIComponent(id)}`, { account_key: requestedAccount }), { signal: controller.signal, schema: detailEnvelopeSchema }); if (detail.data.order.account_key != null && String(detail.data.order.account_key) !== requestedAccount) throw new Error("订单详情账号与当前账号不一致，已停止显示。"); if (!controller.signal.aborted && (latestAccountRef.current === requestedAccount || latestAccountRef.current === "") && requestedAccount === String(row.account_key ?? requestedAccount)) setDetailByOrder((current) => ({ ...current, [compositeRowKey(row, "orders")]: detail.data as unknown as Record<string, unknown> })); }
     catch (cause) { if (!controller.signal.aborted) setError(message(cause)); }
     finally { if (!controller.signal.aborted) setDetailBusy(""); }
   };
 
   const exportCsv = async (kind: "orders" | "items" | "shipments" | "aftersales") => {
-    if (!filters.account_key) return; setDownloadError("");
+    if (!filters.account_key) { setDownloadError("CSV 导出暂需先选择单个店铺，以确保导出范围准确。"); return; }
+    if (accounts.some((account) => account.channel_account_key === filters.account_key && String(account.channel ?? "").toLowerCase().includes("paris"))) { setDownloadError("Paris 暂不支持此处的销售 CSV 导出。"); return; } setDownloadError("");
     try { const exportFilters = buildFilters(1); delete exportFilters.page; delete exportFilters.page_size; const response = await fetch(buildQuery("/api/v1/sales/export", { ...exportFilters, kind }), { credentials: "same-origin", cache: "no-store" }); if (!response.ok) throw new Error(await downloadFailure(response, "csv")); const blob = await response.blob(); const href = URL.createObjectURL(blob); const anchor = document.createElement("a"); anchor.href = href; anchor.download = `sales-${kind}.csv`; document.body.append(anchor); anchor.click(); anchor.remove(); window.setTimeout(() => URL.revokeObjectURL(href), 1000); }
     catch (cause) { setDownloadError(message(cause)); }
   };
   const downloadLabels = async () => {
     const ids = confirmLabels; if (!ids?.length || ids.length > 50) return;
+    if (!filters.account_key) { setLabelError("面单下载暂需先选择单个 Mercado Libre 店铺；Paris 面单暂不支持。"); return; }
+    if (accounts.some((account) => account.channel_account_key === filters.account_key && String(account.channel ?? "").toLowerCase().includes("paris"))) { setLabelError("Paris 面单下载暂不可用，请到 Paris 平台处理。"); return; }
     setLabelBusy(true); setLabelError("");
     try { const response = await fetch("/api/v1/sales/labels", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json", "X-CSRF-Token": document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content ?? "", "Idempotency-Key": idempotencyKey() }, body: JSON.stringify({ account_key: filters.account_key, shipment_ids: ids }) }); if (!response.ok) throw new Error(await downloadFailure(response, "labels")); const blob = await response.blob(); const href = URL.createObjectURL(blob); const anchor = document.createElement("a"); anchor.href = href; anchor.download = "sales-shipping-labels.pdf"; document.body.append(anchor); anchor.click(); anchor.remove(); window.setTimeout(() => URL.revokeObjectURL(href), 1000); setConfirmLabels(null); setSelectedShipments(new Set()); }
     catch (cause) { setLabelError(message(cause)); }
     finally { setLabelBusy(false); }
   };
 
-  const coverageText = coverage?.status === "complete" || coverage?.last_success_at ? `最近成功同步：${shortDate(coverage.last_success_at)}` : "本地同步未完整，空列表不能确认没有记录";
-  const shipmentIds = useMemo(() => rows.filter((row) => !labelDownloadReason(row)).map((row) => rowId(row, "pending")).filter(Boolean), [rows]);
+  const coverageState = coverageSummary(coverage);
+  const coverageText = coverageState.text;
+  const shipmentIds = useMemo(() => rows.filter((row) => !labelDownloadReason(row)).map(shipmentSelectionKey), [rows]);
   const selectedCount = selectedShipments.size;
   const isAfter = activeView === "aftersales";
+  const csvUnavailable = !filters.account_key ? "CSV 导出暂需先选择单个 Mercado Libre 店铺" : String(selectedAccount?.channel ?? "").toLowerCase().includes("paris") ? "Paris CSV 导出暂不可用" : "";
   const statusOptions = isAfter ? [...new Set([...rows.map((item) => String(item.status ?? "")), filters.statuses].filter(Boolean))] : ["paid", "confirmed", "payment_in_process", "partially_refunded", "cancelled", "delivered", "unknown"];
 
   if (!isAuthorizedRole) return <main className="sales-react" id="main" tabIndex={-1}><section className="sales-empty"><strong>当前角色无法查看销售数据</strong><p>销售查询仅对 Editor 及以上角色开放；没有发出销售 API 请求。</p></section></main>;
 
   return <main className="sales-react" id="main" tabIndex={-1}>
-    <header className="sr-head"><div><h1>销售</h1><p>金额按各店铺币种显示，不跨币种合计；时间按智利圣地亚哥显示。</p></div><button className="sales-button secondary" type="button" onClick={refresh} disabled={loading}>刷新当前列表</button></header>
+    <header className="sr-head"><div><h1>销售</h1></div><button className="sales-button secondary" type="button" onClick={refresh} disabled={loading}>刷新当前列表</button></header>
+    {activeView === "fulfillment" && <section className={`sales-workbench-counts${countPulse ? " is-pulsing" : ""}`} aria-live="polite"><strong>待处理 {counts.fulfillment ?? "—"} 单</strong><span>Mercado Libre {platformCounts.mercado_libre ?? "—"}</span><span>Paris {platformCounts.paris ?? "—"}</span><span>已逾期 {bucketCounts.overdue ?? "—"}</span><span>即将截止 {bucketCounts.due_soon ?? "—"}</span><span>状态待核对 {bucketCounts.unknown ?? "—"}</span></section>}<span className="sr-only" aria-live="polite">{newOrdersAnnouncement}</span>
     {(accountState !== "ready" || accounts.length > 0) && <section className={`sales-sync ${error ? "is-error" : ""} ${!error && !loading ? "is-compact" : ""}`} aria-live="polite" aria-busy={loading}><span className="sync-dot"/><div><strong>{error ? "销售数据暂时无法读取" : loading ? "正在读取销售数据…" : "销售快照状态"}</strong><p>{error || coverageText}</p></div>{error && <button className="sales-button secondary" type="button" onClick={refresh}>重试读取</button>}</section>}
     {accountState === "ready" && accounts.length === 0 && <section className="sales-empty" role="status"><strong>没有可访问的销售账号</strong><p>请由管理员授予账号访问权限后再查看销售记录。</p></section>}
     <form className="sales-filters" onSubmit={submitFilters}>
-      <label className="account">销售账号<select required value={filters.account_key} disabled={!accounts.length} onChange={(event) => { setFilters((current) => ({ ...current, account_key: event.target.value, page: 1 })); setSelectedShipments(new Set()); setSelectedPicking(new Set()); setCounts({ fulfillment: null, orders: null, aftersales: null }); setBucketCounts({}); setDetailByOrder({}); detailControllers.current.forEach((controller) => controller.abort()); }}><option value="">{accounts.length ? "选择账号" : accountState === "loading" ? "正在载入可访问账号…" : accountState === "error" ? "销售账号读取失败" : "没有可访问的销售账号"}</option>{accounts.map((account) => <option key={account.channel_account_key} value={account.channel_account_key}>{account.display_name || account.channel_account_key}</option>)}</select></label>
-      <label>日期范围<span className="sales-date-range"><input type="date" aria-label="开始日期" value={filters.date_from} onChange={(event) => setFilters((current) => ({ ...current, date_from: event.target.value }))}/><span>至</span><input type="date" aria-label="结束日期" value={filters.date_to} onChange={(event) => setFilters((current) => ({ ...current, date_to: event.target.value }))}/></span><small>日期筛选仅影响列表，不影响待处理角标。</small></label>
-      {!isAfter && <label>日期依据<select value={filters.date_field} onChange={(event) => setFilters((current) => ({ ...current, date_field: event.target.value }))}><option value="date_created">下单时间</option><option value="date_closed">关闭时间</option></select></label>}
-      <label className="search">搜索订单 / 商品<input type="search" maxLength={128} autoComplete="off" placeholder="订单号、SKU 或商品名称" value={filters.search} onChange={(event) => setFilters((current) => ({ ...current, search: event.target.value }))}/></label>
-      <label>{isAfter ? "售后状态" : "订单状态"}<select value={filters.statuses} onChange={(event) => setFilters((current) => ({ ...current, statuses: event.target.value }))}><option value="">全部状态</option>{statusOptions.map((value) => <option key={value} value={value}>{isAfter ? aftersalesStatuses[value] || salesStatusLabel(value) : salesStatusLabel(value)}</option>)}</select></label>
-      {activeView === "orders" && <label>付款状态<select value={filters.payment_status} onChange={(event) => setFilters((current) => ({ ...current, payment_status: event.target.value }))}><option value="">全部付款状态</option>{["approved", "pending", "in_process", "rejected", "refunded"].map((value) => <option key={value} value={value}>{salesStatusLabel(value)}</option>)}</select></label>}
-      {!isAfter && <label>物流方式<select value={filters.logistic_type} onChange={(event) => setFilters((current) => ({ ...current, logistic_type: event.target.value }))}><option value="">全部物流方式</option>{["fulfillment", "drop_off", "cross_docking", "self_service", "custom"].map((value) => <option key={value} value={value}>{salesStatusLabel(value)}</option>)}</select></label>}
-      <button className="sales-button primary" type="submit" disabled={loading || !filters.account_key}>应用筛选</button>
+      <label>平台<select aria-label="平台" value={channelFilter} onChange={(event) => { setChannelFilter(event.target.value); setFilters((current) => ({ ...current, account_key: "", page: 1 })); setSelectedShipments(new Set()); setSelectedPicking(new Set()); }}><option value="">全部平台</option><option value="mercado_libre">Mercado Libre</option><option value="paris">Paris</option></select></label>
+      <label className="account">销售账号<select aria-label="销售账号" value={filters.account_key} disabled={!accounts.length} onChange={(event) => { setFilters((current) => ({ ...current, account_key: event.target.value, page: 1 })); setSelectedShipments(new Set()); setSelectedPicking(new Set()); setCounts({ fulfillment: null, orders: null, aftersales: null }); setBucketCounts({}); setDetailByOrder({}); detailControllers.current.forEach((controller) => controller.abort()); }}><option value="">{accounts.length ? "全部店铺" : accountState === "loading" ? "正在载入可访问账号…" : accountState === "error" ? "销售账号读取失败" : "没有可访问的销售账号"}</option>{accounts.filter((account) => !channelFilter || String(account.channel ?? "").toLowerCase().includes(channelFilter === "paris" ? "paris" : "mercado")).map((account) => <option key={account.channel_account_key} value={account.channel_account_key}>{account.display_name || account.channel_account_key}</option>)}</select></label>
+      <label className="search">搜索订单 / 商品<input aria-label="搜索订单 / 商品" type="search" maxLength={128} autoComplete="off" placeholder="订单号、SKU 或商品名称" value={filters.search} onChange={(event) => setFilters((current) => ({ ...current, search: event.target.value }))}/></label>
+      <details className="sales-more-filters"><summary>更多筛选</summary><div className="sales-more-filters-grid">
+        <label>日期范围<span className="sales-date-range"><input type="date" aria-label="开始日期" value={filters.date_from} onChange={(event) => setFilters((current) => ({ ...current, date_from: event.target.value }))}/><span>至</span><input type="date" aria-label="结束日期" value={filters.date_to} onChange={(event) => setFilters((current) => ({ ...current, date_to: event.target.value }))}/></span></label>
+        {!isAfter && <label>日期依据<select value={filters.date_field} onChange={(event) => setFilters((current) => ({ ...current, date_field: event.target.value }))}><option value="date_created">下单时间</option><option value="date_closed">关闭时间</option></select></label>}
+        <label>{isAfter ? "售后状态" : "订单状态"}<select value={filters.statuses} onChange={(event) => setFilters((current) => ({ ...current, statuses: event.target.value }))}><option value="">全部状态</option>{statusOptions.map((value) => <option key={value} value={value}>{isAfter ? aftersalesStatuses[value] || salesStatusLabel(value) : salesStatusLabel(value)}</option>)}</select></label>
+        {activeView === "orders" && <label>付款状态<select value={filters.payment_status} onChange={(event) => setFilters((current) => ({ ...current, payment_status: event.target.value }))}><option value="">全部付款状态</option>{["approved", "pending", "in_process", "rejected", "refunded"].map((value) => <option key={value} value={value}>{salesStatusLabel(value)}</option>)}</select></label>}
+        {!isAfter && <label>物流方式<select value={filters.logistic_type} onChange={(event) => setFilters((current) => ({ ...current, logistic_type: event.target.value }))}><option value="">全部物流方式</option>{["fulfillment", "drop_off", "cross_docking", "self_service", "custom"].map((value) => <option key={value} value={value}>{salesStatusLabel(value)}</option>)}</select></label>}
+      </div></details>
+      <button className="sales-button primary" type="submit" disabled={loading}>应用筛选</button>
     </form>
-    <nav className="sales-tabs" aria-label="销售子模块" role="tablist" id={salesTabs.tabListId} onKeyDown={salesTabs.onKeyDown}>{SALES_TABS.map((key) => <div className="sales-tab-group" key={key}><button type="button" role="tab" id={`sales-tab-${key}`} data-tab-value={key} tabIndex={salesTabs.tabIndex(key)} aria-controls={`sales-panel-${key}`} aria-selected={activeView === key} className={activeView === key ? "active" : ""} onClick={() => pickView(key)}>{key === "fulfillment" ? "配货与物流" : key === "orders" ? "全部订单" : "售后"}</button><button className="sales-count-button" type="button" aria-label={`筛选需处理的${key === "fulfillment" ? "配货与物流" : key === "orders" ? "订单" : "售后"}`} title={counts[key] == null ? "待处理数量未知或读取失败" : "按当前账号全历史筛选需处理记录"} onClick={() => applyAttentionFilters(key)}>{counts[key] ?? "—"}</button></div>)}<span className="tab-spacer"/>{(isAfter ? ["aftersales"] : ["orders", "items", "shipments"] as const).map((kind) => <button className="sales-button secondary" type="button" key={kind} onClick={() => void exportCsv(kind as "orders" | "items" | "shipments" | "aftersales")} disabled={!filters.account_key}>{kind === "aftersales" ? "售后 CSV" : kind === "items" ? "商品行 CSV" : kind === "shipments" ? "发货 CSV" : "订单 CSV"}</button>)}</nav>
+    <nav className="sales-tabs" aria-label="销售子模块" role="tablist" id={salesTabs.tabListId} onKeyDown={salesTabs.onKeyDown}>{SALES_TABS.map((key) => <div className="sales-tab-group" key={key}><button type="button" role="tab" id={`sales-tab-${key}`} data-tab-value={key} tabIndex={salesTabs.tabIndex(key)} aria-controls={`sales-panel-${key}`} aria-selected={activeView === key} className={activeView === key ? "active" : ""} onClick={() => pickView(key)}>{key === "fulfillment" ? "配货与物流" : key === "orders" ? "全部订单" : "售后"}</button><button className="sales-count-button" type="button" aria-label={`筛选需处理的${key === "fulfillment" ? "配货与物流" : key === "orders" ? "订单" : "售后"}`} title={counts[key] == null ? "待处理数量未知或读取失败" : "按当前账号全历史筛选需处理记录"} onClick={() => applyAttentionFilters(key)}>{counts[key] ?? "—"}</button></div>)}<span className="tab-spacer"/>{(isAfter ? ["aftersales"] : ["orders", "items", "shipments"] as const).map((kind) => <button className="sales-button secondary" type="button" key={kind} title={csvUnavailable} onClick={() => void exportCsv(kind as "orders" | "items" | "shipments" | "aftersales")} disabled={Boolean(csvUnavailable)}>{kind === "aftersales" ? "售后 CSV" : kind === "items" ? "商品行 CSV" : kind === "shipments" ? "发货 CSV" : "订单 CSV"}</button>)}</nav>
     {downloadError && <p className="sales-error" role="alert">{downloadError}</p>}
-    {activeView === "fulfillment" && <section className="sales-panel" id="sales-panel-fulfillment" role="tabpanel" aria-labelledby="sales-tab-fulfillment" tabIndex={0}><div className="panel-head"><div><h2>配货与物流</h2><p>按包裹展示商品与履约信息。配货选择仅用于本页查看和打印，不会更新库存或履约状态。</p></div><div className="sales-actions"><button className="sales-button secondary" type="button" disabled={!selectedPicking.size} onClick={() => setPrintPreview(true)}>打印配货单 <span>{selectedPicking.size}</span></button><button className="sales-button secondary" type="button" disabled={!selectedCount || selectedCount > 50} onClick={() => { setLabelError(""); setConfirmLabels([...selectedShipments]); }}>下载已选择运单 <span>{selectedCount}</span></button></div></div>
+    {activeView === "fulfillment" && <section className="sales-panel" id="sales-panel-fulfillment" role="tabpanel" aria-labelledby="sales-tab-fulfillment" tabIndex={0}><div className="panel-head"><div><h2>配货与物流</h2><p>按包裹展示商品与履约信息。配货选择仅用于本页查看和打印，不会更新库存或履约状态。</p></div><div className="sales-actions"><button className="sales-button secondary" type="button" disabled={!selectedPicking.size} onClick={() => setPrintPreview(true)}>打印配货单 <span>{selectedPicking.size}</span></button><button className="sales-button secondary" type="button" disabled={!selectedCount || selectedCount > 50} onClick={() => { setLabelError(""); setConfirmLabels(rows.filter((row) => selectedShipments.has(shipmentSelectionKey(row))).map((row) => rowId(row, "pending"))); }}>下载已选择运单 <span>{selectedCount}</span></button></div></div>
       <div className="sales-buckets" role="group" aria-label="发货进度">{BUCKETS.map((bucket) => <button type="button" className={filters.bucket === bucket ? "active" : ""} key={bucket} onClick={() => { applyQuickFilters({ bucket, needs_attention: false }); setSelectedShipments(new Set()); }}><span>{bucketLabels[bucket]}</span><strong>{bucketCounts[bucket] ?? "—"}</strong></button>)}</div>
       <div className="sales-layout-switch" role="group" aria-label="待处理显示方式"><span>显示方式</span><button type="button" aria-pressed={layout === "picking"} className={layout === "picking" ? "active" : ""} onClick={() => { setLayout("picking"); const url = new URL(window.location.href); url.searchParams.set("layout", "picking"); window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`); }}>配货视图</button><button type="button" aria-pressed={layout === "table"} className={layout === "table" ? "active" : ""} onClick={() => { setLayout("table"); const url = new URL(window.location.href); url.searchParams.set("layout", "table"); window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`); }}>表格视图</button></div>
       {filters.needs_attention && <p className="sales-note">当前仅显示需处理包裹。<button type="button" onClick={() => applyQuickFilters({ needs_attention: false })}>清除筛选</button></p>}
-      {layout === "table" ? <SalesTable view="pending" rows={rows} expanded={expanded} onToggle={toggleExpanded} details={detailByOrder} detailBusy={detailBusy} onImage={setImagePreview} onLabel={(id) => { setLabelError(""); setConfirmLabels([id]); }} selectedShipments={selectedShipments} onSelectShipment={(id, checked) => setSelectedShipments((current) => { const next = new Set(current); if (checked) next.add(id); else next.delete(id); return next; })} onSelectAll={(checked) => setSelectedShipments(checked ? new Set(shipmentIds) : new Set())} onSelectPicking={(id, checked) => setSelectedPicking((current) => { const next = new Set(current); if (checked) next.add(id); else next.delete(id); return next; })} selectedPicking={selectedPicking}/> : <div className="sales-picking-list">{rows.map((row, index) => { const id = rowId(row, "pending"); const labelReason = labelDownloadReason(row); return <article key={`${id}:${index}`} className="sales-picking-card"><div className="picking-card-head"><div><strong>{id ? `包裹 ${id}` : "包裹编号待同步"}</strong><small>订单 {(Array.isArray(row.order_ids) ? row.order_ids : []).join("、") || "待同步"} · {itemRows(row).length} 个商品行 · {itemRows(row).reduce((sum, item) => sum + (Number.isFinite(Number(item.quantity)) ? Number(item.quantity) : 0), 0)} 件商品</small></div><span className="sales-status">{salesStatusLabel(row.logistics_stage || row.substatus || row.status)}</span></div><p>下单时间：{linkedOrderTimes(row).map(({ id: orderId, date }) => `订单 ${orderId} ${date}`).join(" · ") || "时间待同步"}</p><p>交寄截止：{shortDate(row.expected_dispatch_date)} · {salesStatusLabel(row.sla_status)}</p><div className="sales-picking-items"><ItemDetails items={itemRows(row)} onImage={setImagePreview}/></div><div className="sales-picking-actions"><label><input type="checkbox" checked={selectedPicking.has(id)} disabled={!id} onChange={(event) => setSelectedPicking((current) => { const next = new Set(current); if (event.target.checked) next.add(id); else next.delete(id); return next; })}/> 选择配货打印</label><label title={labelReason}><input type="checkbox" checked={selectedShipments.has(id)} disabled={!id || Boolean(labelReason)} onChange={(event) => setSelectedShipments((current) => { const next = new Set(current); if (event.target.checked) next.add(id); else next.delete(id); return next; })}/> 选择运单{labelReason ? ` · ${labelReason}` : ""}</label><button className="sales-button secondary" type="button" disabled={!id || Boolean(labelReason)} title={labelReason} onClick={() => { setLabelError(""); setConfirmLabels([id]); }}>下载此包裹面单</button></div>{(row.contents_status === "mismatch" || row.contents_status === "unavailable" || row.contents_status === "unverified") && <p className="sales-note">商品清单核对：{row.contents_status === "mismatch" ? "平台清单与本地信息不一致" : "清单尚未完整核对；配货打印不代表已核对或已配齐"}</p>}</article>; })}</div>}
+      {layout === "table" ? <SalesTable view="pending" rows={rows} expanded={expanded} onToggle={toggleExpanded} details={detailByOrder} detailBusy={detailBusy} onImage={setImagePreview} onLabel={(id) => { setLabelError(""); setConfirmLabels([id]); }} selectedShipments={selectedShipments} onSelectShipment={(id, checked) => setSelectedShipments((current) => { const next = new Set(current); if (checked) next.add(id); else next.delete(id); return next; })} onSelectAll={(checked) => setSelectedShipments(checked ? new Set(shipmentIds) : new Set())} onSelectPicking={(id, checked) => setSelectedPicking((current) => { const next = new Set(current); if (checked) next.add(id); else next.delete(id); return next; })} selectedPicking={selectedPicking}/> : <div className="sales-picking-list">{rows.map((row, index) => { const id = rowId(row, "pending"); const labelReason = labelDownloadReason(row); return <article key={`${id}:${index}`} className="sales-picking-card"><div className="picking-card-head"><div><strong>{id ? `包裹 ${id}` : "包裹编号待同步"}</strong><small className="sales-origin">{row.channel === "paris" ? "Paris" : row.channel === "mercado_libre" ? "Mercado Libre" : salesText(row.channel, "平台未知")} · {salesText(row.account_display_name || row.account_key, "店铺未知")}</small><small>订单 {(Array.isArray(row.order_ids) ? row.order_ids : []).join("、") || "待同步"} · {itemRows(row).length} 个商品行 · {itemRows(row).reduce((sum, item) => sum + (Number.isFinite(Number(item.quantity)) ? Number(item.quantity) : 0), 0)} 件商品</small></div><span className="sales-status">{salesStatusLabel(row.logistics_stage || row.substatus || row.status)}</span></div><p>下单时间：{linkedOrderTimes(row).map(({ id: orderId, date }) => `订单 ${orderId} ${date}`).join(" · ") || "时间待同步"}</p><p>交寄截止：{shortDate(row.expected_dispatch_date)} · {salesStatusLabel(row.sla_status)}</p><div className="sales-picking-items"><ItemDetails items={itemRows(row)} onImage={setImagePreview}/></div><div className="sales-picking-actions"><label><input type="checkbox" checked={selectedPicking.has(shipmentSelectionKey(row))} disabled={!id} onChange={(event) => setSelectedPicking((current) => { const next = new Set(current); if (event.target.checked) next.add(shipmentSelectionKey(row)); else next.delete(shipmentSelectionKey(row)); return next; })}/> 选择配货打印</label><label title={labelReason}><input type="checkbox" checked={selectedShipments.has(shipmentSelectionKey(row))} disabled={!id || Boolean(labelReason)} onChange={(event) => setSelectedShipments((current) => { const next = new Set(current); if (event.target.checked) next.add(shipmentSelectionKey(row)); else next.delete(shipmentSelectionKey(row)); return next; })}/> 选择运单{labelReason ? ` · ${labelReason}` : ""}</label><button className="sales-button secondary" type="button" disabled={!id || Boolean(labelReason)} title={labelReason} onClick={() => { setLabelError(""); setConfirmLabels([id]); }}>下载此包裹面单</button></div>{(row.contents_status === "mismatch" || row.contents_status === "unavailable" || row.contents_status === "unverified") && <p className="sales-note">商品清单核对：{row.contents_status === "mismatch" ? "平台清单与本地信息不一致" : "清单尚未完整核对；配货打印不代表已核对或已配齐"}</p>}</article>; })}</div>}
     </section>}
     {activeView === "orders" && <section className="sales-panel" id="sales-panel-orders" role="tabpanel" aria-labelledby="sales-tab-orders" tabIndex={0}><div className="panel-head"><div><h2>全部订单</h2><p>每行一笔订单；展开后读取订单详情、商品、物流与时间线。</p></div></div>{filters.needs_attention && <p className="sales-note">当前仅显示需处理订单。<button type="button" onClick={() => applyQuickFilters({ needs_attention: false })}>清除筛选</button></p>}<SalesTable view="orders" rows={rows} expanded={expanded} onToggle={toggleExpanded} details={detailByOrder} detailBusy={detailBusy} onImage={setImagePreview} onLabel={(id) => { setLabelError(""); setConfirmLabels([id]); }}/></section>}
     {activeView === "aftersales" && <section className="sales-panel" id="sales-panel-aftersales" role="tabpanel" aria-labelledby="sales-tab-aftersales" tabIndex={0}><div className="panel-head"><div><h2>售后记录</h2><p>查看平台返回的投诉、退货与退款事实，不提供退款、取消、回复或回库操作。</p></div></div>{filters.needs_attention && <p className="sales-note">当前仅显示需处理记录。<button type="button" onClick={() => applyQuickFilters({ needs_attention: false })}>清除筛选</button></p>}<SalesTable view="aftersales" rows={rows} expanded={expanded} onToggle={toggleExpanded} details={detailByOrder} detailBusy={detailBusy} onImage={setImagePreview} onLabel={(id) => { setLabelError(""); setConfirmLabels([id]); }}/></section>}
     <div className="sales-pagination"><span>{total === null ? "数量暂不可确认" : `共 ${total} 条 · 当前已显示 ${rows.length} 条`}</span>{total !== null && rows.length < total && filters.page < maxPage && <button className="sales-button secondary" type="button" disabled={loading} onClick={() => void loadRows(nextPageRef.current, true, { filters: appliedFiltersRef.current })}>加载更多</button>}</div>
-    {!error && !loading && !rows.length && accounts.length > 0 && <section className="sales-empty"><strong>{(coverage?.status === "complete" || coverage?.last_success_at) ? "没有符合条件的结果" : "等待首次同步"}</strong><p>{coverage?.status === "complete" || coverage?.last_success_at ? "调整筛选条件后重试；当前列表不代表未同步数据。" : "本地销售快照尚未完整，空列表不代表没有订单或售后。"}</p></section>}
+    {!error && !loading && !rows.length && accounts.length > 0 && <section className="sales-empty"><strong>{coverageState.complete ? "没有符合条件的结果" : "等待首次同步"}</strong><p>{coverageState.complete ? "调整筛选条件后重试；当前列表不代表未同步数据。" : "本地销售快照尚未完整，空列表不代表没有订单或售后。"}</p></section>}
     {confirmLabels && <div className="sales-dialog-backdrop"><section role="dialog" aria-modal="true" aria-labelledby="sales-label-title" className="sales-dialog" tabIndex={-1} ref={labelDialogRef}><h2 id="sales-label-title">确认下载运单</h2><p>将为账号“{selectedAccount?.display_name || filters.account_key}”中的 {confirmLabels.length} 个包裹请求 PDF：{confirmLabels.join("、")}。服务会再次核对包裹状态。</p>{labelError && <p role="alert" className="sales-error">{labelError}</p>}<div className="sales-actions"><button className="sales-button secondary" type="button" disabled={labelBusy} onClick={() => setConfirmLabels(null)}>取消</button><button className="sales-button primary" type="button" disabled={labelBusy} onClick={() => void downloadLabels()}>{labelBusy ? "正在请求 PDF…" : "明确确认并下载 PDF"}</button></div></section></div>}
-    {printPreview && <div className="sales-dialog-backdrop print-preview-backdrop"><section role="dialog" aria-modal="true" aria-labelledby="sales-print-title" className="sales-dialog sales-print-preview" tabIndex={-1} ref={printDialogRef}><h2 id="sales-print-title">配货单预览</h2><p>本地打印预览不修改订单、库存或履约状态。已选包裹 {selectedPicking.size} 个。</p><div className="print-cards">{rows.filter((row) => selectedPicking.has(rowId(row, "pending"))).map((row) => <article key={rowId(row, "pending")}><h3>包裹 {rowId(row, "pending")}</h3><p>订单 {(Array.isArray(row.order_ids) ? row.order_ids : []).join("、")}</p><ItemDetails items={itemRows(row)} onImage={setImagePreview}/>{row.contents_status !== "complete" && <p className="sales-note">清单尚未完整核验，打印内容不代表已核对或配齐。</p>}</article>)}</div><div className="sales-actions"><button className="sales-button secondary" type="button" onClick={() => setPrintPreview(false)}>返回销售</button><button className="sales-button primary" type="button" onClick={() => window.print()}>打印 / 另存为 PDF</button></div></section></div>}
+    {printPreview && <div className="sales-dialog-backdrop print-preview-backdrop"><section role="dialog" aria-modal="true" aria-labelledby="sales-print-title" className="sales-dialog sales-print-preview" tabIndex={-1} ref={printDialogRef}><h2 id="sales-print-title">配货单预览</h2><p>本地打印预览不修改订单、库存或履约状态。已选包裹 {selectedPicking.size} 个。</p><div className="print-cards">{rows.filter((row) => selectedPicking.has(shipmentSelectionKey(row))).map((row) => <article key={rowId(row, "pending")}><h3>包裹 {rowId(row, "pending")}</h3><p>订单 {(Array.isArray(row.order_ids) ? row.order_ids : []).join("、")}</p><ItemDetails items={itemRows(row)} onImage={setImagePreview}/>{row.contents_status !== "complete" && <p className="sales-note">清单尚未完整核验，打印内容不代表已核对或配齐。</p>}</article>)}</div><div className="sales-actions"><button className="sales-button secondary" type="button" onClick={() => setPrintPreview(false)}>返回销售</button><button className="sales-button primary" type="button" onClick={() => window.print()}>打印 / 另存为 PDF</button></div></section></div>}
     {imagePreview && <div className="sales-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setImagePreview(null); }}><section role="dialog" aria-modal="true" aria-labelledby="sales-image-title" className="sales-dialog sales-image-preview" tabIndex={-1} ref={imageDialogRef}><button type="button" className="sales-image-close" aria-label="关闭图片" onClick={() => setImagePreview(null)}>×</button><h2 id="sales-image-title">{imagePreview.title}</h2><img src={imagePreview.url} alt={`${imagePreview.title}商品图片`} referrerPolicy="no-referrer"/></section></div>}
   </main>;
 }
@@ -397,7 +411,7 @@ async function downloadFailure(response: Response, kind: "csv" | "labels"): Prom
 interface TableProps { view: ListView; rows: SalesRow[]; expanded: Set<string>; onToggle: (row: SalesRow) => void; details: Record<string, Record<string, unknown>>; detailBusy: string; onImage: (image: { url: string; title: string }) => void; onLabel: (id: string) => void; selectedShipments?: Set<string>; selectedPicking?: Set<string>; onSelectShipment?: (id: string, checked: boolean) => void; onSelectPicking?: (id: string, checked: boolean) => void; onSelectAll?: (checked: boolean) => void }
 function SalesTable({ view, rows, expanded, onToggle, details, detailBusy, onImage, onLabel, selectedShipments = new Set(), selectedPicking = new Set(), onSelectShipment, onSelectPicking, onSelectAll }: TableProps) {
   const cols = view === "pending" ? 8 : view === "orders" ? 8 : 7;
-  return <div className="sales-table-scroll" tabIndex={0} aria-label="可横向滚动的销售列表"><table className="sales-table"><thead><tr>{view === "pending" && <><th><input type="checkbox" aria-label="选择本页可下载面单的全部包裹" checked={rows.filter((r) => !labelDownloadReason(r)).length > 0 && rows.filter((r) => !labelDownloadReason(r)).every((r) => selectedShipments.has(String(r.shipment_id)))} onChange={(event) => onSelectAll?.(event.target.checked)}/></th><th>配货打印</th></>}<th>详情</th>{(view === "pending" ? ["商品", "订单 / 包裹", "发货状态", "物流", "下单时间 / 预计交寄"] : view === "orders" ? ["商品", "交易组 / 订单", "付款", "订单状态", "物流", "下单时间", "金额"] : ["售后编号 / 订单", "类型 / 阶段", "状态", "原因", "发生时间", "处理期限"]).map((title) => <th key={title}>{title}</th>)}</tr></thead><tbody>{rows.map((row, index) => { const id = rowId(row, view); const key = `${view}:${id || index}`; const isOpen = expanded.has(key); return <SalesRowView key={key} row={row} view={view} id={id} open={isOpen} onToggle={() => onToggle(row)} details={details[id] ?? null} busy={detailBusy === id} onImage={onImage} onLabel={onLabel} selected={selectedShipments.has(id)} onSelect={(checked) => onSelectShipment?.(id, checked)} picked={selectedPicking.has(id)} onPick={(checked) => onSelectPicking?.(id, checked)}/>; })}{!rows.length && <tr><td colSpan={cols} className="sales-muted">{view === "pending" ? "正在读取配货包裹…" : view === "orders" ? "正在读取订单快照…" : "正在读取售后记录…"}</td></tr>}</tbody></table></div>;
+  return <div className="sales-table-scroll" tabIndex={0} aria-label="可横向滚动的销售列表"><table className="sales-table"><thead><tr>{view === "pending" && <><th><input type="checkbox" aria-label="选择本页可下载面单的全部包裹" checked={rows.filter((r) => !labelDownloadReason(r)).length > 0 && rows.filter((r) => !labelDownloadReason(r)).every((r) => selectedShipments.has(shipmentSelectionKey(r)))} onChange={(event) => onSelectAll?.(event.target.checked)}/></th><th>配货打印</th></>}<th>详情</th>{(view === "pending" ? ["商品", "订单 / 包裹", "发货状态", "物流", "下单时间 / 预计交寄"] : view === "orders" ? ["商品", "交易组 / 订单", "付款", "订单状态", "物流", "下单时间", "金额"] : ["售后编号 / 订单", "类型 / 阶段", "状态", "原因", "发生时间", "处理期限"]).map((title) => <th key={title}>{title}</th>)}</tr></thead><tbody>{rows.map((row, index) => { const id = rowId(row, view); const key = `${view}:${compositeRowKey(row, view) || index}`; const isOpen = expanded.has(key); return <SalesRowView key={key} row={row} view={view} id={id} open={isOpen} onToggle={() => onToggle(row)} details={details[compositeRowKey(row, view)] ?? details[`${String(row.account_key ?? "")}:${id}`] ?? details[id] ?? null} busy={detailBusy === `${view}:${compositeRowKey(row, view)}`} onImage={onImage} onLabel={onLabel} selected={selectedShipments.has(shipmentSelectionKey(row))} onSelect={(checked) => onSelectShipment?.(shipmentSelectionKey(row), checked)} picked={selectedPicking.has(shipmentSelectionKey(row))} onPick={(checked) => onSelectPicking?.(shipmentSelectionKey(row), checked)}/>; })}{!rows.length && <tr><td colSpan={cols} className="sales-muted">{view === "pending" ? "正在读取配货包裹…" : view === "orders" ? "正在读取订单快照…" : "正在读取售后记录…"}</td></tr>}</tbody></table></div>;
 }
 
 function SalesRowView({ row, view, id, open, onToggle, details, busy, onImage, onLabel, selected, onSelect, picked, onPick }: { row: SalesRow; view: ListView; id: string; open: boolean; onToggle: () => void; details: Record<string, unknown> | null; busy: boolean; onImage: (image: { url: string; title: string }) => void; onLabel: (id: string) => void; selected: boolean; onSelect: (checked: boolean) => void; picked: boolean; onPick: (checked: boolean) => void }) {

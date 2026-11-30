@@ -5,13 +5,14 @@ import { z } from "zod";
 // sales projections without rewriting or dropping them.
 export const envelopeSchema = <T extends z.ZodType>(data: T) => z.object({ data }).passthrough();
 export const accountEnvelopeSchema = envelopeSchema(z.array(z.object({
-  channel_account_key: z.string().min(1), display_name: z.string().optional(),
+  channel_account_key: z.string().min(1), display_name: z.string().optional(), channel: z.string().optional(),
   coverage: z.record(z.string(), z.unknown()).optional(),
 }).passthrough()));
 export const pageEnvelopeSchema = envelopeSchema(z.object({
   items: z.array(z.record(z.string(), z.unknown())),
   total: z.number().int().nonnegative(), page: z.number().int().positive(),
-  page_size: z.number().int().positive(), coverage: z.record(z.string(), z.unknown()).optional(),
+  page_size: z.number().int().positive(), coverage: z.union([z.array(z.record(z.string(), z.unknown())), z.record(z.string(), z.unknown())]).optional(),
+  summary: z.object({ pending_orders: z.number().int().nonnegative().nullable().optional(), platform_counts: z.record(z.string(), z.number().int().nonnegative().nullable()).optional(), overdue_orders: z.number().int().nonnegative().nullable().optional(), due_soon_orders: z.number().int().nonnegative().nullable().optional(), unknown_orders: z.number().int().nonnegative().nullable().optional() }).optional(),
 }).passthrough());
 export const detailEnvelopeSchema = envelopeSchema(z.object({
   order: z.record(z.string(), z.unknown()),
@@ -40,13 +41,16 @@ export function rowId(row: SalesRow, view: "pending" | "orders" | "aftersales"):
   const value = view === "pending" ? row.shipment_id : view === "orders" ? row.order_id : row.case_id || row.claim_id || row.resource_id;
   return value == null ? "" : String(value);
 }
+export function compositeRowKey(row: SalesRow, view: "pending" | "orders" | "aftersales"): string {
+  return String(row.row_key ?? JSON.stringify([row.channel ?? "", row.account_key ?? "", rowId(row, view)]));
+}
 
 export function mergeSalesRows(previous: SalesRow[], incoming: SalesRow[], view: "pending" | "orders" | "aftersales"): SalesRow[] {
   const merged = new Map<string, SalesRow>();
   let unknown = 0;
   for (const row of [...previous, ...incoming]) {
     const id = rowId(row, view);
-    const key = id ? JSON.stringify([row.account_key ?? "", id]) : `unknown:${unknown++}`;
+    const key = id ? compositeRowKey(row, view) : `unknown:${unknown++}`;
     const prior = merged.get(key);
     const priorUpdated = Date.parse(String(prior?.date_last_updated ?? prior?.last_updated ?? ""));
     const nextUpdated = Date.parse(String(row.date_last_updated ?? row.last_updated ?? ""));

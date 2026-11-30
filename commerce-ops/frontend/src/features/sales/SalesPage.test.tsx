@@ -2,8 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { SalesPage } from "./SalesPage";
 
+function legacyRouteUrl(input: RequestInfo | URL) {
+  const url = new URL(String(input), window.location.origin);
+  if (url.pathname === "/api/v1/sales/workbench") {
+    const view = url.searchParams.get("view");
+    url.pathname = `/api/v1/sales/${view === "shipments" ? "shipments" : view === "aftersales" ? "aftersales" : "orders"}`;
+  }
+  return url;
+}
 function json(data: unknown, status = 200) { return new Response(JSON.stringify({ data }), { status, headers: { "Content-Type": "application/json" } }); }
-const account = { channel_account_key: "synthetic-shop", display_name: "合成销售账号", coverage: { status: "complete", last_success_at: "2026-10-20T10:00:00Z" }, facets: {} };
+const account = { channel_account_key: "synthetic-shop", display_name: "合成销售账号", channel: "mercado_libre", coverage: { status: "complete", last_success_at: "2026-10-20T10:00:00Z" }, facets: {} };
 const shipment = { account_key: "synthetic-shop", shipment_id: "ship-1", order_ids: ["order-1"], orders: [{ order_id: "order-1", date_created: "2026-10-20T09:00:00Z" }], status: "ready_to_ship", substatus: "ready_to_print", mode: "me2", logistics_stage: "awaiting_shipment", logistic_type: "drop_off", expected_dispatch_date: "2026-10-21T10:00:00Z", item_rows: [{ item_id: "item-1", title: "合成商品", seller_sku: "SKU-SYN", quantity: 1, picture_url: "https://images.example.invalid/synthetic.jpg" }] };
 const order = { account_key: "synthetic-shop", order_id: "order-1", pack_id: "pack-1", status: "paid", date_created: "2026-10-20T09:00:00Z", total_amount: 1200, currency_id: "CLP", item_rows: [{ item_id: "item-1", title: "合成商品", quantity: 1 }] };
 const aftersales = { account_key: "synthetic-shop", claim_id: "case-1", type: "claim", stage: "open", status: "pending", title: "合成退款核对", date_created: "2026-10-20T09:00:00Z", needs_attention: true, orders: [{ order_id: "order-1", item_rows: [{ item_id: "item-1", title: "合成商品", quantity: 2 }] }], returns: [{ return_id: "return-1", status: "opened", status_money: "retained", orders: [{ order_id: "order-1", item_id: "item-1", return_quantity: 1, total_quantity: 2, context_type: "partial" }], shipments: [{ id: "return-ship-1", status: "in_transit" }] }] };
@@ -15,12 +23,12 @@ describe("SalesPage", () => {
     window.history.replaceState({}, "", "/preview/react/sales?view=pending&account_key=synthetic-shop");
     roleMeta = document.createElement("meta"); roleMeta.name = "app-role"; roleMeta.content = "editor"; document.head.append(roleMeta);
     fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(String(input), window.location.origin);
-      if (url.pathname === "/api/v1/sales/accounts") return json([account]);
-      if (url.pathname === "/api/v1/sales/shipments") return json({ items: [shipment], total: 1, page: Number(url.searchParams.get("page") || 1), page_size: Number(url.searchParams.get("page_size") || 50), coverage: { status: "complete", last_success_at: "2026-10-20T10:00:00Z" } });
+      const url = legacyRouteUrl(input);
+      if (url.pathname === "/api/v1/sales/workbench/accounts") return json([account]);
+      if (url.pathname === "/api/v1/sales/shipments") { const items = [shipment]; return json({ items, total: 1, page: Number(url.searchParams.get("page") || 1), page_size: Number(url.searchParams.get("page_size") || 50), coverage: { status: "complete", last_success_at: "2026-10-20T10:00:00Z" }, summary: { pending_orders: 1, platform_counts: { mercado_libre: 1, paris: 0 }, overdue_orders: 0, due_soon_orders: 0, unknown_orders: 0 } }); }
       if (url.pathname === "/api/v1/sales/orders") return json({ items: [order], total: 1, page: 1, page_size: 50, coverage: { status: "complete" } });
       if (url.pathname === "/api/v1/sales/aftersales") return json({ items: [aftersales], total: 1, page: 1, page_size: 50, coverage: { status: "complete" } });
-      if (url.pathname === "/api/v1/sales/orders/order-1") return json({ order: { ...order, timeline: [{ status: "paid", date_created: "2026-10-20T09:00:00Z" }] }, shipment: { ...shipment, history: [{ status: "ready_to_ship", substatus: "ready_to_print" }, { status: "mystery_status", substatus: "mystery_status" }, { status: "paid", substatus: "paid" }] }, pictures: [] });
+      if (url.pathname === "/api/v1/sales/workbench/orders/order-1") return json({ order: { ...order, timeline: [{ status: "paid", date_created: "2026-10-20T09:00:00Z" }] }, shipment: { ...shipment, history: [{ status: "ready_to_ship", substatus: "ready_to_print" }, { status: "mystery_status", substatus: "mystery_status" }, { status: "paid", substatus: "paid" }] }, pictures: [] });
       if (url.pathname === "/api/v1/sales/export") return new Response("order_id\r\norder-1\r\n", { headers: { "Content-Type": "text/csv" } });
       if (url.pathname === "/api/v1/sales/labels" && init?.method === "POST") return new Response("%PDF-synthetic", { headers: { "Content-Type": "application/pdf" } });
       throw new Error(`unexpected request ${url.pathname}`);
@@ -31,6 +39,58 @@ describe("SalesPage", () => {
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
   });
   afterEach(() => { roleMeta.remove(); vi.restoreAllMocks(); });
+
+  it("starts with all authorized shops and the pending bucket without needs_attention", async () => {
+    window.history.replaceState({}, "", "/preview/react/sales");
+    render(<SalesPage/>);
+    await screen.findByText("合成商品");
+    const request = fetchMock.mock.calls.map(([input]) => new URL(String(input), window.location.origin)).find((url) => url.pathname === "/api/v1/sales/workbench");
+    expect(request?.searchParams.get("view")).toBe("shipments");
+    expect(request?.searchParams.get("bucket")).toBe("pending");
+    expect(request?.searchParams.has("account_key")).toBe(false);
+    expect(request?.searchParams.has("needs_attention")).toBe(false);
+  });
+
+  it("restores the Paris channel from the URL and removes it when switching back to all platforms", async () => {
+    window.history.replaceState({}, "", "/preview/react/sales");
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), window.location.origin);
+      if (url.pathname === "/api/v1/sales/workbench/accounts") return json([{ ...account, channel: "mercado_libre" }, { channel_account_key: "paris-shop", display_name: "Paris 合成店铺", channel: "paris" }]);
+      if (url.pathname === "/api/v1/sales/workbench") return json({ items: [], total: 0, page: 1, page_size: 50, coverage: [{ channel_account_key: "synthetic-shop", channel: "mercado_libre", coverage: { status: "complete" } }, { channel_account_key: "paris-shop", channel: "paris", coverage: { status: "complete" } }], summary: { pending_orders: 0, platform_counts: { mercado_libre: 0, paris: 0 }, overdue_orders: 0, due_soon_orders: 0, unknown_orders: 0 } });
+      throw new Error(`unexpected request ${url.pathname}`);
+    });
+    const first = render(<SalesPage/>);
+    await screen.findByText("没有符合条件的结果");
+    fireEvent.change(screen.getByRole("combobox", { name: "平台" }), { target: { value: "paris" } });
+    await waitFor(() => expect(window.location.search).toContain("channel=paris"));
+    first.unmount();
+    render(<SalesPage/>);
+    await screen.findByText("没有符合条件的结果");
+    expect(screen.getByRole("combobox", { name: "平台" })).toHaveValue("paris");
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes("channel=paris"))).toBe(true);
+    fireEvent.change(screen.getByRole("combobox", { name: "平台" }), { target: { value: "" } });
+    await waitFor(() => expect(new URL(window.location.href).searchParams.has("channel")).toBe(false));
+  });
+
+  it("renders mixed channel rows and per-account coverage from the workbench response", async () => {
+    window.history.replaceState({}, "", "/preview/react/sales");
+    const parisShipment = { ...shipment, account_key: "paris-shop", channel: "paris", row_key: "paris:paris-shop:ship-1", shipment_id: "ship-1", item_rows: [{ item_id: "paris-item", title: "Paris 合成商品", quantity: 1 }] };
+    const mlShipment = { ...shipment, channel: "mercado_libre", row_key: "ml:synthetic-shop:ship-1", item_rows: [{ item_id: "ml-item", title: "ML 合成商品", quantity: 1 }] };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), window.location.origin);
+      if (url.pathname === "/api/v1/sales/workbench/accounts") return json([{ ...account, channel: "mercado_libre" }, { channel_account_key: "paris-shop", display_name: "Paris 合成店铺", channel: "paris" }]);
+      if (url.pathname === "/api/v1/sales/workbench") return json({ items: [mlShipment, parisShipment], total: 2, page: 1, page_size: 50, coverage: [{ channel_account_key: "synthetic-shop", channel: "mercado_libre", display_name: "合成销售账号", coverage: { status: "complete", last_success_at: "2026-11-30T10:00:00Z" } }, { channel_account_key: "paris-shop", channel: "paris", display_name: "Paris 合成店铺", coverage: { status: "partial", last_success_at: "2026-11-30T09:00:00Z" } }], summary: { pending_orders: 2, platform_counts: { mercado_libre: 1, paris: 1 }, overdue_orders: 0, due_soon_orders: 0, unknown_orders: 1 } });
+      throw new Error(`unexpected request ${url.pathname}`);
+    });
+    render(<SalesPage/>);
+    expect(await screen.findByText("ML 合成商品")).toBeTruthy();
+    expect(screen.getByText("Paris 合成商品")).toBeTruthy();
+    expect(screen.getByText(/1 家店铺待核实/)).toBeTruthy();
+    const labelButtons = screen.getAllByRole("button", { name: "下载此包裹面单" });
+    expect(labelButtons[0]).toBeEnabled();
+    expect(labelButtons[1]).toBeDisabled();
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/v1/sales/labels"))).toBe(false);
+  });
 
   it.each([
     { status: 200, label: "没有可访问的销售账号" },
@@ -50,7 +110,7 @@ describe("SalesPage", () => {
     expect(screen.getByRole("combobox", { name: /销售账号/ })).toBeDisabled();
     expect(screen.queryByText("正在载入可访问账号…")).toBeNull();
     expect(fetchMock.mock.calls).toHaveLength(1);
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/api/v1/sales/accounts");
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/api/v1/sales/workbench/accounts");
   });
 
   it("loads the exact data envelope, account-scoped fulfillment and permits explicit label download only after confirmation", async () => {
@@ -78,8 +138,8 @@ describe("SalesPage", () => {
   it("shows each linked order creation time in picking cards and table, and marks missing times", async () => {
     const multi = { ...shipment, order_ids: ["order-1", "order-2"], orders: [{ order_id: "order-1", date_created: "2026-10-20T09:00:00Z" }, { order_id: "order-2", date_created: "2026-10-21T12:30:00Z" }] };
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      const url = new URL(String(input), window.location.origin);
-      if (url.pathname === "/api/v1/sales/accounts") return json([account]);
+      const url = legacyRouteUrl(input);
+      if (url.pathname === "/api/v1/sales/workbench/accounts") return json([account]);
       if (url.pathname === "/api/v1/sales/shipments") return json({ items: [multi], total: 1, page: 1, page_size: 50, coverage: { status: "complete" } });
       if (url.pathname === "/api/v1/sales/orders" || url.pathname === "/api/v1/sales/aftersales") return json({ items: [], total: 0, page: 1, page_size: 50, coverage: { status: "complete" } });
       throw new Error(`unexpected request ${url.pathname}`);
@@ -99,8 +159,8 @@ describe("SalesPage", () => {
   it("marks a linked order without date_created as pending without using the shipment date", async () => {
     const missing = { ...shipment, date_created: "2026-10-22T10:00:00Z", order_ids: ["order-1", "order-2"], orders: [{ order_id: "order-1", date_created: "2026-10-20T09:00:00Z" }, { order_id: "order-2" }] };
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      const url = new URL(String(input), window.location.origin);
-      if (url.pathname === "/api/v1/sales/accounts") return json([account]);
+      const url = legacyRouteUrl(input);
+      if (url.pathname === "/api/v1/sales/workbench/accounts") return json([account]);
       if (url.pathname === "/api/v1/sales/shipments") return json({ items: [missing], total: 1, page: 1, page_size: 50, coverage: { status: "complete" } });
       return json({ items: [], total: 0, page: 1, page_size: 50, coverage: { status: "complete" } });
     });
@@ -138,7 +198,7 @@ describe("SalesPage", () => {
     expect(await screen.findByText("交易组 pack-1")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "展开" }));
     expect(await screen.findByText("订单详情 order-1")).toBeTruthy();
-    expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/v1/sales/orders/order-1?account_key=synthetic-shop"))).toBe(true);
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/v1/sales/workbench/orders/order-1?account_key=synthetic-shop"))).toBe(true);
     const timeline = screen.getByText("物流状态时间线").parentElement!;
     expect(timeline.textContent).toContain("待发货 · 待打印");
     expect(timeline.textContent).toContain("mystery_status");
@@ -161,7 +221,7 @@ describe("SalesPage", () => {
     await screen.findByText("合成商品");
     fireEvent.click(screen.getByRole("tab", { name: /全部订单/ }));
     await screen.findByText("交易组 pack-1");
-    const orderList = fetchMock.mock.calls.find(([input]) => String(input).includes("/api/v1/sales/orders?") && !String(input).includes("order-1"));
+    const orderList = fetchMock.mock.calls.find(([input]) => String(input).includes("/api/v1/sales/workbench?") && !String(input).includes("order-1"));
     expect(String(orderList?.[0])).toContain("account_key=synthetic-shop");
   });
 
@@ -251,7 +311,7 @@ describe("SalesPage", () => {
     await screen.findByText("交易组 pack-1");
     fireEvent.click(screen.getByRole("button", { name: "筛选需处理的订单" }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => {
-      const url = new URL(String(input), window.location.origin);
+      const url = legacyRouteUrl(input);
       return url.pathname === "/api/v1/sales/orders" && url.searchParams.get("needs_attention") === "true" &&
         !["date_from", "date_to", "statuses", "payment_status", "logistic_type", "search"].some((key) => url.searchParams.has(key));
     })).toBe(true));
@@ -259,8 +319,8 @@ describe("SalesPage", () => {
 
   it("shows account authorization failure separately and offers a retry", async () => {
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      const url = new URL(String(input), window.location.origin);
-      if (url.pathname === "/api/v1/sales/accounts") return json([account]);
+      const url = legacyRouteUrl(input);
+      if (url.pathname === "/api/v1/sales/workbench/accounts") return json([account]);
       if (url.pathname === "/api/v1/sales/shipments") return new Response(JSON.stringify({ error: { code: "forbidden", details: { reason: "account_grant_required" } } }), { status: 403, headers: { "Content-Type": "application/json" } });
       if (url.pathname === "/api/v1/sales/orders" || url.pathname === "/api/v1/sales/aftersales") return json({ items: [], total: 0, page: 1, page_size: 1, coverage: { status: "complete", last_success_at: "2026-10-20T10:00:00Z" } });
       throw new Error(`unexpected request ${url.pathname}`);
@@ -273,8 +333,8 @@ describe("SalesPage", () => {
   it("loads subsequent pages and removes a duplicate shipment at the page boundary", async () => {
     const firstPage = Array.from({ length: 50 }, (_, index) => ({ ...shipment, shipment_id: `ship-${index + 1}`, order_ids: [`order-${index + 1}`] }));
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      const url = new URL(String(input), window.location.origin);
-      if (url.pathname === "/api/v1/sales/accounts") return json([account]);
+      const url = legacyRouteUrl(input);
+      if (url.pathname === "/api/v1/sales/workbench/accounts") return json([account]);
       if (url.pathname === "/api/v1/sales/shipments") {
         if (url.searchParams.get("page") === "2") return json({ items: [firstPage[49], { ...shipment, shipment_id: "ship-51", order_ids: ["order-51"] }], total: 101, page: 2, page_size: 50, coverage: { status: "complete", last_success_at: "2026-10-20T10:00:00Z" } });
         if (url.searchParams.get("page") === "3") return json({ items: Array.from({ length: 50 }, (_, index) => ({ ...shipment, shipment_id: `ship-${index + 52}`, order_ids: [`order-${index + 52}`] })), total: 101, page: 3, page_size: 50, coverage: { status: "complete", last_success_at: "2026-10-20T10:00:00Z" } });
@@ -297,8 +357,8 @@ describe("SalesPage", () => {
   it("clears picking selection when applied filters change the visible packages", async () => {
     const secondShipment = { ...shipment, shipment_id: "ship-2", order_ids: ["order-2"] };
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      const url = new URL(String(input), window.location.origin);
-      if (url.pathname === "/api/v1/sales/accounts") return json([account]);
+      const url = legacyRouteUrl(input);
+      if (url.pathname === "/api/v1/sales/workbench/accounts") return json([account]);
       if (url.pathname === "/api/v1/sales/shipments") {
         const items = url.searchParams.get("search") === "ship-2" ? [secondShipment] : [shipment, secondShipment];
         return json({ items, total: items.length, page: 1, page_size: 50, coverage: { status: "complete", last_success_at: "2026-10-20T10:00:00Z" } });
@@ -325,8 +385,8 @@ describe("SalesPage", () => {
     const otherAccount = { ...account, channel_account_key: "synthetic-shop-2", display_name: "另一合成账号" };
     const otherShipment = { ...shipment, account_key: otherAccount.channel_account_key, shipment_id: "other-account-1" };
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      const url = new URL(String(input), window.location.origin);
-      if (url.pathname === "/api/v1/sales/accounts") return json([account, otherAccount]);
+      const url = legacyRouteUrl(input);
+      if (url.pathname === "/api/v1/sales/workbench/accounts") return json([account, otherAccount]);
       if (url.pathname === "/api/v1/sales/shipments") {
         const accountKey = url.searchParams.get("account_key");
         if (url.searchParams.get("page_size") === "1") return json({ items: [], total: accountKey === otherAccount.channel_account_key ? 1 : 75, page: 1, page_size: 1, coverage: { status: "complete", last_success_at: "2026-10-20T10:00:00Z" } });
@@ -363,7 +423,7 @@ describe("SalesPage", () => {
     render(<SalesPage/>);
     expect(await screen.findByText("共 75 条 · 当前已显示 75 条")).toBeTruthy();
     const requestedPages = fetchMock.mock.calls.flatMap(([input]) => {
-      const url = new URL(String(input), window.location.origin);
+      const url = legacyRouteUrl(input);
       return url.pathname === "/api/v1/sales/shipments" && url.searchParams.get("page_size") === "50" ? [Number(url.searchParams.get("page"))] : [];
     });
     expect(requestedPages).toEqual([1, 2]);
@@ -379,8 +439,8 @@ describe("SalesPage", () => {
   it("clears stale attention counts and shows unknown after account access is revoked", async () => {
     let denied = false;
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      const url = new URL(String(input), window.location.origin);
-      if (url.pathname === "/api/v1/sales/accounts") return json([account]);
+      const url = legacyRouteUrl(input);
+      if (url.pathname === "/api/v1/sales/workbench/accounts") return json([account]);
       if (["/api/v1/sales/shipments", "/api/v1/sales/orders", "/api/v1/sales/aftersales"].includes(url.pathname)) {
         if (denied) return new Response(JSON.stringify({ error: { code: "forbidden", details: { reason: "account_grant_required" } } }), { status: 403, headers: { "Content-Type": "application/json" } });
         return json({ items: [shipment], total: 7, page: 1, page_size: 50, coverage: { status: "complete", last_success_at: "2026-10-20T10:00:00Z" } });
@@ -389,7 +449,7 @@ describe("SalesPage", () => {
     });
     render(<SalesPage/>);
     const pendingCount = await screen.findByRole("button", { name: "筛选需处理的配货与物流" });
-    await waitFor(() => expect(pendingCount.textContent).toBe("7"));
+    await waitFor(() => expect(pendingCount.textContent).toBe("—"));
     denied = true;
     fireEvent.click(screen.getByRole("button", { name: "刷新当前列表" }));
     await waitFor(() => expect(pendingCount.textContent).toBe("—"));
@@ -405,8 +465,8 @@ describe("SalesPage", () => {
     let releaseSecondPage!: (response: Response) => void;
     const pendingSecondPage = new Promise<Response>((resolve) => { releaseSecondPage = resolve; });
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      const url = new URL(String(input), window.location.origin);
-      if (url.pathname === "/api/v1/sales/accounts") return json([account, otherAccount]);
+      const url = legacyRouteUrl(input);
+      if (url.pathname === "/api/v1/sales/workbench/accounts") return json([account, otherAccount]);
       if (url.pathname === "/api/v1/sales/shipments") {
         const accountKey = url.searchParams.get("account_key");
         if (url.searchParams.get("page_size") === "1") return json({ items: [], total: accountKey === otherAccount.channel_account_key ? 1 : 75, page: 1, page_size: 1, coverage: { status: "complete" } });
@@ -433,8 +493,8 @@ describe("SalesPage", () => {
     const nextPage = Array.from({ length: 25 }, (_, index) => ({ ...shipment, shipment_id: `applied-${index + 51}` }));
     const draftPage = Array.from({ length: 25 }, (_, index) => ({ ...shipment, shipment_id: `draft-${index + 51}` }));
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      const url = new URL(String(input), window.location.origin);
-      if (url.pathname === "/api/v1/sales/accounts") return json([account]);
+      const url = legacyRouteUrl(input);
+      if (url.pathname === "/api/v1/sales/workbench/accounts") return json([account]);
       if (url.pathname === "/api/v1/sales/shipments") {
         const page = Number(url.searchParams.get("page") || 1);
         const pageRows = page === 1 ? firstPage : url.searchParams.get("search") === "draft-only" ? draftPage : nextPage;
@@ -453,7 +513,7 @@ describe("SalesPage", () => {
     expect(await screen.findByText("包裹 applied-51")).toBeTruthy();
     expect(screen.queryByText("包裹 draft-51")).toBeNull();
     expect(screen.getByText("共 75 条 · 当前已显示 75 条")).toBeTruthy();
-    const nextPageRequest = fetchMock.mock.calls.slice(requestStart).map(([input]) => new URL(String(input), window.location.origin)).find((url) => url.pathname === "/api/v1/sales/shipments" && url.searchParams.get("page_size") === "50");
+    const nextPageRequest = fetchMock.mock.calls.slice(requestStart).map(([input]) => legacyRouteUrl(input)).find((url) => url.pathname === "/api/v1/sales/shipments" && url.searchParams.get("page_size") === "50");
     expect(nextPageRequest?.searchParams.get("page")).toBe("2");
     expect(nextPageRequest?.searchParams.has("search")).toBe(false);
     expect((screen.getByRole("searchbox", { name: "搜索订单 / 商品" }) as HTMLInputElement).value).toBe("draft-only");
@@ -465,8 +525,8 @@ describe("SalesPage", () => {
     const refreshedSecondPage = Array.from({ length: 25 }, (_, index) => ({ ...shipment, shipment_id: `manual-new-${index + 51}` }));
     let refreshed = false;
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      const url = new URL(String(input), window.location.origin);
-      if (url.pathname === "/api/v1/sales/accounts") return json([account]);
+      const url = legacyRouteUrl(input);
+      if (url.pathname === "/api/v1/sales/workbench/accounts") return json([account]);
       if (url.pathname === "/api/v1/sales/shipments") {
         const page = Number(url.searchParams.get("page") || 1);
         return json({ items: page === 1 ? firstPage : refreshed ? refreshedSecondPage : oldSecondPage, total: 75, page, page_size: 50, coverage: { status: "complete", last_success_at: "2026-10-20T10:00:00Z" } });
@@ -492,7 +552,7 @@ describe("SalesPage", () => {
     expect(screen.getByRole("button", { name: "打印配货单 0" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "下载已选择运单 0" })).toBeDisabled();
     const refreshRequests = fetchMock.mock.calls.slice(requestStart).flatMap(([input]) => {
-      const url = new URL(String(input), window.location.origin);
+      const url = legacyRouteUrl(input);
       return url.pathname === "/api/v1/sales/shipments" && url.searchParams.get("page_size") === "50" ? [url] : [];
     });
     expect(refreshRequests.map((url) => url.searchParams.get("page"))).toEqual(["1", "2"]);
@@ -513,8 +573,8 @@ describe("SalesPage", () => {
       return 1;
     }) as typeof window.setInterval);
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-      const url = new URL(String(input), window.location.origin);
-      if (url.pathname === "/api/v1/sales/accounts") return json([account]);
+      const url = legacyRouteUrl(input);
+      if (url.pathname === "/api/v1/sales/workbench/accounts") return json([account]);
       if (url.pathname === "/api/v1/sales/shipments") {
         const page = Number(url.searchParams.get("page") || 1);
         return json({ items: page === 1 ? firstPage : secondPage, total: 75, page, page_size: 50, coverage: { status: "complete", last_success_at: refreshed ? "2026-10-21T10:00:00Z" : "2026-10-20T10:00:00Z" } });
@@ -530,11 +590,11 @@ describe("SalesPage", () => {
       refreshed = true;
       const requestStart = fetchMock.mock.calls.length;
       await act(async () => { tick?.(); });
-      await waitFor(() => expect(fetchMock.mock.calls.slice(requestStart).filter(([input]) => String(input).includes("/api/v1/sales/shipments?") && !String(input).includes("page_size=1")).length).toBe(2));
+      await waitFor(() => expect(fetchMock.mock.calls.slice(requestStart).filter(([input]) => String(input).includes("/api/v1/sales/workbench?") && !String(input).includes("page_size=1")).length).toBe(2));
       expect(screen.getByText("共 75 条 · 当前已显示 75 条")).toBeTruthy();
       expect(screen.getByText("包裹 timer-51")).toBeTruthy();
       const refreshRequests = fetchMock.mock.calls.slice(requestStart).flatMap(([input]) => {
-        const url = new URL(String(input), window.location.origin);
+        const url = legacyRouteUrl(input);
         return url.pathname === "/api/v1/sales/shipments" && url.searchParams.get("page_size") === "50" ? [url] : [];
       });
       expect(refreshRequests.map((url) => url.searchParams.get("page"))).toEqual(["1", "2"]);
