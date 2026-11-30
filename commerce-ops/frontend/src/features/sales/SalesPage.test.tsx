@@ -37,6 +37,44 @@ describe("SalesPage", () => {
       expect(screen.queryByText(/交寄截止：/)).not.toBeInTheDocument();
     } finally { delete row.channel; delete row.dispatch_date; }
   });
+  it("downloads a shipment from all stores using its owning account", async () => {
+    window.history.replaceState({}, "", "/sales");
+    render(<SalesPage/>);
+    fireEvent.click(await screen.findByRole("button", { name: "下载此包裹面单" }));
+    fireEvent.click(screen.getByRole("button", { name: "明确确认并下载 PDF" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "确认下载运单" })).toBeNull());
+    const request = fetchMock.mock.calls.find(([input]) => String(input).includes("/api/v1/sales/labels"));
+    expect(JSON.parse(String(request?.[1]?.body))).toEqual({ account_key: "synthetic-shop", shipment_ids: ["ship-1"] });
+  });
+
+  it("keeps same shipment ids scoped to their stores and retries only the failed store", async () => {
+    window.history.replaceState({}, "", "/sales");
+    const original = fetchMock.getMockImplementation()!;
+    const requests: Array<{ account_key: string; shipment_ids: string[] }> = [];
+    let fail = true;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = legacyRouteUrl(input);
+      if (url.pathname === "/api/v1/sales/shipments") return json({ items: [shipment, { ...shipment, account_key: "shop-two" }], total: 2, page: 1, page_size: 50, coverage: {} });
+      if (url.pathname === "/api/v1/sales/labels") {
+        const body = JSON.parse(String(init?.body)); requests.push(body);
+        if (body.account_key === "shop-two" && fail) return json({}, 503);
+        return new Response("%PDF-synthetic");
+      }
+      return original(input, init);
+    });
+    render(<SalesPage/>);
+    await screen.findAllByRole("checkbox", { name: "选择运单" });
+    for (const checkbox of screen.getAllByRole("checkbox", { name: "选择运单" })) fireEvent.click(checkbox);
+    fireEvent.click(screen.getByRole("button", { name: /下载已选择运单/ }));
+    fireEvent.click(screen.getByRole("button", { name: "明确确认并下载 PDF" }));
+    await screen.findByRole("alert");
+    expect(requests.map((r) => r.account_key)).toEqual(["synthetic-shop", "shop-two"]);
+    expect(requests.every((r) => r.shipment_ids.join() === "ship-1")).toBe(true);
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "明确确认并下载 PDF" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "确认下载运单" })).toBeNull());
+    expect(requests.map((r) => r.account_key)).toEqual(["synthetic-shop", "shop-two", "shop-two"]);
+  });
   let fetchMock: ReturnType<typeof vi.fn>;
   let roleMeta: HTMLMetaElement;
   beforeEach(() => {
