@@ -131,3 +131,19 @@ def test_legacy_status_id_name_mismatch_fails_closed():
     with pytest.raises(ParisSalesReaderError,match="legacy_status_mismatch"):
         reader.enrich_suborder_legacy(SimpleNamespace(channel_account_key="paris-store-demo"),
             origin_order_number="order-2",suborder_number="sub-9")
+
+@pytest.mark.parametrize('since,expected', [(None,'1970-01-01T00:00:00Z'), ('2026-11-29T00:00:00Z','2026-11-29T00:00:00Z')])
+def test_upper_update_bound_always_has_lower_bound(since, expected):
+    class PairedTransport(_Transport):
+        def request(self, method, url, **kwargs):
+            query = parse_qs(urlsplit(url).query)
+            if 'lteUpdatedAt' in query and 'gteUpdatedAt' not in query:
+                return SimpleNamespace(status=400, body_bytes=b'{}')
+            return super().request(method, url, **kwargs)
+    transport = PairedTransport(_payload())
+    reader = ParisSalesReader(_Tokens(), lambda _a: 'seller-synthetic', transport)
+    reader.fetch_suborders(SimpleNamespace(channel_account_key='paris-store-demo'),
+                           updated_since=since, updated_until='2026-11-30T00:00:00Z')
+    query = parse_qs(urlsplit(transport.url).query)
+    assert query['gteUpdatedAt'] == [expected]
+    assert query['lteUpdatedAt'] == ['2026-11-30T00:00:00Z']

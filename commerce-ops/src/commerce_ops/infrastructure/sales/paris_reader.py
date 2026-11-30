@@ -92,6 +92,9 @@ class ParisSalesReader:
             if not isinstance(updated_until, str) or len(updated_until) > 40 or any(c in updated_until for c in "\r\n"):
                 raise ParisSalesReaderError("invalid_updated_until")
             params["lteUpdatedAt"] = updated_until
+            # Paris requires paired update bounds (400 when only lte is sent).
+            # Initial/full scans and resumed pre-fix windows have no watermark.
+            params.setdefault("gteUpdatedAt", "1970-01-01T00:00:00Z")
         url = _ROOT + "/v3/sub-orders?" + urlencode(params)
         token = self._tokens.token_for(account)
         if not isinstance(token, str) or not token or "\r" in token or "\n" in token:

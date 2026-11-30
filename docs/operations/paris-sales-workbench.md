@@ -36,3 +36,7 @@ commerce-ops sales sync --account-key <已配置的Paris店铺标识>
 - [官方开发者文档](https://developers.ecomm.cencosud.com/docs)及其公开 [OpenAPI](https://back-dev-portal.ecomm.cencosud.com/documentations)：v3 子订单分页、卖家过滤和更新时间窗口；v1 订单含状态对象及派送日期，标记待弃用。
 - [官方文档 CMS](https://strapi-cms.ecomm.cencosud.com/api/documentations)：同商品购买两件会返回两条独立 item。每条表示一个销售单位；本阶段不据此自动转换包装或扣库。
 - `dispatchDate` 保存为平台派送日期事实；不凭字段名捏造更精细的截止时刻。数字状态码不独立推定语义，使用经身份核对的官方状态名；未知值保留。
+
+### 首次同步的更新时间范围
+
+2026-11-30 官方接口实测：`/v3/sub-orders` 只传 `lteUpdatedAt` 会返回 400 `gteUpdatedAt is required`；官方 OpenAPI 虽列出了两个可选字符串参数，但未写明这个配对约束。Reader 对没有水位的首次同步及旧失败窗口补入 `1970-01-01T00:00:00Z` 作为起始时间，保留原截止时间；已有增量水位不覆盖，无日期的只读预览保持不变。成对范围的单条读取已验证返回与无日期查询相同的总数。此修复无需重置游标或重复创建订单，沿用原幂等 upsert。
