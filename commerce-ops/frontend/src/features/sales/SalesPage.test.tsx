@@ -17,6 +17,17 @@ const order = { account_key: "synthetic-shop", order_id: "order-1", pack_id: "pa
 const aftersales = { account_key: "synthetic-shop", claim_id: "case-1", type: "claim", stage: "open", status: "pending", title: "合成退款核对", date_created: "2026-10-20T09:00:00Z", needs_attention: true, orders: [{ order_id: "order-1", item_rows: [{ item_id: "item-1", title: "合成商品", quantity: 2 }] }], returns: [{ return_id: "return-1", status: "opened", status_money: "retained", orders: [{ order_id: "order-1", item_id: "item-1", return_quantity: 1, total_quantity: 2, context_type: "partial" }], shipments: [{ id: "return-ship-1", status: "in_transit" }] }] };
 
 describe("SalesPage", () => {
+  it("uses the static Paris product image instead of the browser-incompatible resizer", async () => {
+    const original = shipment.item_rows[0]!.picture_url;
+    shipment.item_rows[0]!.picture_url = "https://cl-cenco-pim-resizer.ecomm.cencosud.com/unsafe/adaptive-fit-in/792x1068/prd-cl/product-medias/synthetic/photo.png";
+    try {
+      render(<SalesPage />);
+      const button = await screen.findByRole("button", { name: "查看合成商品图片" });
+      expect(button.querySelector("img")).toHaveAttribute("src", "https://cl-cenco-pim-static.ecomm.cencosud.com/prd-cl/product-medias/synthetic/photo.png");
+      fireEvent.click(button);
+      expect(screen.getByRole("dialog").querySelector("img")).toHaveAttribute("src", "https://cl-cenco-pim-static.ecomm.cencosud.com/prd-cl/product-medias/synthetic/photo.png");
+    } finally { shipment.item_rows[0]!.picture_url = original; }
+  });
   let fetchMock: ReturnType<typeof vi.fn>;
   let roleMeta: HTMLMetaElement;
   beforeEach(() => {

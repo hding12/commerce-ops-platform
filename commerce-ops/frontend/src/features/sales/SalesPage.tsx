@@ -450,6 +450,20 @@ function SalesRowView({ row, view, id, open, onToggle, details, busy, onImage, o
   </>;
 }
 
-function safePicture(value: unknown): string | null { if (typeof value !== "string") return null; try { const url = new URL(value); return url.protocol === "https:" && !url.username && !url.password ? url.href : null; } catch { return null; } }
+function safePicture(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password) return null;
+    // Paris resizer returns HTML 400 to browsers; the same media is available
+    // at its static origin. Only normalize this known product-media route.
+    const media = url.pathname.match(/^\/unsafe\/adaptive-fit-in\/\d+x\d+(\/prd-cl\/product-medias\/.+)$/);
+    if (url.hostname === "cl-cenco-pim-resizer.ecomm.cencosud.com" && !url.port && media?.[1]) {
+      url.hostname = "cl-cenco-pim-static.ecomm.cencosud.com";
+      url.pathname = media[1];
+    }
+    return url.href;
+  } catch { return null; }
+}
 function ItemPreview({ item, onImage }: { item: Record<string, unknown>; onImage: (image: { url: string; title: string }) => void }) { const url = safePicture(item.picture_url); const title = text(item.title || item.item_id, "商品图片"); return url ? <button type="button" className="sales-thumb-button" aria-label={`查看${title}图片`} onClick={() => onImage({ url, title })}><img src={url} alt="" loading="lazy" referrerPolicy="no-referrer" onError={(event) => { event.currentTarget.hidden = true; }}/></button> : <span className="sales-thumb-placeholder" aria-label="无可用图片">无图</span>; }
 function ItemDetails({ items, onImage }: { items: Record<string, unknown>[]; onImage: (image: { url: string; title: string }) => void }) { return <ul className="sales-item-details">{items.map((item, index) => <li key={`${String(item.item_id ?? index)}-${String(item.variation_id ?? "")}`}><ItemPreview item={item} onImage={onImage}/><strong>{text(item.title || item.item_id, "商品信息待同步")}</strong><span>{[item.seller_sku && `SKU ${item.seller_sku}`, item.variation_id && `变体 ${item.variation_id}`, item.quantity != null && `数量 ${item.quantity}`, item.unit_price != null && `单价 ${item.unit_price}`].filter(Boolean).join(" · ")}</span></li>)}</ul>; }
