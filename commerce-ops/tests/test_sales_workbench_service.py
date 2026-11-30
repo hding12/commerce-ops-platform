@@ -73,6 +73,8 @@ def test_partial_sync_keeps_fresh_platform_count_and_marks_other_unknown():
     context=ExecutionContext("editor",Source.WEB,capabilities_for_role(Role.EDITOR))
     result=service.query(context,view="orders",bucket="all")
     assert result["summary"]["pending_orders"] is None
+    assert result["summary"]["due_soon_orders"] is None
+    assert result["summary"]["overdue_orders"] is None
     assert result["summary"]["platform_counts"]=={"mercado_libre":3,"paris":None}
 
 @pytest.mark.parametrize('status', ['running','failed','stale'])

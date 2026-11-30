@@ -124,10 +124,12 @@ class SalesWorkbenchService:
         platform_counts={ch:(raw_summary.get("platform_counts",{}).get(ch) if trustworthy[ch] and any(a["channel"]==ch for a in selected) else None)
                          for ch in ("mercado_libre","paris")}
         all_trustworthy=all(trustworthy[ch] for ch in {a["channel"] for a in selected})
+        deadline_trustworthy=all(trustworthy[ch] for ch in {a["channel"] for a in selected
+                                                            if a["channel"] in {"mercado_libre","paris"}})
         summary={"pending_orders":raw_summary.get("pending_orders") if all_trustworthy else None,
                  "platform_counts":platform_counts,
-                 "overdue_orders":raw_summary.get("overdue_orders") if trustworthy["mercado_libre"] else None,
-                 "due_soon_orders":raw_summary.get("due_soon_orders") if trustworthy["mercado_libre"] else None,
+                 "overdue_orders":raw_summary.get("overdue_orders") if deadline_trustworthy else None,
+                 "due_soon_orders":raw_summary.get("due_soon_orders") if deadline_trustworthy else None,
                  "unknown_orders":raw_summary.get("unknown_orders") if all_trustworthy else None,
                  "deadline_scope":raw_summary.get("deadline_scope","none")}
         return {**rows,"page":page,"page_size":page_size,"coverage":coverage,"summary":summary}

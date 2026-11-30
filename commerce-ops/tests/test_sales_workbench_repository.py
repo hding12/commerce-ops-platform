@@ -57,7 +57,7 @@ def test_query_merges_paris_suborders_by_order_identity_and_paginates_globally(t
     assert summary["platform_counts"]=={"mercado_libre":1,"paris":1}
     assert summary["unknown_orders"]==1
     assert summary["due_soon_orders"] == 0
-    assert summary["deadline_scope"] == "mercado_libre"
+    assert summary["deadline_scope"] == "all"
     assert repo.query(accounts[1:],view="shipments",page=1,page_size=20,bucket="pending")["total"] == 1
     assert repo.query(accounts[1:],view="shipments",page=1,page_size=20,bucket="unknown")["total"] == 1
     assert repo.paris_sync_state("pa")["status"]=="complete"
@@ -97,3 +97,39 @@ def test_paris_order_wall_time_uses_chilean_dst_without_changing_explicit_offset
     assert paris_order_datetime("2026-07-11T09:10:22.000Z")=="2026-07-11T13:10:22+00:00"
     assert paris_order_datetime("2026-11-30T09:10:22-03:00")=="2026-11-30T12:10:22+00:00"
     assert paris_order_datetime("not-a-date") is None
+
+
+def test_paris_dispatch_classification_uses_chilean_day_and_rejects_invalid_dates():
+    from commerce_ops.application.sales.paris_dates import paris_dispatch_status
+    winter=datetime(2026,7,11,2,30,tzinfo=timezone.utc)
+    summer=datetime(2026,11,30,2,30,tzinfo=timezone.utc)
+    assert paris_dispatch_status("2026-07-10",now=winter)=="due_soon"
+    assert paris_dispatch_status("2026-07-09",now=winter)=="overdue"
+    assert paris_dispatch_status("2026-07-11",now=winter)=="on_track"
+    assert paris_dispatch_status("2026-11-29",now=summer)=="due_soon"
+    assert paris_dispatch_status("2026-11-28",now=summer)=="overdue"
+    assert paris_dispatch_status("2026-12-01",now=summer)=="on_track"
+    assert paris_dispatch_status(None,now=summer)=="unknown"
+    assert paris_dispatch_status("2026-02-30",now=summer)=="unknown"
+
+
+def test_paris_deadline_query_summary_and_rows_agree_at_chile_midnight(tmp_path):
+    db=SQLiteDatabase(tmp_path/'reminders.db');conn=db.connect()
+    conn.execute('CREATE TABLE paris_sales_suborders(account_key TEXT,origin_order_number TEXT,suborder_number TEXT,remote_suborder_id TEXT,status_raw TEXT,status_mapping TEXT,status_category TEXT,status_label TEXT,dispatch_date TEXT,created_at TEXT,updated_at TEXT,items_json TEXT,fetched_at TEXT)')
+    cases=[('today','2026-11-30','needs_action'),('past','2026-11-29','needs_action'),('future','2026-12-01','needs_action'),('missing',None,'needs_action'),('bad','2026-02-30','needs_action'),('text','abcdefghij','needs_action'),('shipped','2026-11-29','in_transit'),('done','2026-11-30','completed'),('cancel','2026-11-29','cancelled')]
+    for name,dispatch,status in cases:
+        conn.execute('INSERT INTO paris_sales_suborders VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',('pa',name,name,name,'x','unverified',status,None,dispatch,'2026-11-30',None,'[]','2026-11-30'))
+    conn.execute("INSERT INTO paris_sales_suborders VALUES('other','hidden','hidden','hidden','x','unverified','needs_action',NULL,'2026-11-30','2026-11-30',NULL,'[]','2026-11-30')")
+    before=list(conn.execute('SELECT * FROM paris_sales_suborders'));conn.close()
+    repo=SQLiteSalesWorkbenchRepository(db);accounts=[{'channel_account_key':'pa','channel':'paris','display_name':'Synthetic'}]
+    for moment,soon,late in [(datetime(2026,11,30,2,59,59,tzinfo=timezone.utc),{'past'},set()),(datetime(2026,11,30,3,tzinfo=timezone.utc),{'today'},{'past'})]:
+        summary=repo.summary(accounts,now=moment)
+        assert summary['deadline_scope']=='paris'
+        for bucket,expected in [('due_soon',soon),('overdue',late)]:
+            result=repo.query(accounts,view='shipments',page=1,page_size=20,bucket=bucket,now=moment)
+            assert result['total']==summary[bucket+'_orders']==len(expected)
+            assert {r['shipment_id'] for r in result['items']}==expected
+            assert all(r['sla_status']==bucket for r in result['items'])
+    all_rows=repo.query(accounts,view='shipments',page=1,page_size=20,bucket='all',now=moment)['items']
+    assert all(r['sla_status']=='unknown' for r in all_rows if r['shipment_id'] in {'bad','text','missing','done','shipped','cancel'})
+    conn=db.connect();assert list(conn.execute('SELECT * FROM paris_sales_suborders'))==before;conn.close()

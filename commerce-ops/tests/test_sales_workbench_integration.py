@@ -103,7 +103,9 @@ def test_registered_paris_schema_roundtrip_has_distinct_orders_and_visible_order
     ctx=ExecutionContext('synthetic-editor',Source.WEB,capabilities_for_role(Role.EDITOR))
     pending=workbench.query(ctx,view='shipments')
     assert pending['total']==2 and pending['summary']['pending_orders']==2
-    assert pending['summary']['overdue_orders'] is None
+    assert pending['summary']['overdue_orders'] == 2
+    assert workbench.query(ctx,view='shipments',bucket='overdue')['total'] == 2
+    assert pending['summary']['deadline_scope'] == 'paris'
     assert pending['items'][0]['orders'][0]['date_created']==timestamp
     assert pending['items'][0]['order_ids']==['order-a']
     assert pending['items'][0]['item_rows'][0]['title']=='Synthetic Paris towel'

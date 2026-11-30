@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
 from commerce_ops.application.sales.paris_status import PARIS_STATUS_CATEGORIES
-from commerce_ops.application.sales.paris_dates import paris_order_datetime
+from commerce_ops.application.sales.paris_dates import paris_dispatch_status, paris_order_datetime
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
 from .sales_repository import _bucket_params, _santiago_boundary, _shipment_bucket_sql, _awaiting_merchant_sql
 from .sales_repository import SQLiteSalesRepository
@@ -165,6 +165,8 @@ class SQLiteSalesWorkbenchRepository:
                 label_expr="status_label" if "status_label" in pcols else "NULL"
                 dispatch_expr="dispatch_date" if "dispatch_date" in pcols else "NULL"
                 query_now=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+                conn.create_function("paris_dispatch_status",1,lambda value: paris_dispatch_status(value,now=query_now),deterministic=True)
+                dispatch_status_expr=f"paris_dispatch_status({dispatch_expr})"
                 pmarks=",".join("?" for _ in paris_ids)
                 pwhere=[f"account_key IN ({pmarks})"]; pparams:list[Any]=list(paris_ids)
                 if date_from: pwhere.append("julianday(paris_order_datetime(created_at))>=julianday(?)"); pparams.append(_santiago_boundary(date_from,end=False))
@@ -186,7 +188,9 @@ class SQLiteSalesWorkbenchRepository:
                     values=categories[bucket]
                     pwhere.append(f"{category_expr} IN ("+','.join('?' for _ in values)+")")
                     pparams.extend(values)
-                if view=="shipments" and bucket in {"overdue","due_soon"}: pwhere.append("1=0")
+                if bucket in {"overdue","due_soon"}:
+                    pwhere.append(f"{category_expr}='needs_action' AND {dispatch_status_expr}=?")
+                    pparams.append(bucket)
                 pfilter=" AND ".join(pwhere)
                 if view=="orders":
                     grouped_count=conn.execute(f"SELECT count(*) FROM (SELECT account_key,origin_order_number FROM paris_sales_suborders WHERE {pfilter} GROUP BY account_key,origin_order_number)",pparams).fetchone()[0]
@@ -228,7 +232,8 @@ class SQLiteSalesWorkbenchRepository:
                         for s in subs:
                             v={"account_key":sk,"shipment_id":s["suborder_number"],"order_id":origin,
                                "status":s["status"],"status_raw":s["status_raw"],"date_created":s["date_created"],
-                               "last_updated":s["date_updated"],"dispatch_date":s["dispatch_date"],"expected_dispatch_date":None,"sla_status":"unknown",
+                               "last_updated":s["date_updated"],"dispatch_date":s["dispatch_date"],"expected_dispatch_date":None,
+                               "sla_status":paris_dispatch_status(s["dispatch_date"],now=query_now) if s["status"]=="needs_action" else "unknown",
                                "item_rows":s["item_rows"],"suborder_number":s["suborder_number"],
                                "order_ids":[origin],"orders":[{"order_id":origin,"date_created":s["date_created"]}]}
                             v.update(channel="paris",account_display_name=a["display_name"],row_key=f"paris:{sk}:{origin}:{s['suborder_number']}")
@@ -267,13 +272,17 @@ class SQLiteSalesWorkbenchRepository:
                 unknown+=int(conn.execute(f"SELECT count(*) FROM sales_orders o WHERE o.account_key IN ({marks}) AND NOT EXISTS (SELECT 1 FROM sales_shipments sh WHERE sh.account_key=o.account_key AND sh.shipment_id=o.shipment_id) AND EXISTS (SELECT 1 FROM json_each(o.warnings_json) w WHERE w.value='shipment_association_unavailable')",ml_ids).fetchone()[0])
             if paris_ids:
                 marks=",".join("?" for _ in paris_ids)
-                category=self._paris_category_sql(self._columns(conn,"paris_sales_suborders"))
-                row=conn.execute(f"SELECT count(*) FILTER (WHERE {category}='needs_action'),count(*) FILTER (WHERE {category}='unknown') FROM paris_sales_suborders WHERE account_key IN ({marks})",paris_ids).fetchone()
-                counts["paris"]=int(row[0]);unknown+=int(row[1])
+                pcols=self._columns(conn,"paris_sales_suborders")
+                category=self._paris_category_sql(pcols)
+                dispatch="dispatch_date" if "dispatch_date" in pcols else "NULL"
+                conn.create_function("paris_dispatch_status",1,lambda value: paris_dispatch_status(value,now=qnow),deterministic=True)
+                status=f"paris_dispatch_status({dispatch})"
+                row=conn.execute(f"SELECT count(*) FILTER (WHERE {category}='needs_action'),count(*) FILTER (WHERE {category}='unknown'),count(*) FILTER (WHERE {category}='needs_action' AND {status}='overdue'),count(*) FILTER (WHERE {category}='needs_action' AND {status}='due_soon') FROM paris_sales_suborders WHERE account_key IN ({marks})",paris_ids).fetchone()
+                counts["paris"]=int(row[0]);unknown+=int(row[1]);overdue+=int(row[2]);soon+=int(row[3])
             return {"pending_orders":sum(counts.values()),"platform_counts":counts,
-                    "overdue_orders":overdue if ml_ids else None,
-                    "due_soon_orders":soon if ml_ids else None,"unknown_orders":unknown,
-                    "deadline_scope":"mercado_libre" if ml_ids else "none"}
+                    "overdue_orders":overdue if ml_ids or paris_ids else None,
+                    "due_soon_orders":soon if ml_ids or paris_ids else None,"unknown_orders":unknown,
+                    "deadline_scope":"all" if ml_ids and paris_ids else "mercado_libre" if ml_ids else "paris" if paris_ids else "none"}
         finally: conn.close()
 
     def order_detail(self, account_key: str, order_id: str) -> dict[str, Any] | None:
