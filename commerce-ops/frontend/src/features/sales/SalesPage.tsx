@@ -455,7 +455,8 @@ function dispatchSummary(row: SalesRow): string {
   // A Paris calendar date is not a UTC timestamp or an exact SLA deadline.
   const date = typeof row.dispatch_date === "string" ? row.dispatch_date : "";
   const display = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : shortDate(date);
-  return `预计交寄：${date ? display : "平台未提供"}`;
+  const reminder = row.sla_status === "due_soon" ? " · 今日应交寄" : row.sla_status === "overdue" ? " · 已过预计交寄日" : "";
+  return `预计交寄：${date ? display : "平台未提供"}${reminder}`;
 }
 
 function safePicture(value: unknown): string | null {
