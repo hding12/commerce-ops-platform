@@ -1,0 +1,58 @@
+import json
+from datetime import datetime, timezone
+
+from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
+from commerce_ops.infrastructure.sqlite.sales_workbench_repository import SQLiteSalesWorkbenchRepository
+
+
+def test_query_merges_paris_suborders_by_order_identity_and_paginates_globally(tmp_path):
+    db=SQLiteDatabase(tmp_path/"sales.db")
+    conn=db.connect()
+    try:
+        conn.executescript("""
+        CREATE TABLE sales_orders(account_key TEXT,order_id TEXT,status TEXT,date_created TEXT,date_closed TEXT,date_last_updated TEXT,total_amount TEXT,currency_id TEXT,shipment_id TEXT,pack_id TEXT,item_rows_json TEXT,payments_json TEXT,warnings_json TEXT);
+        CREATE TABLE sales_shipments(account_key TEXT,shipment_id TEXT,status TEXT,substatus TEXT,logistic_type TEXT,mode TEXT,tracking_number TEXT,tracking_method TEXT,date_created TEXT,last_updated TEXT,expected_dispatch_date TEXT,sla_status TEXT,history_json TEXT);
+        CREATE TABLE sales_aftersales_cases(account_key TEXT,claim_id TEXT,status TEXT,date_created TEXT,last_updated TEXT,needs_attention INTEGER,projection_json TEXT);
+        CREATE TABLE paris_sales_suborders(account_key TEXT,origin_order_number TEXT,suborder_number TEXT,remote_suborder_id TEXT,bocbol_order_id TEXT,status_raw TEXT,status_mapping TEXT,status_category TEXT,status_label TEXT,status_description TEXT,dispatch_date TEXT,effective_dispatch_date TEXT,effective_manifest_date TEXT,created_at TEXT,updated_at TEXT,items_json TEXT,fetched_at TEXT);
+        CREATE TABLE paris_sales_sync_state(account_key TEXT PRIMARY KEY,status TEXT,coverage_start TEXT,coverage_end TEXT,watermark TEXT,watermark_candidate TEXT,updated_since TEXT,window_total INTEGER,window_start TEXT,window_end TEXT,next_offset INTEGER,initial_sync INTEGER,last_attempt_at TEXT,last_success_at TEXT,last_error_code TEXT);
+        INSERT INTO sales_orders VALUES('ml','ML-1','paid','2026-01-01',NULL,NULL,'10','CLP','S-ML',NULL,'[{"bundle_facts":{"name":"kit"}}]','[]','[]');
+        INSERT INTO sales_shipments VALUES('ml','S-ML','ready_to_ship','ready_to_print','self_service','me2','TRACK','meli','2026-01-01',NULL,NULL,'unknown','[]');
+        INSERT INTO paris_sales_suborders(account_key,origin_order_number,suborder_number,remote_suborder_id,status_raw,status_mapping,status_category,status_label,dispatch_date,effective_dispatch_date,created_at,items_json,fetched_at) VALUES('pa','P-1','S-1','remote-1','8','legacy_v1','needs_action','ready_to_ship','2026-01-03T12:00:00Z','2026-01-03T12:00:00Z','2026-01-03','[{"name":"Paris product","sku":"SKU-P","image_path":"https://images.example.invalid/photo.jpg"}]','2026-01-03');
+        INSERT INTO paris_sales_suborders(account_key,origin_order_number,suborder_number,remote_suborder_id,status_raw,status_mapping,status_category,status_label,created_at,items_json,fetched_at) VALUES('pa','P-1','S-2','remote-2','999','unverified','unknown','future_status','2026-01-04','[]','2026-01-04');
+        INSERT INTO paris_sales_suborders(account_key,origin_order_number,suborder_number,remote_suborder_id,status_raw,status_mapping,status_category,status_label,created_at,items_json,fetched_at) VALUES('pa','P-2','S-3','remote-3','7','legacy_v1','completed','delivered','2026-01-05','[]','2026-01-05');
+        INSERT INTO paris_sales_sync_state VALUES('pa','complete',NULL,NULL,NULL,NULL,NULL,2,NULL,NULL,0,1,NULL,'2026-01-04T00:00:00Z',NULL);
+        """)
+    finally: conn.close()
+    repo=SQLiteSalesWorkbenchRepository(db)
+    accounts=[{"channel_account_key":"ml","channel":"mercado_libre","display_name":"ML"},
+              {"channel_account_key":"pa","channel":"paris","display_name":"Paris"}]
+    page1=repo.query(accounts,view="orders",page=1,page_size=1,bucket="all")
+    page2=repo.query(accounts,view="orders",page=2,page_size=1,bucket="all")
+    page3=repo.query(accounts,view="orders",page=3,page_size=1,bucket="all")
+    assert page1["total"]==3 and page2["total"]==3 and page3["total"]==3
+    assert page1["items"][0]["order_id"]=="P-2"
+    assert page2["items"][0]["order_id"]=="P-1"
+    assert len(page2["items"][0]["suborders"])==2
+    assert page2["items"][0]["suborders"][0]["item_rows"][0]["title"]=="Paris product"
+    assert page2["items"][0]["suborders"][0]["item_rows"][0]["seller_sku"]=="SKU-P"
+    assert page2["items"][0]["suborders"][0]["item_rows"][0]["picture_url"].startswith("https://")
+    assert page2["items"][0]["row_key"]=="paris:pa:P-1"
+    assert page3["items"][0]["order_id"]=="ML-1"
+    assert page3["items"][0]["item_rows"][0]["bundle_facts"]["name"]=="kit"
+    assert repo.query(accounts,view="orders",page=1,page_size=10,bucket="all",statuses=["delivered"])["items"][0]["order_id"]=="P-2"
+    assert repo.query(accounts,view="orders",page=1,page_size=10,bucket="all",payment_status="approved")["total"]==0
+    closed_date=repo.query(accounts,view="orders",page=1,page_size=10,bucket="all",date_field="date_closed")
+    assert closed_date["total"]==1 and closed_date["items"][0]["order_id"]=="ML-1"
+    conn=db.connect()
+    try:
+        conn.execute("INSERT INTO paris_sales_suborders(account_key,origin_order_number,suborder_number,remote_suborder_id,status_raw,status_mapping,status_category,status_label,created_at,items_json,fetched_at) VALUES('pa','P-before','S-before','r-before','7','legacy_v1','completed','delivered','2026-01-02T02:59:59Z','[]','2026-01-02T02:59:59Z')")
+        conn.execute("INSERT INTO paris_sales_suborders(account_key,origin_order_number,suborder_number,remote_suborder_id,status_raw,status_mapping,status_category,status_label,created_at,items_json,fetched_at) VALUES('pa','P-after','S-after','r-after','7','legacy_v1','completed','delivered','2026-01-02T03:00:00Z','[]','2026-01-02T03:00:00Z')")
+    finally: conn.close()
+    chilean_day=repo.query(accounts,view="orders",page=1,page_size=20,bucket="all",date_from="2026-01-01",date_to="2026-01-01")
+    assert [item["order_id"] for item in chilean_day["items"]]==["P-before"]
+    summary=repo.summary(accounts,now=datetime(2026,1,3,tzinfo=timezone.utc))
+    assert summary["pending_orders"]==2
+    assert summary["platform_counts"]=={"mercado_libre":1,"paris":1}
+    assert summary["unknown_orders"]==1
+    assert summary["due_soon_orders"] is None
+    assert repo.paris_sync_state("pa")["status"]=="complete"
