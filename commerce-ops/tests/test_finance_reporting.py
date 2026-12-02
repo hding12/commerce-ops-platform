@@ -1,0 +1,159 @@
+"""Synthetic money examples: totals, drilldown and explicit uncertainty agree."""
+from copy import deepcopy
+
+from commerce_ops.application.finance import reporting
+
+
+def order(oid="order-1", *, gross="10000", refund="0", status="paid", items=None):
+    return {"account_key": "shop-a", "order_id": oid, "occurred_at": "2026-10-10T15:00:00Z",
+            "status": status, "currency": "CLP", "gross_amount": gross, "refund_amount": refund,
+            "issues": [], "items": items if items is not None else [
+                {"item_id": "item-1", "variation_id": None, "title": "示例商品", "quantity": 2, "unit_price": "5000"}]}
+
+
+def cost(oid="order-1", item="item-1", *, amount="2400", units=3, quantity=2):
+    return {"order_id": oid, "item_id": item, "variation_id": "", "internal_sku": "SYNTHETIC-SKU",
+            "product_key": "synthetic-product", "quantity": quantity, "units_per_sale": units,
+            "line_cost_amount": amount, "cost_record_id": "synthetic-cost", "cost_status": "known"}
+
+
+def fee(did, amount, category="commission", order_ids=None):
+    return {"detail_id": did, "type": "BONUS" if amount.startswith("-") else "CHARGE",
+            "sub_type": "CV", "category": category, "amount": amount,
+            "order_ids": ["order-1"] if order_ids is None else order_ids,
+            "occurred_at": "2026-10-11T10:00:00Z", "description": "合成费用", "associated_id": None}
+
+
+def snapshot(*, month="2026-10", orders=None, costs=None, fees=None, complete=True):
+    return {"account_key": "shop-a", "month": month, "fetched_at": "2026-11-02T10:00:00Z",
+            "last_attempt_complete": True,
+            "payload": {"complete": complete, "currency": "CLP", "source_issues": [],
+                        "orders": [order()] if orders is None else orders,
+                        "cost_facts": [cost()] if costs is None else costs,
+                        "charges": [fee("fee-1", "1000"), fee("credit-1", "-100"),
+                                    fee("fee-2", "500", "shipping"), fee("fee-3", "300", "ads", [])]
+                                   if fees is None else fees}}
+
+
+def summary(rows, *, period="2026-10", months=None):
+    return reporting.overview(rows, period=period, months=months or ["2026-10"], account_keys=["shop-a"])
+
+
+def detail(rows):
+    return reporting.order_detail(rows, period="2026-10", months=["2026-10"], account_key="shop-a", order_id="order-1")
+
+
+def test_totals_category_drilldown_and_multipack_cost_reconcile():
+    rows = [snapshot()]
+    result = summary(rows)
+    assert result["status"] == "ready"
+    assert result["totals"]["income"] == "10000"
+    assert result["totals"]["expenses"] == "4100"
+    assert result["totals"]["surplus"] == "5900"
+    assert result["totals"]["margin_pct"] == 59.0
+    one = detail(rows)
+    assert one["items"][0]["cost_amount"] == "2400"  # Total historical cost, not 2400*2*3.
+    assert one["items"][0]["units_per_sale"] == 3
+    assert one["contribution"] == "6200"  # Shared advertising remains a period expense.
+    assert len(one["evidence"]) == 6
+    for category in result["expenses"]:
+        entries = reporting.entries(rows, period="2026-10", months=["2026-10"], account_keys=["shop-a"],
+                                    category=category["key"], page=1, page_size=25)
+        assert sum(reporting.money(row["amount"]) for row in entries["items"]) == reporting.money(category["amount"])
+
+
+def test_missing_one_cost_keeps_known_cost_subtotal_but_never_invents_profit():
+    paid = order(items=[{"item_id": "item-1", "title": "known", "quantity": 2},
+                        {"item_id": "item-2", "title": "unknown", "quantity": 1}])
+    rows = [snapshot(orders=[paid])]
+    result = summary(rows)
+    assert result["totals"]["expenses"] is None
+    assert result["totals"]["surplus"] is None
+    assert result["totals"]["known_expenses"] == "4100"
+    assert next(c for c in result["expenses"] if c["key"] == "goods")["known_amount"] == "2400"
+    assert detail(rows)["contribution"] is None
+
+
+def test_refunds_and_cancel_cost_are_not_double_counted_or_assumed_recovered():
+    rows = [snapshot(orders=[order(refund="10000", status="cancelled")])]
+    result = summary(rows)
+    assert result["totals"]["income"] == "0"
+    assert result["totals"]["surplus"] is None
+    assert result["cancel_loss"] is None
+    assert result["totals"]["known_expenses"] == "1700"
+    assert "return_cost_unconfirmed" in {i["code"] for i in result["quality"]["issues"]}
+
+
+def test_never_paid_cancelled_order_has_zero_goods_and_only_actual_fee_loss():
+    rows = [snapshot(orders=[order(gross="0", status="cancelled")], costs=[], fees=[fee("f1", "120")])]
+    result = summary(rows)
+    assert result["totals"]["income"] == "0"
+    assert result["totals"]["expenses"] == "120"
+    assert result["totals"]["surplus"] == "-120"
+    assert result["cancel_loss"] == "120"  # Subset; never added again to expenses.
+
+
+def test_unknown_amounts_and_row_issues_are_visible_at_overview():
+    paid = order(refund=None)
+    paid["issues"] = [{"code": "payment_unknown", "message": "合成付款待核对", "count": 1}]
+    result = summary([snapshot(orders=[paid])])
+    assert result["totals"]["income"] is None
+    assert result["totals"]["surplus"] is None
+    assert "payment_unknown" in {i["code"] for i in result["quality"]["issues"]}
+
+
+def test_incomplete_source_must_not_claim_complete_order_profit():
+    rows = [snapshot(complete=False)]
+    assert summary(rows)["totals"]["expenses"] is None
+    assert detail(rows)["contribution"] is None
+    assert "partial_source" in {i["code"] for i in detail(rows)["issues"]}
+
+
+def test_unclassified_fee_is_counted_once_and_cross_document_duplicate_is_deduped():
+    fees = [fee("x1", "400", "unclassified", [])]
+    fees.append(deepcopy(fees[0]))
+    result = summary([snapshot(fees=fees)])
+    assert result["status"] == "partial"
+    assert result["totals"]["expenses"] == "2800"
+    assert result["totals"]["surplus"] == "7200"
+
+
+def test_multi_order_fee_in_period_is_not_fake_split_per_order():
+    rows = [snapshot(orders=[order(), order("order-2")], costs=[cost(), cost("order-2")],
+                     fees=[fee("shared", "1000", order_ids=["order-1", "order-2"])])]
+    result = summary(rows)
+    assert result["totals"]["expenses"] == "5800"
+    assert detail(rows)["contribution"] is None
+    assert "shared_fee" in {i["code"] for i in detail(rows)["issues"]}
+
+
+def test_annual_unsynced_months_are_not_zero():
+    result = summary([snapshot()], period="2026", months=["2026-09", "2026-10"])
+    assert result["totals"]["surplus"] is None
+    assert result["months"][0]["status"] == "empty"
+    assert result["months"][0]["income"] is None
+    assert result["months"][1]["surplus"] == "5900"
+
+
+def test_previous_complete_snapshot_remains_visible_with_latest_attempt_warning():
+    snap = snapshot()
+    snap["last_attempt_complete"] = False
+    result = summary([snap])
+    assert result["totals"]["surplus"] == "5900"
+    assert result["status"] == "partial"
+    assert "latest_attempt_incomplete" in {i["code"] for i in result["quality"]["issues"]}
+
+
+def test_pagination_and_conflicting_duplicate_are_deterministic():
+    rows = [snapshot(fees=[fee("one", "200"), fee("two", "800"), fee("three", "-50")])]
+    page = reporting.entries(rows, period="2026-10", months=["2026-10"], account_keys=["shop-a"], category="commission", page=2, page_size=1)
+    assert page["total"] == 3
+    assert page["items"][0]["amount"] == "200"
+    rows[0]["payload"]["charges"].append(fee("one", "201"))
+    assert summary(rows)["totals"]["surplus"] is None
+
+
+def test_known_amount_requires_known_cost_status():
+    snap = snapshot()
+    snap["payload"]["cost_facts"][0]["cost_status"] = "unknown"
+    assert summary([snap])["totals"]["expenses"] is None

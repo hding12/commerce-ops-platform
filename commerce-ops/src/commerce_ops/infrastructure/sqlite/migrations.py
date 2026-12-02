@@ -4022,6 +4022,7 @@ from .packaging_binding_migration import PACKAGING_BINDING_MIGRATION
 from .fixed_bundle_binding_batch_migration import FIXED_BUNDLE_BINDING_BATCH_MIGRATION
 
 from .paris_sales_migration import PARIS_SALES_MIGRATION
+from .finance_migration import FINANCE_MIGRATION
 
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
@@ -4549,6 +4550,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         *SHARED_COLOR_MEDIA_MIGRATION,
     )) ,
     SchemaMigration(version=56, name="create-paris-sales-projections", statements=PARIS_SALES_MIGRATION),
+    SchemaMigration(version=57, name="create-manual-finance-snapshots", statements=FINANCE_MIGRATION),
 )
 
 

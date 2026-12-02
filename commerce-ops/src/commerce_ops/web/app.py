@@ -588,6 +588,7 @@ def create_app(
     costing_service: Any | None = None,
     sales_services: Any | None = None,
     sales_workbench: Any | None = None,
+    finance_service: Any | None = None,
     product_catalog: CatalogQueryProtocol | None = None,
     product_structure: ProductStructureApiService | None = None,
     source_description: SourceDescriptionApiService | None = None,
@@ -809,6 +810,7 @@ def create_app(
     app.state.ads_pages_enabled = ads_services is not None
     app.state.promotions_pages_enabled = promotions_service is not None
     app.state.sales_pages_enabled = sales_services is not None
+    app.state.finance_pages_enabled = finance_service is not None
     app.state.product_catalog = product_catalog
     app.state.product_structure = product_structure
     app.state.source_description = source_description
@@ -960,6 +962,9 @@ def create_app(
     if sales_workbench is not None:
         from .api.sales_workbench import create_sales_workbench_router
         app.include_router(create_sales_workbench_router(sales_workbench))
+    if finance_service is not None:
+        from .api.finance import create_finance_router
+        app.include_router(create_finance_router(finance_service))
     if promotions_service is not None:
         from .api.promotions import create_promotions_router
         from .pages.promotions import create_promotions_pages
@@ -1011,7 +1016,7 @@ _REACT_RELEASE_PATHS = (
     "/channel/size-grids/new", "/channel/content", "/channel/costing",
     "/channel/inventory", "/channel/plans/new", "/channel/plans/{planId}",
     "/channel/plans/{planId}/recovery", "/intake", "/intake/{sessionId}",
-    "/sales", "/sales/orders", "/sales/aftersales", "/promotions", "/ads",
+    "/sales", "/sales/orders", "/sales/aftersales", "/promotions", "/ads", "/finance",
 )
 
 

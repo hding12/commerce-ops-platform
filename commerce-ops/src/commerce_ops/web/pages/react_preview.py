@@ -32,6 +32,7 @@ def react_preview(request: Request, path: str = "") -> HTMLResponse:
              "intake": bool(getattr(request.app.state, "intake_pages_enabled", False)),
              "channel": bool(getattr(request.app.state, "channel_pages_enabled", False)),
              "sales": bool(getattr(request.app.state, "sales_pages_enabled", False)),
+             "finance": bool(getattr(request.app.state, "finance_pages_enabled", False)),
              "promotions": bool(getattr(request.app.state, "promotions_pages_enabled", False)),
              "ads": bool(getattr(request.app.state, "ads_pages_enabled", False)),
          }},
