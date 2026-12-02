@@ -85,6 +85,7 @@ class MercadoFinanceReader:
 
         summary = self._get(run, f"/billing/integration/periods/key/{month}-01/summary/details", {"group": "ML"})
         if not isinstance(summary, Mapping): raise MercadoFinanceReaderError("invalid_billing_summary")
+        billing_period, period_issues = self._billing_period(summary, month)
         charges: dict[str, dict[str, Any]] = {}
         for doc_type in ("BILL", "CREDIT_NOTE"):
             from_id = "0"
@@ -119,11 +120,11 @@ class MercadoFinanceReader:
                 raise MercadoFinanceReaderError("invalid_billing_summary")
             sums[key] = sum((Decimal(v) for v in parsed), Decimal(0))
         sums["total"] = self._money(includes.get("total_amount"))
-        issues = [issue for charge in charges.values() for issue in charge.pop("issues", [])]
+        issues = period_issues + [issue for charge in charges.values() for issue in charge.pop("issues", [])]
         result = {"account_key": account.channel_account_key, "month": month, "currency": "CLP",
             "orders": sorted(orders.values(), key=lambda o: o["order_id"]), "charges": sorted(charges.values(), key=lambda c: c["detail_id"]),
             "summary": {"charges": self._money(sums.get("charges")), "bonuses": self._money(sums.get("bonuses")), "total": self._money(sums.get("total"))},
-            "source_issues": issues, "complete": True, "fetched_at": self._clock().isoformat()}
+            "billing_period":billing_period, "source_issues": issues, "complete": True, "fetched_at": self._clock().isoformat()}
         self._check_summary(result)
         return result
 
@@ -160,8 +161,11 @@ class MercadoFinanceReader:
         if status != 200: raise MercadoFinanceReaderError("upstream_error", http_status=status)
         body = getattr(response, "body_bytes", None)
         if not isinstance(body, bytes) or len(body) > 8_000_000: raise MercadoFinanceReaderError("invalid_response")
-        try: return json.loads(body.decode("utf-8"))
+        try: payload = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError): raise MercadoFinanceReaderError("invalid_json") from None
+        if isinstance(payload, Mapping) and payload.get("errors") not in (None, [], {}):
+            raise MercadoFinanceReaderError("upstream_response_errors")
+        return payload
 
     @staticmethod
     def _integer(value: Any) -> int | None:
@@ -184,6 +188,22 @@ class MercadoFinanceReader:
             return dt.astimezone(timezone.utc) if dt.tzinfo else None
         except ValueError: return None
 
+    @staticmethod
+    def _billing_period(summary: Mapping[str, Any], month: str) -> tuple[dict[str, str | None], list[dict[str, Any]]]:
+        period = summary.get("period") if isinstance(summary.get("period"), Mapping) else None
+        if period is None:
+            return {"date_from":None,"date_to":None,"key":None}, [{"code":"billing_period_unknown","message":"平台未返回账单期间信息", "count":1}]
+        period_key = _text(period.get("key")) or None
+        if period_key and period_key[:7] != month:
+            raise MercadoFinanceReaderError("billing_period_key_mismatch")
+        period_from, period_to = _text(period.get("date_from")) or None, _text(period.get("date_to")) or None
+        result = {"date_from":period_from,"date_to":period_to,"key":period_key}
+        if not period_key or not period_from or not period_to:
+            return result, [{"code":"billing_period_unknown","message":"账单期间信息不完整", "count":1}]
+        if period_from[:10] != f"{month}-01" or period_to[:7] != month:
+            return result, [{"code":"billing_period_mismatch","message":"平台账单期间与自然月范围不同", "count":1}]
+        return result, []
+
     @classmethod
     def _order(cls, row: Mapping[str, Any], account_key: str) -> dict[str, Any]:
         oid = _scalar_id(row.get("id")); currency = row.get("currency_id")
@@ -202,13 +222,19 @@ class MercadoFinanceReader:
             items.append({"item_id":item_id,"variation_id":_scalar_id(item.get("variation_id")),"title":_text(item.get("title")),"quantity":qty,"unit_price":price})
         item_gross = sum((Decimal(item["unit_price"]) * item["quantity"] for item in items), Decimal(0))
         gross = item_gross
-        payment_list = row.get("payments") if isinstance(row.get("payments"), list) else []
+        payment_raw = row.get("payments")
+        payments_present = isinstance(payment_raw, list)
+        payment_list = payment_raw if payments_present else []
         valid_payments = [p for p in payment_list if isinstance(p, Mapping)]
         if len(valid_payments) != len(payment_list): raise MercadoFinanceReaderError("invalid_payment")
         if any(p.get("currency_id", currency) != "CLP" for p in valid_payments): currency = "unsupported"
         successes = [p for p in valid_payments if p.get("status") in ("approved", "refunded")]
         refund = None
-        unpaid_cancel = not successes and row.get("status") in ("cancelled", "payment_required", "pending")
+        known_unsettled = {"pending", "cancelled", "rejected", "refused"}
+        refund_evidence = [cls._money(p.get("transaction_amount_refunded", "0")) for p in valid_payments]
+        unpaid_cancel = (payments_present and not successes and row.get("status") in ("cancelled", "payment_required", "pending")
+            and all(p.get("status") in known_unsettled for p in valid_payments)
+            and all(value is not None and Decimal(value) == 0 for value in refund_evidence))
         if unpaid_cancel:
             # No approved/refunded payment is platform evidence that payment never settled.
             refund = Decimal(0)
@@ -246,11 +272,11 @@ class MercadoFinanceReader:
         if not did or kind not in ("CHARGE","BONUS") or amount is None or Decimal(amount) < 0 or currency_info.get("currency_id") != "CLP": raise MercadoFinanceReaderError("invalid_billing_row")
         signed=Decimal(amount) * (1 if kind=="CHARGE" else -1)
         subtype=_text(info.get("detail_sub_type"))
-        categories={"SHIPPING":"shipping","CV":"commission","BV":"commission"}
+        categories={"CXD":"shipping","BXD":"shipping","CV":"commission","BV":"commission","PADS":"ads"}
         typ=categories.get(subtype.upper(),"unclassified") if subtype else "unclassified"
         sales=row.get("sales_info") if isinstance(row.get("sales_info"),list) else []
         issues = ([{"code":"unknown_charge_subtype","message":"账单费用类型待核查: " + (subtype or "(empty)"),"count":1}] if typ == "unclassified" else [])
-        return {"detail_id":did,"document_type":doc_type,"type":kind,"sub_type":subtype,"category":typ,"amount":format(signed,"f"),"order_ids":sorted({_scalar_id(s.get("order_id")) for s in sales if isinstance(s,Mapping) and _scalar_id(s.get("order_id"))}),"occurred_at":_text(info.get("creation_date_time")) or None,"description":_text(info.get("detail_sub_type")),"document_id":_scalar_id((row.get("document_info") or {}).get("document_id")) if isinstance(row.get("document_info"), Mapping) else None,"associated_id":_scalar_id(info.get("charge_bonified_id")),"issues":issues}
+        return {"detail_id":did,"document_type":doc_type,"type":kind,"sub_type":subtype,"category":typ,"amount":format(signed,"f"),"order_ids":sorted({_scalar_id(s.get("order_id")) for s in sales if isinstance(s,Mapping) and _scalar_id(s.get("order_id"))}),"occurred_at":_text(info.get("creation_date_time")) or None,"description":_text(info.get("transaction_detail")) or subtype,"document_id":_scalar_id((row.get("document_info") or {}).get("document_id")) if isinstance(row.get("document_info"), Mapping) else None,"associated_id":_scalar_id(info.get("charge_bonified_id")),"issues":issues}
 
     @classmethod
     def _check_summary(cls, result: dict[str, Any]) -> None:

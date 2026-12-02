@@ -15,6 +15,14 @@ def test_month_window_and_decimal_are_strict():
         MercadoFinanceReader._month_window("2026-13")
 
 
+def test_billing_period_mismatch_is_reported_and_wrong_key_rejected():
+    period, issues=MercadoFinanceReader._billing_period({"period":{"key":"2026-02","date_from":"2026-02-19","date_to":"2026-03-18"}},"2026-02")
+    assert period["key"] == "2026-02"
+    assert issues[0]["code"] == "billing_period_mismatch"
+    with pytest.raises(MercadoFinanceReaderError, match="billing_period_key_mismatch"):
+        MercadoFinanceReader._billing_period({"period":{"key":"2026-03","date_from":"2026-03-01","date_to":"2026-03-31"}},"2026-02")
+
+
 def test_charge_bonus_sign_and_unknown_category_preserve_label():
     charge = MercadoFinanceReader._charge({"id": "9", "charge_info": {
         "detail_id": "9", "detail_type": "BONUS", "detail_sub_type": "FUTURE_FEE",
@@ -24,6 +32,16 @@ def test_charge_bonus_sign_and_unknown_category_preserve_label():
     assert charge["issues"][0]["code"] == "unknown_charge_subtype"
     assert charge["sub_type"] == "FUTURE_FEE"
     assert charge["order_ids"] == ["7"]
+
+
+@pytest.mark.parametrize(("subtype", "category"), [("CXD", "shipping"), ("BXD", "shipping"), ("PADS", "ads"), ("CV", "commission"), ("SHIPPING", "unclassified")])
+def test_only_documented_charge_subtypes_are_classified(subtype, category):
+    charge=MercadoFinanceReader._charge({"charge_info":{"detail_id":"1","detail_type":"CHARGE","detail_sub_type":subtype,
+        "detail_amount":"2","transaction_detail":"platform description","creation_date_time":"2026-02-01T00:00:00Z"},
+        "currency_info":{"currency_id":"CLP"}},"BILL")
+    assert charge["category"] == category
+    assert charge["description"] == "platform description"
+    assert charge["occurred_at"] == "2026-02-01T00:00:00Z"
 
 
 def test_order_projection_does_not_return_buyer_pii_or_float_money():
@@ -48,6 +66,15 @@ def test_partial_or_throttled_http_response_is_never_treated_as_complete(status)
     assert exc.value.http_status == status
 
 
+def test_http_200_with_errors_is_rejected():
+    class Transport:
+        def request(self, method, url, **kwargs):
+            return SimpleNamespace(status=200, body_bytes=b'{"errors":[{"code":"partial"}]}')
+    reader=MercadoFinanceReader(SimpleNamespace(token_for=lambda ref:"fake"),Transport())
+    with pytest.raises(MercadoFinanceReaderError, match="upstream_response_errors"):
+        reader._get({"token":"fake","started":__import__("time").monotonic(),"calls":0},"/users/me")
+
+
 def test_fetch_month_uses_summary_shape_last_id_and_normal_order_money():
     import json
     from urllib.parse import urlsplit, parse_qs
@@ -62,7 +89,8 @@ def test_fetch_month_uses_summary_shape_last_id_and_normal_order_money():
     responses = [
         {"id": 1, "site_id": "MLC"},
         {"results": [order], "paging": {"total": 1, "offset": 0}},
-        {"bill_includes": {"charges": [{"type": "CHARGE", "label": "shipping", "amount": "3"}],
+        {"period":{"date_from":"2026-02-19","date_to":"2026-03-18","key":"2026-02"},
+         "bill_includes": {"charges": [{"type": "CHARGE", "label": "shipping", "amount": "3"}],
             "bonuses": [], "total_amount": "3"}},
         {"results": [detail], "last_id": "cursor-next"},
         {"results": [], "last_id": "cursor-next"},
@@ -83,6 +111,8 @@ def test_fetch_month_uses_summary_shape_last_id_and_normal_order_money():
     assert snapshot["orders"][0]["gross_amount"] == "20"
     assert snapshot["orders"][0]["refund_amount"] == "0"
     assert snapshot["charges"][0]["amount"] == "3"
+    assert snapshot["billing_period"] == {"date_from":"2026-02-19","date_to":"2026-03-18","key":"2026-02"}
+    assert snapshot["source_issues"][0]["code"] == "billing_period_mismatch"
     assert len(snapshot["charges"]) == 1  # Same detail id in BILL and CREDIT_NOTE is counted once.
     bill_urls=[url for _,url in transport.calls if "group/ML/details" in url]
     assert [parse_qs(urlsplit(url).query)["from_id"][0] for url in bill_urls] == ["0","cursor-next","0","cursor-next"]
@@ -106,6 +136,14 @@ def test_unpaid_orders_are_not_reported_as_income(status):
     projected=MercadoFinanceReader._order(order,"acct")
     assert projected["gross_amount"] == "0"
     assert projected["refund_amount"] == "0"
+
+
+def test_missing_payments_field_cannot_prove_unpaid():
+    order={"id":1,"currency_id":"CLP","total_amount":"12","status":"cancelled",
+        "order_items":[{"item":{"id":"MLC1"},"unit_price":"12","quantity":1}]}
+    projected=MercadoFinanceReader._order(order,"acct")
+    assert projected["gross_amount"] is None
+    assert projected["refund_amount"] is None
 
 
 def test_order_without_payment_evidence_does_not_claim_income():
