@@ -6,7 +6,7 @@ import { accountSchema, envelope, jobSchema, orderDetailSchema, overviewSchema, 
 import "./finance.css";
 
 const money = (value: string | null) => value === null ? "未知" : new Intl.NumberFormat("es-CL", { style: "currency", currency: "CLP", maximumFractionDigits: 0 }).format(Number(value));
-const thisMonth = () => new Date().toISOString().slice(0, 7);
+const thisMonth = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Santiago", year: "numeric", month: "2-digit" }).format(new Date());
 const terminal = (status: Job["status"]) => !["queued", "running"].includes(status);
 const categoryNames = new Set(["gross", "refunds", "goods", "shipping", "commission", "ads", "other", "unclassified", "cancel"]);
 
@@ -22,8 +22,12 @@ export function FinancePage() {
   const [account, setAccount] = useState("");
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [overview, setOverview] = useState<Overview | null>(null);
+  const [overviewScope, setOverviewScope] = useState("");
   const [entries, setEntries] = useState<Entry[]>([]);
   const [total, setTotal] = useState(0);
+  const [entriesLoading, setEntriesLoading] = useState(false);
+  const [entriesError, setEntriesError] = useState("");
+  const [detailLoading, setDetailLoading] = useState(false);
   const [page, setPage] = useState(1);
   const [metric, setMetric] = useState<"income" | "expenses" | "surplus">("expenses");
   const [category, setCategory] = useState<string | null>(null);
@@ -37,9 +41,12 @@ export function FinancePage() {
   const generation = useRef(0);
   const detailGeneration = useRef(0);
   const overviewController = useRef<AbortController | null>(null);
+  const latestController = useRef<AbortController | null>(null);
+  const latestGeneration = useRef(0);
   const viewer = document.querySelector<HTMLMetaElement>('meta[name="app-role"]')?.content.trim().toLowerCase() === "viewer";
   const admin = document.querySelector<HTMLMetaElement>('meta[name="app-role"]')?.content.trim().toLowerCase() === "admin";
   const periodValue = mode === "month" ? period : period.slice(0, 4);
+  const scope = `${periodValue}\u0000${account}`;
   const canSync = admin && accounts.some((item) => item.can_sync && (!account || item.account_key === account));
 
   const loadOverview = useCallback(async () => {
@@ -56,7 +63,9 @@ export function FinancePage() {
         apiRequest("/api/v1/finance/accounts", { schema: envelope(accountSchema.array()), signal: controller.signal }),
       ]);
       if (requestId !== generation.current) return;
+      if (o.data.period !== periodValue) return;
       setOverview(o.data);
+      setOverviewScope(scope);
       setAccounts(a.data);
     } catch (cause) {
       if (requestId === generation.current) setError(cause instanceof Error ? cause.message : "财务数据暂时无法读取");
@@ -64,30 +73,37 @@ export function FinancePage() {
       if (requestId === generation.current) setLoading(false);
     }
     return () => controller.abort();
-  }, [account, periodValue, viewer]);
+  }, [account, periodValue, scope, viewer]);
 
   useEffect(() => { void loadOverview(); }, [loadOverview]);
   useEffect(() => {
     if (viewer) return;
-    setCategory(null); setSelected(null); setPage(1); setEntries([]); setTotal(0);
+    detailGeneration.current += 1;
+    setCategory(null); setSelected(null); setPage(1); setEntries([]); setTotal(0); setJob(null); setSyncing(false); setSyncMessage(""); setUncertain(false);
   }, [account, periodValue]);
 
   useEffect(() => {
-    if (!category || !categoryNames.has(category) || metric === "surplus") { setEntries([]); setTotal(0); return; }
+    if (!category || !categoryNames.has(category) || metric === "surplus") { setEntries([]); setTotal(0); setEntriesError(""); return; }
     let live = true;
     const controller = new AbortController();
+    setEntriesLoading(true); setEntriesError("");
     const params = query(periodValue, account);
     params.set("category", category); params.set("page", String(page)); params.set("page_size", "25");
     apiRequest(`/api/v1/finance/entries?${params}`, { schema: envelope(pageSchema), signal: controller.signal })
       .then((result) => { if (live) { setEntries(result.data.items); setTotal(result.data.total); } })
-      .catch(() => { if (live) { setEntries([]); setTotal(0); } });
+      .catch((cause) => { if (live && !controller.signal.aborted) { setEntries([]); setTotal(0); setEntriesError(cause instanceof Error ? cause.message : "账单暂时无法读取"); } })
+      .finally(() => { if (live) setEntriesLoading(false); });
     return () => { live = false; controller.abort(); };
   }, [account, category, metric, page, periodValue, viewer]);
 
   const checkLatest = useCallback(async (manual = false) => {
     if (viewer) return;
+    const requestId = ++latestGeneration.current;
+    latestController.current?.abort();
+    const controller = new AbortController();
     try {
-      const result = await apiRequest(`/api/v1/finance/sync/latest?${query(periodValue, account)}`, { schema: envelope(jobSchema.nullable()) });
+      const result = await apiRequest(`/api/v1/finance/sync/latest?${query(periodValue, account)}`, { schema: envelope(jobSchema.nullable()), signal: controller.signal });
+      if (requestId !== latestGeneration.current) return;
       const latest = result.data;
       setJob(latest);
       setUncertain(false);
@@ -97,7 +113,7 @@ export function FinancePage() {
         setSyncMessage(latest ? jobStatusMessage(latest) : manual ? "没有找到此筛选条件的同步任务。未重新提交。" : "");
         if (latest) void loadOverview();
       }
-    } catch { setSyncMessage("仍无法确认同步状态。请稍后再次核对；不会自动重新提交。"); }
+    } catch { if (requestId === latestGeneration.current && !controller.signal.aborted) setSyncMessage("仍无法确认同步状态。请稍后再次核对；不会自动重新提交。"); }
   }, [account, loadOverview, periodValue, viewer]);
 
   useEffect(() => { void checkLatest(); }, [checkLatest]);
@@ -124,6 +140,7 @@ export function FinancePage() {
     try {
       const result = await apiRequest("/api/v1/finance/sync", { method: "POST", body: { period: periodValue, ...(account ? { account_key: account } : {}), idempotency_key: idempotencyKey }, idempotencyKey, schema: envelope(jobSchema) });
       setJob(result.data);
+      if (terminal(result.data.status)) { setSyncing(false); setSyncMessage(jobStatusMessage(result.data)); void loadOverview(); }
     } catch (cause) {
       setSyncing(false); setUncertain(true);
       setSyncMessage(cause instanceof Error ? `${cause.message} 正在等待人工核对，不会自动重发。` : "同步请求结果未知，不会自动重发。");
@@ -133,22 +150,27 @@ export function FinancePage() {
   const openOrder = async (entry: Entry) => {
     const requestId = ++detailGeneration.current;
     setSelected(null);
-    if (!entry.order_id) return;
+    if (!entry.order_id) { setSelected(null); return; }
+    setDetailLoading(true);
     try {
       const params = query(periodValue, entry.account_key);
       const result = await apiRequest(`/api/v1/finance/orders/${encodeURIComponent(entry.order_id)}?${params}`, { schema: envelope(orderDetailSchema) });
       if (requestId === detailGeneration.current) setSelected(result.data);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : "订单账目暂时无法读取"); }
+    } catch (cause) { if (requestId === detailGeneration.current) setEntriesError(cause instanceof Error ? cause.message : "订单账目暂时无法读取"); }
+    finally { if (requestId === detailGeneration.current) setDetailLoading(false); }
   };
 
-  const categories = metric === "income" ? overview?.income ?? [] : overview?.expenses ?? [];
-  const yearMonths = useMemo(() => overview?.months ?? [], [overview]);
+  const closeDetail = () => { detailGeneration.current += 1; setDetailLoading(false); setSelected(null); };
+
+  const scopedOverview = overviewScope === scope ? overview : null;
+  const categories = metric === "income" ? scopedOverview?.income ?? [] : scopedOverview?.expenses ?? [];
+  const yearMonths = useMemo(() => scopedOverview?.months ?? [], [scopedOverview]);
   const viewerBlocked = viewer;
 
   return <main className="shell main finance" id="main" tabIndex={-1}>
     <header className="finance-head"><div><h1>财务</h1><p>Mercado Libre · {overview?.basis_label ?? "本地财务快照"}</p></div>
       <div className="finance-controls"><button type="button" aria-pressed={mode === "month"} onClick={() => setMode("month")}>月</button><button type="button" aria-pressed={mode === "year"} onClick={() => setMode("year")}>年</button>
-        <input aria-label={mode === "month" ? "选择月份" : "选择年份"} type={mode === "month" ? "month" : "number"} value={mode === "month" ? period : period.slice(0, 4)} onChange={(event) => setPeriod(mode === "month" ? event.target.value : `${event.target.value}-01`)} />
+        <input aria-label={mode === "month" ? "选择月份" : "选择年份"} type={mode === "month" ? "month" : "number"} min={mode === "year" ? "2000" : undefined} max={mode === "year" ? String(new Date().getFullYear() + 1) : undefined} value={mode === "month" ? period : period.slice(0, 4)} onChange={(event) => setPeriod(mode === "month" ? event.target.value : `${event.target.value}-01`)} />
         {accounts.length > 1 && <select aria-label="店铺" value={account} onChange={(event) => setAccount(event.target.value)}><option value="">全部获准店铺</option>{accounts.map((item) => <option key={item.account_key} value={item.account_key}>{item.display_name}</option>)}</select>}
         {canSync && <button type="button" disabled={syncing || uncertain} onClick={() => void startSync()}>{syncing ? "同步进行中…" : "手动同步"}</button>}
         {uncertain && <button type="button" onClick={() => void checkLatest(true)}>核对同步状态</button>}
@@ -158,16 +180,18 @@ export function FinancePage() {
       {loading && <p role="status">正在读取本地财务快照…</p>}{error && <p className="finance-error" role="alert">{error}</p>}
       {syncMessage && <p className="finance-warning" role="status">{syncMessage}</p>}
       {syncing && job && <p role="status">同步{job.status === "queued" ? "排队中" : "进行中"} · {job.completed_months}/{job.total_months} 月</p>}
-      {overview && <>
-        <p className="finance-status" role="status">{overview.status === "empty" ? "暂无本地数据" : overview.status === "partial" ? "部分数据 · 缺失月份或分类仍为未知" : `数据已就绪${overview.last_synced_at ? ` · 更新于 ${new Date(overview.last_synced_at).toLocaleString("zh-CN")}` : ""}`}</p>
+      {scopedOverview && <>
+        <p className="finance-status" role="status">{scopedOverview.status === "empty" ? "暂无本地数据" : scopedOverview.status === "partial" ? "部分数据 · 缺失月份或分类仍为未知" : `数据已就绪${scopedOverview.last_synced_at ? ` · 更新于 ${new Date(scopedOverview.last_synced_at).toLocaleString("zh-CN")}` : ""}`}</p>
+        <details className="finance-basis"><summary>计算口径</summary><p>{scopedOverview.basis_label}</p></details>
         <section className="finance-metrics" aria-label="财务汇总">{([
-          ["income", "总收入", overview.totals.income, "已扣退款"], ["expenses", "总支出", overview.totals.expenses, "含已售商品成本"], ["surplus", "经营盈余", overview.totals.surplus, `盈余率 ${overview.totals.margin_pct === null ? "未知" : `${overview.totals.margin_pct}%`}`],
-        ] as const).map(([id, label, value, hint]) => <button key={id} type="button" aria-pressed={metric === id} onClick={() => { setMetric(id); setCategory(null); setSelected(null); setPage(1); }}>{label}<strong>{money(value)}</strong><small>{hint} · 展开分类</small></button>)}</section>
-        {mode === "year" && <section className="card"><h2>月度盈余</h2>{yearMonths.map((item) => <button className="finance-row" key={item.period} onClick={() => { setMode("month"); setPeriod(item.period); }}>{item.period} · {item.status}<strong>{money(item.surplus)}</strong></button>)}</section>}
-        {metric !== "surplus" && <section className="card finance-category-card"><h2>{metric === "income" ? "收入分类" : "支出分类"}</h2>{categories.map((item) => <button className="finance-row" key={item.key} aria-expanded={category === item.key} onClick={() => { setCategory(category === item.key ? null : item.key); setSelected(null); setPage(1); }}>{item.label}<strong>{money(item.amount)}</strong></button>)}{metric === "expenses" && overview.cancel_loss !== null && <p className="finance-foot">取消损失（支出内含）：{money(overview.cancel_loss)}</p>}{!categories.length && <p>当前没有可显示的分类。</p>}</section>}
-        {category && metric !== "surplus" && <section className="card"><h2>{categories.find((item) => item.key === category)?.label ?? category} · 账单</h2><p>{total} 笔 · 第 {page} 页</p>{entries.map((entry) => <button className="finance-row" key={entry.entry_id} onClick={() => void openOrder(entry)}>{entry.order_id ?? entry.entry_id} · {entry.product_title}<strong>{money(entry.amount)}</strong></button>)}{!entries.length && <p>当前分类暂无账单。</p>}<div className="finance-pager"><button type="button" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>上一页</button><button type="button" disabled={page * 25 >= total} onClick={() => setPage((p) => p + 1)}>下一页</button></div></section>}
-        {selected && <FinanceOrderDetail detail={selected} onClose={() => setSelected(null)} />}
-        {overview.quality.issues.length > 0 && <p className="finance-foot">{overview.quality.issues.map((item) => `${item.message}（${item.count}）`).join("；")}</p>}
+          ["income", "总收入", scopedOverview.totals.income, scopedOverview.totals.known_income, "已扣退款"], ["expenses", "总支出", scopedOverview.totals.expenses, scopedOverview.totals.known_expenses, "含已售商品成本"], ["surplus", "经营盈余", scopedOverview.totals.surplus, null, `盈余率 ${scopedOverview.totals.margin_pct === null ? "未知" : `${scopedOverview.totals.margin_pct.toFixed(1)}%`}`],
+        ] as const).map(([id, label, value, known, hint]) => <button key={id} type="button" aria-pressed={metric === id} onClick={() => { setMetric(id); setCategory(null); closeDetail(); setPage(1); }}>{label}<strong>{value === null && known !== null ? `已确认 ${money(known)}` : money(value)}</strong><small>{hint}{value === null && known !== null ? "（仍有未知金额）" : ""}</small></button>)}</section>
+        {metric === "surplus" && <section className="card" aria-label="盈余核对"><h2>盈余核对</h2><p><button className="finance-link" onClick={() => { setMetric("income"); setCategory(null); }}>总收入 {money(scopedOverview.totals.income)}</button> − <button className="finance-link" onClick={() => { setMetric("expenses"); setCategory(null); }}>总支出 {money(scopedOverview.totals.expenses)}</button> = {money(scopedOverview.totals.surplus)}</p></section>}
+        {mode === "year" && <section className="card"><h2>月度盈余</h2>{yearMonths.map((item) => <button className="finance-row" key={item.period} onClick={() => { setMode("month"); setPeriod(item.period); }}>{item.period} · {monthStatus(item.status)}<strong>{money(item.surplus)}</strong></button>)}</section>}
+        {metric !== "surplus" && <section className="card finance-category-card"><h2>{metric === "income" ? "收入分类" : "支出分类"}</h2>{categories.map((item) => <button className="finance-row" key={item.key} aria-expanded={category === item.key} onClick={() => { setCategory(category === item.key ? null : item.key); closeDetail(); setPage(1); }}>{item.label}<strong>{item.amount === null ? `已确认 ${money(item.known_amount)}（总额未知）` : money(item.amount)}</strong></button>)}{metric === "expenses" && <button className="finance-row" aria-expanded={category === "cancel"} onClick={() => { setCategory("cancel"); setPage(1); }}>取消/退款相关费用（已含在支出）<strong>{money(scopedOverview.cancel_loss)}</strong></button>}{!categories.length && <p>当前没有可显示的分类。</p>}</section>}
+        {category && metric !== "surplus" && <section className="card"><h2>{categories.find((item) => item.key === category)?.label ?? (category === "cancel" ? "取消/退款相关费用" : category)} · 账单</h2><p>{total} 笔 · 第 {page} 页</p>{entriesLoading && <p role="status">正在读取账单…</p>}{entriesError && <p role="alert">{entriesError}</p>}{entries.map((entry) => entry.order_id ? <button className="finance-row" key={entry.entry_id} onClick={() => void openOrder(entry)}>{entry.order_id} · {entry.product_title}<strong>{money(entry.amount)}</strong></button> : <div className="finance-row" key={entry.entry_id}><span>{entry.description} · {entry.entry_id}</span><strong>{money(entry.amount)}</strong></div>)}{!entries.length && !entriesLoading && !entriesError && <p>当前分类暂无账单。</p>}<div className="finance-pager"><button type="button" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>上一页</button><button type="button" disabled={page * 25 >= total} onClick={() => setPage((p) => p + 1)}>下一页</button></div></section>}
+        {detailLoading && <p role="status">正在读取订单账目…</p>}{selected && <FinanceOrderDetail detail={selected} onClose={closeDetail} />}
+        {scopedOverview.quality.issues.length > 0 && <p className="finance-foot">{scopedOverview.quality.issues.map((item) => `${item.message}（${item.count}）`).join("；")}</p>}
       </>}
     </>}
   </main>;
@@ -175,8 +199,20 @@ export function FinancePage() {
 
 function jobStatusMessage(job: Job) {
   if (job.status === "succeeded") return `同步完成：${job.completed_months}/${job.total_months} 月。`;
-  if (job.status === "partial") return `同步部分完成：${job.completed_months}/${job.total_months} 月；请核对失败月份。`;
-  if (job.status === "failed") return "同步失败。现有财务快照保持可查，请核对任务后再决定后续操作。";
+  if (job.status === "partial") return `同步部分完成：${job.completed_months}/${job.total_months} 月。失败月份未返回，本地快照可能不完整。`;
+  if (job.status === "failed") return `同步失败：${safeJobError(job.last_error_code)}。现有财务快照保持可查。`;
   if (job.status === "interrupted") return "同步任务已中断；请先核对本地快照与任务状态。";
   return "";
+}
+
+function safeJobError(code: string | null) {
+  const messages: Record<string, string> = {
+    forbidden: "账号权限不足", rate_limited: "平台限流，请稍后查看状态", incomplete_response: "平台账单响应不完整", interrupted: "任务中断",
+  };
+  return code ? messages[code] ?? "服务未能完成任务" : "服务未能完成任务";
+}
+
+function monthStatus(status: string) {
+  const labels: Record<string, string> = { ready: "已就绪", partial: "部分数据", empty: "无数据", unavailable: "暂不可用", missing: "缺少数据" };
+  return labels[status] ?? "状态未知";
 }

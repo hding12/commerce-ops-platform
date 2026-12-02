@@ -1,4 +1,5 @@
 import type { OrderDetail } from "./financeTypes";
+import { Link } from "react-router-dom";
 
 const formatMoney = (value: string | null) => value === null ? "未知" : new Intl.NumberFormat("es-CL", { style: "currency", currency: "CLP", maximumFractionDigits: 0 }).format(Number(value));
 
@@ -12,8 +13,9 @@ export function FinanceOrderDetail({ detail, onClose }: { detail: OrderDetail; o
     <h4>支出</h4>
     {detail.expenses.map((row) => <p className="finance-detail-row" key={row.key}><span>{row.label}</span><strong>{formatMoney(row.amount)}</strong></p>)}
     <h4>商品成本</h4>
-    {detail.items.map((item, index) => <p className="finance-detail-row" key={`${item.product_key ?? "product"}-${index}`}><span>{item.title} · {item.internal_sku ?? "SKU 未知"} · {item.quantity} 件</span><strong>{formatMoney(item.cost_amount)}</strong></p>)}
+    {detail.items.map((item, index) => <p className="finance-detail-row" key={`${item.product_key ?? "product"}-${index}`}><span>{item.product_key ? <Link to={`/products/${encodeURIComponent(item.product_key)}`}>{item.title}</Link> : item.title} · {item.internal_sku ?? "SKU 未知"} · {item.quantity} 笔销售 × {item.units_per_sale ?? "未知"} 件/套</span><strong>{formatMoney(item.cost_amount)}</strong></p>)}
     <p className="finance-detail-row"><span>订单贡献</span><strong>{formatMoney(detail.contribution)}</strong></p>
+    <p>订单贡献未分摊店铺广告等公共费用。</p>
     <details><summary>来源证据</summary>{detail.evidence.map((item, index) => <p key={`${item.reference}-${index}`}>{item.label} · {item.reference} · {formatMoney(item.amount)}</p>)}</details>
     {detail.issues.length > 0 && <ul>{detail.issues.map((issue) => <li key={issue.code}>{issue.message}</li>)}</ul>}
   </article>;
