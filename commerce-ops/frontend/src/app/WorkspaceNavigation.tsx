@@ -11,6 +11,7 @@ export type WorkspaceCapabilities = {
   sales: boolean;
   promotions: boolean;
   ads: boolean;
+  finance?: boolean;
 };
 
 export type WorkspaceRole = "admin" | "publisher" | "editor" | "viewer";
@@ -34,6 +35,7 @@ export const WORKSPACE_LINKS: WorkspaceLink[] = [
   { label: "销售", to: "/sales", level: "primary", capability: "sales" },
   { label: "活动", to: "/promotions", level: "primary", capability: "promotions" },
   { label: "广告", to: "/ads", level: "primary", capability: "ads" },
+  { label: "财务", to: "/finance", level: "primary", capability: "finance" },
 ];
 
 const ROLE_LABELS: Record<WorkspaceRole, string> = {
@@ -61,6 +63,7 @@ export function readWorkspaceCapabilities(): WorkspaceCapabilities {
     sales: enabled("app-sales-enabled"),
     promotions: enabled("app-promotions-enabled"),
     ads: enabled("app-ads-enabled"),
+    finance: enabled("app-finance-enabled"),
   };
 }
 

@@ -159,3 +159,16 @@ describe("WorkspaceHome", () => {
     expect(within(screen.getByRole("navigation", { name: "工作入口" })).getByRole("link", { name: "渠道" })).toBeInTheDocument();
   });
 });
+
+describe("finance navigation", () => {
+  it("shows finance only when enabled and hides it from viewers", () => {
+    setIdentity("admin");
+    render(<MemoryRouter initialEntries={["/finance"]}><WorkspaceNavigation capabilities={{ catalog: false, intake: false, channel: false, sales: false, promotions: false, ads: false, finance: true }} /></MemoryRouter>);
+    expect(screen.getByRole("link", { name: "财务" })).toHaveAttribute("aria-current", "page");
+  });
+  it("does not show finance to viewers", () => {
+    setIdentity("viewer");
+    render(<MemoryRouter><WorkspaceNavigation capabilities={{ catalog: false, intake: false, channel: false, sales: false, promotions: false, ads: false, finance: true }} /></MemoryRouter>);
+    expect(screen.queryByRole("link", { name: "财务" })).not.toBeInTheDocument();
+  });
+});

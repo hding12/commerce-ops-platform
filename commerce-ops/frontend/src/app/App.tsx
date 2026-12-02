@@ -12,6 +12,8 @@ const ProductSizeMeasurementsSection = lazy(() => import("../features/product-si
 const ProductsListPage = lazy(() => import("../features/products-list/ProductsListPage").then((module) => ({ default: module.ProductsListPage })));
 const PublishDraftPage = lazy(() => import("../features/publish-draft/PublishDraftPage").then((module) => ({ default: module.PublishDraftPage })));
 
+const FinancePage = lazy(() => import("../features/finance/FinancePage").then((module) => ({ default: module.FinancePage })));
+
 const AdsAnalyticsPage = lazy(() => import("../features/ads-analytics/AdsAnalyticsPage").then((module) => ({ default: module.AdsAnalyticsPage })));
 
 const SalesPackagingPage = lazy(() => import("../features/sales-packaging/SalesPackagingPage").then((module) => ({ default: module.SalesPackagingPage })));
@@ -178,6 +180,7 @@ export function App() {
             <Route path="/sales/aftersales" element={<SalesPage view="aftersales" />} />
             <Route path="/promotions" element={<PromotionsPage />} />
             <Route path="/ads" element={<AdsAnalyticsPage />} />
+            <Route path="/finance" element={<FinancePage />} />
             <Route path="/channel/plans/new" element={<PublishDraftPage key={draftScope} />} />
             <Route path="/channel/plans/:planId" element={<ChannelPlanResultPage />} />
             <Route path="*" element={<NotFound />} />
