@@ -6,7 +6,9 @@ from commerce_ops.infrastructure.finance.mercado_reader import MercadoFinanceRea
 
 
 def test_month_window_and_decimal_are_strict():
-    assert MercadoFinanceReader._month_window("2026-02")[0] == "2026-02-01T00:00:00+00:00"
+    start, end = MercadoFinanceReader._month_window("2026-02")
+    assert start == "2026-02-01T00:00:00-03:00"
+    assert end == "2026-02-28T23:59:59.999000-03:00"
     assert MercadoFinanceReader._money("12.30") == "12.30"
     assert MercadoFinanceReader._money(12.3) == "12.3"
     with pytest.raises(MercadoFinanceReaderError, match="invalid_month"):
@@ -16,7 +18,7 @@ def test_month_window_and_decimal_are_strict():
 def test_charge_bonus_sign_and_unknown_category_preserve_label():
     charge = MercadoFinanceReader._charge({"id": "9", "charge_info": {
         "detail_id": "9", "detail_type": "BONUS", "detail_sub_type": "FUTURE_FEE",
-        "detail_amount": "4.50"}, "sales_info": [{"order_id": "7"}]}, "CREDIT_NOTE")
+        "detail_amount": "4.50"}, "currency_info": {"currency_id":"CLP"}, "sales_info": [{"order_id": "7"}]}, "CREDIT_NOTE")
     assert charge["amount"] == "-4.50"
     assert charge["category"] == "unclassified"
     assert charge["issues"][0]["code"] == "unknown_charge_subtype"
@@ -41,7 +43,8 @@ def test_partial_or_throttled_http_response_is_never_treated_as_complete(status)
             return SimpleNamespace(status=status, body_bytes=b'{"id":1,"site_id":"MLC"}')
     reader = MercadoFinanceReader(Tokens(), Transport())
     with pytest.raises(MercadoFinanceReaderError) as exc:
-        reader._get({"token": "fake"}, "/users/me")
+        from commerce_ops.infrastructure.finance.mercado_reader import monotonic
+        reader._get({"token": "fake", "started": monotonic(), "calls": 0}, "/users/me")
     assert exc.value.http_status == status
 
 
@@ -49,12 +52,13 @@ def test_fetch_month_uses_summary_shape_last_id_and_normal_order_money():
     import json
     from urllib.parse import urlsplit, parse_qs
 
-    order = {"id": 11, "seller_id": 1, "currency_id": "CLP", "total_amount": "20",
+    order = {"id": 11, "seller": {"id": 1}, "currency_id": "CLP", "total_amount": "20",
         "date_created": "2026-02-10T12:00:00Z", "status": "paid",
         "order_items": [{"item": {"id": "MLC1", "title": "Top"}, "unit_price": "10", "quantity": 2}],
         "payments": [{"status": "approved", "transaction_amount": "20", "transaction_amount_refunded": "0", "shipping_cost": "0"}]}
     detail = {"id": "detail-1", "charge_info": {"detail_id": "detail-1", "detail_type": "CHARGE",
-        "detail_sub_type": "SHIPPING", "detail_amount": "3"}, "sales_info": [{"order_id": 11}]}
+        "detail_sub_type": "SHIPPING", "detail_amount": "3", "creation_date_time":"2026-02-10T12:00:00Z"},
+        "currency_info":{"currency_id":"CLP"}, "sales_info": [{"order_id": 11}]}
     responses = [
         {"id": 1, "site_id": "MLC"},
         {"results": [order], "paging": {"total": 1, "offset": 0}},
@@ -93,3 +97,29 @@ def test_refunded_old_payment_with_replacement_is_unknown():
     assert projected["gross_amount"] == "20"
     assert projected["refund_amount"] is None
     assert projected["issues"][0]["code"] == "refund_amount_unknown"
+
+
+@pytest.mark.parametrize("status", ["pending", "cancelled"])
+def test_unpaid_orders_are_not_reported_as_income(status):
+    order = {"id": 1, "currency_id": "CLP", "total_amount": "12", "status": status,
+        "order_items": [{"item": {"id":"MLC1"}, "unit_price":"12", "quantity":1}], "payments": []}
+    projected=MercadoFinanceReader._order(order,"acct")
+    assert projected["gross_amount"] == "0"
+    assert projected["refund_amount"] == "0"
+
+
+def test_order_without_payment_evidence_does_not_claim_income():
+    order = {"id": 1, "currency_id": "CLP", "total_amount": "12", "status": "paid",
+        "order_items": [{"item": {"id":"MLC1"}, "unit_price":"12", "quantity":1}], "payments": []}
+    projected=MercadoFinanceReader._order(order,"acct")
+    assert projected["gross_amount"] is None
+
+
+def test_partial_refund_with_shipping_is_unknown_and_full_refund_is_zero_net():
+    base={"id":1,"currency_id":"CLP","total_amount":"20","status":"paid",
+        "order_items":[{"item":{"id":"MLC1"},"unit_price":"20","quantity":1}]}
+    partial=MercadoFinanceReader._order({**base,"payments":[{"status":"approved","transaction_amount":"23","transaction_amount_refunded":"5","shipping_cost":"3"}]},"acct")
+    assert partial["refund_amount"] is None
+    full=MercadoFinanceReader._order({**base,"status":"refunded","payments":[{"status":"refunded","transaction_amount":"23","transaction_amount_refunded":"23","shipping_cost":"3"}]},"acct")
+    assert full["gross_amount"] == "20"
+    assert full["refund_amount"] == "20"

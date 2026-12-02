@@ -2,15 +2,20 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Mapping
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
+from time import monotonic
 
 from commerce_ops.infrastructure.sales.mercado_reader import _ROOT, _scalar_id, _text
 
 _PAGE = 1000
 _MAX_PAGES = 100
+_MAX_CALLS = 160
+_MAX_SECONDS = 90.0
+_SANTIAGO = ZoneInfo("America/Santiago")
 
 
 class MercadoFinanceReaderError(Exception):
@@ -38,7 +43,7 @@ class MercadoFinanceReader:
             raise MercadoFinanceReaderError("credential_unavailable") from None
         if not isinstance(token, str) or not token or any(ch.isspace() for ch in token):
             raise MercadoFinanceReaderError("credential_unavailable")
-        run = {"token": token}
+        run = {"token": token, "started": monotonic(), "calls": 0}
         who = self._get(run, "/users/me")
         seller = _scalar_id(who.get("id")) if isinstance(who, Mapping) and who.get("site_id") == "MLC" else None
         profile = getattr(account, "config_profile", {}) or {}
@@ -59,9 +64,16 @@ class MercadoFinanceReader:
                 raise MercadoFinanceReaderError("invalid_order_paging")
             total = page_total
             for row in page["results"]:
-                if not isinstance(row, Mapping) or _scalar_id(row.get("seller_id")) != seller:
+                if not isinstance(row, Mapping): raise MercadoFinanceReaderError("invalid_order")
+                order_seller = _scalar_id(row.get("seller_id"))
+                if order_seller is None and isinstance(row.get("seller"), Mapping):
+                    order_seller = _scalar_id(row["seller"].get("id"))
+                if order_seller != seller:
                     raise MercadoFinanceReaderError("order_not_owned")
                 order = self._order(row, account.channel_account_key)
+                occurred = self._parse_datetime(order["occurred_at"])
+                if occurred is None or not (datetime.fromisoformat(start) <= occurred < self._month_window(month, exclusive=True)):
+                    continue
                 old = orders.get(order["order_id"])
                 if old is not None and old != order:
                     raise MercadoFinanceReaderError("conflicting_order_duplicate")
@@ -102,8 +114,10 @@ class MercadoFinanceReader:
         for key in ("charges", "bonuses"):
             values = includes.get(key)
             if not isinstance(values, list): raise MercadoFinanceReaderError("invalid_billing_summary")
-            sums[key] = sum((Decimal(v) for entry in values if isinstance(entry, Mapping)
-                              if (v := self._money(entry.get("amount"))) is not None), Decimal(0))
+            parsed = [self._money(entry.get("amount")) for entry in values if isinstance(entry, Mapping)]
+            if len(parsed) != len(values) or any(v is None or Decimal(v) < 0 for v in parsed):
+                raise MercadoFinanceReaderError("invalid_billing_summary")
+            sums[key] = sum((Decimal(v) for v in parsed), Decimal(0))
         sums["total"] = self._money(includes.get("total_amount"))
         issues = [issue for charge in charges.values() for issue in charge.pop("issues", [])]
         result = {"account_key": account.channel_account_key, "month": month, "currency": "CLP",
@@ -122,18 +136,26 @@ class MercadoFinanceReader:
             raise MercadoFinanceReaderError("unsupported_account")
 
     @staticmethod
-    def _month_window(month: str) -> tuple[str, str]:
+    def _month_window(month: str, *, exclusive: bool = False) -> tuple[str, str] | datetime:
         try:
             first = date.fromisoformat(month + "-01")
             if len(month) != 7 or first.strftime("%Y-%m") != month: raise ValueError
             if first.month == 12: following = date(first.year + 1, 1, 1)
             else: following = date(first.year, first.month + 1, 1)
-            return datetime(first.year, first.month, 1, tzinfo=timezone.utc).isoformat(), datetime(following.year, following.month, following.day, tzinfo=timezone.utc).isoformat()
+            start = datetime(first.year, first.month, 1, tzinfo=_SANTIAGO)
+            next_start = datetime(following.year, following.month, following.day, tzinfo=_SANTIAGO)
+            if exclusive: return next_start.astimezone(timezone.utc)
+            inclusive_end = next_start - timedelta(milliseconds=1)
+            return start.isoformat(), inclusive_end.isoformat()
         except (ValueError, TypeError): raise MercadoFinanceReaderError("invalid_month") from None
 
     def _get(self, run: Mapping[str, str], path: str, params: Mapping[str, Any] | None = None) -> Any:
         url = _ROOT + path + ("?" + urlencode(params) if params else "")
-        response = self._transport.request("GET", url, headers={"Authorization": f"Bearer {run['token']}", "Accept": "application/json"}, body_bytes=None, timeout_seconds=45)
+        elapsed = monotonic() - run["started"]
+        if elapsed >= _MAX_SECONDS or run["calls"] >= _MAX_CALLS:
+            raise MercadoFinanceReaderError("finance_read_budget_exceeded")
+        run["calls"] += 1
+        response = self._transport.request("GET", url, headers={"Authorization": f"Bearer {run['token']}", "Accept": "application/json"}, body_bytes=None, timeout_seconds=min(45.0, _MAX_SECONDS - elapsed))
         status = getattr(response, "status", None)
         if status != 200: raise MercadoFinanceReaderError("upstream_error", http_status=status)
         body = getattr(response, "body_bytes", None)
@@ -154,55 +176,65 @@ class MercadoFinanceReader:
             return format(n, "f")
         except (InvalidOperation, ValueError): return None
 
+    @staticmethod
+    def _parse_datetime(value: Any) -> datetime | None:
+        if not isinstance(value, str): return None
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return dt.astimezone(timezone.utc) if dt.tzinfo else None
+        except ValueError: return None
+
     @classmethod
     def _order(cls, row: Mapping[str, Any], account_key: str) -> dict[str, Any]:
         oid = _scalar_id(row.get("id")); currency = row.get("currency_id")
         if not oid: raise MercadoFinanceReaderError("invalid_order")
         issues = []
-        if currency != "CLP": issues.append({"code": "unsupported_currency", "message": "订单币种不是 CLP", "count": 1})
         items=[]
-        for line in row.get("order_items", []):
+        lines = row.get("order_items")
+        if not isinstance(lines, list) or not lines: raise MercadoFinanceReaderError("invalid_order_items")
+        for line in lines:
             item=line.get("item") if isinstance(line, Mapping) else None
-            if not isinstance(item, Mapping) or not cls._money(line.get("unit_price")):
+            price = cls._money(line.get("unit_price")) if isinstance(line, Mapping) else None
+            qty = cls._integer(line.get("quantity")) if isinstance(line, Mapping) else None
+            item_id = _scalar_id(item.get("id")) if isinstance(item, Mapping) else None
+            if not isinstance(item, Mapping) or not item_id or price is None or Decimal(price) < 0 or qty is None or qty <= 0:
                 raise MercadoFinanceReaderError("invalid_order_item")
-            items.append({"item_id":_scalar_id(item.get("id")),"variation_id":_scalar_id(item.get("variation_id")),"title":_text(item.get("title")),"quantity":cls._integer(line.get("quantity")),"unit_price":cls._money(line.get("unit_price"))})
-        gross = sum((Decimal(item["unit_price"]) * item["quantity"] for item in items if item["quantity"] is not None), Decimal(0))
+            items.append({"item_id":item_id,"variation_id":_scalar_id(item.get("variation_id")),"title":_text(item.get("title")),"quantity":qty,"unit_price":price})
+        item_gross = sum((Decimal(item["unit_price"]) * item["quantity"] for item in items), Decimal(0))
+        gross = item_gross
         payment_list = row.get("payments") if isinstance(row.get("payments"), list) else []
-        paid = [p for p in payment_list if isinstance(p, Mapping) and p.get("status") == "approved"]
-        refunded_old_with_replacement = (len(payment_list) > 1
-            and any(isinstance(p, Mapping) and Decimal(cls._money(p.get("transaction_amount_refunded", "0")) or "0") > 0 for p in payment_list)
-            and any(isinstance(p, Mapping) and p.get("status") == "approved" for p in payment_list))
-        refunds = [cls._money(p.get("transaction_amount_refunded", "0")) for p in paid]
-        shipping = [cls._money(p.get("shipping_cost", "0")) for p in paid]
-        refund = Decimal(0)
-        if refunded_old_with_replacement:
-            refund = None
-        elif row.get("status") in ("cancelled", "refunded") and len(payment_list) == 1 and isinstance(payment_list[0], Mapping):
-            refunded_value = cls._money(payment_list[0].get("transaction_amount_refunded", "0"))
-            transaction_value = cls._money(payment_list[0].get("transaction_amount"))
-            refund = gross if refunded_value is not None and transaction_value is not None and Decimal(refunded_value) >= Decimal(transaction_value) else None
-        elif len(paid) == 1 and refunds[0] is not None and shipping[0] is not None:
-            refund = Decimal(refunds[0])
-            if refund > 0 and refund >= Decimal(shipping[0]):
-                refund -= Decimal(shipping[0])
-            if refund > gross:
-                refund = None
-        elif row.get("status") in ("cancelled", "refunded") and paid and all(p.get("status") not in ("approved", "refunded") for p in payment_list):
-            refund = gross
-        else:
-            refund = None
+        valid_payments = [p for p in payment_list if isinstance(p, Mapping)]
+        if len(valid_payments) != len(payment_list): raise MercadoFinanceReaderError("invalid_payment")
+        if any(p.get("currency_id", currency) != "CLP" for p in valid_payments): currency = "unsupported"
+        successes = [p for p in valid_payments if p.get("status") in ("approved", "refunded")]
+        refund = None
+        unpaid_cancel = not successes and row.get("status") in ("cancelled", "payment_required", "pending")
+        if unpaid_cancel:
+            # No approved/refunded payment is platform evidence that payment never settled.
+            refund = Decimal(0)
+            gross = Decimal(0)
+        elif len(successes) == 1:
+            payment = successes[0]
+            transaction = cls._money(payment.get("transaction_amount"))
+            refunded = cls._money(payment.get("transaction_amount_refunded", "0"))
+            shipping = cls._money(payment.get("shipping_cost", "0"))
+            if any(v is None or Decimal(v) < 0 for v in (transaction, refunded, shipping)):
+                raise MercadoFinanceReaderError("invalid_payment_amount")
+            if payment.get("status") == "refunded" and Decimal(refunded) >= Decimal(transaction) and row.get("status") in ("cancelled", "refunded"):
+                refund = gross
+            elif Decimal(refunded) == 0 and row.get("status") not in ("cancelled", "refunded"):
+                refund = Decimal(0)
+            elif Decimal(refunded) > 0 and Decimal(shipping) == 0 and Decimal(refunded) <= gross:
+                refund = Decimal(refunded)
+            # Partial refunds with shipping, ambiguous payment states, or inconsistent values remain unknown.
         if refund is None:
             issues.append({"code": "refund_amount_unknown", "message": "无法安全区分退款商品金额与运费", "count": 1})
         total_amount = cls._money(row.get("total_amount"))
-        gross_known = currency == "CLP" and total_amount is not None and Decimal(total_amount) == gross
+        gross_known = (currency == "CLP" and total_amount is not None and Decimal(total_amount) >= 0
+                       and Decimal(total_amount) == item_gross and (unpaid_cancel or bool(successes)))
         if not gross_known:
             issues.append({"code":"order_total_mismatch","message":"商品行合计与平台 total_amount 不一致", "count":1})
-        elif refund is None:
-            # A previously refunded payment plus a replacement payment cannot be netted safely.
-            has_replacement = len(payment_list) > 1 and any(isinstance(p, Mapping) and p.get("status") == "approved" for p in payment_list)
-            if not has_replacement and not any(isinstance(p, Mapping) and Decimal(cls._money(p.get("transaction_amount_refunded", "0")) or "0") > 0 for p in payment_list):
-                refund = Decimal(0)
-        return {"order_id":oid,"account_key":account_key,"occurred_at":_text(row.get("date_created")) or None,"status":_text(row.get("status")),"currency":"CLP","gross_amount":format(gross,"f") if gross_known else None,"refund_amount":format(refund,"f") if refund is not None else None,"items":items,"issues":issues}
+        return {"order_id":oid,"account_key":account_key,"occurred_at":_text(row.get("date_created")) or None,"status":_text(row.get("status")),"currency":"CLP","gross_amount":format(gross if not unpaid_cancel else Decimal(0),"f") if gross_known else None,"refund_amount":format(refund,"f") if refund is not None else None,"items":items,"issues":issues}
 
     @classmethod
     def _charge(cls, row: Any, doc_type: str) -> dict[str, Any]:
@@ -210,17 +242,23 @@ class MercadoFinanceReader:
         info=row.get("charge_info") if isinstance(row.get("charge_info"), Mapping) else {}
         did=_scalar_id(info.get("detail_id")) or _scalar_id(row.get("id")); kind=info.get("detail_type")
         amount=cls._money(info.get("detail_amount"))
-        if not did or kind not in ("CHARGE","BONUS") or amount is None: raise MercadoFinanceReaderError("invalid_billing_row")
+        currency_info = row.get("currency_info") if isinstance(row.get("currency_info"), Mapping) else {}
+        if not did or kind not in ("CHARGE","BONUS") or amount is None or Decimal(amount) < 0 or currency_info.get("currency_id") != "CLP": raise MercadoFinanceReaderError("invalid_billing_row")
         signed=Decimal(amount) * (1 if kind=="CHARGE" else -1)
         subtype=_text(info.get("detail_sub_type"))
         categories={"SHIPPING":"shipping","CV":"commission","BV":"commission"}
         typ=categories.get(subtype.upper(),"unclassified") if subtype else "unclassified"
         sales=row.get("sales_info") if isinstance(row.get("sales_info"),list) else []
         issues = ([{"code":"unknown_charge_subtype","message":"账单费用类型待核查: " + (subtype or "(empty)"),"count":1}] if typ == "unclassified" else [])
-        return {"detail_id":did,"document_type":doc_type,"type":kind,"sub_type":subtype,"category":typ,"amount":format(signed,"f"),"order_ids":sorted({_scalar_id(s.get("order_id")) for s in sales if isinstance(s,Mapping) and _scalar_id(s.get("order_id"))}),"occurred_at":_text(row.get("date_created")) or None,"description":_text(info.get("detail_sub_type")),"document_id":_scalar_id((row.get("document_info") or {}).get("document_id")) if isinstance(row.get("document_info"), Mapping) else None,"associated_id":_scalar_id(info.get("charge_bonified_id")),"issues":issues}
+        return {"detail_id":did,"document_type":doc_type,"type":kind,"sub_type":subtype,"category":typ,"amount":format(signed,"f"),"order_ids":sorted({_scalar_id(s.get("order_id")) for s in sales if isinstance(s,Mapping) and _scalar_id(s.get("order_id"))}),"occurred_at":_text(info.get("creation_date_time")) or None,"description":_text(info.get("detail_sub_type")),"document_id":_scalar_id((row.get("document_info") or {}).get("document_id")) if isinstance(row.get("document_info"), Mapping) else None,"associated_id":_scalar_id(info.get("charge_bonified_id")),"issues":issues}
 
     @classmethod
     def _check_summary(cls, result: dict[str, Any]) -> None:
         if any(result["summary"][k] is None for k in ("charges","bonuses","total")): raise MercadoFinanceReaderError("invalid_billing_summary")
         detail=sum((Decimal(c["amount"]) for c in result["charges"]), Decimal(0))
-        if detail != Decimal(result["summary"]["total"]): raise MercadoFinanceReaderError("billing_summary_mismatch")
+        charge_total=sum((Decimal(c["amount"]) for c in result["charges"] if c["type"]=="CHARGE"), Decimal(0))
+        bonus_total=sum((-Decimal(c["amount"]) for c in result["charges"] if c["type"]=="BONUS"), Decimal(0))
+        if (detail != Decimal(result["summary"]["total"])
+            or charge_total != Decimal(result["summary"]["charges"])
+            or bonus_total != Decimal(result["summary"]["bonuses"])):
+            raise MercadoFinanceReaderError("billing_summary_mismatch")
