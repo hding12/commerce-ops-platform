@@ -72,6 +72,7 @@ export function visibleWorkspaceLinks(capabilities: WorkspaceCapabilities, role:
   return WORKSPACE_LINKS.filter((item) => {
     if (item.capability && !capabilities[item.capability]) return false;
     if (item.to === "/sales" && role === "viewer") return false;
+    if (item.to === "/finance" && role === "viewer") return false;
     return true;
   });
 }

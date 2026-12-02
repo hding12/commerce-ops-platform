@@ -102,7 +102,7 @@ describe("WorkspaceNavigation", () => {
   it("reads only explicit server capability markers and defaults missing flags to false", () => {
     setIdentity("editor");
     document.head.insertAdjacentHTML("beforeend", '<meta name="app-sales-enabled" content="1"><meta name="app-promotions-enabled" content="0"><meta name="app-catalog-enabled" content="1"><meta name="app-intake-enabled" content="0"><meta name="app-channel-enabled" content="1">');
-    expect(readWorkspaceCapabilities()).toEqual({ catalog: true, intake: false, channel: true, sales: true, promotions: false, ads: false });
+    expect(readWorkspaceCapabilities()).toEqual({ catalog: true, intake: false, channel: true, sales: true, promotions: false, ads: false, finance: false });
   });
 
   it("does not expose a publication shortcut without product context", () => {
