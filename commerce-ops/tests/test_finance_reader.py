@@ -18,7 +18,8 @@ def test_charge_bonus_sign_and_unknown_category_preserve_label():
         "detail_id": "9", "detail_type": "BONUS", "detail_sub_type": "FUTURE_FEE",
         "detail_amount": "4.50"}, "sales_info": [{"order_id": "7"}]}, "CREDIT_NOTE")
     assert charge["amount"] == "-4.50"
-    assert charge["category"] == "other"
+    assert charge["category"] == "unclassified"
+    assert charge["issues"][0]["code"] == "unknown_charge_subtype"
     assert charge["sub_type"] == "FUTURE_FEE"
     assert charge["order_ids"] == ["7"]
 
@@ -33,7 +34,7 @@ def test_order_projection_does_not_return_buyer_pii_or_float_money():
 
 def test_partial_http_response_is_never_treated_as_complete():
     class Tokens:
-        def token_for(self, ref): return {"access_token": "fake", "owner_id": "1"}
+        def token_for(self, ref): return "fake"
     class Transport:
         def request(self, method, url, **kwargs):
             return SimpleNamespace(status=206, body_bytes=b'{"id":1,"site_id":"MLC"}')
@@ -41,3 +42,53 @@ def test_partial_http_response_is_never_treated_as_complete():
     with pytest.raises(MercadoFinanceReaderError) as exc:
         reader._get({"token": "fake"}, "/users/me")
     assert exc.value.http_status == 206
+
+
+def test_fetch_month_uses_summary_shape_last_id_and_normal_order_money():
+    import json
+    from urllib.parse import urlsplit, parse_qs
+
+    order = {"id": 11, "seller_id": 1, "currency_id": "CLP", "total_amount": "20",
+        "date_created": "2026-02-10T12:00:00Z", "status": "paid",
+        "order_items": [{"item": {"id": "MLC1", "title": "Top"}, "unit_price": "10", "quantity": 2}],
+        "payments": [{"status": "approved", "transaction_amount": "20", "transaction_amount_refunded": "0", "shipping_cost": "0"}]}
+    detail = {"id": "detail-1", "charge_info": {"detail_id": "detail-1", "detail_type": "CHARGE",
+        "detail_sub_type": "SHIPPING", "detail_amount": "3"}, "sales_info": [{"order_id": 11}]}
+    responses = [
+        {"id": 1, "site_id": "MLC"},
+        {"results": [order], "paging": {"total": 1, "offset": 0}},
+        {"bill_includes": {"charges": [{"type": "CHARGE", "label": "shipping", "amount": "3"}],
+            "bonuses": [], "total_amount": "3"}},
+        {"results": [detail], "last_id": "cursor-next"},
+        {"results": [], "last_id": "cursor-next"},
+        {"results": [detail], "last_id": "cursor-next"},
+        {"results": [], "last_id": "cursor-next"},
+    ]
+
+    class Tokens:
+        def token_for(self, ref): return "fake"
+    class Transport:
+        def __init__(self): self.calls=[]
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url))
+            return SimpleNamespace(status=200, body_bytes=json.dumps(responses.pop(0)).encode())
+    transport=Transport()
+    account=SimpleNamespace(channel="mercado_libre",status="enabled",config_profile={"site_id":"MLC"},credential_ref="fake-ref",channel_account_key="acct")
+    snapshot=MercadoFinanceReader(Tokens(), transport).fetch_month(account,"2026-02")
+    assert snapshot["orders"][0]["gross_amount"] == "20"
+    assert snapshot["orders"][0]["refund_amount"] == "0"
+    assert snapshot["charges"][0]["amount"] == "3"
+    assert len(snapshot["charges"]) == 1  # Same detail id in BILL and CREDIT_NOTE is counted once.
+    bill_urls=[url for _,url in transport.calls if "group/ML/details" in url]
+    assert [parse_qs(urlsplit(url).query)["from_id"][0] for url in bill_urls] == ["0","cursor-next","0","cursor-next"]
+
+
+def test_refunded_old_payment_with_replacement_is_unknown():
+    order = {"id": 11, "currency_id": "CLP", "total_amount": "20", "status": "paid",
+        "order_items": [{"item": {"id": "MLC1"}, "unit_price": "10", "quantity": 2}],
+        "payments": [{"status": "refunded", "transaction_amount": "20", "transaction_amount_refunded": "20", "shipping_cost": "0"},
+                     {"status": "approved", "transaction_amount": "20", "transaction_amount_refunded": "0", "shipping_cost": "0"}]}
+    projected=MercadoFinanceReader._order(order,"acct")
+    assert projected["gross_amount"] == "20"
+    assert projected["refund_amount"] is None
+    assert projected["issues"][0]["code"] == "refund_amount_unknown"

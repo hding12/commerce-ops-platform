@@ -7,9 +7,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Mapping
 from urllib.parse import urlencode
 
-from commerce_ops.infrastructure.sales.mercado_reader import (
-    _ROOT, _scalar_id, _text, MercadoSalesReaderError,
-)
+from commerce_ops.infrastructure.sales.mercado_reader import _ROOT, _scalar_id, _text
 
 _PAGE = 1000
 _MAX_PAGES = 100
@@ -87,18 +85,31 @@ class MercadoFinanceReader:
                 for row in rows:
                     charge = self._charge(row, doc_type)
                     prior = charges.get(charge["detail_id"])
-                    if prior is not None and prior != charge: raise MercadoFinanceReaderError("conflicting_charge_duplicate")
-                    charges[charge["detail_id"]] = charge
-                next_id = _scalar_id(rows[-1].get("id")) if isinstance(rows[-1], Mapping) else None
+                    if prior is not None:
+                        comparable_prior = {k:v for k,v in prior.items() if k != "document_type"}
+                        comparable_charge = {k:v for k,v in charge.items() if k != "document_type"}
+                        if comparable_prior != comparable_charge: raise MercadoFinanceReaderError("conflicting_charge_duplicate")
+                    else:
+                        charges[charge["detail_id"]] = charge
+                next_id = _scalar_id(page.get("last_id"))
                 if next_id is None or next_id == from_id: raise MercadoFinanceReaderError("invalid_billing_cursor")
                 from_id = next_id
             else: raise MercadoFinanceReaderError("billing_page_limit_exceeded")
 
-        sums = summary.get("summary") if isinstance(summary.get("summary"), Mapping) else summary
+        includes = summary.get("bill_includes")
+        if not isinstance(includes, Mapping): raise MercadoFinanceReaderError("invalid_billing_summary")
+        sums = {}
+        for key in ("charges", "bonuses"):
+            values = includes.get(key)
+            if not isinstance(values, list): raise MercadoFinanceReaderError("invalid_billing_summary")
+            sums[key] = sum((Decimal(v) for entry in values if isinstance(entry, Mapping)
+                              if (v := self._money(entry.get("amount"))) is not None), Decimal(0))
+        sums["total"] = self._money(includes.get("total_amount"))
+        issues = [issue for charge in charges.values() for issue in charge.pop("issues", [])]
         result = {"account_key": account.channel_account_key, "month": month, "currency": "CLP",
             "orders": sorted(orders.values(), key=lambda o: o["order_id"]), "charges": sorted(charges.values(), key=lambda c: c["detail_id"]),
             "summary": {"charges": self._money(sums.get("charges")), "bonuses": self._money(sums.get("bonuses")), "total": self._money(sums.get("total"))},
-            "source_issues": [], "complete": True, "fetched_at": self._clock().isoformat()}
+            "source_issues": issues, "complete": True, "fetched_at": self._clock().isoformat()}
         self._check_summary(result)
         return result
 
@@ -155,7 +166,43 @@ class MercadoFinanceReader:
             if not isinstance(item, Mapping) or not cls._money(line.get("unit_price")):
                 raise MercadoFinanceReaderError("invalid_order_item")
             items.append({"item_id":_scalar_id(item.get("id")),"variation_id":_scalar_id(item.get("variation_id")),"title":_text(item.get("title")),"quantity":cls._integer(line.get("quantity")),"unit_price":cls._money(line.get("unit_price"))})
-        return {"order_id":oid,"account_key":account_key,"occurred_at":_text(row.get("date_created")) or None,"status":_text(row.get("status")),"currency":"CLP","gross_amount":None,"refund_amount":None,"items":items,"issues":issues}
+        gross = sum((Decimal(item["unit_price"]) * item["quantity"] for item in items if item["quantity"] is not None), Decimal(0))
+        payment_list = row.get("payments") if isinstance(row.get("payments"), list) else []
+        paid = [p for p in payment_list if isinstance(p, Mapping) and p.get("status") == "approved"]
+        refunded_old_with_replacement = (len(payment_list) > 1
+            and any(isinstance(p, Mapping) and Decimal(cls._money(p.get("transaction_amount_refunded", "0")) or "0") > 0 for p in payment_list)
+            and any(isinstance(p, Mapping) and p.get("status") == "approved" for p in payment_list))
+        refunds = [cls._money(p.get("transaction_amount_refunded", "0")) for p in paid]
+        shipping = [cls._money(p.get("shipping_cost", "0")) for p in paid]
+        refund = Decimal(0)
+        if refunded_old_with_replacement:
+            refund = None
+        elif row.get("status") in ("cancelled", "refunded") and len(payment_list) == 1 and isinstance(payment_list[0], Mapping):
+            refunded_value = cls._money(payment_list[0].get("transaction_amount_refunded", "0"))
+            transaction_value = cls._money(payment_list[0].get("transaction_amount"))
+            refund = gross if refunded_value is not None and transaction_value is not None and Decimal(refunded_value) >= Decimal(transaction_value) else None
+        elif len(paid) == 1 and refunds[0] is not None and shipping[0] is not None:
+            refund = Decimal(refunds[0])
+            if refund > 0 and refund >= Decimal(shipping[0]):
+                refund -= Decimal(shipping[0])
+            if refund > gross:
+                refund = None
+        elif row.get("status") in ("cancelled", "refunded") and paid and all(p.get("status") not in ("approved", "refunded") for p in payment_list):
+            refund = gross
+        else:
+            refund = None
+        if refund is None:
+            issues.append({"code": "refund_amount_unknown", "message": "无法安全区分退款商品金额与运费", "count": 1})
+        total_amount = cls._money(row.get("total_amount"))
+        gross_known = currency == "CLP" and total_amount is not None and Decimal(total_amount) == gross
+        if not gross_known:
+            issues.append({"code":"order_total_mismatch","message":"商品行合计与平台 total_amount 不一致", "count":1})
+        elif refund is None:
+            # A previously refunded payment plus a replacement payment cannot be netted safely.
+            has_replacement = len(payment_list) > 1 and any(isinstance(p, Mapping) and p.get("status") == "approved" for p in payment_list)
+            if not has_replacement and not any(isinstance(p, Mapping) and Decimal(cls._money(p.get("transaction_amount_refunded", "0")) or "0") > 0 for p in payment_list):
+                refund = Decimal(0)
+        return {"order_id":oid,"account_key":account_key,"occurred_at":_text(row.get("date_created")) or None,"status":_text(row.get("status")),"currency":"CLP","gross_amount":format(gross,"f") if gross_known else None,"refund_amount":format(refund,"f") if refund is not None else None,"items":items,"issues":issues}
 
     @classmethod
     def _charge(cls, row: Any, doc_type: str) -> dict[str, Any]:
@@ -166,10 +213,11 @@ class MercadoFinanceReader:
         if not did or kind not in ("CHARGE","BONUS") or amount is None: raise MercadoFinanceReaderError("invalid_billing_row")
         signed=Decimal(amount) * (1 if kind=="CHARGE" else -1)
         subtype=_text(info.get("detail_sub_type"))
-        categories={"SHIPPING":"shipping","COMMISSION":"commission","ADS":"ads"}
-        typ=categories.get(subtype.upper(),"other") if subtype else "unclassified"
+        categories={"SHIPPING":"shipping","CV":"commission","BV":"commission"}
+        typ=categories.get(subtype.upper(),"unclassified") if subtype else "unclassified"
         sales=row.get("sales_info") if isinstance(row.get("sales_info"),list) else []
-        return {"detail_id":did,"document_type":doc_type,"type":kind,"sub_type":subtype,"category":typ,"amount":format(signed,"f"),"order_ids":sorted({_scalar_id(s.get("order_id")) for s in sales if isinstance(s,Mapping) and _scalar_id(s.get("order_id"))}),"occurred_at":_text(row.get("date_created")) or None,"description":_text(info.get("detail_sub_type")),"document_id":_scalar_id(row.get("document_id")),"associated_id":_scalar_id(info.get("charge_bonified_id"))}
+        issues = ([{"code":"unknown_charge_subtype","message":"账单费用类型待核查: " + (subtype or "(empty)"),"count":1}] if typ == "unclassified" else [])
+        return {"detail_id":did,"document_type":doc_type,"type":kind,"sub_type":subtype,"category":typ,"amount":format(signed,"f"),"order_ids":sorted({_scalar_id(s.get("order_id")) for s in sales if isinstance(s,Mapping) and _scalar_id(s.get("order_id"))}),"occurred_at":_text(row.get("date_created")) or None,"description":_text(info.get("detail_sub_type")),"document_id":_scalar_id((row.get("document_info") or {}).get("document_id")) if isinstance(row.get("document_info"), Mapping) else None,"associated_id":_scalar_id(info.get("charge_bonified_id")),"issues":issues}
 
     @classmethod
     def _check_summary(cls, result: dict[str, Any]) -> None:
