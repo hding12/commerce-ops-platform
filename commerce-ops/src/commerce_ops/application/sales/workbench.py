@@ -8,13 +8,59 @@ from typing import Any, Callable
 from commerce_ops.application.contracts import ExecutionContext
 from commerce_ops.application.contracts.dto import utc_now
 from commerce_ops.application.channel.accounts import Channel, ChannelAccountStatus
-from commerce_ops.application.contracts.errors import InvalidArgumentError, NotFoundError, PermissionDeniedError
+from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError, NotFoundError, PermissionDeniedError
 
 
 class SalesWorkbenchService:
     def __init__(self, *, accounts: object, sales_service: object, repository: object,
-                 clock: Callable[[], datetime] = utc_now) -> None:
+                 paris_label_reader: object | None = None, clock: Callable[[], datetime] = utc_now) -> None:
         self._accounts, self._sales, self._repo, self._clock = accounts, sales_service, repository, clock
+        self._paris_label_reader = paris_label_reader
+
+    def paris_labels(self, context: ExecutionContext, account_key: str, suborder_numbers: list[str]) -> bytes:
+        if context.source.value != "web" or context.actor.startswith("machine:"):
+            raise PermissionDeniedError("Shipment labels are browser only")
+        account = self._accounts.get_account(account_key)
+        if account is None or account.status is not ChannelAccountStatus.ENABLED or account.channel is not Channel.PARIS:
+            raise NotFoundError("Paris Sales account was not found")
+        self._sales._require_identity(context, "labels", account_key)
+        if not callable(getattr(self._paris_label_reader, "download_labels", None)):
+            raise InvalidArgumentError("Paris labels are not configured")
+        if (not isinstance(suborder_numbers, list) or not 1 <= len(suborder_numbers) <= 50
+                or any(not isinstance(value, str) or not value for value in suborder_numbers)):
+            raise InvalidArgumentError("Select between 1 and 50 sub-orders")
+        if len(set(suborder_numbers)) != len(suborder_numbers):
+            raise InvalidArgumentError("Sub-order numbers must be unique")
+        if not self._repo.has_paris_suborders(account_key, suborder_numbers):
+            raise NotFoundError("A selected sub-order is not linked to this account")
+        self._sales._write_gate.require_write_allowed(context, "sales.labels.download")
+        self._sales._require_identity(context, "labels", account_key)
+        now = self._clock()
+        try:
+            archive = self._paris_label_reader.download_labels(account, suborder_numbers)
+            current = self._accounts.get_account(account_key)
+            if (current is None or current.status is not ChannelAccountStatus.ENABLED
+                    or current.channel is not Channel.PARIS):
+                raise NotFoundError("Paris Sales account was not found")
+            self._sales._require_identity(context, "labels", account_key)
+            event = self._sales._label_event(context, account_key, suborder_numbers, True, now)
+            self._sales._store.record_label_event(context, account_key, suborder_numbers, True, now, event,
+                                                   write_gate=self._sales._write_gate)
+        except Exception as exc:
+            try:
+                event = self._sales._label_event(context, account_key, suborder_numbers, False, now)
+                self._sales._store.record_label_event(context, account_key, suborder_numbers, False, now, event,
+                                                       write_gate=self._sales._write_gate)
+            except Exception:
+                pass
+            if isinstance(exc, (InvalidArgumentError, InvalidStateError, NotFoundError, PermissionDeniedError)):
+                raise
+            code = getattr(exc, "code", None)
+            allowed = {"label_download_failed", "label_download_unknown", "invalid_label_response",
+                       "invalid_suborder_numbers", "invalid_credentials"}
+            raise InvalidStateError("Paris 面单下载未完成；若请求结果未知，请先核对平台状态再重试。",
+                                    details={"reason": code if code in allowed else "label_download_failed"}) from None
+        return archive
 
     def _accounts_for(self, context: ExecutionContext, channel: str | None = None,
                       account_key: str | None = None) -> list[dict[str, str]]:

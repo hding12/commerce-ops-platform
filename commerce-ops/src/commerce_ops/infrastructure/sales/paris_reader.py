@@ -1,8 +1,8 @@
-"""Read-only Paris sub-order reader.
+"""Paris Sales reader and explicitly requested label download client.
 
-The current public contract documents GET /v3/sub-orders with seller and
-updated-time filters. Status IDs are deliberately retained as opaque values
-until an authoritative mapping is verified; this module never infers a status.
+Sub-order synchronization uses GET /v3/sub-orders. Label retrieval is the
+single explicit POST /v2/label/download path; it must never be retried blindly.
+Status IDs remain opaque until an authoritative mapping is verified.
 """
 from __future__ import annotations
 
@@ -10,6 +10,10 @@ import json
 import re
 import socket
 import ssl
+import base64
+import binascii
+import io
+import zipfile
 from collections.abc import Mapping
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -41,15 +45,18 @@ class _Exchange:
 
 
 class ParisSalesTransport:
-    """Bounded, fixed-origin GET transport; credentials never follow redirects."""
+    """Bounded fixed-origin Sales transport; credentials never follow redirects."""
 
     def request(self, method: str, url: str, *, headers: Mapping[str, str],
                 body_bytes: bytes | None, timeout_seconds: float | None = None) -> _Exchange:
         parsed = urlsplit(url)
-        if (method != "GET" or body_bytes is not None or parsed.scheme != "https"
+        allowed = (method == "GET" and body_bytes is None
+                   or method == "POST" and parsed.path == "/v2/label/download"
+                   and parsed.query == "" and isinstance(body_bytes, bytes))
+        if (not allowed or parsed.scheme != "https"
                 or parsed.netloc != "api-developers.ecomm.cencosud.com" or parsed.fragment):
             raise ParisSalesReaderError("invalid_sales_request")
-        request = Request(url, method="GET", headers=dict(headers))
+        request = Request(url, data=body_bytes, method=method, headers=dict(headers))
         try:
             with build_opener(_NoRedirect()).open(request, timeout=timeout_seconds or 15.0) as response:
                 body = response.read(_MAX_BODY + 1)
@@ -71,6 +78,71 @@ class ParisSalesReader:
         if not callable(seller_provider) or not callable(getattr(transport, "request", None)):
             raise TypeError("seller_provider and transport are required")
         self._tokens, self._seller, self._transport = token_provider, seller_provider, transport
+
+    def download_labels(self, account: object, suborder_numbers: list[str]) -> bytes:
+        """Download the official ZIP for explicitly selected, locally verified sub-orders."""
+        if (not isinstance(suborder_numbers, list) or not 1 <= len(suborder_numbers) <= 50
+                or any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,200}", value)
+                       for value in suborder_numbers) or len(set(suborder_numbers)) != len(suborder_numbers)):
+            raise ParisSalesReaderError("invalid_suborder_numbers")
+        token = self._tokens.token_for(account)
+        if not isinstance(token, str) or not token or "\r" in token or "\n" in token:
+            raise ParisSalesReaderError("invalid_credentials")
+        url = _ROOT + "/v2/label/download"
+        body = json.dumps({"subOrderNumbers": suborder_numbers}, separators=(",", ":")).encode()
+        try:
+            reply = self._transport.request("POST", url, headers={"Accept":"application/json",
+                "Content-Type":"application/json", "Authorization":f"Bearer {token}"},
+                body_bytes=body, timeout_seconds=30.0)
+        except ParisSalesReaderError as exc:
+            if exc.status is not None and exc.status < 500:
+                raise ParisSalesReaderError("label_download_failed", exc.status) from None
+            raise ParisSalesReaderError("label_download_unknown") from None
+        except Exception:
+            raise ParisSalesReaderError("label_download_unknown") from None
+        raw = getattr(reply, "body_bytes", None)
+        status = getattr(reply, "status", None)
+        if status != 200:
+            if isinstance(status, int) and status >= 500:
+                raise ParisSalesReaderError("label_download_unknown", status)
+            raise ParisSalesReaderError("label_download_failed", status if isinstance(status, int) else None)
+        if not isinstance(raw, bytes) or len(raw) > _MAX_BODY:
+            raise ParisSalesReaderError("label_download_failed")
+        try:
+            payload = json.loads(raw)
+            encoded = payload["data"]
+            ids = payload["labelIds"]
+            if (not isinstance(payload, Mapping) or not isinstance(encoded, str) or not isinstance(ids, list)
+                    or not ids or any(not isinstance(value, str) or not value for value in ids)):
+                raise ValueError
+            archive = base64.b64decode(encoded, validate=True)
+        except (ValueError, TypeError, KeyError, UnicodeDecodeError, json.JSONDecodeError, binascii.Error):
+            raise ParisSalesReaderError("invalid_label_response") from None
+        if not archive.startswith(b"PK\x03\x04") or len(archive) > _MAX_BODY:
+            raise ParisSalesReaderError("invalid_label_response")
+        try:
+            with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+                files = zf.infolist()
+                if not files or len(files) > 50 or sum(x.file_size for x in files) > 50 * 1024 * 1024:
+                    raise ValueError
+                seen_names: set[str] = set()
+                total = 0
+                for info in files:
+                    name = info.filename
+                    parts = name.replace("\\", "/").split("/")
+                    if (info.is_dir() or info.file_size > 10 * 1024 * 1024 or ".." in parts
+                            or name.startswith(("/", "\\")) or ":" in name or "\\" in name
+                            or not name.lower().endswith(".pdf") or name in seen_names
+                            or (info.external_attr >> 16) & 0o170000 == 0o120000):
+                        raise ValueError
+                    seen_names.add(name)
+                    total += info.file_size
+                    if total > 50 * 1024 * 1024: raise ValueError
+                    content = zf.read(info)  # Full read verifies CRC and detects truncation.
+                    if not content.startswith(b"%PDF-") or len(content) != info.file_size: raise ValueError
+        except (zipfile.BadZipFile, RuntimeError, ValueError, OSError, EOFError, NotImplementedError):
+            raise ParisSalesReaderError("invalid_label_response") from None
+        return archive
 
     def fetch_suborders(self, account: object, *, offset: int = 0, limit: int = 50,
                         updated_since: str | None = None, updated_until: str | None = None) -> dict[str, Any]:

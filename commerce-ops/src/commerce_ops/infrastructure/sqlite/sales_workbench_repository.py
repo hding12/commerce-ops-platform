@@ -17,6 +17,20 @@ class SQLiteSalesWorkbenchRepository:
         self._database = database
         self._sales_repository = SQLiteSalesRepository(database)
 
+    def has_paris_suborders(self, account_key: str, suborder_numbers: Sequence[str]) -> bool:
+        conn = self._database.connect()
+        try:
+            columns = self._columns(conn, "paris_sales_suborders")
+            category_sql = self._paris_category_sql(columns)
+            rows = conn.execute(
+                f"SELECT suborder_number,{category_sql},remote_suborder_id FROM paris_sales_suborders WHERE account_key=? AND suborder_number IN (" +
+                ",".join("?" for _ in suborder_numbers) + ")", [account_key, *suborder_numbers]).fetchall()
+            if len(rows) != len(suborder_numbers) or {row[0] for row in rows} != set(suborder_numbers):
+                return False
+            return all(row[1] == "needs_action" and isinstance(row[2], str) and row[2] for row in rows)
+        finally:
+            conn.close()
+
     @staticmethod
     def _columns(conn: object, table: str) -> set[str]:
         return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}

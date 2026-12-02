@@ -63,6 +63,27 @@ def test_query_merges_paris_suborders_by_order_identity_and_paginates_globally(t
     assert repo.paris_sync_state("pa")["status"]=="complete"
 
 
+def test_paris_label_eligibility_checks_real_local_account_status_and_ambiguity(tmp_path):
+    db=SQLiteDatabase(tmp_path/"paris-labels.db")
+    conn=db.connect()
+    try:
+        conn.executescript("""
+        CREATE TABLE paris_sales_suborders(account_key TEXT,origin_order_number TEXT,suborder_number TEXT,remote_suborder_id TEXT,bocbol_order_id TEXT,status_raw TEXT,status_mapping TEXT,status_category TEXT,status_label TEXT,status_description TEXT,dispatch_date TEXT,effective_dispatch_date TEXT,effective_manifest_date TEXT,created_at TEXT,updated_at TEXT,items_json TEXT,fetched_at TEXT);
+        INSERT INTO paris_sales_suborders(account_key,suborder_number,remote_suborder_id,status_category,status_mapping,status_label) VALUES('pa','S-ready','remote-1','needs_action','legacy_v1','ready_to_ship');
+        INSERT INTO paris_sales_suborders(account_key,suborder_number,remote_suborder_id,status_category,status_mapping,status_label) VALUES('pa','S-cancelled','remote-2','cancelled','unverified','cancelled');
+        INSERT INTO paris_sales_suborders(account_key,suborder_number,remote_suborder_id,status_category,status_mapping,status_label) VALUES('other','S-hidden','remote-3','needs_action','legacy_v1','ready_to_ship');
+        INSERT INTO paris_sales_suborders(account_key,suborder_number,remote_suborder_id,status_category,status_mapping,status_label) VALUES('pa','S-duplicate','remote-4','needs_action','legacy_v1','ready_to_ship');
+        INSERT INTO paris_sales_suborders(account_key,suborder_number,remote_suborder_id,status_category,status_mapping,status_label) VALUES('pa','S-duplicate','remote-5','needs_action','legacy_v1','ready_to_ship');
+        """)
+    finally:
+        conn.close()
+    repo=SQLiteSalesWorkbenchRepository(db)
+    assert repo.has_paris_suborders("pa", ["S-ready"])
+    assert not repo.has_paris_suborders("pa", ["S-cancelled"])
+    assert not repo.has_paris_suborders("pa", ["S-hidden"])
+    assert not repo.has_paris_suborders("pa", ["S-duplicate"])
+
+
 def test_verified_historical_paris_names_resolve_in_all_reads(tmp_path):
     db=SQLiteDatabase(tmp_path/"historical.db")
     conn=db.connect()

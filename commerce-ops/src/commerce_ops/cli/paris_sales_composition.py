@@ -5,8 +5,13 @@ from __future__ import annotations
 def build_sales_workbench(runtime, sales_service):
     from commerce_ops.application.sales.workbench import SalesWorkbenchService
     from commerce_ops.infrastructure.sqlite.sales_workbench_repository import SQLiteSalesWorkbenchRepository
+    from commerce_ops.infrastructure.sales.paris_reader import ParisSalesReader, ParisSalesTransport
+    from commerce_ops.infrastructure.sales.paris_credentials import ParisSalesCredentials
+    from .channel_composition import _default_credential_resolver
+    credentials = ParisSalesCredentials(_default_credential_resolver(runtime))
+    reader = ParisSalesReader(credentials, credentials.seller_for, ParisSalesTransport())
     return SalesWorkbenchService(accounts=runtime.channel_store, sales_service=sales_service,
-                                 repository=SQLiteSalesWorkbenchRepository(runtime.database))
+                                 repository=SQLiteSalesWorkbenchRepository(runtime.database), paris_label_reader=reader)
 
 
 def build_paris_sales_sync(runtime, sales_service, *, credential_resolver=None, transport=None):

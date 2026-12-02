@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from typing import Protocol
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, HTTPException
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field
 
 from commerce_ops.application.contracts import ExecutionContext
 from ..deps import web_execution_context
@@ -15,6 +16,13 @@ class SalesWorkbenchWebService(Protocol):
     def accounts(self, context: ExecutionContext) -> list[dict[str, object]]: ...
     def query(self, context: ExecutionContext, **kwargs: object) -> dict[str, object]: ...
     def order_detail(self, context: ExecutionContext, order_id: str, *, account_key: str) -> dict[str, object]: ...
+    def paris_labels(self, context: ExecutionContext, account_key: str, suborder_numbers: list[str]) -> bytes: ...
+
+
+class ParisLabelsRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    account_key: str = Field(min_length=1, max_length=256)
+    suborder_numbers: list[str] = Field(min_length=1, max_length=50)
 
 
 def create_sales_workbench_router(service: SalesWorkbenchWebService) -> APIRouter:
@@ -46,6 +54,18 @@ def create_sales_workbench_router(service: SalesWorkbenchWebService) -> APIRoute
     def order_detail(order_id: str, account_key: str=Query(...,min_length=1,max_length=256),
                      context: ExecutionContext=Depends(sales_execution_context)) -> JSONResponse:
         return response(service.order_detail(context,order_id,account_key=account_key))
+
+    @router.post("/labels/paris")
+    def paris_labels(payload: ParisLabelsRequest, request: Request,
+                     context: ExecutionContext=Depends(sales_execution_context)) -> Response:
+        if getattr(request.state, "machine_scopes", None) is not None:
+            raise HTTPException(status_code=403)
+        if len(set(payload.suborder_numbers)) != len(payload.suborder_numbers):
+            raise HTTPException(status_code=422, detail="suborder_numbers must be unique")
+        archive = service.paris_labels(context, payload.account_key, payload.suborder_numbers)
+        return Response(content=archive, media_type="application/zip", headers={
+            "Cache-Control":"private, no-store", "Content-Disposition":'attachment; filename="paris-shipping-labels.zip"',
+            "X-Content-Type-Options":"nosniff"})
     return router
 
 __all__=["create_sales_workbench_router"]

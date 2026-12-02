@@ -107,7 +107,12 @@ function idempotencyKey() {
 export interface SalesPageProps { view?: View }
 
 function labelDownloadReason(row: SalesRow): string {
-  if (String(row.channel ?? "").toLowerCase().includes("paris")) return "Paris 面单下载暂不可用，请到 Paris 平台处理";
+  if (String(row.channel ?? "").toLowerCase().includes("paris")) {
+    if (String(row.status ?? "") !== "needs_action") return "仅待处理子订单可下载面单，请先核对状态";
+    if (!text(row.suborder_number ?? row.shipment_id, "")) return "子订单编号缺失，请刷新列表后重试";
+    if (row.label_downloadable === false) return text(row.label_error, "当前不能下载面单");
+    return "";
+  }
   const status = String(row.status ?? "").toLowerCase();
   const substatus = String(row.substatus ?? "").toLowerCase();
   const logistics = String(row.logistic_type ?? "").toLowerCase();
@@ -154,6 +159,9 @@ export function SalesPage({ view = "fulfillment" }: SalesPageProps) {
   const [confirmLabels, setConfirmLabels] = useState<SalesRow[] | null>(null);
   const [labelBusy, setLabelBusy] = useState(false);
   const [labelError, setLabelError] = useState("");
+  const [labelUnknown, setLabelUnknown] = useState<Set<string>>(new Set());
+  const [preparedLabels, setPreparedLabels] = useState<Array<{ name: string; href: string }>>([]);
+  const preparedLabelUrls = useRef<string[]>([]);
   const [downloadError, setDownloadError] = useState("");
   const [imagePreview, setImagePreview] = useState<{ url: string; title: string } | null>(null);
   const labelDialogRef = useRef<HTMLElement>(null);
@@ -162,6 +170,7 @@ export function SalesPage({ view = "fulfillment" }: SalesPageProps) {
   useModalFocus(Boolean(confirmLabels), labelDialogRef, () => { if (!labelBusy) setConfirmLabels(null); }, labelBusy);
   useModalFocus(printPreview, printDialogRef, () => setPrintPreview(false));
   useModalFocus(Boolean(imagePreview), imageDialogRef, () => setImagePreview(null));
+  useEffect(() => () => preparedLabelUrls.current.forEach((href) => URL.revokeObjectURL(href)), []);
   const listController = useRef<AbortController | null>(null);
   const nextPageRef = useRef(2);
   const maxPageRef = useRef(1);
@@ -339,24 +348,51 @@ export function SalesPage({ view = "fulfillment" }: SalesPageProps) {
     const groups = new Map<string, SalesRow[]>();
     for (const row of targets) {
       const key = text(row.account_key, "");
-      if (!key || !text(row.shipment_id, "") || labelDownloadReason(row)) { setLabelError("包裹信息或状态不完整，请刷新列表后重新选择。"); return; }
-      groups.set(key, [...(groups.get(key) ?? []), row]);
+      const paris = String(row.channel ?? "").toLowerCase().includes("paris");
+      if (!key || !(paris ? text(row.suborder_number ?? row.shipment_id, "") : text(row.shipment_id, "")) || labelDownloadReason(row)) { setLabelError("包裹信息或状态不完整，请刷新列表后重新选择。"); return; }
+      const groupKey = `${String(row.channel ?? "mercado_libre").toLowerCase()}::${key}`;
+      groups.set(groupKey, [...(groups.get(groupKey) ?? []), row]);
     }
     setLabelBusy(true); setLabelError("");
     let remaining = [...targets];
-    try {
-      for (const [accountKey, group] of groups) {
-        const ids = [...new Set(group.map((row) => text(row.shipment_id, "")))];
-        const response = await fetch("/api/v1/sales/labels", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json", "X-CSRF-Token": document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content ?? "", "Idempotency-Key": idempotencyKey() }, body: JSON.stringify({ account_key: accountKey, shipment_ids: ids }) });
-        if (!response.ok) throw new Error(`${text(group[0]?.account_display_name, accountKey)}：${await downloadFailure(response, "labels")}`);
-        const blob = await response.blob(); const href = URL.createObjectURL(blob); const anchor = document.createElement("a"); anchor.href = href; anchor.download = `sales-shipping-labels-${accountKey}.pdf`; document.body.append(anchor); anchor.click(); anchor.remove(); window.setTimeout(() => URL.revokeObjectURL(href), 1000);
-        remaining = remaining.filter((row) => row.account_key !== accountKey);
+    const errors: string[] = [];
+    for (const [groupKey, group] of groups) {
+      const accountKey = text(group[0]?.account_key, "");
+      const paris = String(group[0]?.channel ?? "").toLowerCase().includes("paris");
+      const ids = [...new Set(group.map((row) => text(paris ? row.suborder_number ?? row.shipment_id : row.shipment_id, "")))];
+      try {
+        const response = await fetch(paris ? "/api/v1/sales/workbench/labels/paris" : "/api/v1/sales/labels", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json", "X-CSRF-Token": document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content ?? "", "Idempotency-Key": idempotencyKey() }, body: JSON.stringify(paris ? { account_key: accountKey, suborder_numbers: ids } : { account_key: accountKey, shipment_ids: ids }) });
+        if (!response.ok) {
+          let reason = "";
+          try {
+            const payload = await response.clone().json() as Record<string, unknown>;
+            const details = obj(obj(payload.error).details);
+            const detail = obj(payload.detail);
+            reason = String(details.reason ?? obj(detail).reason ?? "");
+          } catch { /* status and fetch error still inform retry protection */ }
+          if (paris && (response.status >= 409 || ["label_download_unknown", "invalid_label_response"].includes(reason)))
+            setLabelUnknown((current) => new Set(current).add(groupKey));
+          throw new Error(`${text(group[0]?.account_display_name, accountKey)}：${await downloadFailure(response, "labels")}`);
+        }
+        const blob = await response.blob(); const href = URL.createObjectURL(blob); const name = `sales-shipping-labels-${accountKey}.${paris ? "zip" : "pdf"}`;
+        preparedLabelUrls.current.push(href);
+        setPreparedLabels((current) => {
+          const next = [...current, { name, href }];
+          for (const old of next.slice(0, Math.max(0, next.length - 10))) {
+            preparedLabelUrls.current = preparedLabelUrls.current.filter((value) => value !== old.href);
+            URL.revokeObjectURL(old.href);
+          }
+          return next.slice(-10);
+        });
+        const anchor = document.createElement("a"); anchor.href = href; anchor.download = name; document.body.append(anchor); anchor.click(); anchor.remove();
+        remaining = remaining.filter((row) => `${String(row.channel ?? "mercado_libre").toLowerCase()}::${row.account_key}` !== groupKey);
         setConfirmLabels(remaining.length ? remaining : null);
         const completed = new Set(group.map(shipmentSelectionKey));
         setSelectedShipments((current) => new Set([...current].filter((key) => !completed.has(key))));
-      }
-    } catch (cause) { setLabelError(message(cause)); }
-    finally { setLabelBusy(false); }
+      } catch (cause) { errors.push(message(cause)); if (paris && cause instanceof TypeError) setLabelUnknown((current) => new Set(current).add(groupKey)); }
+    }
+    if (errors.length) setLabelError(errors.join("；"));
+    setLabelBusy(false);
 
   };
 
@@ -391,6 +427,7 @@ export function SalesPage({ view = "fulfillment" }: SalesPageProps) {
     </form>
     <nav className="sales-tabs" aria-label="销售子模块" role="tablist" id={salesTabs.tabListId} onKeyDown={salesTabs.onKeyDown}>{SALES_TABS.map((key) => <div className="sales-tab-group" key={key}><button type="button" role="tab" id={`sales-tab-${key}`} data-tab-value={key} tabIndex={salesTabs.tabIndex(key)} aria-controls={`sales-panel-${key}`} aria-selected={activeView === key} className={activeView === key ? "active" : ""} onClick={() => pickView(key)}>{key === "fulfillment" ? "配货与物流" : key === "orders" ? "全部订单" : "售后"}</button>{counts[key] != null && <span className="sales-count-button" aria-label={key === "orders" ? "当前订单查询结果数量" : "当前待处理订单数量"} title={key === "orders" ? "当前订单查询结果数量" : "当前待处理订单数量"}>{counts[key]}</span>}</div>)}<span className="tab-spacer"/>{(isAfter ? ["aftersales"] : ["orders", "items", "shipments"] as const).map((kind) => <button className="sales-button secondary" type="button" key={kind} title={csvUnavailable} onClick={() => void exportCsv(kind as "orders" | "items" | "shipments" | "aftersales")} disabled={Boolean(csvUnavailable)}>{kind === "aftersales" ? "售后 CSV" : kind === "items" ? "商品行 CSV" : kind === "shipments" ? "发货 CSV" : "订单 CSV"}</button>)}</nav>
     {downloadError && <p className="sales-error" role="alert">{downloadError}</p>}
+    {preparedLabels.length > 0 && <section className="sales-note" aria-label="已准备的面单文件"><strong>文件已准备好，可保存到设备</strong>{preparedLabels.map((file) => <p key={file.href}><a href={file.href} download={file.name}>{file.name}</a></p>)}</section>}
     {activeView === "fulfillment" && <section className="sales-panel" id="sales-panel-fulfillment" role="tabpanel" aria-labelledby="sales-tab-fulfillment" tabIndex={0}><div className="panel-head"><div><h2>配货与物流</h2><p>按包裹展示商品与履约信息。配货选择仅用于本页查看和打印，不会更新库存或履约状态。</p></div><div className="sales-actions"><button className="sales-button secondary" type="button" disabled={!selectedPicking.size} onClick={() => setPrintPreview(true)}>打印配货单 <span>{selectedPicking.size}</span></button><button className="sales-button secondary" type="button" disabled={!selectedCount || selectedCount > 50} onClick={() => { setLabelError(""); setConfirmLabels(rows.filter((row) => selectedShipments.has(shipmentSelectionKey(row)))); }}>下载已选择运单 <span>{selectedCount}</span></button></div></div>
       <div className="sales-buckets" role="group" aria-label="发货进度">{BUCKETS.map((bucket) => <button type="button" className={filters.bucket === bucket ? "active" : ""} key={bucket} onClick={() => { applyQuickFilters({ bucket, needs_attention: false }); setSelectedShipments(new Set()); }}><span>{bucketLabels[bucket]}</span>{bucketCounts[bucket] != null && <strong>{bucketCounts[bucket]}</strong>}</button>)}</div>
       <div className="sales-layout-switch" role="group" aria-label="待处理显示方式"><span>显示方式</span><button type="button" aria-pressed={layout === "picking"} className={layout === "picking" ? "active" : ""} onClick={() => { setLayout("picking"); const url = new URL(window.location.href); url.searchParams.set("layout", "picking"); window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`); }}>配货视图</button><button type="button" aria-pressed={layout === "table"} className={layout === "table" ? "active" : ""} onClick={() => { setLayout("table"); const url = new URL(window.location.href); url.searchParams.set("layout", "table"); window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`); }}>表格视图</button></div>
@@ -401,7 +438,7 @@ export function SalesPage({ view = "fulfillment" }: SalesPageProps) {
     {activeView === "aftersales" && <section className="sales-panel" id="sales-panel-aftersales" role="tabpanel" aria-labelledby="sales-tab-aftersales" tabIndex={0}><div className="panel-head"><div><h2>售后记录</h2><p>查看平台返回的投诉、退货与退款事实，不提供退款、取消、回复或回库操作。</p></div></div>{filters.needs_attention && <p className="sales-note">当前仅显示需处理记录。<button type="button" onClick={() => applyQuickFilters({ needs_attention: false })}>清除筛选</button></p>}<SalesTable view="aftersales" rows={rows} expanded={expanded} onToggle={toggleExpanded} details={detailByOrder} detailBusy={detailBusy} onImage={setImagePreview} onLabel={(row) => { setLabelError(""); setConfirmLabels([row]); }}/></section>}
     <div className="sales-pagination"><span>{total === null ? "数量暂不可确认" : `共 ${total} 条 · 当前已显示 ${rows.length} 条`}</span>{total !== null && rows.length < total && filters.page < maxPage && <button className="sales-button secondary" type="button" disabled={loading} onClick={() => void loadRows(nextPageRef.current, true, { filters: appliedFiltersRef.current })}>加载更多</button>}</div>
     {!error && !loading && !rows.length && accounts.length > 0 && <section className="sales-empty"><strong>{coverageState.complete ? "没有符合条件的结果" : "等待首次同步"}</strong><p>{coverageState.complete ? "调整筛选条件后重试；当前列表不代表未同步数据。" : "本地销售快照尚未完整，空列表不代表没有订单或售后。"}</p></section>}
-    {confirmLabels && <div className="sales-dialog-backdrop"><section role="dialog" aria-modal="true" aria-labelledby="sales-label-title" className="sales-dialog" tabIndex={-1} ref={labelDialogRef}><h2 id="sales-label-title">确认下载运单</h2><p>已选 {confirmLabels.length} 个包裹，按所属店铺下载 PDF。服务会再次核对包裹状态。</p>{[...new Set(confirmLabels.map((row) => text(row.account_key)))].map((key) => <p key={key}>{accounts.find((account) => account.channel_account_key === key)?.display_name || key}：{confirmLabels.filter((row) => row.account_key === key).map((row) => text(row.shipment_id)).join("、")}</p>)}{labelError && <p role="alert" className="sales-error">{labelError}</p>}<div className="sales-actions"><button className="sales-button secondary" type="button" disabled={labelBusy} onClick={() => setConfirmLabels(null)}>取消</button><button className="sales-button primary" type="button" disabled={labelBusy} onClick={() => void downloadLabels()}>{labelBusy ? "正在请求 PDF…" : "明确确认并下载 PDF"}</button></div></section></div>}
+    {confirmLabels && <div className="sales-dialog-backdrop"><section role="dialog" aria-modal="true" aria-labelledby="sales-label-title" className="sales-dialog" tabIndex={-1} ref={labelDialogRef}><h2 id="sales-label-title">确认下载运单</h2><p>已选 {confirmLabels.length} 个包裹，按店铺下载 Mercado Libre PDF 或 Paris ZIP。服务会再次核对本地关联与状态。</p>{[...new Set(confirmLabels.map((row) => text(row.account_key)))].map((key) => <p key={key}>{accounts.find((account) => account.channel_account_key === key)?.display_name || key}：{confirmLabels.filter((row) => row.account_key === key).map((row) => text(row.suborder_number ?? row.shipment_id)).join("、")}</p>)}{labelError && <p role="alert" className="sales-error">{labelError}</p>}{[...labelUnknown].map((group) => <p role="alert" className="sales-error" key={group}>{group.split("::").at(-1)} 的 Paris 请求结果未知，请先核对平台状态；本页已阻止再次请求该店铺。</p>)}<div className="sales-actions"><button className="sales-button secondary" type="button" disabled={labelBusy} onClick={() => setConfirmLabels(null)}>取消</button><button className="sales-button primary" type="button" disabled={labelBusy || confirmLabels.some((row) => labelUnknown.has(`${String(row.channel ?? "mercado_libre").toLowerCase()}::${row.account_key}`))} onClick={() => void downloadLabels()}>{labelBusy ? "正在请求面单…" : "明确确认并下载面单"}</button></div></section></div>}
     {printPreview && <div className="sales-dialog-backdrop print-preview-backdrop"><section role="dialog" aria-modal="true" aria-labelledby="sales-print-title" className="sales-dialog sales-print-preview" tabIndex={-1} ref={printDialogRef}><h2 id="sales-print-title">配货单预览</h2><p>本地打印预览不修改订单、库存或履约状态。已选包裹 {selectedPicking.size} 个。</p><div className="print-cards">{rows.filter((row) => selectedPicking.has(shipmentSelectionKey(row))).map((row) => <article key={shipmentSelectionKey(row)}><h3>包裹 {rowId(row, "pending")}</h3><p>{originLabel(row)}</p><p>订单 {(Array.isArray(row.order_ids) ? row.order_ids : []).join("、")}</p><ItemDetails items={itemRows(row)} onImage={setImagePreview}/>{row.contents_status !== "complete" && <p className="sales-note">清单尚未完整核验，打印内容不代表已核对或配齐。</p>}</article>)}</div><div className="sales-actions"><button className="sales-button secondary" type="button" onClick={() => setPrintPreview(false)}>返回销售</button><button className="sales-button primary" type="button" onClick={() => window.print()}>打印 / 另存为 PDF</button></div></section></div>}
     {imagePreview && <div className="sales-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setImagePreview(null); }}><section role="dialog" aria-modal="true" aria-labelledby="sales-image-title" className="sales-dialog sales-image-preview" tabIndex={-1} ref={imageDialogRef}><button type="button" className="sales-image-close" aria-label="关闭图片" onClick={() => setImagePreview(null)}>×</button><h2 id="sales-image-title">{imagePreview.title}</h2><img src={imagePreview.url} alt={`${imagePreview.title}商品图片`} referrerPolicy="no-referrer"/></section></div>}
   </main>;
@@ -426,7 +463,7 @@ async function downloadFailure(response: Response, kind: "csv" | "labels"): Prom
     csrf_invalid: "页面校验已失效，请刷新页面后重试。",
   };
   if (typeof reason === "string" && shared[reason]) return shared[reason];
-  return kind === "csv" ? (response.status === 403 ? "当前账号没有权限导出这些记录。" : "CSV 导出失败，请保留筛选后重试。") : (response.status === 403 ? "当前账号无权下载，或页面处于只读状态。" : "运单 PDF 未生成；请刷新包裹状态后再核对。");
+  return kind === "csv" ? (response.status === 403 ? "当前账号没有权限导出这些记录。" : "CSV 导出失败，请保留筛选后重试。") : (response.status === 403 ? "当前账号无权下载，或页面处于只读状态。" : "面单下载未完成；如请求结果未知，请先核对平台状态再重试。");
 }
 
 interface TableProps { view: ListView; rows: SalesRow[]; expanded: Set<string>; onToggle: (row: SalesRow) => void; details: Record<string, Record<string, unknown>>; detailBusy: string; onImage: (image: { url: string; title: string }) => void; onLabel: (row: SalesRow) => void; selectedShipments?: Set<string>; selectedPicking?: Set<string>; onSelectShipment?: (id: string, checked: boolean) => void; onSelectPicking?: (id: string, checked: boolean) => void; onSelectAll?: (checked: boolean) => void }

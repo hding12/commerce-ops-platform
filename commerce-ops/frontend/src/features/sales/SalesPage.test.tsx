@@ -41,10 +41,41 @@ describe("SalesPage", () => {
     window.history.replaceState({}, "", "/sales");
     render(<SalesPage/>);
     fireEvent.click(await screen.findByRole("button", { name: "下载此包裹面单" }));
-    fireEvent.click(screen.getByRole("button", { name: "明确确认并下载 PDF" }));
+    fireEvent.click(screen.getByRole("button", { name: "明确确认并下载面单" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "确认下载运单" })).toBeNull());
     const request = fetchMock.mock.calls.find(([input]) => String(input).includes("/api/v1/sales/labels"));
     expect(JSON.parse(String(request?.[1]?.body))).toEqual({ account_key: "synthetic-shop", shipment_ids: ["ship-1"] });
+  });
+  it("locks Paris retry when the real error envelope reports an unknown POST result", async () => {
+    const previousChannel = (shipment as typeof shipment & { channel?: string }).channel; const previousStatus = shipment.status;
+    const row = shipment as typeof shipment & { channel?: string; suborder_number?: string };
+    row.channel = "paris"; row.status = "needs_action"; row.suborder_number = "sub-1";
+    const parisAccount = account as { channel: string };
+    const oldAccountChannel = parisAccount.channel; parisAccount.channel = "paris";
+    const original = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+    let calls = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/api/v1/sales/workbench/labels/paris")) {
+        calls++;
+        return new Response(JSON.stringify({ error: { details: { reason: "label_download_unknown" } } }), { status: 409, headers: { "Content-Type": "application/json" } });
+      }
+      return original(input, init);
+    });
+    try {
+      render(<SalesPage/>);
+      fireEvent.click(await screen.findByRole("button", { name: "下载此包裹面单" }));
+      fireEvent.click(screen.getByRole("button", { name: "明确确认并下载面单" }));
+      await screen.findAllByText(/请求结果未知/);
+      expect(screen.getByRole("button", { name: "明确确认并下载面单" })).toBeDisabled();
+      expect(calls).toBe(1);
+      fireEvent.click(screen.getByRole("button", { name: "取消" }));
+      fireEvent.click(screen.getByRole("button", { name: "下载此包裹面单" }));
+      expect(screen.getByRole("button", { name: "明确确认并下载面单" })).toBeDisabled();
+      expect(calls).toBe(1);
+    } finally {
+      if (previousChannel === undefined) delete (shipment as typeof shipment & { channel?: string }).channel; else row.channel = previousChannel;
+      row.status = previousStatus; delete row.suborder_number; parisAccount.channel = oldAccountChannel;
+    }
   });
 
   it("keeps same shipment ids scoped to their stores and retries only the failed store", async () => {
@@ -66,12 +97,12 @@ describe("SalesPage", () => {
     await screen.findAllByRole("checkbox", { name: "选择运单" });
     for (const checkbox of screen.getAllByRole("checkbox", { name: "选择运单" })) fireEvent.click(checkbox);
     fireEvent.click(screen.getByRole("button", { name: /下载已选择运单/ }));
-    fireEvent.click(screen.getByRole("button", { name: "明确确认并下载 PDF" }));
+    fireEvent.click(screen.getByRole("button", { name: "明确确认并下载面单" }));
     await screen.findByRole("alert");
     expect(requests.map((r) => r.account_key)).toEqual(["synthetic-shop", "shop-two"]);
     expect(requests.every((r) => r.shipment_ids.join() === "ship-1")).toBe(true);
     fail = false;
-    fireEvent.click(screen.getByRole("button", { name: "明确确认并下载 PDF" }));
+    fireEvent.click(screen.getByRole("button", { name: "明确确认并下载面单" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "确认下载运单" })).toBeNull());
     expect(requests.map((r) => r.account_key)).toEqual(["synthetic-shop", "shop-two", "shop-two"]);
   });
@@ -218,7 +249,7 @@ describe("SalesPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/v1/sales/labels"))).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: /下载已选择运单/ }));
-    fireEvent.click(screen.getByRole("button", { name: "明确确认并下载 PDF" }));
+    fireEvent.click(screen.getByRole("button", { name: "明确确认并下载面单" }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([input, init]) => String(input).includes("/api/v1/sales/labels") && init?.method === "POST")).toBe(true));
     const labelRequest = fetchMock.mock.calls.find(([input]) => String(input).includes("/api/v1/sales/labels"));
     expect(new Headers(labelRequest?.[1]?.headers).get("Idempotency-Key")).toMatch(/^sales-label-/);
