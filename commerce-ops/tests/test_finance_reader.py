@@ -32,16 +32,17 @@ def test_order_projection_does_not_return_buyer_pii_or_float_money():
     assert isinstance(order["items"][0]["unit_price"], str)
 
 
-def test_partial_http_response_is_never_treated_as_complete():
+@pytest.mark.parametrize("status", [206, 429])
+def test_partial_or_throttled_http_response_is_never_treated_as_complete(status):
     class Tokens:
         def token_for(self, ref): return "fake"
     class Transport:
         def request(self, method, url, **kwargs):
-            return SimpleNamespace(status=206, body_bytes=b'{"id":1,"site_id":"MLC"}')
+            return SimpleNamespace(status=status, body_bytes=b'{"id":1,"site_id":"MLC"}')
     reader = MercadoFinanceReader(Tokens(), Transport())
     with pytest.raises(MercadoFinanceReaderError) as exc:
         reader._get({"token": "fake"}, "/users/me")
-    assert exc.value.http_status == 206
+    assert exc.value.http_status == status
 
 
 def test_fetch_month_uses_summary_shape_last_id_and_normal_order_money():
