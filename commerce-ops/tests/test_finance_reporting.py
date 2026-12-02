@@ -157,3 +157,14 @@ def test_known_amount_requires_known_cost_status():
     snap = snapshot()
     snap["payload"]["cost_facts"][0]["cost_status"] = "unknown"
     assert summary([snap])["totals"]["expenses"] is None
+
+
+def test_different_billing_period_cannot_be_presented_as_exact_month_profit():
+    snap = snapshot()
+    snap["payload"]["source_issues"] = [{"code": "billing_period_mismatch", "message": "费用账期与自然月不同", "count": 1}]
+    result = summary([snap])
+    assert result["totals"]["income"] == "10000"
+    assert result["totals"]["expenses"] == "4100"
+    assert result["totals"]["surplus"] is None
+    assert result["status"] == "partial"
+    assert detail([snap])["contribution"] is None

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { FinancePage } from "./FinancePage";
@@ -68,7 +68,77 @@ describe("FinancePage", () => {
     document.head.innerHTML = '<meta name="app-role" content="admin">';
     mockApi(false, true);
     render(<MemoryRouter><FinancePage /></MemoryRouter>);
-    expect(await screen.findByText("已确认 $400（总额未知）")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /总支出/ })).toHaveTextContent("已确认 $400");
+    expect(await screen.findByText(/已确认 CLP\s*400（总额未知）/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /总支出/ })).toHaveTextContent(/已确认 CLP\s*400/);
   });
+});
+
+it("discards an order response after the user changes the selected metric", async () => {
+  document.head.innerHTML = '<meta name="app-role" content="admin">';
+  mockApi();
+  const normalFetch = globalThis.fetch;
+  let finishDetail: ((value: Response) => void) | undefined;
+  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("/orders/o1")) return new Promise<Response>((resolve) => { finishDetail = resolve; });
+    return normalFetch(input, init);
+  }));
+  render(<MemoryRouter><FinancePage /></MemoryRouter>);
+  await screen.findByText("经营盈余");
+  fireEvent.click(screen.getByRole("button", { name: /运费/ }));
+  await screen.findByText(/30 笔/);
+  fireEvent.click(screen.getByRole("button", { name: /o1/ }));
+  await screen.findByText("正在读取订单账目…");
+  fireEvent.click(screen.getByRole("button", { name: /总收入/ }));
+  await act(async () => {
+    finishDetail!(new Response(JSON.stringify({ data: detail }), { headers: { "content-type": "application/json" } }));
+  });
+  expect(screen.queryByRole("article", { name: "订单完整账目" })).not.toBeInTheDocument();
+  expect(screen.queryByText("正在读取订单账目…")).not.toBeInTheDocument();
+});
+
+it("keeps the latest month when an older overview arrives late", async () => {
+  document.head.innerHTML = '<meta name="app-role" content="admin">';
+  let finishOld: ((value: Response) => void) | undefined;
+  const response = (data: unknown) => new Response(JSON.stringify({ data }), { headers: { "content-type": "application/json" } });
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/accounts")) return response([{ account_key: "a1", display_name: "店铺一", channel: "mercado_libre", can_sync: true }]);
+    if (url.pathname.endsWith("/overview")) {
+      const period = url.searchParams.get("period");
+      if (period === "2026-11") return new Promise<Response>((resolve) => { finishOld = resolve; });
+      return response({ ...overview, period, totals: { ...overview.totals, income: period === "2026-10" ? "7777" : "1000" } });
+    }
+    return response(null);
+  }));
+  render(<MemoryRouter><FinancePage /></MemoryRouter>);
+  await screen.findByText("经营盈余");
+  fireEvent.change(screen.getByLabelText("选择月份"), { target: { value: "2026-11" } });
+  await waitFor(() => expect(finishOld).toBeDefined());
+  fireEvent.change(screen.getByLabelText("选择月份"), { target: { value: "2026-10" } });
+  await screen.findByText(/CLP\s*7\.777/);
+  await act(async () => { finishOld!(response({ ...overview, period: "2026-11", totals: { ...overview.totals, income: "8888" } })); });
+  expect(screen.getByRole("button", { name: /总收入/ })).toHaveTextContent(/7\.777/);
+  expect(screen.queryByText(/8\.888/)).not.toBeInTheDocument();
+});
+
+it("keeps a failed sync submission single and offers a read-only status check", async () => {
+  document.head.innerHTML = '<meta name="app-role" content="admin"><meta name="csrf-token" content="synthetic-csrf">';
+  mockApi();
+  const normalFetch = globalThis.fetch;
+  const posts: RequestInit[] = [];
+  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "POST") { posts.push(init); return Promise.reject(new TypeError("synthetic disconnect")); }
+    return normalFetch(input, init);
+  }));
+  render(<MemoryRouter><FinancePage /></MemoryRouter>);
+  await screen.findByText("经营盈余");
+  fireEvent.click(screen.getByRole("button", { name: "手动同步" }));
+  await screen.findByRole("button", { name: "核对同步状态" });
+  expect(screen.getByRole("button", { name: "手动同步" })).toBeDisabled();
+  expect(posts).toHaveLength(1);
+  const body = JSON.parse(String(posts[0]!.body)) as { idempotency_key: string };
+  expect(new Headers(posts[0]!.headers).get("Idempotency-Key")).toBe(body.idempotency_key);
+  fireEvent.click(screen.getByRole("button", { name: "核对同步状态" }));
+  await screen.findByText(/没有找到此筛选条件的同步任务/);
+  expect(posts).toHaveLength(1);
 });

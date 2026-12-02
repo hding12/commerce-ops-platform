@@ -63,6 +63,7 @@ def _collect(snapshots, months, account_keys):
     present = {(s["account_key"], s["month"]) for s in chosen}
     issue("missing_month", len(wanted - present))
     source_complete = bool(wanted) and present == wanted
+    periods_match = True
     orders, charges, seen_charges, entries_out = {}, [], {}, []
     latest = []
     for snapshot in chosen:
@@ -79,6 +80,8 @@ def _collect(snapshots, months, account_keys):
             if isinstance(error, Mapping):
                 issue(str(error.get("code", "partial_source")), max(1, int(error.get("count", 1))),
                       str(error.get("message") or "渠道数据需要核对"))
+                if error.get("code") in {"billing_period_unknown", "billing_period_mismatch"}:
+                    periods_match = False
         facts = defaultdict(list)
         for fact in payload.get("cost_facts", []):
             facts[(str(fact.get("order_id")), str(fact.get("item_id")), str(fact.get("variation_id") or ""))].append(fact)
@@ -165,10 +168,10 @@ def _collect(snapshots, months, account_keys):
                 if (account, order_id) in orders:
                     orders[(account, order_id)]["shared"] = True
     for identity, row in orders.items():
-        row["source_complete"] = source_complete
+        row["source_complete"] = source_complete and periods_match
         row["contribution"] = (row["net"] - row["cost"] - sum((c["amount"] for c in row["fees"]), ZERO)
                                if row["net"] is not None and row["cost"] is not None
-                               and source_complete and not row["shared"]
+                               and source_complete and periods_match and not row["shared"]
                                and all(c["amount"] is not None for c in row["fees"]) else None)
         for category, value in (("gross", row["gross"]), ("refunds", -row["refund"] if row["refund"] is not None else None), ("goods", row["cost"])):
             entries_out.append(_entry(identity, row, category, value))
@@ -200,7 +203,7 @@ def _collect(snapshots, months, account_keys):
     values = {k: None if unknown[k] else known[k] for k in known}
     income = values["gross"] + values["refunds"] if values["gross"] is not None and values["refunds"] is not None else None
     expense = sum((values[k] for k in EXPENSES), ZERO) if all(values[k] is not None for k in EXPENSES) else None
-    surplus = income - expense if income is not None and expense is not None else None
+    surplus = income - expense if income is not None and expense is not None and periods_match else None
     known_income = sum((r["net"] for r in orders.values() if r["net"] is not None), ZERO)
     known_expenses = sum((known[k] for k in EXPENSES), ZERO)
     cancel = sum((money(e["amount"]) or ZERO for e in entries_out if e["category"] == "cancel"), ZERO)

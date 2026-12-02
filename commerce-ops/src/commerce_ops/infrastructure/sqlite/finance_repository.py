@@ -1,13 +1,19 @@
 """SQLite persistence for manual finance synchronization and immutable snapshots."""
 from __future__ import annotations
-import hashlib, json, sqlite3, uuid
-from datetime import datetime, timedelta
-from typing import Any
+import hashlib
+import json
+import uuid
+from datetime import datetime, timedelta, timezone
 from commerce_ops.application.contracts.errors import ConflictError, InvalidArgumentError
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
 from commerce_ops.application.audit import AuditEvent, AuditResult
 from commerce_ops.infrastructure.audit.sqlite_repository import SQLiteAuditEventRepository
-from datetime import timezone
+
+def _stamp(value: datetime) -> str:
+    if value.tzinfo is None:
+        raise InvalidArgumentError("Finance timestamp must include timezone")
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
 
 class SQLiteFinanceRepository:
     def __init__(self, database: SQLiteDatabase):
@@ -17,7 +23,7 @@ class SQLiteFinanceRepository:
     def _json(x): return json.dumps(x,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)
     @staticmethod
     def _gate(g,c,conn):
-        fn=getattr(g,"require_write_allowed_in_transaction",None) or getattr(g,"require_write_allowed",None)
+        fn=getattr(g,"require_write_allowed_in_transaction",None)
         if not callable(fn): raise InvalidArgumentError("Finance write gate is invalid")
         fn(c,"finance.sync",conn)
     def _audit_event(self,conn,context,action,job_id,now,details=None):
@@ -27,7 +33,7 @@ class SQLiteFinanceRepository:
     def _job(r):
         d=dict(r); d["account_keys"]=json.loads(d.pop("account_keys_json")); d["months"]=json.loads(d.pop("months_json")); return d
     def create_job(self,*,context,account_keys,period,months,idempotency_key,now,write_gate):
-        keys=sorted(set(account_keys)); fp=hashlib.sha256(self._json([keys,period,months]).encode()).hexdigest(); stamp=now.isoformat(); jid=str(uuid.uuid4()); lease=(now+timedelta(minutes=30)).isoformat(); conn=self._database.connect()
+        keys=sorted(set(account_keys)); fp=hashlib.sha256(self._json([keys,period,months]).encode()).hexdigest(); stamp=_stamp(now); jid=str(uuid.uuid4()); lease=_stamp(now+timedelta(minutes=30)); conn=self._database.connect()
         try:
             with self._database.transaction(conn):
                 self._gate(write_gate,context,conn)
@@ -51,8 +57,8 @@ class SQLiteFinanceRepository:
         try:
             with self._database.transaction(c):
                 self._gate(write_gate,context,c); row=c.execute("SELECT actor,status,lease_until FROM finance_sync_jobs WHERE job_id=?",(job_id,)).fetchone()
-                if row is None or row["actor"]!=context.actor or row["status"]!="queued" or row["lease_until"]<=now.isoformat(): return False
-                cur=c.execute("UPDATE finance_sync_jobs SET status='running',updated_at=?,lease_until=? WHERE job_id=? AND actor=? AND status='queued' AND lease_until>?",(now.isoformat(),(now+timedelta(minutes=30)).isoformat(),job_id,context.actor,now.isoformat()))
+                if row is None or row["actor"]!=context.actor or row["status"]!="queued" or row["lease_until"]<=_stamp(now): return False
+                cur=c.execute("UPDATE finance_sync_jobs SET status='running',updated_at=?,lease_until=? WHERE job_id=? AND actor=? AND status='queued' AND lease_until>?",(_stamp(now),_stamp(now+timedelta(minutes=30)),job_id,context.actor,_stamp(now)))
                 if cur.rowcount==1:self._audit_event(c,context,"finance.sync.claimed",job_id,now)
                 return cur.rowcount==1
         finally:c.close()
@@ -61,16 +67,16 @@ class SQLiteFinanceRepository:
         try:
             with self._database.transaction(c):
                 self._gate(write_gate,context,c)
-                cur=c.execute("UPDATE finance_sync_jobs SET completed_months=?,updated_at=?,lease_until=? WHERE job_id=? AND actor=? AND status='running' AND lease_until>? AND completed_months<=? AND total_months>=?",(completed_months,now.isoformat(),(now+timedelta(minutes=30)).isoformat(),job_id,context.actor,now.isoformat(),completed_months,completed_months))
-                if cur.rowcount==1:self._audit_event(c,context,"finance.sync.progress",job_id,now,{"completed_months":completed_months})
-            if cur.rowcount!=1: raise ConflictError("Finance job progress changed")
+                cur=c.execute("UPDATE finance_sync_jobs SET completed_months=?,updated_at=?,lease_until=? WHERE job_id=? AND actor=? AND status='running' AND lease_until>? AND completed_months<=? AND total_months>=?",(completed_months,_stamp(now),_stamp(now+timedelta(minutes=30)),job_id,context.actor,_stamp(now),completed_months,completed_months))
+                if cur.rowcount!=1: raise ConflictError("Finance job progress changed")
+                self._audit_event(c,context,"finance.sync.progress",job_id,now,{"completed_months":completed_months})
         finally:c.close()
     def finish_job(self,*,context,job_id,status,last_error_code,now,write_gate):
         if status not in {"succeeded","partial","failed"}: raise InvalidArgumentError("Finance terminal status is invalid")
         c=self._database.connect()
         try:
             with self._database.transaction(c):
-                self._gate(write_gate,context,c); cur=c.execute("UPDATE finance_sync_jobs SET status=?,last_error_code=?,updated_at=?,lease_until=? WHERE job_id=? AND actor=? AND status='running' AND lease_until>?",(status,last_error_code,now.isoformat(),now.isoformat(),job_id,context.actor,now.isoformat()))
+                self._gate(write_gate,context,c); cur=c.execute("UPDATE finance_sync_jobs SET status=?,last_error_code=?,updated_at=?,lease_until=? WHERE job_id=? AND actor=? AND status='running' AND lease_until>?",(status,last_error_code,_stamp(now),_stamp(now),job_id,context.actor,_stamp(now)))
                 if cur.rowcount!=1: raise ConflictError("Finance job cannot be finished")
                 self._audit_event(c,context,"finance.sync."+status,job_id,now)
                 return self._job(c.execute("SELECT * FROM finance_sync_jobs WHERE job_id=?",(job_id,)).fetchone())
@@ -82,13 +88,13 @@ class SQLiteFinanceRepository:
     def latest_job(self,account_keys,period):
         c=self._database.connect()
         try:
-            for r in c.execute("SELECT * FROM finance_sync_jobs WHERE period=? ORDER BY created_at DESC",(period,)).fetchall():
-                d=self._job(r)
-                if sorted(account_keys)==d["account_keys"]: return d
-            return None
+            row=c.execute("SELECT * FROM finance_sync_jobs WHERE period=? AND account_keys_json=? ORDER BY created_at DESC,job_id DESC LIMIT 1",(period,self._json(sorted(set(account_keys))))).fetchone()
+            return self._job(row) if row is not None else None
         finally:c.close()
     def save_month(self,*,context,job_id,account_key,month,payload,now,write_gate):
-        raw=self._json(payload); fp=hashlib.sha256(raw.encode()).hexdigest(); sid=str(uuid.uuid4()); complete=bool(payload.get("complete")); stamp=now.isoformat(); c=self._database.connect()
+        if not isinstance(payload,dict) or payload.get("account_key")!=account_key or payload.get("month")!=month or not isinstance(payload.get("complete"),bool):
+            raise InvalidArgumentError("Finance snapshot identity is invalid")
+        raw=self._json(payload); fp=hashlib.sha256(raw.encode()).hexdigest(); sid=str(uuid.uuid4()); complete=bool(payload.get("complete")); stamp=_stamp(now); c=self._database.connect()
         try:
             with self._database.transaction(c):
                 self._gate(write_gate,context,c)

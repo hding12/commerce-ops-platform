@@ -85,3 +85,5 @@ Paris 新内容计划和正常发布图片的官方 API 切换遵循 [2026-11-21
 2026-11-27 用户批准正式商品 Product/Style 的13项事实写入及现有 Variant 的 color/size 原地纠正：独立 Admin `product.facts.write` / `product.dimensions.write` scope，旧凭证不扩权；保留稳定ID、SKU及生成basis快照，当前维度可与生成快照不同，维度唯一性、CAS、Mutation/Revision、幂等、维护门禁与审计保持。只纠正同一实物商品资料，不自动改库存或渠道。见 [限定合同与调用说明](../plans/machine-access/2026-11-27-product-facts-dimensions-write.md)。
 
 2026-11-28 已关闭 ML 刊登占用核销复用 Application、既有 SQLite 事务、幂等、审计及维护门禁。只支持可精确证明原生单件来源、无销量且完整 UP 条件均关闭的链接；独立 Admin `inventory.closed_release`，不修改实物库存或渠道。STOPPED 只有同时存在受控核销证明时才可用于后续替代发布，见[使用说明](../docs/operations/closed-listing-release.md)。
+
+2026-12-02 用户批准财务模块先接 ML：财务数据仅由明确手动同步落入统一 SQLite，页面和查询入口只读本地，不增加定时任务或机器权限。复用销售账号边界，Editor 及以上读取、Admin 同步；金额保留历史成本、费用返还、来源缺失与账期差异，未知不计为零，不将盈余称为实际到账。同步沿用维护门禁、幂等、事务 claim 和原子审计，不改库存或渠道数据。见 [财务实现与使用说明](../plans/finance/2026-12-02-manual-sync.md)。
