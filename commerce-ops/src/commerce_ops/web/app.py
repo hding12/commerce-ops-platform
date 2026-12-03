@@ -603,6 +603,7 @@ def create_app(
     machine_identity: Any | None = None,
     hero_shop_service: Any | None = None,
     closed_listing_release_service: Any | None = None,
+    family_append_service: Any | None = None,
     published_content_service: Any | None = None,
     published_content_catalog: Any | None = None,
     paris_content_service: Any | None = None,
@@ -983,6 +984,11 @@ def create_app(
     if closed_listing_release_service is not None:
         from .api.closed_listing_release import create_closed_listing_release_router
         app.include_router(create_closed_listing_release_router(closed_listing_release_service))
+    if family_append_service is not None:
+        if not all(callable(getattr(family_append_service, method, None)) for method in ('preview','confirm','get','reconcile')):
+            raise ConfigurationError('Family append service unavailable',details={'reason':'dependency_invalid'})
+        from commerce_ops.web.api.family_append import create_family_append_router
+        app.include_router(create_family_append_router(family_append_service))
     if published_content_service is not None:
         from .api.channel_content import create_channel_content_router
         app.include_router(create_channel_content_router(published_content_service, published_content_catalog))

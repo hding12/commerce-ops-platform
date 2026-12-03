@@ -24,6 +24,7 @@ from commerce_ops.application.contracts.errors import (
 )
 
 MACHINE_SCOPES = frozenset({
+    "channel.family_append.read", "channel.family_append.draft", "channel.family_append.execute",
     "catalog.read", "catalog.classify", "catalog.manage",
     "channel.read", "channel.sync", "channel.ai", "channel.draft",
     "channel.price", "channel.publish", "inventory.read",

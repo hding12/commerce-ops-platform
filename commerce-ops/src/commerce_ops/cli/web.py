@@ -721,6 +721,8 @@ def serve(
         app_kwargs["published_content_service"], app_kwargs["published_content_catalog"] = (
             build_published_content_services(runtime)
         )
+        from commerce_ops.cli.family_append_composition import build_family_append_service
+        app_kwargs['family_append_service'] = build_family_append_service(runtime)
         from commerce_ops.cli.hero_shop_composition import build_hero_shop_service
         hero_shop = build_hero_shop_service(runtime)
         app_kwargs['hero_shop_service'] = hero_shop

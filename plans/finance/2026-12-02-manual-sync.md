@@ -70,3 +70,19 @@
 - [订单与 Packs](https://developers.mercadolibre.cl/es_ar/gestiona-ventas/gestion-packs)：订单付款和退款证据；退款含运费、替换支付等不明情况保留未知。
 
 待真实月份确认：当前账号账单权限、summary 总额与逐项税费关系、非自然月账期、未覆盖费用类型和部分退款证据。不能以放宽来源校验解决这些未决项。
+
+## 2026-12-03 联合发布：schema 56 → 57
+
+本次 Paris 面单与 Family 接口本身不改变存储；财务新增三张独立表及索引、触发器，因此整体按 D 类。仅 SQLite 受影响，图片和 Revision 文件不变，不复制媒体库。
+
+受控入口 `scripts/operations/finance_schema_upgrade.py` 使用现有 OS 管理员授权、CLI Admin、全局写锁、静止点检查、SQLite backup API 和原 migration registry。默认只做一致备份与隔离恢复演练；`--apply` 仅允许 maintenance_read_only 且当前版本恰为56。备份目录必须是数据根和凭证根外的新绝对目录，权限0700/0600。校验哈希、完整性、外键、原业务表定义与行数不变；迁移只执行57，写入原迁移台账与管理员审计。输出仅版本、计数及哈希，不含业务正文。
+
+发布顺序：定向测试及浏览器验收 → 构建候选与兼容回滚包 → 停调度/写入者并进入维护 → 最终数据库备份、隔离恢复升级演练 → schema57升级 → 原deploy/dry-run/13维证据/enable-writes → 重启复验。旧56代码不能直接运行57数据库；代码回滚必须使用保留原业务代码但识别同一57注册表的兼容包，不用旧备份覆盖上线后业务数据。未恢复写入且确需恢复数据库时，也只能通过已核验备份及受控恢复流程。
+
+```bash
+# 由已授权服务账号、既有 EnvironmentFile、候选 Python 执行；路径为示例。
+/path/to/candidate/venv/bin/python scripts/operations/finance_schema_upgrade.py \
+  --output /path/to/restricted-backups/finance-schema57-final --apply
+```
+
+中断后先检查数据库版本与备份报告，不自动重跑；已经57则工具拒绝再次执行。旧运行时写授权不改写，仍经原 enable-writes 按候选真实绑定授权。财务业务同步须用户另指定测试月份，发布不自动同步。
