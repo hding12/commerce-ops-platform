@@ -91,3 +91,27 @@ def test_admin_permission_gate_and_actor_checked_idempotency(setup):
     svc.confirm(context(), publish_submission_id="publish", expected_fingerprint=preview["fingerprint"])
     with pytest.raises(ConflictError): svc.confirm(context(actor="other"), publish_submission_id="publish", expected_fingerprint=preview["fingerprint"])
     assert len(store.created) == 1
+
+
+def test_batch_plan_repairs_only_current_listing_members(setup):
+    svc, store, _, _, _ = setup
+    store.plan.members += (SimpleNamespace(internal_sku="sku-b", publish_quantity=99),)
+    preview = svc.preview(context(), publish_submission_id="publish")
+    assert [(r["internal_sku"], r["target_quantity"]) for r in preview["targets"]] == [("sku-a", 8)]
+    svc.confirm(context(), publish_submission_id="publish", expected_fingerprint=preview["fingerprint"])
+    assert len(store.created) == 1
+
+
+@pytest.mark.parametrize("shape", ["other_sku", "duplicate", "unplanned"])
+def test_batch_plan_rejects_wrong_duplicate_or_unplanned_remote_members(setup, shape):
+    svc, store, _, live, listing = setup
+    store.plan.members += (SimpleNamespace(internal_sku="sku-b", publish_quantity=99),)
+    if shape == "other_sku":
+        live.rows[0]["internal_sku"] = "sku-b"
+    elif shape == "duplicate":
+        live.rows.append(dict(live.rows[0]))
+    else:
+        listing.members[0].internal_sku = "sku-c"
+        live.rows[0]["internal_sku"] = "sku-c"
+    with pytest.raises(InvalidStateError):
+        svc.preview(context(), publish_submission_id="publish")

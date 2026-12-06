@@ -42,15 +42,20 @@ class ParisStockRepairService:
         if plan is None or plan.plan_id != source.plan_id or not listing.members:
             raise InvalidStateError("the source publish plan or listing members are unavailable")
         plan_rows = {m.internal_sku: m for m in plan.members if isinstance(getattr(m, "internal_sku", None), str)}
-        if len(plan_rows) != len(plan.members) or len({m.internal_sku for m in listing.members}) != len(listing.members):
+        listing_skus = {m.internal_sku for m in listing.members}
+        if (len(plan_rows) != len(plan.members) or len(listing_skus) != len(listing.members)
+                or not listing_skus.issubset(plan_rows)):
             raise InvalidStateError("the original plan has ambiguous SKU membership")
         snapshot = self.live.paris_stock_repair_snapshot(account, listing)
         if (not isinstance(snapshot, Mapping) or snapshot.get("external_listing_id") != listing.external_listing_id
                 or not isinstance(snapshot.get("fingerprint"), str)):
             raise InvalidStateError("a complete identity-bound remote stock snapshot is required")
-        remote = {r.get("internal_sku"): r for r in snapshot.get("rows", ()) if isinstance(r, Mapping)}
-        if len(remote) != len(listing.members) or set(remote) != set(plan_rows):
-            raise InvalidStateError("remote stock membership differs from the original publish plan")
+        rows = snapshot.get("rows", ())
+        if not isinstance(rows, (tuple, list)) or not all(isinstance(r, Mapping) for r in rows):
+            raise InvalidStateError("remote stock membership is invalid")
+        remote = {r.get("internal_sku"): r for r in rows}
+        if len(rows) != len(remote) or set(remote) != listing_skus:
+            raise InvalidStateError("remote stock membership differs from the published listing")
         targets = []
         for member in listing.members:
             planned = plan_rows.get(member.internal_sku)
