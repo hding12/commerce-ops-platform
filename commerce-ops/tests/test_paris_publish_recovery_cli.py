@@ -81,3 +81,11 @@ def test_application_dtos_serialize_as_structured_json_not_strings():
     assert "items" in ComposedPlanPayloads.__dataclass_fields__
     rendered = json.loads(json.dumps(_json_value({"dto": SimpleNamespace(to_public=lambda: {"sku": "synthetic"})})))
     assert rendered == {"dto": {"sku": "synthetic"}}
+
+
+def test_recovery_metadata_timestamps_serialize_without_losing_structure():
+    import json
+    from datetime import datetime, timezone
+    from commerce_ops.cli.paris_publish_recovery import _json_value
+    value = {"recovery": {"created_at": datetime(2026, 1, 1, tzinfo=timezone.utc)}}
+    assert json.loads(json.dumps(_json_value(value))) == {"recovery": {"created_at": "2026-01-01T00:00:00+00:00"}}
