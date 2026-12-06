@@ -95,6 +95,10 @@ class ParisPublicMediaRepairService:
                     'expected_remote_fingerprint': snapshot['fingerprint'],
                     'publish_submission_id': source.submission_id, 'source_plan_id': source_plan_id,
                     'evidence': selected['evidence']}
+        envelope['evidence']['original_media'] = [
+            {'sha256': sha, 'media_id': ref.media_id, 'public_url': ref.public_url,
+             'internal_sku': sku}
+            for sha, ref in sorted(prior.items())]
         return {'fingerprint': fingerprint(envelope), 'envelope': envelope}
 
     def recovery_preview(self, ctx, *, publish_submission_id, source_plan_id, previous_submission_id):
