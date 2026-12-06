@@ -1,3 +1,4 @@
+import { itemVariantText } from "./salesDomain";
 import { describe, expect, it } from "vitest";
 import { compositeRowKey, mergeSalesRows, pageEnvelopeSchema } from "./salesDomain";
 
@@ -28,5 +29,22 @@ describe("sales domain projections", () => {
     const ml = { channel: "mercado_libre", account_key: "ml-one", order_id: "same" };
     const paris = { channel: "paris", account_key: "paris-one", order_id: "same" };
     expect(compositeRowKey(ml, "orders")).not.toBe(compositeRowKey(paris, "orders"));
+  });
+});
+
+
+describe("order variant display", () => {
+  it("shows ML color and size without inferring from SKU", () => {
+    expect(itemVariantText({variation_attributes:[{name:"Color",value_name:"Azul"},{name:"Talla",value_name:"XL"}]})).toBe("颜色：Azul · 尺码：XL");
+    expect(itemVariantText({seller_sku:"SKU-XL",variation_id:"123"})).toBe("尺码未提供");
+  });
+  it("handles Paris sizes and preserves conflicting values", () => {
+    expect(itemVariantText({size:"M",item_size:"M"})).toBe("尺码：M");
+    expect(itemVariantText({item_size:"Única"})).toBe("尺码：Única");
+    expect(itemVariantText({size:"M",item_size:"L"})).toBe("尺码：M / L");
+  });
+  it("ignores invalid values and deduplicates attributes", () => {
+    expect(itemVariantText({variation_attributes:[null,{name:"Size",value_name:{}}],size:{}})).toBe("尺码未提供");
+    expect(itemVariantText({variation_attributes:[{name:"Size",value_name:"S"},{name:"Size",value_name:"S"}],size:"S"})).toBe("尺码：S");
   });
 });

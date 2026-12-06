@@ -5,7 +5,7 @@ import { useTabListKeyboard } from "../../shared/hooks/useTabListKeyboard";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import {
   accountEnvelopeSchema, buildQuery, compositeRowKey, detailEnvelopeSchema, mergeSalesRows, pageEnvelopeSchema,
-  rowId, salesText, shortDate, statusLabel,
+  rowId, salesText, shortDate, statusLabel, itemVariantText,
   type SalesAccount, type SalesFilters, type SalesRow,
 } from "./salesDomain";
 import "./sales.css";
@@ -477,7 +477,7 @@ function originLabel(row: SalesRow): string { return `${row.channel === "paris" 
 function SalesRowView({ row, view, id, open, onToggle, details, busy, onImage, onLabel, selected, onSelect, picked, onPick }: { row: SalesRow; view: ListView; id: string; open: boolean; onToggle: () => void; details: Record<string, unknown> | null; busy: boolean; onImage: (image: { url: string; title: string }) => void; onLabel: (row: SalesRow) => void; selected: boolean; onSelect: (checked: boolean) => void; picked: boolean; onPick: (checked: boolean) => void }) {
   const items = itemRows(row); const orders = arr(row.orders); const returns = arr(row.returns); const status = String(row.status ?? "");
   const labelUnavailable = !id || Boolean(labelDownloadReason(row));
-  const displayItems = items.slice(0, 3).map((item, i) => <span key={`${item.item_id ?? i}-${item.variation_id ?? ""}`} className="sales-item"><ItemPreview item={item} onImage={onImage}/><strong>{text(item.title || item.item_id, "商品信息待同步")}</strong><small>{[item.seller_sku && `SKU ${item.seller_sku}`, item.variation_id && `变体 ${item.variation_id}`, item.quantity != null && `数量 ${item.quantity}`].filter(Boolean).join(" · ")}</small></span>);
+  const displayItems = items.slice(0, 3).map((item, i) => <span key={`${item.item_id ?? i}-${item.variation_id ?? ""}`} className="sales-item"><ItemPreview item={item} onImage={onImage}/><strong>{text(item.title || item.item_id, "商品信息待同步")}</strong><span>{itemVariantText(item)}</span><small>{[item.seller_sku && `SKU ${item.seller_sku}`, item.variation_id && `变体 ${item.variation_id}`, item.quantity != null && `数量 ${item.quantity}`].filter(Boolean).join(" · ")}</small></span>);
   return <>
     <tr>
       {view === "pending" && <td><input type="checkbox" aria-label={labelUnavailable ? `包裹 ${id || "未知"} 不能选择下载面单` : `选择包裹 ${id} 的运单`} disabled={labelUnavailable} checked={selected} onChange={(event) => onSelect(event.target.checked)}/></td>}
@@ -529,4 +529,4 @@ function safePicture(value: unknown): string | null {
   } catch { return null; }
 }
 function ItemPreview({ item, onImage }: { item: Record<string, unknown>; onImage: (image: { url: string; title: string }) => void }) { const url = safePicture(item.picture_url); const title = text(item.title || item.item_id, "商品图片"); return url ? <button type="button" className="sales-thumb-button" aria-label={`查看${title}图片`} onClick={() => onImage({ url, title })}><img src={url} alt="" loading="lazy" referrerPolicy="no-referrer" onError={(event) => { event.currentTarget.hidden = true; }}/></button> : <span className="sales-thumb-placeholder" aria-label="无可用图片">无图</span>; }
-function ItemDetails({ items, onImage }: { items: Record<string, unknown>[]; onImage: (image: { url: string; title: string }) => void }) { return <ul className="sales-item-details">{items.map((item, index) => <li key={`${String(item.item_id ?? index)}-${String(item.variation_id ?? "")}`}><ItemPreview item={item} onImage={onImage}/><strong>{text(item.title || item.item_id, "商品信息待同步")}</strong><span>{[item.seller_sku && `SKU ${item.seller_sku}`, item.variation_id && `变体 ${item.variation_id}`, item.quantity != null && `数量 ${item.quantity}`, item.unit_price != null && `单价 ${item.unit_price}`].filter(Boolean).join(" · ")}</span></li>)}</ul>; }
+function ItemDetails({ items, onImage }: { items: Record<string, unknown>[]; onImage: (image: { url: string; title: string }) => void }) { return <ul className="sales-item-details">{items.map((item, index) => <li key={`${String(item.item_id ?? index)}-${String(item.variation_id ?? "")}`}><ItemPreview item={item} onImage={onImage}/><strong>{text(item.title || item.item_id, "商品信息待同步")}</strong><span>{itemVariantText(item)}</span><span>{[item.seller_sku && `SKU ${item.seller_sku}`, item.variation_id && `变体 ${item.variation_id}`, item.quantity != null && `数量 ${item.quantity}`, item.unit_price != null && `单价 ${item.unit_price}`].filter(Boolean).join(" · ")}</span></li>)}</ul>; }
