@@ -379,9 +379,17 @@ def test_multi_sku_stock_repair_application_and_sqlite_claim(tmp_path, monkeypat
         return original_confirm(store, commands, **kw)
     monkeypatch.setattr(fixture, 'set_on_hand', inventory)
     monkeypatch.setattr(fixture, 'per_sku_confirm_scenario', confirm)
-    db, store, audit, _, sub, _, _, ctx, env = _case(tmp_path, 'stock')
+    db, store, audit, method, sub, job, event, ctx, env = _case(tmp_path, 'stock')
     before = store.get_plan(sub.plan_id)
     assert len(before.members) == 2
+    for wrong_sku in ('sku-1', 'sku-2'):
+        bad = deepcopy(env)
+        extra = dict(bad['base_snapshot']['rows'][0], internal_sku=wrong_sku, marketplace_sku='MK-OTHER')
+        bad['base_snapshot']['rows'].append(extra)
+        forged = replace(sub, payload=FrozenPayload(canonical_json_bytes(bad), sub.payload.payload_schema_version, frozen_at=sub.created_at))
+        with pytest.raises(ConflictError):
+            method(forged, job, event, ctx, Gate())
+        assert store.get_submission(sub.submission_id) is None
     service = ParisStockRepairService(query=object(), store=store, write_gate=Gate(),
         live=SimpleNamespace(paris_stock_repair_snapshot=lambda *a: env['base_snapshot']))
     p = service.preview(ctx, publish_submission_id=sub.resubmits_submission_id)
