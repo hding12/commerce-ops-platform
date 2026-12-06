@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import enum
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -17,6 +19,23 @@ LOGISTICS_ATTRIBUTES = {
     "height_cm": "6b3eccfa-06d2-4676-aad3-2a91d2f9b815",
     "weight_g": "22274b1a-4bbe-4491-82dd-c5e266d60366",
 }
+
+
+def _json_value(value: Any) -> Any:
+    """Serialize Application DTOs as structured JSON, never repr strings."""
+    public = getattr(value, "to_public", None)
+    if callable(public):
+        return _json_value(public())
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {field.name: _json_value(getattr(value, field.name))
+                for field in dataclasses.fields(value)}
+    if isinstance(value, enum.Enum):
+        return value.value
+    if isinstance(value, dict):
+        return {str(key): _json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(item) for item in value]
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -99,6 +118,17 @@ def run_action(args: argparse.Namespace, *, recovery: Any, commands: Any,
     return {"preview": preview, "result": result}
 
 
+def build_services(runtime: Any) -> Any:
+    """Build the same real ChannelApiServices composition used by CLI operations."""
+    from commerce_ops.application.ai import AiCapability, ProfileSnapshot, ProviderKind
+    from commerce_ops.cli.channel_composition import build_channel_api_services
+    profile = ProfileSnapshot(profile_key="unused_recovery_profile", task_type="channel_category_assistance",
+        provider_kind=ProviderKind.OPENAI_COMPATIBLE, base_url="https://invalid.example/v1", model="unused",
+        prompt_version="1", schema_version="1", capabilities=frozenset({AiCapability.TEXT}),
+        parameters={}, credential_ref="unused")
+    return build_channel_api_services(runtime, ai_profile=profile)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -106,19 +136,12 @@ def main(argv: list[str] | None = None) -> int:
         authorization.require_system_operator()
         from commerce_ops.cli.bootstrap import open_runtime, resolve_config
         from commerce_ops.cli.channel_accounts import build_default_context
-        from commerce_ops.cli.channel_composition import build_channel_api_services
-        from commerce_ops.application.ai import AiCapability, ProfileSnapshot, ProviderKind
         from commerce_ops.application.channel.paris_publish_recovery import ParisPublishRecoveryService
-        from commerce_ops.infrastructure.sqlite import SQLiteChannelStore
 
         operator = build_default_context()
         operator.authorization.require_system_operator()
         runtime = open_runtime(resolve_config())
-        profile = ProfileSnapshot(profile_key="unused_recovery_profile", task_type="channel_category_assistance",
-            provider_kind=ProviderKind.OPENAI_COMPATIBLE, base_url="https://invalid.example/v1", model="unused",
-            prompt_version="1", schema_version="1", capabilities=frozenset({AiCapability.TEXT}),
-            parameters={}, credential_ref="unused")
-        services = build_channel_api_services(runtime, ai_profile=profile)
+        services = build_services(runtime)
         key = getattr(args, "idempotency_key", None)
         context = ExecutionContext(actor=operator.actor(), source=Source.CLI,
             capabilities=capabilities_for_role(Role.ADMIN), idempotency_key=key)
@@ -126,8 +149,8 @@ def main(argv: list[str] | None = None) -> int:
             recovery=ParisPublishRecoveryService(store=runtime.channel_store, write_gate=runtime.maintenance_gate),
             commands=services.commands, payload_composer=services.payload_composer,
             query=services.query, plan_checks=services.plan_checks, context=context)
-        print(json.dumps({"schema_version": 1, "action": args.action, "result": result},
-                         ensure_ascii=False, default=str))
+        print(json.dumps(_json_value({"schema_version": 1, "action": args.action, "result": result}),
+                         ensure_ascii=False))
         return 0
     except CommerceOpsError as exc:
         print(json.dumps({"schema_version": 1, "error": exc.to_public()}, ensure_ascii=False))

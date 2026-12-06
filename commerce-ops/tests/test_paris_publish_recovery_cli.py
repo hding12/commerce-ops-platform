@@ -59,3 +59,25 @@ def test_logistics_rejects_missing_extra_nonpositive_and_boolean_values(tmp_path
     path.write_text(text, encoding="utf-8")
     with pytest.raises(InvalidArgumentError):
         _logistics(str(path))
+
+
+def test_cli_builds_real_channel_services_from_synthetic_runtime(tmp_path):
+    from test_channel_composition import _open_root
+    from commerce_ops.cli.paris_publish_recovery import build_services
+    from commerce_ops.web.api import ChannelApiServices
+    runtime = _open_root(tmp_path)
+    services = build_services(runtime)
+    assert isinstance(services, ChannelApiServices)
+    assert callable(services.commands.confirm_plan)
+    assert callable(services.commands.update_plan_draft)
+    assert callable(services.payload_composer.compose)
+    assert callable(services.plan_checks.run)
+
+
+def test_application_dtos_serialize_as_structured_json_not_strings():
+    import json
+    from commerce_ops.application.channel.payload import ComposedPlanPayloads
+    from commerce_ops.cli.paris_publish_recovery import _json_value
+    assert "items" in ComposedPlanPayloads.__dataclass_fields__
+    rendered = json.loads(json.dumps(_json_value({"dto": SimpleNamespace(to_public=lambda: {"sku": "synthetic"})})))
+    assert rendered == {"dto": {"sku": "synthetic"}}
