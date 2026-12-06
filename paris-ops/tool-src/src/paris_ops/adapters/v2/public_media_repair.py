@@ -25,9 +25,14 @@ def snapshot(adapter, account, listing):
     schemas = {scope: adapter._get_attribute_items(family_id, variant=(scope == 'variant'))
                for scope in ('product', 'variant')}
     document = full_context(current, schemas)
+    from .parse import _parse_rejection_reasons
+    rejection_codes = sorted({row.get('code') for row in _parse_rejection_reasons(current.get('rejectionReasons'))
+                              + _parse_rejection_reasons(variants[0].get('rejectionReasons'))
+                              if isinstance(row.get('code'), str)})
     return {'external_listing_id': listing.external_listing_id,
             'fingerprint': digest({'product': current, 'schemas': schemas}),
-            'media_count': len(medias), 'document': document}
+            'media_count': len(medias), 'document': document,
+            'approval': current.get('statusApproval'), 'rejection_codes': rejection_codes}
 
 
 def full_context(current, schemas):

@@ -53,11 +53,14 @@ class ParisPublicMediaRepairService:
         _require_admin(ctx)
         source, account, listing, _ = _source_submission(self.store, publish_submission_id)
         plan = self.store.get_plan(source.plan_id)
-        prior = self.media.references.find(plan)
-        if not prior or len(listing.members) != 1:
+        if len(listing.members) != 1:
             raise InvalidStateError('repair requires a single-SKU public-reference publish')
+        sku = listing.members[0].seller_sku or listing.members[0].internal_sku
+        prior = self.media.public_references.find(plan)
+        if not prior:
+            prior = self.media.references.find(plan)
         selected = self.media._preview(ctx, target_plan_id=source.plan_id,
-                                       source_plan_id=source_plan_id, repair=True)
+                                       source_plan_id=source_plan_id, repair=True, repair_sku=sku)
         rows = selected['evidence']['rows']
         if {r['sha256'] for r in rows} != set(prior) or not 2 <= len(rows) <= 10:
             raise InvalidStateError('repair must preserve the exact original image set')
@@ -67,9 +70,11 @@ class ParisPublicMediaRepairService:
         snapshot = self.media.live.public_media_repair_snapshot(account, listing)
         if snapshot.get('external_listing_id') != listing.external_listing_id:
             raise InvalidStateError('remote repair identity mismatch')
-        if snapshot.get('media_count', 100) >= len(rows):
+        missing_images = snapshot.get('media_count', 100) < len(rows)
+        explicit_image_rejection = (snapshot.get('approval') == 'rejected'
+                                    and snapshot.get('rejection_codes') == ['IM0'])
+        if not missing_images and not explicit_image_rejection:
             raise InvalidStateError('the existing listing does not need missing-image repair')
-        sku = listing.members[0].seller_sku or listing.members[0].internal_sku
         document = deepcopy(snapshot.get('document'))
         if (not isinstance(document, dict) or not isinstance(document.get('product'), dict)
                 or len(document.get('variants', [])) != 1
