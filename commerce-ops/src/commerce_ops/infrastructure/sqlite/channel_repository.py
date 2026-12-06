@@ -6606,8 +6606,10 @@ class SQLiteChannelStore:
         self, submission: Submission, job: Job, audit_event: object,
         context: object, write_gate: object,
     ) -> bool:
+        if submission.payload.payload_schema_version not in ("paris.review_resubmit.v1", "paris.public_review_resubmit.v1"):
+            raise _invalid_state("unsupported_review_repair")
         return self._create_paris_repair_step(submission, job, audit_event, context, write_gate,
-                                             schema="paris.review_resubmit.v1")
+                                             schema=submission.payload.payload_schema_version)
 
     def create_paris_public_media_repair_step(self, submission, job, audit_event, context, write_gate):
         return self._create_paris_repair_step(submission, job, audit_event, context, write_gate,
@@ -6647,7 +6649,7 @@ class SQLiteChannelStore:
                 or job.submission_id != submission.submission_id
                 or job.status is not JobStatus.PENDING):
             raise _invalid_state("paris_review_repair_shape_invalid")
-        if schema in ("paris.derived_media_replace.v1", "paris.stock_repair.v1"):
+        if schema in ("paris.derived_media_replace.v1", "paris.stock_repair.v1", "paris.public_review_resubmit.v1"):
             from commerce_ops.application.channel.paris_review_repair import _require_admin_cli
             _require_admin_cli(context)
             if (submission.created_by != context.actor or submission.idempotency_key != context.idempotency_key
@@ -6698,6 +6700,11 @@ class SQLiteChannelStore:
                     (submission.channel_account_key, submission.listing_key,
                      schema),
                 ).fetchall()
+                if schema in ("paris.review_resubmit.v1", "paris.public_review_resubmit.v1"):
+                    prior = conn.execute(
+                        "SELECT submission_id FROM submissions WHERE channel_account_key=? AND listing_key=? AND payload_schema IN (?, ?)",
+                        (submission.channel_account_key, submission.listing_key, "paris.review_resubmit.v1", "paris.public_review_resubmit.v1"),
+                    ).fetchall()
                 manual_prior = source.submission_id
                 recovery = (json.loads(submission.payload.payload_bytes).get('recovery') or {}) if schema == 'paris.derived_media_replace.v1' else {}
                 if prior:
@@ -6772,6 +6779,19 @@ class SQLiteChannelStore:
                         validate_derived_media_claim(conn, frozen_envelope, source, bound_listing)
                     else:
                         validate_stock_claim(conn, frozen_envelope, source, bound_listing)
+                    frozen_product = {"id": frozen_envelope.get("external_listing_id")}
+                if schema == "paris.public_review_resubmit.v1":
+                    repair = frozen_envelope.get("repair", {})
+                    variants = frozen_envelope.get("document", {}).get("variants")
+                    expected_skus = {m.effective_seller_sku or m.seller_sku or m.internal_sku for m in bound_listing.members}
+                    if (not isinstance(variants, list) or len(variants) != len(expected_skus)
+                            or {v.get("skuSeller") for v in variants if isinstance(v, dict)} != expected_skus
+                            or repair.get("publish_submission_id") != source.submission_id
+                            or repair.get("pre_approval") != "rejected"
+                            or repair.get("refresh_media")
+                            or not isinstance(repair.get("expected_remote_fingerprint"), str)
+                            or len(repair["expected_remote_fingerprint"]) != 64):
+                        raise _conflict("paris_public_review_binding_changed")
                     frozen_product = {"id": frozen_envelope.get("external_listing_id")}
                 if (not isinstance(frozen_product, dict)
                         or frozen_product.get("id") != bound_listing.external_listing_id):

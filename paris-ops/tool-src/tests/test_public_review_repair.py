@@ -19,7 +19,8 @@ class Adapter:
     def __init__(self):
         self.current = _current()
         self.calls = []
-        self.patch_result = SimpleNamespace(status_code=200, ok=True, data={})
+        self.patch_result = SimpleNamespace(status_code=200, ok=True, data={"id": "remote-1"})
+        self.patch_raises = False
 
     def description_update_read(self, account, listing):
         return self.current
@@ -32,6 +33,8 @@ class Adapter:
 
     def _call(self, fn, **kwargs):
         self.calls.append(kwargs)
+        if kwargs.get("method") == "PATCH" and self.patch_raises:
+            raise TimeoutError("simulated lost response")
         return fn()
 
     def _channel_failure(self, result, **kwargs):
@@ -48,6 +51,7 @@ def _fixture():
     snap = repair.snapshot(adapter, account, listing)
     env = {"external_listing_id": "remote-1", "document": snap["frozen_document"]["document"],
            "repair": snap["frozen_document"]["repair"]}
+    env["repair"]["publish_submission_id"] = "publish-1"
     return adapter, account, listing, snap, env
 
 
@@ -86,4 +90,76 @@ def test_server_error_after_patch_is_unknown_transport_failure():
     else:
         raise AssertionError("5xx response must remain an unknown transport outcome")
     assert len(adapter.calls) == 1
+
+
+def test_stale_fingerprint_and_tampered_payload_never_patch():
+    adapter, account, listing, _snap, env = _fixture()
+    env["repair"]["expected_remote_fingerprint"] = "0" * 64
+    try:
+        repair.update(adapter, account, listing, env)
+    except Exception:
+        pass
+    else:
+        raise AssertionError("stale snapshot must reject")
+    assert adapter.calls == []
+    _adapter, _account, _listing, _snap, env = _fixture()
+    env["document"]["variants"][0]["status"] = "ENABLED"
+    try:
+        repair.update(_adapter, _account, _listing, env)
+    except Exception:
+        pass
+    else:
+        raise AssertionError("modified frozen payload must reject")
+    assert _adapter.calls == []
+
+
+def test_wrong_sku_and_malformed_200_are_rejected_or_unknown():
+    adapter, account, listing, _snap, env = _fixture()
+    adapter.current["variants"][0]["skuSeller"] = "other-sku"
+    assert repair.reconcile(adapter, account, listing, env)["outcome"] == "unresolved"
+    adapter, account, listing, _snap, env = _fixture()
+    adapter.patch_result = SimpleNamespace(status_code=200, ok=True, data={})
+    try:
+        repair.update(adapter, account, listing, env)
+    except ParisTransportError as exc:
+        assert exc.reason == "response_parse_failed"
+    else:
+        raise AssertionError("malformed success must remain unknown")
+    assert len(adapter.calls) == 1
+
+
+def test_wrong_account_and_timeout_fail_closed_without_retry():
+    adapter, account, listing, _snap, env = _fixture()
+    account.seller_id = "other-seller"
+    try:
+        repair.snapshot(adapter, account, listing)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("account mismatch must reject")
+    adapter, account, listing, _snap, env = _fixture()
+    adapter.patch_raises = True
+    try:
+        repair.update(adapter, account, listing, env)
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("timeout must propagate as uncertain")
+    assert len(adapter.calls) == 1
+
+
+def test_pending_lifecycle_locked_status_does_not_hide_content_verification():
+    adapter, account, listing, _snap, env = _fixture()
+    adapter.current["statusApproval"] = "pending"
+    adapter.current["variants"][0]["status"] = "LOCKED"
+    result = repair.reconcile(adapter, account, listing, env)
+    assert result["outcome"] == "confirmed"
+    assert result["content_verified"] is True
+
+
+def test_accepted_patch_does_not_claim_pending_approval_and_rejected_readback_stays_unresolved():
+    adapter, account, listing, _snap, env = _fixture()
+    result = repair.update(adapter, account, listing, env)
+    assert result.platform_status == "update_accepted"
+    assert repair.reconcile(adapter, account, listing, env)["outcome"] == "unresolved"
 

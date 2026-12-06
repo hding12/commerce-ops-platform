@@ -1446,6 +1446,15 @@ class ChannelWorker:
                 # Creation success is distinct from media readiness or review approval.
                 # Never lose the known remote ID or resend creation for incomplete media.
                 result_note = f"paris_publish_status={observed}"
+        if submission.payload.payload_schema_version == "paris.public_review_resubmit.v1":
+            if result.platform_status != "update_accepted":
+                self._finalize_send_decision(
+                    submission, job, listing_after, plan, ctx, started_at=started_at, finished_at=at,
+                    decision=ExecutionDecision(outcome=AttemptOutcome.UNKNOWN,
+                        uncertain_reason=UncertainReason.RESPONSE_PARSE_FAILED,
+                        note="Public update receipt unconfirmed; approval not inferred"))
+                return
+            result_note = "paris_public_update_accepted; approval_not_confirmed; read_only_verification_required"
         if _is_paris_review_repair_submission(submission):
             observed = (result.platform_status or "").casefold()
             if observed not in {"approved", "pending"}:
@@ -1627,6 +1636,9 @@ class ChannelWorker:
         if _is_forbidden_delete_submission(submission):
             self._reconcile_forbidden_delete(submission, job, account, listing, adapter, at=at)
             return
+        if submission.payload.payload_schema_version == "paris.public_review_resubmit.v1":
+            self._reconcile_paris_public_review(submission, job, account, listing, adapter, at=at)
+            return
         if _is_paris_review_repair_submission(submission):
             self._reconcile_paris_review_repair(submission, job, account, listing, adapter, at=at)
             return
@@ -1792,6 +1804,28 @@ class ChannelWorker:
         self._finalize_reconcile_unknown(
             submission, job, at=at, note="deletion status could not be confirmed"
         )
+
+    def _reconcile_paris_public_review(self, submission, job, account, listing, adapter, *, at):
+        try:
+            envelope = json.loads(submission.payload.payload_bytes)
+            if envelope.get("repair", {}).get("publish_submission_id") != submission.resubmits_submission_id:
+                raise ValueError("source binding mismatch")
+            evidence = adapter.public_review_repair_reconcile(account, listing, submission.payload)
+        except Exception:  # Verification failure never authorizes another PATCH.
+            evidence = None
+        if (isinstance(evidence, Mapping) and evidence.get("outcome") == "confirmed"
+                and evidence.get("approval") in {"pending", "approved"}
+                and evidence.get("external_listing_id") == listing.external_listing_id
+                and evidence.get("content_verified") is True):
+            note = f"paris_public_review_status={evidence['approval']};content_verified=true"
+            attempt = _build_attempt(submission, AttemptKind.RECONCILE, AttemptOutcome.SUCCEEDED,
+                started_at=job.started_at if job.started_at is not None else at,
+                finished_at=at, note=note)
+            self._store.finalize_execution(submission=submission.reconcile_succeeded(attempt),
+                job=replace(job.succeed(at=at), note=note))
+        else:
+            self._finalize_reconcile_unknown(submission, job, at=at,
+                note="Public review content or approval unconfirmed; no PATCH repeated")
 
     def _reconcile_paris_review_repair(
         self, submission: Submission, job: Job, account: ChannelAccount,

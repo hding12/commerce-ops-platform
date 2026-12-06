@@ -21,6 +21,8 @@ from commerce_ops.application.channel.services import CHANNEL_WRITE_OPERATION, J
 from commerce_ops.application.contracts.dto import utc_now
 
 PARIS_REVIEW_REPAIR_SCHEMA = "paris.review_resubmit.v1"
+PUBLIC_REVIEW_REPAIR_SCHEMA = "paris.public_review_resubmit.v1"
+_REVIEW_SCHEMAS = {PARIS_REVIEW_REPAIR_SCHEMA, PUBLIC_REVIEW_REPAIR_SCHEMA}
 
 
 class ReviewRepairStore(Protocol):
@@ -78,6 +80,8 @@ def _source_submission(store: ReviewRepairStore, original_submission_id: object,
 class ParisReviewRepairService:
     """Preview and enqueue one narrowly scoped review-triggering BFF PATCH."""
 
+    schema = PARIS_REVIEW_REPAIR_SCHEMA
+
     def __init__(self, *, store: ReviewRepairStore, gateway: ParisReviewRepairGateway,
                  write_gate: object, audit_repository: object,
                  media_selection_resolver: object | None = None) -> None:
@@ -117,7 +121,7 @@ class ParisReviewRepairService:
         # The durable claim wins over fresh remote state on an idempotent retry. This
         # prevents a lost CLI response from creating a second PATCH after status changed.
         existing_repairs = [s for s in self._store.list_submissions_for_listing(source.channel_account_key, source.listing_key)
-                           if s.payload.payload_schema_version == PARIS_REVIEW_REPAIR_SCHEMA]
+                           if s.payload.payload_schema_version in _REVIEW_SCHEMAS]
         if existing_repairs:
             existing = existing_repairs[0]
             try:
@@ -125,7 +129,8 @@ class ParisReviewRepairService:
             except (TypeError, ValueError):
                 previous = {}
             previous_refresh = bool((previous.get("repair") or {}).get("refresh_media")) if isinstance(previous, dict) else False
-            if existing.idempotency_key != ctx.idempotency_key or previous_refresh != bool(refresh_media):
+            if (existing.payload.payload_schema_version != self.schema
+                    or existing.idempotency_key != ctx.idempotency_key or previous_refresh != bool(refresh_media)):
                 raise ConflictError("this listing already has a claimed review repair", details={"field": "listing", "reason": "repair_already_claimed"})
             jobs = tuple(self._store.list_jobs_for_submission(existing.submission_id))
             return {"submission": existing.to_public(), "jobs": [j.to_public() for j in jobs], "replayed": True}
@@ -138,10 +143,10 @@ class ParisReviewRepairService:
         if not isinstance(approval, str) or approval.casefold() != "rejected":
             raise InvalidStateError("only a currently rejected Paris listing can be resubmitted", details={"field": "approval", "reason": "listing_not_rejected"})
         if snapshot.get("repair_supported") is not True:
-            raise InvalidStateError("the Paris BFF review payload shape is not verified", details={"field": "snapshot", "reason": "bff_shape_unverified"})
+            raise InvalidStateError("the Paris review payload shape is not verified", details={"field": "snapshot", "reason": "bff_shape_unverified"})
         frozen_document = snapshot.get("frozen_document")
         if not isinstance(frozen_document, Mapping):
-            raise InvalidStateError("the Paris BFF context is not safe to repair", details={"field": "snapshot", "reason": "bff_context_unavailable"})
+            raise InvalidStateError("the Paris context is not safe to repair", details={"field": "snapshot", "reason": "bff_context_unavailable"})
         envelope = dict(frozen_document)
         repair = envelope.get("repair")
         if (not isinstance(repair, Mapping)
@@ -155,7 +160,7 @@ class ParisReviewRepairService:
             envelope["repair"]["source_revision_id"] = source.source_revision_id
             envelope["repair"]["source_channel_account_key"] = source.channel_account_key
             envelope["repair"]["source_media"] = self._source_media_refs(source, listing, snapshot)
-        frozen = FrozenPayload(canonical_json_bytes(envelope), PARIS_REVIEW_REPAIR_SCHEMA, frozen_at=at or utc_now())
+        frozen = FrozenPayload(canonical_json_bytes(envelope), self.schema, frozen_at=at or utc_now())
         digest = hashlib.sha256((source.submission_id + "\n" + fingerprint + "\n" + str(bool(refresh_media))).encode()).hexdigest()[:20]
         submission_id = f"prr-{digest}"
         created_at = at or utc_now()
@@ -233,3 +238,36 @@ class ParisReviewRepairService:
 
 
 __all__ = ["PARIS_REVIEW_REPAIR_SCHEMA", "ParisReviewRepairService"]
+
+
+class ParisPublicReviewRepairService(ParisReviewRepairService):
+    """Submit current content through Public API; approval remains a separate observation."""
+    schema = PUBLIC_REVIEW_REPAIR_SCHEMA
+
+    @staticmethod
+    def _no_refresh(refresh_media):
+        if refresh_media:
+            raise InvalidArgumentError("Public review repair preserves current images; use the dedicated image repair capability", details={"reason": "public_review_refresh_unsupported"})
+
+    def preview(self, context, *, publish_submission_id, refresh_media=False):
+        self._no_refresh(refresh_media)
+        result = dict(super().preview(context, publish_submission_id=publish_submission_id))
+        result.pop("bff_diagnostic", None)
+        result.update(transport="public", approval_observed=result.get("approval"))
+        return result
+
+    def confirm(self, context, *, refresh_media=False, **kwargs):
+        self._no_refresh(refresh_media)
+        return super().confirm(context, refresh_media=False, **kwargs)
+
+    def _snapshot(self, account, listing, source_payload):
+        try:
+            snapshot = self._gateway.public_review_repair_snapshot(account, listing, source_payload)
+        except (ValueError, KeyError, TypeError):
+            raise InvalidStateError("Public product context is incomplete; no update submitted", details={"reason": "public_context_unavailable"}) from None
+        if (not isinstance(snapshot, Mapping) or not isinstance(snapshot.get("document"), Mapping)
+                or not isinstance(snapshot["document"].get("variants"), list)
+                or not isinstance(snapshot.get("fingerprint"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", snapshot["fingerprint"]) is None):
+            raise InvalidStateError("invalid Public review snapshot", details={"reason": "invalid_snapshot"})
+        return snapshot

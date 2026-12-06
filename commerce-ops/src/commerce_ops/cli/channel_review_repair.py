@@ -17,12 +17,12 @@ class ParisReviewRepairPort(Protocol):
 def configure_parser(actions) -> None:
     parser = actions.add_parser(
         "review-repair",
-        help="预览或明确确认已有 Paris listing 的一次重新送审",
+        help="预览或明确确认已有 Paris listing 的一次官方内容重提",
         description="只处理成功发布来源对应的原 listing；默认预览，写入需显式 --confirm。",
     )
     parser.add_argument("--publish-submission-id", required=True)
-    parser.add_argument("--confirm", action="store_true", help="明确确认并排队一次重新送审")
-    parser.add_argument("--refresh-media", action="store_true", help="拒审时按原计划源图重新上传并替换原 listing 图片")
+    parser.add_argument("--confirm", action="store_true", help="明确确认并排队一次官方更新；审核状态另行核对")
+    parser.add_argument("--refresh-media", action="store_true", help="旧参数保留；新公开流程不支持，换图请使用专用图片修复")
     parser.add_argument("--expected-fingerprint", help="确认时使用预览返回的远端指纹")
     parser.add_argument("--reason", help="确认原因，写入审计")
     parser.add_argument("--idempotency-key", help="此次确认的稳定幂等键")
