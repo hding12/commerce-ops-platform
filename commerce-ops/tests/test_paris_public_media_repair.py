@@ -406,3 +406,33 @@ def test_validation_recovery_does_not_accept_other_failures(tmp_path,mutation):
         doc=json.loads(prior.payload.payload_bytes);doc['document']['variants'][0]['status']='ENABLED'
         prior=replace(prior,payload=FrozenPayload(canonical_json_bytes(doc),prior.payload.payload_schema_version,frozen_at=t(50)))
     with pytest.raises(InvalidStateError):validate_recovery_source(prior)
+
+
+def test_cli_media_repair_actual_runtime_composition(tmp_path):
+    from commerce_ops.cli.bootstrap import initialize_runtime, open_runtime
+    from commerce_ops.config import RuntimeConfig
+    from commerce_ops.cli.paris_public_media import build_service
+    from commerce_ops.application.channel.public_media_reference import PlanPublicMediaReferences
+    from commerce_ops.infrastructure.sqlite.public_media_reference_repository import SQLitePublicMediaReferenceRepository
+    config = RuntimeConfig(data_root=str(tmp_path/'real-data'), secrets_root=str(tmp_path/'real-secrets'))
+    initialize_runtime(config)
+    service = build_service(open_runtime(config))
+    assert isinstance(service.public_references, PlanPublicMediaReferences)
+    assert isinstance(service.references, SQLitePublicMediaReferenceRepository)
+
+
+def test_adapter_rejection_evidence_is_bound_to_complete_snapshot(tmp_path):
+    from paris_ops.adapters.v2.public_media_repair import snapshot
+    h = repair_setup(tmp_path)
+    current = remote_document()
+    current['statusApproval'] = 'rejected'
+    current['rejectionReasons'] = [{'code': 'IM0', 'message': 'missing images'}]
+    current['variants'][0]['rejectionReasons'] = [{'code': 'IM0'}]
+    adapter = SimpleNamespace(description_update_read=lambda *a: deepcopy(current),
+        _get_attribute_items=lambda *a, variant: schemas()['variant' if variant else 'product'])
+    first = snapshot(adapter, None, h.paris_listing)
+    assert first['approval'] == 'rejected' and first['rejection_codes'] == ['IM0']
+    current['variants'][0]['rejectionReasons'].append({'code':'OTHER'})
+    second = snapshot(adapter, None, h.paris_listing)
+    assert second['rejection_codes'] == ['IM0', 'OTHER']
+    assert second['fingerprint'] != first['fingerprint']

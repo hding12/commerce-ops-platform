@@ -368,6 +368,11 @@ class ChannelMediaPreparationService:
             **self._retry_status(plan, tuple(retry_entries), failed, pending, unknown),
         )
 
+    @property
+    def public_references(self):
+        """Read-only resolver shared by publication and exact-image repair."""
+        return self._public_references
+
     def reference_inputs(self, plan):
         """Read exact selected assets and upload history; callers authorize the plan first."""
         selection = self._resolve_selection(plan)
