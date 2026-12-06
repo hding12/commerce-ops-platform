@@ -59,6 +59,13 @@ class ParisPublicMediaRepairService:
         prior = self.media.public_references.find(plan)
         if not prior:
             prior = self.media.references.find(plan)
+        # A confirmed Paris plan can contain several SKUs; bind the repair to
+        # the original image set for this listing's SKU only.
+        plan_selection, _ = self.media.media.reference_inputs(plan)
+        sku_hashes = {asset.sha256 for asset in plan_selection.assets if asset.internal_sku == sku}
+        prior = {sha: reference for sha, reference in prior.items() if sha in sku_hashes}
+        if not prior:
+            raise InvalidStateError('the published plan has no frozen images for this SKU')
         selected = self.media._preview(ctx, target_plan_id=source.plan_id,
                                        source_plan_id=source_plan_id, repair=True, repair_sku=sku)
         rows = selected['evidence']['rows']

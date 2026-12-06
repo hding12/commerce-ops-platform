@@ -77,6 +77,55 @@ def repair_confirm(h,p=None,context=None):
     return h.repair.confirm(context or ctx(key='repair'),publish_submission_id='published',source_plan_id='source',expected_fingerprint=p['fingerprint'])
 
 
+@pytest.mark.parametrize(('approval','codes','count','allowed'), [
+    ('rejected', ['IM0'], 2, True),
+    ('rejected', ['OTHER'], 2, False),
+    ('rejected', ['IM0', 'OTHER'], 2, False),
+    ('pending', ['IM0'], 2, False),
+    ('rejected', ['OTHER'], 1, True),
+])
+def test_full_listing_repair_requires_missing_media_or_exact_im0(tmp_path, approval, codes, count, allowed):
+    h=repair_setup(tmp_path)
+    h.live.public_media_repair_snapshot=lambda *args:{'external_listing_id':'PARIS1','fingerprint':'a'*64,
+        'media_count':count,'approval':approval,'rejection_codes':codes,'document':base_document()}
+    if allowed:
+        assert len(repair_preview(h)['envelope']['document']['variants'][0]['medias']) == 2
+    else:
+        with pytest.raises(InvalidStateError): repair_preview(h)
+
+
+def test_cli_build_service_keeps_sqlite_repository_and_wires_default_gallery_resolver(monkeypatch):
+    from types import SimpleNamespace
+    import commerce_ops.cli.paris_public_media as cli
+    import commerce_ops.cli.channel_composition as composition
+    import commerce_ops.infrastructure.sqlite.public_media_reference_repository as repository
+    runtime=SimpleNamespace(database=object(), maintenance_gate=object())
+    resolver=object(); refs=object()
+    services=SimpleNamespace(query=object(),media_preparation=SimpleNamespace(public_references=resolver),live_queries=object())
+    monkeypatch.setattr(composition,'build_channel_api_services',lambda *a,**k:services)
+    monkeypatch.setattr(repository,'SQLitePublicMediaReferenceRepository',lambda db:refs)
+    monkeypatch.setattr(cli,'verify_public_image',lambda url:None,raising=False)
+    service=cli.build_service(runtime)
+    assert service.references is refs
+    assert service.public_references is resolver
+
+
+def test_repair_freezes_only_original_images_for_listed_sku_in_multi_sku_plan(tmp_path, monkeypatch):
+    h=repair_setup(tmp_path)
+    a='a'*64; b='b'*64; other='c'*64
+    def reference(sha, media):
+        return SimpleNamespace(sha256=sha,media_id=media)
+    h.service.public_references.find=lambda plan:{a:reference(a,'m1'),b:reference(b,'m2'),other:reference(other,'m3')}
+    selected=SimpleNamespace(assets=(SimpleNamespace(sha256=a,internal_sku='sku-a'),
+        SimpleNamespace(sha256=b,internal_sku='sku-a'),SimpleNamespace(sha256=other,internal_sku='sku-b')))
+    monkeypatch.setattr(type(h.service.media),'reference_inputs',lambda self,plan:(selected,{}))
+    rows=[{'sha256':a,'media_id':'m1','public_url':'https://http2.mlstatic.com/D_picture-1-F.jpg'},
+          {'sha256':b,'media_id':'m2','public_url':'https://http2.mlstatic.com/D_picture-2-F.jpg'}]
+    monkeypatch.setattr(type(h.service),'_preview',lambda self,*args,**kwargs:{'evidence':{'rows':rows}})
+    result=repair_preview(h)
+    assert {row['sha256'] for row in result['envelope']['evidence']['rows']} == {a,b}
+
+
 def test_repair_is_durable_one_shot_and_does_not_change_source_history(tmp_path):
     h=repair_setup(tmp_path);p=repair_preview(h);result=repair_confirm(h,p)
     sub=h.store.get_submission(result['submission_id']);assert sub.operation is ch.SubmissionOperation.UPDATE
