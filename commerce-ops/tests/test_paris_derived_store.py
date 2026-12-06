@@ -362,3 +362,32 @@ def test_background_claim_enforces_evidence_and_atomicity(tmp_path,monkeypatch,f
     else:
         assert method(sub,job,event,ctx,gate) is True
         assert method(sub,job,event,ctx,gate) is False
+
+
+def test_multi_sku_stock_repair_application_and_sqlite_claim(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import test_paris_review_repair_sqlite as fixture
+    from commerce_ops.application.channel.paris_stock_repair import ParisStockRepairService
+    original_confirm = fixture.per_sku_confirm_scenario
+    original_inventory = fixture.set_on_hand
+    def inventory(db, sku, quantity, **kw):
+        original_inventory(db, sku, quantity, **kw)
+        original_inventory(db, 'sku-2', 20, suffix='second-synthetic')
+    def confirm(store, commands, **kw):
+        kw['members'] += (fixture.make_member('sku-2', quantity=9),)
+        kw['docs']['sku-2'] = {'title':'Synthetic second','price_clp':10990,'quantity':9,'publish':True}
+        return original_confirm(store, commands, **kw)
+    monkeypatch.setattr(fixture, 'set_on_hand', inventory)
+    monkeypatch.setattr(fixture, 'per_sku_confirm_scenario', confirm)
+    db, store, audit, _, sub, _, _, ctx, env = _case(tmp_path, 'stock')
+    before = store.get_plan(sub.plan_id)
+    assert len(before.members) == 2
+    service = ParisStockRepairService(query=object(), store=store, write_gate=Gate(),
+        live=SimpleNamespace(paris_stock_repair_snapshot=lambda *a: env['base_snapshot']))
+    p = service.preview(ctx, publish_submission_id=sub.resubmits_submission_id)
+    result = service.confirm(ctx, publish_submission_id=sub.resubmits_submission_id, expected_fingerprint=p['fingerprint'])
+    saved = store.get_submission(result['submission_id'])
+    assert saved.status.value == 'queued'
+    assert [r['internal_sku'] for r in json.loads(saved.payload.payload_bytes)['rows']] == ['sku-1']
+    assert store.get_plan(sub.plan_id) == before
+    assert service.confirm(ctx, publish_submission_id=sub.resubmits_submission_id, expected_fingerprint=p['fingerprint'])['replayed']

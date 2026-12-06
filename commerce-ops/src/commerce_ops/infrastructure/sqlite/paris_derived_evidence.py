@@ -242,7 +242,7 @@ def validate_stock_claim(conn, envelope, source, listing):
         _conflict("paris_stock_repair_listing_identity_changed")
     planned={m.internal_sku:m.publish_quantity for m in plan.members}
     members={m.internal_sku:m for m in listing.members}
-    if not planned or len(planned)!=len(plan.members) or len(members)!=len(listing.members) or set(planned)!=set(members):
+    if not planned or len(planned)!=len(plan.members) or len(members)!=len(listing.members) or not members or not set(members).issubset(planned):
         _conflict("paris_stock_repair_members_changed")
     rows, snapshot=envelope.get("rows"), envelope.get("base_snapshot")
     if (not isinstance(rows,list) or not rows or not isinstance(snapshot,dict)
@@ -260,7 +260,7 @@ def validate_stock_claim(conn, envelope, source, listing):
                 or type(row.get("quantity")) is not int or row["quantity"]<0):
             _conflict("paris_stock_repair_snapshot_invalid")
         remote[sku]=row;marketplace.add(mk)
-    if set(remote)!=set(planned):
+    if set(remote)!=set(members):
         _conflict("paris_stock_repair_snapshot_members_changed")
     remote_fp=_fingerprint({"external_listing_id":listing.external_listing_id,
         "rows":sorted(snapshot["rows"],key=lambda r:r["marketplace_sku"])})
