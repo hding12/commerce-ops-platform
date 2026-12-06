@@ -41,12 +41,15 @@ class ParisPublishRecoveryStore(Protocol):
                                 audit_event: AuditEvent, write_gate: object) -> bool: ...
 
 
-def _require_web_editor(context: object) -> ExecutionContext:
-    if (not isinstance(context, ExecutionContext) or context.source is not Source.WEB
-            or context.actor.startswith("machine:")
-            or not (context.has_capability(Capability.PRODUCT_WRITE)
-                    or context.has_capability(Capability.CHANNEL_PUBLISH))):
-        raise PermissionDeniedError("publish recovery requires an authorized web user",
+def _require_recovery_actor(context: object) -> ExecutionContext:
+    web_user = (isinstance(context, ExecutionContext) and context.source is Source.WEB
+                and (context.has_capability(Capability.PRODUCT_WRITE)
+                     or context.has_capability(Capability.CHANNEL_PUBLISH)))
+    admin_cli = (isinstance(context, ExecutionContext) and context.source is Source.CLI
+                 and context.has_capability(Capability.ADMIN))
+    if (not isinstance(context, ExecutionContext) or context.actor.startswith("machine:")
+            or not (web_user or admin_cli)):
+        raise PermissionDeniedError("publish recovery requires an authorized web user or system Admin CLI",
                                     details={"reason": "capability_required"})
     return context
 
@@ -96,7 +99,7 @@ class ParisPublishRecoveryService:
         self._store, self._write_gate, self._clock = store, write_gate, clock
 
     def list_units(self, context: object, source_plan_id: object) -> Mapping[str, Any]:
-        ctx = _require_web_editor(context)
+        ctx = _require_recovery_actor(context)
         if not ctx.has_capability(Capability.READ):
             raise PermissionDeniedError("read capability is required", details={"reason": "read_required"})
         plan = self._source_plan(source_plan_id)
@@ -133,7 +136,7 @@ class ParisPublishRecoveryService:
     def create_draft(self, context: object, source_plan_id: object,
                      submission_ids: object, *, plan_id: str,
                      idempotency_key: str, at: datetime | None = None) -> Mapping[str, Any]:
-        ctx = _require_web_editor(context)
+        ctx = _require_recovery_actor(context)
         if not ctx.has_capability(Capability.CHANNEL_PUBLISH):
             raise PermissionDeniedError("channel publish capability is required",
                                         details={"reason": "publish_required"})
@@ -231,7 +234,7 @@ class ParisPublishRecoveryService:
         return {"plan": stored, "recovery": metadata, "replayed": not created}
 
     def preview(self, context: object, recovery_plan_id: object) -> Mapping[str, Any]:
-        _require_web_editor(context)
+        _require_recovery_actor(context)
         if not isinstance(context, ExecutionContext) or not context.has_capability(Capability.READ):
             raise PermissionDeniedError("read capability is required", details={"reason": "read_required"})
         if not isinstance(recovery_plan_id, str) or not recovery_plan_id:
@@ -355,7 +358,7 @@ class ParisPublishRecoveryService:
             # 普通确认已由共享入口检查 READ / CHANNEL_PUBLISH；恢复专用网页
             # 身份门禁仅适用于真实恢复计划，不能误拦原有机器发布。
             return {}
-        ctx = _require_web_editor(context)
+        ctx = _require_recovery_actor(context)
         if not isinstance(confirmation, Mapping):
             raise InvalidArgumentError("recovery confirmation is required",
                                        details={"field": "recovery_confirmation", "reason": "required"})

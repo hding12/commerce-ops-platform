@@ -1,0 +1,61 @@
+from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
+
+import pytest
+
+from commerce_ops.application.channel.plans import ListingContent
+from commerce_ops.application.contracts import ExecutionContext, Role, Source, capabilities_for_role
+from commerce_ops.application.contracts.errors import InvalidArgumentError
+from commerce_ops.cli.paris_publish_recovery import LOGISTICS_ATTRIBUTES, _logistics, run_action
+
+
+@dataclass
+class Member:
+    sale_key: str
+
+
+@dataclass
+class Plan:
+    plan_id: str = "synthetic-recovery"
+    status: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(value="draft"))
+    content: ListingContent = field(default_factory=lambda: ListingContent(category_id="cat", title="title", description="desc",
+        attributes={"existing": "keep"}))
+    members: tuple = (Member("synthetic-sku"),)
+    hero_version_refs: tuple = ("synthetic-hero",)
+
+
+def test_patch_logistics_only_updates_four_attributes_and_preserves_listing_facts(tmp_path):
+    path = tmp_path / "logistics.json"
+    path.write_text('{"length_cm":10,"width_cm":11,"height_cm":12,"weight_g":500}', encoding="utf-8")
+    source = Plan()
+    saved = {}
+    class Commands:
+        def update_plan_draft(self, context, **kwargs):
+            saved.update(kwargs)
+            return replace(source, content=kwargs["content"])
+    ctx = ExecutionContext(actor="synthetic-admin", source=Source.CLI,
+        capabilities=capabilities_for_role(Role.ADMIN), idempotency_key="patch-key")
+    result = run_action(SimpleNamespace(action="patch-logistics", logistics_file=str(path), plan_id=source.plan_id),
+        recovery=SimpleNamespace(preview=lambda *_: {"source_fingerprint": "synthetic"}),
+        commands=Commands(), payload_composer=None,
+        query=SimpleNamespace(get_plan=lambda *_: source), plan_checks=None, context=ctx)
+    attrs = saved["content"].attributes
+    assert attrs["existing"] == "keep"
+    assert {key: attrs[uuid] for key, uuid in LOGISTICS_ATTRIBUTES.items()} == {
+        "length_cm": "10", "width_cm": "11", "height_cm": "12", "weight_g": "500"}
+    assert saved["members"] == source.members
+    assert saved["hero_version_refs"] == source.hero_version_refs
+    assert result["plan_id"] == source.plan_id
+
+
+@pytest.mark.parametrize("text", [
+    '{"length_cm":1,"width_cm":2,"height_cm":3}',
+    '{"length_cm":1,"width_cm":2,"height_cm":3,"weight_g":4,"price":99}',
+    '{"length_cm":0,"width_cm":2,"height_cm":3,"weight_g":4}',
+    '{"length_cm":true,"width_cm":2,"height_cm":3,"weight_g":4}',
+])
+def test_logistics_rejects_missing_extra_nonpositive_and_boolean_values(tmp_path, text):
+    path = tmp_path / "bad.json"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(InvalidArgumentError):
+        _logistics(str(path))

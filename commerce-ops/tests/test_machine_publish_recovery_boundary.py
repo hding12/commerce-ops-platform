@@ -7,13 +7,34 @@ from fastapi.testclient import TestClient
 
 from commerce_ops.application.channel import Channel
 from commerce_ops.application.channel.paris_publish_recovery import ParisPublishRecoveryService
-from commerce_ops.application.contracts import Role
+from commerce_ops.application.contracts import Capability, ExecutionContext, Role, Source, capabilities_for_role
+from commerce_ops.application.contracts.errors import NotFoundError, PermissionDeniedError
 from commerce_ops.web.api import ChannelApiServices
 from commerce_ops.web.app import create_app
 from commerce_ops.web.security.machine import MACHINE_HOST, TRANSPORT_HEADER, TRANSPORT_VALUE
 from commerce_ops.web.security.roles import FixedUserAccessResolver
 
 import test_channel_api as fixtures
+
+
+def test_paris_recovery_allows_only_admin_cli_in_addition_to_existing_web_users():
+    recovery = ParisPublishRecoveryService(store=SimpleNamespace(get_plan=lambda _: None), write_gate=object())
+    admin_cli = ExecutionContext(actor="synthetic-admin", source=Source.CLI,
+        capabilities=capabilities_for_role(Role.ADMIN), idempotency_key="admin-cli-recovery")
+    with pytest.raises(NotFoundError):
+        recovery.list_units(admin_cli, "synthetic-source")
+    for ctx in (
+        ExecutionContext(actor="synthetic-editor", source=Source.CLI,
+            capabilities=capabilities_for_role(Role.EDITOR), idempotency_key="editor-cli-recovery"),
+        ExecutionContext(actor="machine:synthetic-admin", source=Source.CLI,
+            capabilities=frozenset({Capability.ADMIN, Capability.READ}), idempotency_key="machine-recovery"),
+    ):
+        with pytest.raises(PermissionDeniedError):
+            recovery.list_units(ctx, "synthetic-source")
+    web_admin = ExecutionContext(actor="synthetic-admin", source=Source.WEB,
+        capabilities=capabilities_for_role(Role.ADMIN), idempotency_key="web-admin-recovery")
+    with pytest.raises(NotFoundError):
+        recovery.list_units(web_admin, "synthetic-source")
 
 
 @pytest.mark.parametrize("channel,role,scopes,is_recovery,expected", [
