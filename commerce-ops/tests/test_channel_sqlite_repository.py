@@ -2174,13 +2174,36 @@ def test_paris_publish_recovery_prepares_and_confirms_linked_child_atomically(da
     store.save_plan(child, expected_status=ListingPlanStatus.DRAFT)
     recovery.validate_confirmation(ctx, child.plan_id, confirmation)
     commands = ChannelCommandService(store=store, write_gate=gate)
-    confirmed = commands.confirm_plan(
-        ctx, plan_id=child.plan_id,
-        payloads=ComposedPlanPayloads.single({
+    from types import SimpleNamespace
+    from commerce_ops.application.contracts import ExecutionContext, Source, capabilities_for_role
+    from commerce_ops.cli.paris_publish_recovery import run_action, _json_value
+    cli_ctx = ExecutionContext(actor="synthetic-admin", source=Source.CLI,
+        capabilities=capabilities_for_role(Role.ADMIN), idempotency_key="cli-recovery-confirm")
+    before_preview_plan = store.get_plan(child.plan_id)
+    preview_result = run_action(SimpleNamespace(action="preview", plan_id=child.plan_id),
+        recovery=recovery, commands=commands,
+        query=SimpleNamespace(get_plan=lambda *_: store.get_plan(child.plan_id)),
+        plan_checks=SimpleNamespace(run=lambda plan: plan.validation),
+        payload_composer=SimpleNamespace(compose=lambda plan: ComposedPlanPayloads.single({
             "category_id": "correct-category", "price_clp": 10990,
-        }),
-        recovery_confirmation=confirmation, at=t(12),
-    )
+        })), context=cli_ctx)
+    assert preview_result["recovery"]["source_fingerprint"] == confirmation["expected_source_fingerprint"]
+    assert preview_result["payload_count"] == 1
+    assert store.get_plan(child.plan_id) == before_preview_plan
+    cli_args = SimpleNamespace(action="confirm", plan_id=child.plan_id,
+        expected_source_fingerprint=confirmation["expected_source_fingerprint"],
+        manual_not_found=False, accept_duplicate_risk=False, reason="not ambiguous; synthetic test",
+        idempotency_key=cli_ctx.idempotency_key, at=t(12))
+    cli_result = run_action(cli_args, recovery=recovery, commands=commands,
+        query=SimpleNamespace(get_plan=lambda *_: store.get_plan(child.plan_id)),
+        plan_checks=SimpleNamespace(run=lambda plan: plan.validation),
+        payload_composer=SimpleNamespace(compose=lambda plan: ComposedPlanPayloads.single({
+            "category_id": "correct-category", "price_clp": 10990,
+        })), context=cli_ctx)
+    import json
+    serialized = json.loads(json.dumps(_json_value(cli_result)))
+    assert serialized["result"]["plan"]["status"] == "confirmed"
+    confirmed = cli_result["result"]
     assert confirmed.plan.status is ListingPlanStatus.CONFIRMED
     assert len(confirmed.submissions) == len(confirmed.jobs) == 1
     new_submission = confirmed.submissions[0]
@@ -2376,6 +2399,17 @@ def test_paris_publish_recovery_unknown_requires_admin_dual_attestation(database
                 prepared["plan"].plan_id, confirmation,
             )
     admin = _command_context(actor="admin", role=Role.ADMIN, key="unknown-admin-confirm")
+    from types import SimpleNamespace
+    from commerce_ops.application.contracts import ExecutionContext, Source, capabilities_for_role
+    from commerce_ops.cli.paris_publish_recovery import run_action
+    cli_admin = ExecutionContext(actor="synthetic-admin", source=Source.CLI,
+        capabilities=capabilities_for_role(Role.ADMIN), idempotency_key="missing-attestation")
+    with pytest.raises(PermissionDeniedError):
+        run_action(SimpleNamespace(action="confirm", plan_id=prepared["plan"].plan_id,
+            expected_source_fingerprint=fingerprint, manual_not_found=True,
+            accept_duplicate_risk=False, reason="synthetic refusal"), recovery=recovery,
+            commands=object(), query=object(), plan_checks=object(), payload_composer=object(),
+            context=cli_admin)
     assert recovery.validate_confirmation(
         admin, prepared["plan"].plan_id,
         {"expected_source_fingerprint": fingerprint, "manual_not_found": True,

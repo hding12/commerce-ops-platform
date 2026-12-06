@@ -111,10 +111,11 @@ def run_action(args: argparse.Namespace, *, recovery: Any, commands: Any,
     recovery.validate_confirmation(context, args.plan_id, confirmation)
     plan = query.get_plan(context, args.plan_id)
     validation = plan_checks.run(plan)
-    plan = commands.update_plan_draft(context, plan_id=args.plan_id, validation=validation)
+    plan = commands.update_plan_draft(context, plan_id=args.plan_id, validation=validation,
+                                      at=getattr(args, "at", None))
     payloads = payload_composer.compose(plan)  # inspect/prepare media before confirmation
     result = commands.confirm_plan(context, plan_id=args.plan_id, payloads=payloads,
-                                   recovery_confirmation=confirmation)
+                                   recovery_confirmation=confirmation, at=getattr(args, "at", None))
     return {"preview": preview, "result": result}
 
 
