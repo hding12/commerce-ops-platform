@@ -318,3 +318,20 @@ def test_billing_retry_does_not_combine_inconsistent_attempts():
     reader._get=lambda *a:next(pages)
     with pytest.raises(MercadoFinanceReaderError,match="billing_summary_mismatch"):
         reader._read_billing_document({},"2026-10","BILL",{"charges":"2","bonuses":"0","total":"2"})
+
+
+def test_release_stage_does_not_inherit_spent_billing_budget():
+    clock=[0.0]
+    reader=MercadoFinanceReader(SimpleNamespace(token_for=lambda _: 'fake'),SimpleNamespace(request=lambda *a,**k:None),monotonic_clock=lambda:clock[0])
+    account=SimpleNamespace(channel_account_key='synthetic')
+    original={'token':'fake','started':0.0,'calls':159}
+    reader._read_orders=lambda *a:(original,'1',{})
+    reader._get=lambda *a,**k:{'period':{'key':'2026-10-01','date_from':'2026-10-01','date_to':'2026-10-31'},'bill_includes':{'charges':[],'bonuses':[],'total_amount':'0'}}
+    def billing(*a):clock[0]=239.0;return {}
+    reader._read_billing_document=billing
+    seen=[]
+    def release(run,*a,**k):seen.append(dict(run))
+    reader._attach_releases=release
+    reader.fetch_month(account,'2026-10')
+    assert seen==[{'token':'fake','started':239.0,'calls':0}]
+    assert original['calls']==159

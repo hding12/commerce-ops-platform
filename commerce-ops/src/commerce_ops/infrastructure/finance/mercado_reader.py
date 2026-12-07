@@ -91,7 +91,10 @@ class MercadoFinanceReader:
             issues.append({"code":"billing_period_mismatch", "document_type":"CREDIT_NOTE", "message":"BILL 与 CREDIT_NOTE 账期不同，不能视为同一自然月账单"})
         sums = {k: self._money(v) for k, v in summary_totals.items()}
         issues.extend(issue for charge in charges.values() for issue in charge.pop("issues", []))
-        self._attach_releases(run, orders, issues, seller=seller)
+        # Billing pagination can consume most of its 240s budget. Release reads
+        # are a separate bounded phase (same token, pacing, retry and call caps).
+        release_run={"token":run["token"],"started":self._monotonic(),"calls":0}
+        self._attach_releases(release_run, orders, issues, seller=seller)
         result = {"account_key": account.channel_account_key, "month": month, "currency": "CLP",
             "orders": sorted(orders.values(), key=lambda o: o["order_id"]), "charges": sorted(charges.values(), key=lambda c: c["detail_id"]),
             "summary": {"charges": self._money(sums.get("charges")), "bonuses": self._money(sums.get("bonuses")), "total": self._money(sums.get("total"))},

@@ -111,3 +111,5 @@
   - https://www.mercadopago.cl/developers/en/docs/reports/account-money/how-to-use ：结算、退款、投诉及运输交易类型。
   - https://www.mercadopago.cl/developers/es/docs/reports/released-money/report-fields ：SOURCE_ID、EXTERNAL_REFERENCE 与实际余额日期。
 - 合并抵扣规则是受控实测并经金额守恒验证的账号行为，不声称官方保证所有账号均如此。未知成本及待确认退货成本继续保留未知，不把完成资金对账等同于最终盈利已确定。
+
+- 账单分页与资金状态核验分别采用240秒/160请求的有界阶段，避免前阶段耗尽预算后将后阶段批量误报未知；跨阶段仍共用原13秒账单限流间隔，401/403/429、幂等与UNKNOWN规则不变。
