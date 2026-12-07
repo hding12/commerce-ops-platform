@@ -116,12 +116,29 @@ def summarize_cash(snapshots, account_keys, months, collected_orders=None):
     complete=all(c.get('complete') is True for c in sources) and len(selected)==len(account_keys)*len(months)
     credit=debit=Decimal(0);count=0
     cost=Decimal(0);cost_known=True
+    original_cost=return_original_cost=known_contribution=Decimal(0)
+    contribution_orders=0
+    coverage=dict(total=0,known=0,unlinked=0,missing=0,return_pending=0)
     for snapshot in selected:
+        cash=snapshot['payload']['cash']
+        verified_groups={oid for group in cash.get('reconciled_groups',{}).values() for oid in group['order_ids']}
         for oid,rows in snapshot["payload"]["cash"].get("orders",{}).items():
             if not rows:continue
-            value=(collected_orders or {}).get((snapshot["account_key"],oid),{}).get("cost")
+            order=(collected_orders or {}).get((snapshot["account_key"],oid),{})
+            value=order.get("cost")
+            coverage['total']+=1
+            if value is not None:state='known'
+            elif order.get('recovery_pending'):state='return_pending'
+            elif any(i.get('cost_state')=='unlinked' for i in order.get('items',[])):state='unlinked'
+            else:state='missing'
+            coverage[state]+=1
+            cost+=order.get('known_cost',value if value is not None else Decimal(0))
+            original_cost+=order.get('known_original_cost',Decimal(0))
+            if order.get('recovery_pending'):return_original_cost+=order.get('known_original_cost',Decimal(0))
             if value is None:cost_known=False
-            else:cost+=value
+            elif cash.get('complete') is True or oid in verified_groups:
+                known_contribution+=sum((Decimal(r['NET_CREDIT_AMOUNT'])-Decimal(r['NET_DEBIT_AMOUNT']) for r in rows),Decimal(0))-value
+                contribution_orders+=1
     for source in sources:
         grouped={oid for group in source.get('reconciled_groups',{}).values() for oid in group['order_ids']}
         count+=sum(bool(rows) for rows in source.get('orders',{}).values())
@@ -129,11 +146,21 @@ def summarize_cash(snapshots, account_keys, months, collected_orders=None):
         raw.extend(r for group in source.get('reconciled_groups',{}).values() for r in group['movements'])
         for r in raw:
             credit+=Decimal(r['NET_CREDIT_AMOUNT']);debit+=Decimal(r['NET_DEBIT_AMOUNT'])
-    # These are cash movements, not profit. Cost and common expenses are separate.
+    # These are cash movements, not profit. The current snapshot contains no
+    # reconciled common-expense allocation. A zero unmatched count cannot prove
+    # that allocation, and billing-period totals must never substitute for it.
+    blockers=[]
+    if not complete:blockers.append('cash_incomplete')
+    if not cost_known:blockers.append('cost_incomplete')
+    blockers.append('common_expenses_unreconciled')
     return {'complete':complete,'as_of':min((c['as_of'] for c in sources if c.get('as_of')),default=None),
         'credits':str(credit) if complete else None,'debits':str(debit) if complete else None,
         'net':str(credit-debit) if complete else None,'known_net':str(credit-debit),'matched_orders':count,
         'goods_cost':str(cost) if complete and cost_known else None,'known_goods_cost':str(cost),
+        'cost_coverage':coverage,'known_original_goods_cost':str(original_cost),
+        'return_original_goods_cost':str(return_original_cost),
+        'known_contribution':str(known_contribution),'contribution_orders':contribution_orders,
+        'operating_surplus':None,'operating_surplus_blockers':blockers,
         'contribution':str(credit-debit-cost) if complete and cost_known else None,
         'unassigned_movements':sum(c.get('unassigned_movements',0) for c in sources),
         'ambiguous_movements':sum(c.get('ambiguous_movements',0) for c in sources),

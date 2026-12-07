@@ -30,7 +30,7 @@ describe("FinancePage", () => {
     document.head.innerHTML = '<meta name="app-role" content="admin">';
     const requests = mockApi();
     render(<MemoryRouter><FinancePage /></MemoryRouter>);
-    await screen.findByText("经营盈余");
+    await screen.findByText("账期参考差额");
     expect(requests.some((request) => request.includes("/entries"))).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: /总支出/ }));
     await screen.findByText("支出分类");
@@ -48,7 +48,7 @@ describe("FinancePage", () => {
     document.head.innerHTML = '<meta name="app-role" content="admin">';
     mockApi();
     render(<MemoryRouter><FinancePage /></MemoryRouter>);
-    await screen.findByText("经营盈余");
+    await screen.findByText("账期参考差额");
     const basis = screen.getByText("计算口径").closest("details")!;
     fireEvent.click(screen.getByText("计算口径"));
     expect(basis).toHaveTextContent("2026-11-30 – 2026-12-29");
@@ -69,9 +69,9 @@ describe("FinancePage", () => {
     document.head.innerHTML = '<meta name="app-role" content="admin">';
     mockApi(true);
     render(<MemoryRouter><FinancePage /></MemoryRouter>);
-    await screen.findByText("经营盈余");
-    fireEvent.click(screen.getByRole("button", { name: /经营盈余/ }));
-    expect(screen.getByRole("region", { name: "盈余核对" })).toHaveTextContent("总收入");
+    await screen.findByText("账期参考差额");
+    fireEvent.click(screen.getByRole("button", { name: /账期参考差额/ }));
+    expect(screen.getByRole("region", { name: "账期参考核对" })).toHaveTextContent("总收入");
     fireEvent.click(screen.getByRole("region", { name: "财务汇总" }).querySelectorAll("button")[1]!);
     fireEvent.click(screen.getByRole("button", { name: /运费/ }));
     expect(await screen.findByRole("alert")).toHaveTextContent("服务暂时无法完成请求");
@@ -96,7 +96,7 @@ it("discards an order response after the user changes the selected metric", asyn
     return normalFetch(input, init);
   }));
   render(<MemoryRouter><FinancePage /></MemoryRouter>);
-  await screen.findByText("经营盈余");
+  await screen.findByText("账期参考差额");
   fireEvent.click(screen.getByRole("button", { name: /运费/ }));
   await screen.findByText(/30 笔/);
   fireEvent.click(screen.getByRole("button", { name: /o1/ }));
@@ -124,7 +124,7 @@ it("keeps the latest month when an older overview arrives late", async () => {
     return response(null);
   }));
   render(<MemoryRouter><FinancePage /></MemoryRouter>);
-  await screen.findByText("经营盈余");
+  await screen.findByText("账期参考差额");
   fireEvent.change(screen.getByLabelText("选择月份"), { target: { value: "2026-11" } });
   await waitFor(() => expect(finishOld).toBeDefined());
   fireEvent.change(screen.getByLabelText("选择月份"), { target: { value: "2026-10" } });
@@ -144,7 +144,7 @@ it("keeps a failed sync submission single and offers a read-only status check", 
     return normalFetch(input, init);
   }));
   render(<MemoryRouter><FinancePage /></MemoryRouter>);
-  await screen.findByText("经营盈余");
+  await screen.findByText("账期参考差额");
   fireEvent.click(screen.getByRole("button", { name: "手动同步" }));
   await screen.findByRole("button", { name: "核对同步状态" });
   expect(screen.getByRole("button", { name: "手动同步" })).toBeDisabled();

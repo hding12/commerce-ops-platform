@@ -207,3 +207,68 @@ def test_cash_summary_is_separate_and_cost_is_not_multiplied_again():
     rows[0]['payload']['cash']['complete']=True
     rows[0]['payload']['cost_facts']=[]
     assert summary(rows)['cash']['contribution'] is None
+
+
+def cash_snapshot(orders, costs, amounts):
+    row = snapshot(orders=orders, costs=costs, fees=[])
+    row['payload']['cash'] = {'complete': True, 'as_of': '2026-11-01T00:00:00Z',
+        'orders': {oid: [{'DATE': '2026-10-20T00:00:00Z', 'SOURCE_ID': oid,
+            'RECORD_TYPE': 'release', 'DESCRIPTION': 'payment', 'NET_CREDIT_AMOUNT': value,
+            'NET_DEBIT_AMOUNT': '0', 'MP_FEE_AMOUNT': '0', 'SHIPPING_FEE_AMOUNT': '0'}]
+            for oid, value in amounts.items()}, 'unassigned_movements': 0, 'ambiguous_movements': 0}
+    return row
+
+
+def test_cash_partial_contribution_uses_only_the_same_confirmed_orders():
+    row = cash_snapshot([order(), order('order-2')], [cost()], {'order-1':'9000', 'order-2':'6000'})
+    cash = summary([row])['cash']
+    assert cash['goods_cost'] is None and cash['contribution'] is None
+    assert cash['known_goods_cost'] == '2400'
+    assert cash['known_contribution'] == '6600'  # Not 15000 - 2400.
+    assert cash['contribution_orders'] == 1
+    assert cash['cost_coverage'] == {'total':2, 'known':1, 'unlinked':1, 'missing':0, 'return_pending':0}
+    assert cash['operating_surplus'] is None
+    assert cash['operating_surplus_blockers'] == ['cost_incomplete', 'common_expenses_unreconciled']
+
+
+def test_refund_preserves_original_cost_separately_from_unconfirmed_recovery():
+    row = cash_snapshot([order(refund='10000', status='cancelled')], [cost()], {'order-1':'0'})
+    one = detail([row]); item = one['items'][0]; cash = summary([row])['cash']
+    assert item['original_cost_amount'] == '2400'
+    assert item['recovery_amount'] is None and item['cost_amount'] is None
+    assert item['cost_state'] == 'return_pending'
+    assert one['cost_breakdown']['original_cost'] == '2400'
+    assert one['cost_breakdown']['recovery_pending'] is True
+    assert one['contribution'] is None
+    assert cash['known_original_goods_cost'] == '2400'
+    assert cash['return_original_goods_cost'] == '2400'
+    assert cash['known_goods_cost'] == '0' and cash['contribution_orders'] == 0
+    assert cash['cost_coverage']['return_pending'] == 1
+    assert next(e for e in one['evidence'] if e['label']=='成交时商品成本')['amount'] == '2400'
+
+
+def test_partially_known_order_keeps_cost_lines_but_cannot_contribute_partial_profit():
+    row = cash_snapshot([order(items=[{'item_id':'item-1','quantity':2,'title':'known'},
+        {'item_id':'item-2','quantity':1,'title':'missing'}])], [cost()], {'order-1':'9000'})
+    cash = summary([row])['cash']
+    assert cash['known_goods_cost'] == '2400'
+    assert cash['contribution_orders'] == 0 and cash['known_contribution'] == '0'
+    assert cash['contribution'] is None and cash['goods_cost'] is None
+
+
+def test_unverified_cash_is_never_added_to_confirmed_contribution():
+    row = cash_snapshot([order()], [cost()], {'order-1':'9000'})
+    row['payload']['cash']['complete'] = False
+    cash = summary([row])['cash']
+    assert cash['known_contribution'] == '0' and cash['contribution_orders'] == 0
+    assert 'cash_incomplete' in cash['operating_surplus_blockers']
+
+
+def test_cash_basis_does_not_reuse_mismatched_billing_surplus_or_treat_unassigned_as_expenses():
+    row = cash_snapshot([order()], [cost()], {'order-1':'9000'})
+    row['payload']['source_issues']=[{'code':'billing_period_mismatch','count':1}]
+    row['payload']['cash']['unassigned_movements']=800
+    cash=summary([row])['cash']
+    assert cash['contribution'] == '6600'
+    assert cash['operating_surplus'] is None
+    assert cash['operating_surplus_blockers'] == ['common_expenses_unreconciled']

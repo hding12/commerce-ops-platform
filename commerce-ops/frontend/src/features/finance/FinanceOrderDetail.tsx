@@ -16,8 +16,13 @@ export function FinanceOrderDetail({ detail, onClose }: { detail: OrderDetail; o
     </section><section><h4>支出</h4>
     {detail.expenses.map((row) => <p className="finance-detail-row" key={row.key}><span>{row.label}</span><strong>{formatMoney(row.amount)}</strong></p>)}
     </section></div><h4>商品成本</h4>
-    {detail.items.map((item, index) => <p className="finance-detail-row" key={`${item.product_key ?? "product"}-${index}`}><span>{item.product_key ? <Link to={`/products/${encodeURIComponent(item.product_key)}`}>{item.title}</Link> : item.title} · {item.internal_sku ?? "SKU 未知"} · {item.units_per_sale === 1 ? `${item.quantity} 件` : `${item.quantity} 套 × ${item.units_per_sale ?? "未知"} 件/套`}</span><strong>{formatMoney(item.cost_amount)}</strong></p>)}
-    <p className="finance-detail-row"><span>订单贡献</span><strong>{formatMoney(detail.contribution)}</strong></p>
+    {detail.items.map((item, index) => <p className="finance-detail-row" key={`${item.product_key ?? "product"}-${index}`}><span>{item.product_key ? <Link to={`/products/${encodeURIComponent(item.product_key)}`}>{item.title}</Link> : item.title} · {item.internal_sku ?? "需关联内部 SKU"} · {item.units_per_sale === 1 ? `${item.quantity} 件` : `${item.quantity} 套 × ${item.units_per_sale ?? "待确认"} 件/套`}</span><strong>{item.cost_state === "return_pending" ? `原始成本 ${item.original_cost_amount != null ? formatMoney(item.original_cost_amount) : "待补充"}` : item.cost_amount !== null ? formatMoney(item.cost_amount) : item.internal_sku ? "需补历史成本" : "需关联 SKU"}</strong></p>)}
+    {detail.cost_breakdown?.recovery_pending && <section aria-label="退款商品成本核对">
+      <p className="finance-detail-row"><span>原始商品成本{detail.cost_breakdown.original_cost === null ? "（已确认部分）" : ""}</span><strong>{formatMoney(detail.cost_breakdown.original_cost ?? detail.cost_breakdown.known_original_cost)}</strong></p>
+      <p className="finance-detail-row"><span>回收可冲回成本</span><strong>待确认</strong></p>
+      <p className="finance-foot">退款不代表商品已经回收；确认回收情况后，才能确定商品净成本和订单贡献。</p>
+    </section>}
+    <p className="finance-detail-row"><span>订单贡献</span><strong>{detail.contribution === null ? "待核对成本与流水" : formatMoney(detail.contribution)}</strong></p>
     <p className="finance-foot">订单贡献未分摊店铺广告等公共费用。</p>
     <details><summary>来源证据</summary>{detail.evidence.map((item, index) => <p key={`${item.reference}-${index}`}>{item.label} · {item.reference} · {formatMoney(item.amount)}</p>)}</details>
     {detail.issues.length > 0 && <ul>{detail.issues.map((issue) => <li key={issue.code}>{issue.message}</li>)}</ul>}

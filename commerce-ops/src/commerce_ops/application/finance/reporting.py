@@ -104,6 +104,7 @@ def _collect(snapshots, months, account_keys):
                 issue("income_unknown")
                 row_issues.append({"code": "income_unknown", "message": MESSAGES["income_unknown"], "count": 1})
             cost, known_cost, items = ZERO, ZERO, []
+            original_cost, known_original_cost = ZERO, ZERO
             status = str(raw.get("status", ""))
             canceled = status.lower() in {"cancelled", "canceled", "refunded"} or (refund is not None and refund > 0)
             no_sale = status.lower() in {"cancelled", "canceled", "payment_required", "payment_in_process", "invalid"} and gross == ZERO and refund == ZERO
@@ -120,8 +121,16 @@ def _collect(snapshots, months, account_keys):
                     amount = None; code = "cost_missing"
                 elif fact.get("quantity") is not None and fact["quantity"] != item.get("quantity"):
                     amount = None; code = "cost_quantity_mismatch"
+                original_amount = amount
+                if original_amount is None:
+                    original_cost = None
+                else:
+                    known_original_cost += original_amount
+                    if original_cost is not None:
+                        original_cost += original_amount
+                cost_state = "known" if amount is not None else "unlinked" if not fact.get("internal_sku") else "missing"
                 if not no_sale and canceled:
-                    amount = None; code = "return_cost_unconfirmed"
+                    amount = None; code = "return_cost_unconfirmed"; cost_state = "return_pending"
                 if code:
                     issue(code)
                     row_issues.append({"code": code, "message": MESSAGES[code], "count": 1})
@@ -134,11 +143,15 @@ def _collect(snapshots, months, account_keys):
                 items.append({"product_key": fact.get("product_key"), "internal_sku": fact.get("internal_sku"),
                               "title": str(item.get("title", "")), "quantity": item.get("quantity", 0),
                               "units_per_sale": fact.get("units_per_sale"), "cost_amount": text(amount),
+                              "original_cost_amount": text(original_amount), "cost_state": cost_state,
+                              "recovery_amount": None if cost_state == "return_pending" else "0",
                               "cost_record_id": fact.get("cost_record_id")})
             if not items and not no_sale:
-                cost = None; issue("cost_missing")
+                cost = original_cost = None; issue("cost_missing")
             orders[identity] = {"raw": raw, "gross": gross, "refund": refund, "net": net, "cost": cost,
                                 "known_cost": known_cost, "items": items, "fees": [], "shared": False,
+                                "original_cost": original_cost, "known_original_cost": known_original_cost,
+                                "recovery_pending": canceled and not no_sale,
                                 "canceled": canceled, "issues": row_issues}
         for raw in payload.get("charges", []):
             identity = (account, str(raw.get("detail_id", "")))
@@ -311,7 +324,7 @@ def order_detail(snapshots, *, period, months, account_key, order_id):
                          "reference": "ML billing " + str(c["raw"]["detail_id"]), "amount": text(c["amount"])})
     for item in row["items"]:
         if item.get("cost_record_id"):
-            evidence.append({"label": "成交时商品成本", "reference": str(item["cost_record_id"]), "amount": item["cost_amount"]})
+            evidence.append({"label": "成交时商品成本", "reference": str(item["cost_record_id"]), "amount": item["original_cost_amount"]})
     row_issues = list(row["issues"])
     if row["shared"]:
         row_issues.append({"code": "shared_fee", "message": MESSAGES["shared_fee"], "count": 1})
@@ -324,6 +337,10 @@ def order_detail(snapshots, *, period, months, account_key, order_id):
             "expenses": [_category("goods", row["cost"], row["known_cost"])] +
                         [_category(k, fees[k] if row["source_complete"] else None, fees[k] or ZERO) for k in EXPENSES[1:]],
             "contribution": text(row["contribution"]), "evidence": evidence, "issues": row_issues,
+            "cost_breakdown": {"original_cost": text(row["original_cost"]),
+                "known_original_cost": text(row["known_original_cost"]),
+                "recovery_amount": None if row["recovery_pending"] else "0",
+                "recovery_pending": row["recovery_pending"], "net_cost": text(row["cost"])},
             "release": _release_projection(row["raw"].get("release")),
             "cash": _cash_order(snapshots, account_key, order_id)}
 
