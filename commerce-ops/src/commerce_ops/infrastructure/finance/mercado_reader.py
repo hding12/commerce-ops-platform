@@ -327,6 +327,19 @@ class MercadoFinanceReader:
             elif Decimal(refunded) > 0 and Decimal(shipping) == 0 and Decimal(refunded) <= gross:
                 refund = Decimal(refunded)
             # Partial refunds with shipping, ambiguous payment states, or inconsistent values remain unknown.
+        elif len(successes) > 1 and row.get("status") == "paid" and currency == "CLP":
+            # Split tender is not a refund: require distinct settled payments whose
+            # transaction amounts exactly cover the goods, with explicit zero refunds.
+            payment_ids = [_scalar_id(p.get("id")) for p in successes]
+            transactions = [cls._money(p.get("transaction_amount")) for p in successes]
+            explicit_refunds = [cls._money(p.get("transaction_amount_refunded")) for p in valid_payments]
+            if (all(payment_ids) and len(set(payment_ids)) == len(payment_ids)
+                and all(p.get("status") == "approved" for p in successes)
+                and all(p.get("status") in known_unsettled | {"approved"} for p in valid_payments)
+                and all(v is not None and Decimal(v) > 0 for v in transactions)
+                and all(v is not None and Decimal(v) == 0 for v in explicit_refunds)
+                and sum((Decimal(v) for v in transactions), Decimal(0)) == gross):
+                refund = Decimal(0)
         if refund is None:
             issues.append({"code": "refund_amount_unknown", "message": "无法安全区分退款商品金额与运费", "count": 1})
         total_amount = cls._money(row.get("total_amount"))

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { FinancePage } from "./FinancePage";
 
-const overview = { period: "2026-12", mode: "month", currency: "CLP", status: "ready", last_synced_at: null, basis_label: "平台账单金额", totals: { income: "1000", expenses: "400", surplus: "600", margin_pct: 60, known_income: "1000", known_expenses: "400" }, income: [{ key: "gross", label: "销售收入", amount: "1000", known_amount: "1000", share_pct: 100 }], expenses: [{ key: "shipping", label: "运费", amount: "400", known_amount: "400", share_pct: 100 }], months: [], quality: { order_count: 1, issues: [] }, cancel_loss: "0" };
+const overview = { period: "2026-12", mode: "month", currency: "CLP", status: "ready", last_synced_at: null, basis_label: "平台账单金额", totals: { income: "1000", expenses: "400", surplus: "600", margin_pct: 60, known_income: "1000", known_expenses: "400" }, income: [{ key: "gross", label: "销售收入", amount: "1000", known_amount: "1000", share_pct: 100 }], expenses: [{ key: "shipping", label: "运费", amount: "400", known_amount: "400", share_pct: 100 }], months: [], quality: { order_count: 1, issues: [] }, cancel_loss: "0", billing_periods: [{ account_key: "a1", month: "2026-12", document_type: "BILL", date_from: "2026-11-30", date_to: "2026-12-29", key: "2026-12-01" }, { account_key: "a1", month: "2026-12", document_type: "CREDIT_NOTE", date_from: null, date_to: null, key: "2026-12-01" }] };
 const entry = { entry_id: "e1", account_key: "a1", order_id: "o1", product_title: "商品 A", status: "paid", occurred_at: "2026-12-01", amount: "400", contribution: "600", category: "shipping", description: "订单费用" };
 const detail = { order_id: "o1", account_key: "a1", occurred_at: "2026-12-01", status: "paid", items: [{ product_key: "p1", internal_sku: "sku1", title: "商品 A", quantity: 1, units_per_sale: 1, cost_amount: "200" }], income: [{ key: "gross", label: "商品销售额", amount: "1000", known_amount: "1000", share_pct: null }], expenses: [{ key: "shipping", label: "运费", amount: "400", known_amount: "400", share_pct: null }], contribution: "600", evidence: [{ label: "平台账单", reference: "bill-1", amount: "400" }], issues: [] };
 
@@ -42,6 +42,19 @@ describe("FinancePage", () => {
     expect(await screen.findByRole("article", { name: "订单完整账目" })).toBeInTheDocument();
     fireEvent.click(screen.getByText("来源证据"));
     expect(await screen.findByText(/bill-1/)).toBeInTheDocument();
+  });
+
+  it("shows BILL and credit note periods and clarifies the refund basis", async () => {
+    document.head.innerHTML = '<meta name="app-role" content="admin">';
+    mockApi();
+    render(<MemoryRouter><FinancePage /></MemoryRouter>);
+    await screen.findByText("经营盈余");
+    const basis = screen.getByText("计算口径").closest("details")!;
+    fireEvent.click(screen.getByText("计算口径"));
+    expect(basis).toHaveTextContent("2026-11-30 – 2026-12-29");
+    expect(basis).toHaveTextContent("贷项通知单（CREDIT_NOTE）");
+    expect(basis).toHaveTextContent("未知");
+    expect(basis).toHaveTextContent("截至同步时订单累计退款");
   });
 
   it("keeps unknown values visible and blocks viewer data access", async () => {

@@ -3,11 +3,13 @@ import { z } from "zod";
 const money = z.string().nullable();
 export const categorySchema = z.object({ key: z.string(), label: z.string(), amount: money, known_amount: z.string(), share_pct: z.number().nullable() });
 export const issueSchema = z.object({ code: z.string(), message: z.string(), count: z.number() });
+export const billingPeriodSchema = z.object({ account_key: z.string(), month: z.string(), document_type: z.enum(["BILL", "CREDIT_NOTE"]), date_from: z.string().nullable(), date_to: z.string().nullable(), key: z.string().nullable() });
 export const overviewSchema = z.object({
   period: z.string(), mode: z.enum(["month", "year"]), currency: z.literal("CLP"), status: z.enum(["empty", "partial", "ready"]),
   last_synced_at: z.string().nullable(), basis_label: z.string(), totals: z.object({ income: money, expenses: money, surplus: money, margin_pct: z.number().nullable(), known_income: z.string(), known_expenses: z.string() }),
   income: z.array(categorySchema), expenses: z.array(categorySchema), months: z.array(z.object({ period: z.string(), status: z.string(), income: money, expenses: money, surplus: money, margin_pct: z.number().nullable() })),
   quality: z.object({ order_count: z.number(), issues: z.array(issueSchema) }), cancel_loss: money,
+  billing_periods: z.array(billingPeriodSchema).optional().default([]),
 });
 export const entrySchema = z.object({ entry_id: z.string(), account_key: z.string(), order_id: z.string().nullable(), product_title: z.string(), status: z.string(), occurred_at: z.string().nullable(), amount: money, contribution: money, category: z.string(), description: z.string() });
 export const pageSchema = z.object({ items: z.array(entrySchema), total: z.number(), page: z.number(), page_size: z.number() });

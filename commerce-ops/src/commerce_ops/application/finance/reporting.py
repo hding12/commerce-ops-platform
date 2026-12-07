@@ -229,6 +229,26 @@ def _entry(identity, row, category, amount):
 
 def overview(snapshots, *, period, months, account_keys):
     result = _collect(snapshots, months, account_keys)
+    wanted = {(account, month) for account in account_keys for month in months}
+    billing_periods = []
+    for snapshot in snapshots:
+        account, month = snapshot.get("account_key"), snapshot.get("month")
+        if (account, month) not in wanted:
+            continue
+        payload = snapshot.get("payload", {})
+        periods = payload.get("document_periods")
+        if isinstance(periods, Mapping):
+            for document_type in ("BILL", "CREDIT_NOTE"):
+                value = periods.get(document_type)
+                if isinstance(value, Mapping):
+                    billing_periods.append({"account_key": account, "month": month, "document_type": document_type,
+                        "date_from": value.get("date_from"), "date_to": value.get("date_to"), "key": value.get("key")})
+        else:
+            value = payload.get("billing_period")
+            if isinstance(value, Mapping):
+                billing_periods.append({"account_key": account, "month": month, "document_type": "BILL",
+                    "date_from": value.get("date_from"), "date_to": value.get("date_to"), "key": value.get("key")})
+    billing_periods.sort(key=lambda row: (row["month"], row["account_key"], row["document_type"]))
     monthly = []
     if len(period) == 4:
         for month in months:
@@ -244,7 +264,7 @@ def overview(snapshots, *, period, months, account_keys):
             "income": [_category(k, result["values"][k], result["known"][k]) for k in ("gross", "refunds")],
             "expenses": [_category(k, result["values"][k], result["known"][k], result["income"]) for k in EXPENSES],
             "months": monthly, "quality": {"order_count": len(result["orders"]), "issues": result["issues"]},
-            "cancel_loss": text(result["cancel"])}
+            "cancel_loss": text(result["cancel"]), "billing_periods": billing_periods}
 
 
 def entries(snapshots, *, period, months, account_keys, category, page, page_size):

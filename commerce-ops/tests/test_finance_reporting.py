@@ -168,3 +168,26 @@ def test_different_billing_period_cannot_be_presented_as_exact_month_profit():
     assert result["totals"]["surplus"] is None
     assert result["status"] == "partial"
     assert detail([snap])["contribution"] is None
+
+
+def test_overview_exposes_selected_document_periods_and_legacy_bill_period_without_changing_totals():
+    current = snapshot()
+    current["payload"]["billing_period"] = {"date_from": "2026-09-30", "date_to": "2026-10-29", "key": "2026-10-01"}
+    current["payload"]["document_periods"] = {
+        "BILL": current["payload"]["billing_period"],
+        "CREDIT_NOTE": {"date_from": "2026-10-02", "date_to": "2026-10-29", "key": "2026-10-01"},
+    }
+    other = snapshot(month="2026-09")
+    other["payload"]["billing_period"] = {"date_from": "2026-08-30", "date_to": "2026-09-29", "key": "2026-09-01"}
+    before = summary([current])
+    result = reporting.overview([current, other], period="2026-10", months=["2026-10"], account_keys=["shop-a"])
+    assert result["billing_periods"] == [
+        {"account_key": "shop-a", "month": "2026-10", "document_type": "BILL", "date_from": "2026-09-30", "date_to": "2026-10-29", "key": "2026-10-01"},
+        {"account_key": "shop-a", "month": "2026-10", "document_type": "CREDIT_NOTE", "date_from": "2026-10-02", "date_to": "2026-10-29", "key": "2026-10-01"},
+    ]
+    assert result["totals"] == before["totals"]
+    legacy = snapshot()
+    legacy["payload"]["billing_period"] = current["payload"]["billing_period"]
+    legacy_result = summary([legacy])
+    assert len(legacy_result["billing_periods"]) == 1
+    assert legacy_result["billing_periods"][0]["document_type"] == "BILL"

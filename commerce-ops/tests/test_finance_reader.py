@@ -258,3 +258,27 @@ def test_partial_refund_with_shipping_is_unknown_and_full_refund_is_zero_net():
     full=MercadoFinanceReader._order({**base,"status":"refunded","payments":[{"status":"refunded","transaction_amount":"23","transaction_amount_refunded":"23","shipping_cost":"3"}]},"acct")
     assert full["gross_amount"] == "20"
     assert full["refund_amount"] == "20"
+
+
+@pytest.mark.parametrize("second_amount,refunded,second_status,expected", [
+    ("30", "0", "approved", "0"),
+    ("29", "0", "approved", None),
+    ("30", "1", "approved", None),
+    ("30", "30", "refunded", None),
+])
+def test_split_settled_payments_without_refunds(second_amount, refunded, second_status, expected):
+    order = {"id": 77, "currency_id": "CLP", "total_amount": "100", "status": "paid",
+        "order_items": [{"item": {"id": "MLC77"}, "unit_price": "100", "quantity": 1}],
+        "payments": [
+            {"id": 1, "status": "approved", "transaction_amount": "70", "transaction_amount_refunded": "0", "currency_id": "CLP"},
+            {"id": 2, "status": second_status, "transaction_amount": second_amount, "transaction_amount_refunded": refunded, "currency_id": "CLP"},
+        ]}
+    result = MercadoFinanceReader._order(order, "acct")
+    assert result["refund_amount"] == expected
+
+
+def test_split_payments_with_duplicate_identity_remain_unknown():
+    order = {"id": 77, "currency_id": "CLP", "total_amount": "100", "status": "paid",
+        "order_items": [{"item": {"id": "MLC77"}, "unit_price": "100", "quantity": 1}],
+        "payments": [{"id": 1, "status": "approved", "transaction_amount": "50", "transaction_amount_refunded": "0", "currency_id": "CLP"}] * 2}
+    assert MercadoFinanceReader._order(order, "acct")["refund_amount"] is None
