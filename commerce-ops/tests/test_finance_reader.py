@@ -75,6 +75,99 @@ def test_http_200_with_errors_is_rejected():
         reader._get({"token":"fake","started":__import__("time").monotonic(),"calls":0},"/users/me")
 
 
+@pytest.mark.parametrize(("status", "path", "expected"), [
+    (401, "/users/me", "unauthorized"), (403, "/users/me", "forbidden"),
+    (422, "/billing/integration/periods/key/2026-10/summary/details", "billing_request_invalid"),
+    (429, "/users/me", "rate_limited"), (503, "/users/me", "upstream_unavailable"),
+])
+def test_http_failures_are_converted_to_safe_reader_errors(status, path, expected):
+    from mercado_ops.adapters.v2.transport import HttpFailure
+    class Transport:
+        def request(self, *args, **kwargs):
+            raise HttpFailure(status, b"secret response body")
+    reader = MercadoFinanceReader(SimpleNamespace(token_for=lambda ref: "fake"), Transport())
+    from commerce_ops.infrastructure.finance.mercado_reader import monotonic
+    with pytest.raises(MercadoFinanceReaderError) as exc:
+        reader._get({"token":"fake", "started":monotonic(), "calls":0}, path)
+    assert exc.value.code == expected
+    assert "secret" not in str(exc.value)
+
+
+def test_transport_failure_reason_is_preserved_without_message():
+    from mercado_ops.adapters.v2.transport import TransportFailure
+    class Transport:
+        def request(self, *args, **kwargs):
+            raise TransportFailure("disconnect", "private transport detail")
+    reader = MercadoFinanceReader(SimpleNamespace(token_for=lambda ref: "fake"), Transport())
+    from commerce_ops.infrastructure.finance.mercado_reader import monotonic
+    with pytest.raises(MercadoFinanceReaderError) as exc:
+        reader._get({"token":"fake", "started":monotonic(), "calls":0}, "/users/me")
+    assert exc.value.code == "disconnect"
+    assert "private" not in str(exc.value)
+
+
+def test_http_429_retries_with_bounded_backoff_and_recovers():
+    from mercado_ops.adapters.v2.transport import HttpFailure
+    sleeps, calls = [], []
+    class Transport:
+        def request(self, *args, **kwargs):
+            calls.append(1)
+            if len(calls) < 3: raise HttpFailure(429, b"throttled")
+            return SimpleNamespace(status=200, body_bytes=b'{"ok":true}')
+    reader = MercadoFinanceReader(SimpleNamespace(token_for=lambda ref: "fake"), Transport(), sleeper=sleeps.append)
+    from commerce_ops.infrastructure.finance.mercado_reader import monotonic
+    run = {"token":"fake", "started":monotonic(), "calls":0}
+    assert reader._get(run, "/users/me") == {"ok":True}
+    assert sleeps == [2.0, 4.0] and len(calls) == 3 and run["calls"] == 3
+
+
+def test_http_429_retry_exhaustion_is_rate_limited():
+    from mercado_ops.adapters.v2.transport import HttpFailure
+    sleeps, calls = [], []
+    class Transport:
+        def request(self, *args, **kwargs):
+            calls.append(1)
+            raise HttpFailure(429, b"throttled")
+    reader = MercadoFinanceReader(SimpleNamespace(token_for=lambda ref: "fake"), Transport(), sleeper=sleeps.append)
+    from commerce_ops.infrastructure.finance.mercado_reader import monotonic
+    with pytest.raises(MercadoFinanceReaderError) as exc:
+        reader._get({"token":"fake", "started":monotonic(), "calls":0}, "/users/me")
+    assert exc.value.code == "rate_limited" and exc.value.http_status == 429
+    assert sleeps == [2.0, 4.0] and len(calls) == 3
+
+
+def test_http_429_retry_respects_call_budget():
+    from mercado_ops.adapters.v2.transport import HttpFailure
+    from commerce_ops.infrastructure.finance import mercado_reader as finance_reader
+    sleeps, calls = [], []
+    class Transport:
+        def request(self, *args, **kwargs):
+            calls.append(1)
+            raise HttpFailure(429, b"throttled")
+    reader = MercadoFinanceReader(SimpleNamespace(token_for=lambda ref: "fake"), Transport(), sleeper=sleeps.append)
+    from commerce_ops.infrastructure.finance.mercado_reader import monotonic
+    run = {"token":"fake", "started":monotonic(), "calls":finance_reader._MAX_CALLS - 1}
+    with pytest.raises(MercadoFinanceReaderError, match="finance_read_budget_exceeded"):
+        reader._get(run, "/users/me")
+    assert run["calls"] == finance_reader._MAX_CALLS and len(calls) == 1 and sleeps == []
+
+
+def test_http_429_retry_respects_time_budget_without_sleeping():
+    from mercado_ops.adapters.v2.transport import HttpFailure
+    from commerce_ops.infrastructure.finance import mercado_reader as finance_reader
+    sleeps, calls = [], []
+    class Transport:
+        def request(self, *args, **kwargs):
+            calls.append(1)
+            raise HttpFailure(429, b"throttled")
+    reader = MercadoFinanceReader(SimpleNamespace(token_for=lambda ref: "fake"), Transport(), sleeper=sleeps.append)
+    from commerce_ops.infrastructure.finance.mercado_reader import monotonic
+    run = {"token":"fake", "started":monotonic() - (finance_reader._MAX_SECONDS - 1.0), "calls":0}
+    with pytest.raises(MercadoFinanceReaderError, match="finance_read_budget_exceeded"):
+        reader._get(run, "/users/me")
+    assert run["calls"] == 1 and len(calls) == 1 and sleeps == []
+
+
 def test_fetch_month_uses_summary_shape_last_id_and_normal_order_money():
     import json
     from urllib.parse import urlsplit, parse_qs
@@ -94,7 +187,8 @@ def test_fetch_month_uses_summary_shape_last_id_and_normal_order_money():
             "bonuses": [], "total_amount": "3"}},
         {"results": [detail], "last_id": "cursor-next"},
         {"results": [], "last_id": "cursor-next"},
-        {"results": [detail], "last_id": "cursor-next"},
+        {"period":{"date_from":"2026-02-19","date_to":"2026-03-18","key":"2026-02"},
+         "bill_includes": {"charges": [], "bonuses": [], "total_amount": "0"}},
         {"results": [], "last_id": "cursor-next"},
     ]
 
@@ -115,7 +209,7 @@ def test_fetch_month_uses_summary_shape_last_id_and_normal_order_money():
     assert snapshot["source_issues"][0]["code"] == "billing_period_mismatch"
     assert len(snapshot["charges"]) == 1  # Same detail id in BILL and CREDIT_NOTE is counted once.
     bill_urls=[url for _,url in transport.calls if "group/ML/details" in url]
-    assert [parse_qs(urlsplit(url).query)["from_id"][0] for url in bill_urls] == ["0","cursor-next","0","cursor-next"]
+    assert [parse_qs(urlsplit(url).query)["from_id"][0] for url in bill_urls] == ["0","cursor-next","0"]
 
 
 def test_refunded_old_payment_with_replacement_is_unknown():

@@ -7,9 +7,10 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Mapping
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
-from time import monotonic
+from time import monotonic, sleep
 
 from commerce_ops.infrastructure.sales.mercado_reader import _ROOT, _scalar_id, _text
+from mercado_ops.adapters.v2.transport import HttpFailure, TransportFailure
 
 _PAGE = 1000
 _MAX_PAGES = 100
@@ -27,11 +28,13 @@ class MercadoFinanceReaderError(Exception):
 class MercadoFinanceReader:
     """Fetch a normalized monthly MLC snapshot using the configured token/transport."""
 
-    def __init__(self, token_provider: object, transport: object, *, clock: Callable[[], datetime] | None = None):
+    def __init__(self, token_provider: object, transport: object, *, clock: Callable[[], datetime] | None = None,
+                 sleeper: Callable[[float], None] | None = None):
         if not callable(getattr(token_provider, "token_for", None)) or not callable(getattr(transport, "request", None)):
             raise TypeError("token_provider and transport must provide token_for/request")
         self._tokens, self._transport = token_provider, transport
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._sleep = sleeper or sleep
 
     def fetch_month(self, account: object, month: str) -> dict[str, Any]:
         self._validate_account(account)
@@ -83,11 +86,31 @@ class MercadoFinanceReader:
             if not page["results"]: raise MercadoFinanceReaderError("incomplete_order_paging")
         else: raise MercadoFinanceReaderError("order_page_limit_exceeded")
 
-        summary = self._get(run, f"/billing/integration/periods/key/{month}-01/summary/details", {"group": "ML"})
-        if not isinstance(summary, Mapping): raise MercadoFinanceReaderError("invalid_billing_summary")
-        billing_period, period_issues = self._billing_period(summary, month)
+        summaries: dict[str, dict[str, Any]] = {}
+        summary_periods: dict[str, dict[str, str | None]] = {}
+        document_charges: dict[str, dict[str, dict[str, Any]]] = {}
+        issues: list[dict[str, Any]] = []
         charges: dict[str, dict[str, Any]] = {}
         for doc_type in ("BILL", "CREDIT_NOTE"):
+            summary = self._get(run, f"/billing/integration/periods/key/{month}-01/summary/details", {"group": "ML", "document_type": doc_type})
+            if not isinstance(summary, Mapping): raise MercadoFinanceReaderError("invalid_billing_summary")
+            period, period_issues = self._billing_period(summary, month)
+            summary_periods[doc_type] = period
+            issues.extend({**issue, "document_type": doc_type} for issue in period_issues)
+            includes = summary.get("bill_includes")
+            if not isinstance(includes, Mapping): raise MercadoFinanceReaderError("invalid_billing_summary")
+            sums: dict[str, Decimal | None] = {}
+            for key in ("charges", "bonuses"):
+                values = includes.get(key)
+                if not isinstance(values, list): raise MercadoFinanceReaderError("invalid_billing_summary")
+                parsed = [self._money(entry.get("amount")) for entry in values if isinstance(entry, Mapping)]
+                if len(parsed) != len(values) or any(v is None or (key == "charges" and Decimal(v) < 0) for v in parsed):
+                    raise MercadoFinanceReaderError("invalid_billing_summary")
+                sums[key] = sum((abs(Decimal(v)) if key == "bonuses" else Decimal(v) for v in parsed), Decimal(0))
+            sums["total"] = Decimal(self._money(includes.get("total_amount"))) if self._money(includes.get("total_amount")) is not None else None
+            if any(sums[k] is None for k in ("charges", "bonuses", "total")): raise MercadoFinanceReaderError("invalid_billing_summary")
+            summaries[doc_type] = {k: self._money(v) for k, v in sums.items()}
+            doc_charges: dict[str, dict[str, Any]] = {}
             from_id = "0"
             for _ in range(_MAX_PAGES):
                 page = self._get(run, f"/billing/integration/periods/key/{month}-01/group/ML/details",
@@ -97,34 +120,45 @@ class MercadoFinanceReader:
                 if not rows: break
                 for row in rows:
                     charge = self._charge(row, doc_type)
-                    prior = charges.get(charge["detail_id"])
+                    prior = doc_charges.get(charge["detail_id"])
                     if prior is not None:
                         comparable_prior = {k:v for k,v in prior.items() if k != "document_type"}
                         comparable_charge = {k:v for k,v in charge.items() if k != "document_type"}
                         if comparable_prior != comparable_charge: raise MercadoFinanceReaderError("conflicting_charge_duplicate")
                     else:
-                        charges[charge["detail_id"]] = charge
+                        doc_charges[charge["detail_id"]] = charge
                 next_id = _scalar_id(page.get("last_id"))
                 if next_id is None or next_id == from_id: raise MercadoFinanceReaderError("invalid_billing_cursor")
                 from_id = next_id
             else: raise MercadoFinanceReaderError("billing_page_limit_exceeded")
+            doc_result = {"summary": summaries[doc_type], "charges": list(doc_charges.values())}
+            self._check_summary(doc_result)
+            document_charges[doc_type] = doc_charges
+            for did, charge in doc_charges.items():
+                prior = charges.get(did)
+                if prior is not None:
+                    comparable_prior = {k:v for k,v in prior.items() if k != "document_type"}
+                    comparable_charge = {k:v for k,v in charge.items() if k != "document_type"}
+                    if comparable_prior != comparable_charge: raise MercadoFinanceReaderError("conflicting_charge_duplicate")
+                else:
+                    charges[did] = charge
 
-        includes = summary.get("bill_includes")
-        if not isinstance(includes, Mapping): raise MercadoFinanceReaderError("invalid_billing_summary")
-        sums = {}
-        for key in ("charges", "bonuses"):
-            values = includes.get(key)
-            if not isinstance(values, list): raise MercadoFinanceReaderError("invalid_billing_summary")
-            parsed = [self._money(entry.get("amount")) for entry in values if isinstance(entry, Mapping)]
-            if len(parsed) != len(values) or any(v is None or Decimal(v) < 0 for v in parsed):
-                raise MercadoFinanceReaderError("invalid_billing_summary")
-            sums[key] = sum((Decimal(v) for v in parsed), Decimal(0))
-        sums["total"] = self._money(includes.get("total_amount"))
-        issues = period_issues + [issue for charge in charges.values() for issue in charge.pop("issues", [])]
+        # Summary totals are additive by document type, except details duplicated across types.
+        summary_totals = {key: sum((Decimal(summaries[t][key]) for t in summaries), Decimal(0)) for key in ("charges", "bonuses", "total")}
+        for did in document_charges["BILL"].keys() & document_charges["CREDIT_NOTE"].keys():
+            duplicate = document_charges["BILL"][did]
+            if duplicate["type"] == "CHARGE": summary_totals["charges"] -= Decimal(duplicate["amount"])
+            else: summary_totals["bonuses"] -= -Decimal(duplicate["amount"])
+            summary_totals["total"] -= Decimal(duplicate["amount"])
+        billing_period = summary_periods["BILL"]
+        if summary_periods["CREDIT_NOTE"] != billing_period:
+            issues.append({"code":"billing_period_mismatch", "document_type":"CREDIT_NOTE", "message":"BILL 与 CREDIT_NOTE 账期不同，不能视为同一自然月账单"})
+        sums = {k: self._money(v) for k, v in summary_totals.items()}
+        issues.extend(issue for charge in charges.values() for issue in charge.pop("issues", []))
         result = {"account_key": account.channel_account_key, "month": month, "currency": "CLP",
             "orders": sorted(orders.values(), key=lambda o: o["order_id"]), "charges": sorted(charges.values(), key=lambda c: c["detail_id"]),
             "summary": {"charges": self._money(sums.get("charges")), "bonuses": self._money(sums.get("bonuses")), "total": self._money(sums.get("total"))},
-            "billing_period":billing_period, "source_issues": issues, "complete": True, "fetched_at": self._clock().isoformat()}
+            "document_summaries": summaries, "document_periods": summary_periods, "billing_period":billing_period, "source_issues": issues, "complete": True, "fetched_at": self._clock().isoformat()}
         self._check_summary(result)
         return result
 
@@ -152,11 +186,34 @@ class MercadoFinanceReader:
 
     def _get(self, run: Mapping[str, str], path: str, params: Mapping[str, Any] | None = None) -> Any:
         url = _ROOT + path + ("?" + urlencode(params) if params else "")
-        elapsed = monotonic() - run["started"]
-        if elapsed >= _MAX_SECONDS or run["calls"] >= _MAX_CALLS:
-            raise MercadoFinanceReaderError("finance_read_budget_exceeded")
-        run["calls"] += 1
-        response = self._transport.request("GET", url, headers={"Authorization": f"Bearer {run['token']}", "Accept": "application/json"}, body_bytes=None, timeout_seconds=min(45.0, _MAX_SECONDS - elapsed))
+        for retry in range(3):
+            elapsed = monotonic() - run["started"]
+            if elapsed >= _MAX_SECONDS or run["calls"] >= _MAX_CALLS:
+                raise MercadoFinanceReaderError("finance_read_budget_exceeded")
+            run["calls"] += 1
+            try:
+                response = self._transport.request("GET", url, headers={"Authorization": f"Bearer {run['token']}", "Accept": "application/json"}, body_bytes=None, timeout_seconds=min(45.0, _MAX_SECONDS - elapsed))
+                break
+            except HttpFailure as exc:
+                if exc.status == 429 and retry < 2:
+                    delay = 2.0 * (retry + 1)
+                    remaining = _MAX_SECONDS - (monotonic() - run["started"])
+                    if run["calls"] >= _MAX_CALLS or remaining <= delay:
+                        raise MercadoFinanceReaderError("finance_read_budget_exceeded") from None
+                    self._sleep(delay)
+                    continue
+                status = exc.status
+                if status == 401: code = "unauthorized"
+                elif status == 403: code = "forbidden"
+                elif status == 429: code = "rate_limited"
+                elif status in {400, 422} and "/billing/" in path: code = "billing_request_invalid"
+                elif isinstance(status, int) and 500 <= status <= 599: code = "upstream_unavailable"
+                else: code = "upstream_error"
+                raise MercadoFinanceReaderError(code, http_status=status) from None
+            except TransportFailure as exc:
+                reason = getattr(exc.reason, "value", exc.reason)
+                code = reason if reason in {"timeout", "disconnect", "response_lost", "malformed_response"} else "upstream_error"
+                raise MercadoFinanceReaderError(code) from None
         status = getattr(response, "status", None)
         if status != 200: raise MercadoFinanceReaderError("upstream_error", http_status=status)
         body = getattr(response, "body_bytes", None)

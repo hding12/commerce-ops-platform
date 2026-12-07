@@ -223,6 +223,7 @@ function jobStatusMessage(job: Job) {
 function safeJobError(code: string | null) {
   const messages: Record<string, string> = {
     unauthorized: "平台认证失败", credential_unavailable: "平台凭证不可用", write_not_allowed: "当前为只读模式", billing_summary_mismatch: "账单明细与平台汇总不一致", invalid_billing_summary: "平台账单格式待核对", request_budget_exceeded: "本次读取超出时间或分页上限", forbidden: "账号权限不足", rate_limited: "平台限流，请稍后查看状态", incomplete_response: "平台账单响应不完整", interrupted: "任务中断",
+    billing_request_invalid: "平台账单请求参数未被接受", upstream_unavailable: "平台暂时不可用，请稍后查看状态", upstream_error: "平台请求未完成", disconnect: "连接中断，请先查看任务状态", response_lost: "平台响应中断，请先查看任务状态", malformed_response: "平台响应格式异常",
   };
   return code ? messages[code] ?? "服务未能完成任务" : "服务未能完成任务";
 }

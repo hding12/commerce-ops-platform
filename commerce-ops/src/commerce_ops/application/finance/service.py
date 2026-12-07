@@ -216,6 +216,8 @@ def _safe_error(exc: Exception) -> str:
     code = getattr(exc, "code", None)
     if code == "finance_read_budget_exceeded":
         return "request_budget_exceeded"
+    if code in {"billing_request_invalid", "upstream_unavailable", "upstream_error", "response_lost", "malformed_response"}:
+        return code
     if code in {"credential_unavailable", "rate_limited", "unauthorized", "forbidden", "request_budget_exceeded",
                 "billing_summary_mismatch", "invalid_billing_summary", "account_owner_mismatch",
                 "unsupported_account", "timeout", "disconnect", "invalid_paging", "invalid_order_paging",
