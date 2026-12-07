@@ -7,6 +7,12 @@ import pytest
 from commerce_ops.infrastructure.finance.mercado_reader import MercadoFinanceReader, MercadoFinanceReaderError
 
 
+class FakeTime:
+    def __init__(self): self.now = 0.0; self.sleeps = []
+    def monotonic(self): return self.now
+    def sleep(self, delay): self.sleeps.append(delay); self.now += delay
+
+
 def detail(did, kind, amount, doc_type):
     return {"id": did, "charge_info": {"detail_id": did, "detail_type": kind,
         "detail_sub_type": "CV" if kind == "CHARGE" else "BV", "detail_amount": str(amount)},
@@ -29,7 +35,9 @@ def run_reader(bill, credit, bill_rows, credit_rows):
 
     account = SimpleNamespace(channel="mercado_libre", status="enabled", config_profile={"site_id": "MLC"},
         credential_ref="synthetic", channel_account_key="synthetic-account")
-    result = MercadoFinanceReader(SimpleNamespace(token_for=lambda _: "fake"), SimpleNamespace(request=request)).fetch_month(account, "2026-10")
+    fake_time = FakeTime()
+    result = MercadoFinanceReader(SimpleNamespace(token_for=lambda _: "fake"), SimpleNamespace(request=request),
+        sleeper=fake_time.sleep, monotonic_clock=fake_time.monotonic).fetch_month(account, "2026-10")
     assert not responses
     return result
 
@@ -66,3 +74,46 @@ def test_conflicting_duplicate_and_credit_summary_mismatch_are_rejected():
         run_reader(bill, summary("2026-10-01", "2026-10-31", 0, 1, 0), [detail("b", "CHARGE", 10, "BILL")], [])
     with pytest.raises(MercadoFinanceReaderError, match="conflicting_charge_duplicate"):
         run_reader(bill, summary("2026-10-01", "2026-10-31", 9, 0, 9), [detail("same", "CHARGE", 10, "BILL")], [detail("same", "CHARGE", 9, "CREDIT_NOTE")])
+
+
+def test_billing_requests_are_paced_across_calls_and_other_gets_are_not():
+    fake_time, request_times = FakeTime(), []
+    def request(method, url, **kwargs):
+        request_times.append(fake_time.monotonic())
+        return SimpleNamespace(status=200, body_bytes=b'{"ok":true}')
+    reader = MercadoFinanceReader(SimpleNamespace(token_for=lambda _: "fake"), SimpleNamespace(request=request),
+        sleeper=fake_time.sleep, monotonic_clock=fake_time.monotonic)
+    run = {"token":"fake", "started":0.0, "calls":0}
+    reader._get(run, "/users/me")
+    assert fake_time.sleeps == []
+    reader._get(run, "/billing/integration/periods/key/2026-10-01/group/ML/details")
+    reader._get(run, "/billing/integration/periods/key/2026-10-01/group/ML/details")
+    assert request_times == [0.0, 0.0, 13.0]
+    assert fake_time.sleeps == [13.0]
+
+
+def test_billing_429_retry_obeys_throttle_and_minimum_request_interval():
+    from mercado_ops.adapters.v2.transport import HttpFailure
+    fake_time, request_times, calls = FakeTime(), [], []
+    def request(method, url, **kwargs):
+        request_times.append(fake_time.monotonic())
+        calls.append(1)
+        if len(calls) == 1: raise HttpFailure(429, b"throttled")
+        return SimpleNamespace(status=200, body_bytes=b'{"ok":true}')
+    reader = MercadoFinanceReader(SimpleNamespace(token_for=lambda _: "fake"), SimpleNamespace(request=request),
+        sleeper=fake_time.sleep, monotonic_clock=fake_time.monotonic)
+    assert reader._get({"token":"fake", "started":0.0, "calls":0}, "/billing/integration/periods/key/2026-10-01/group/ML/details") == {"ok":True}
+    assert request_times == [0.0, 13.0]
+    assert fake_time.sleeps == [2.0, 11.0]
+
+
+def test_billing_pacing_wait_that_exceeds_budget_does_not_sleep_or_request():
+    fake_time, calls = FakeTime(), []
+    def request(*args, **kwargs): calls.append(1); return SimpleNamespace(status=200, body_bytes=b'{}')
+    reader = MercadoFinanceReader(SimpleNamespace(token_for=lambda _: "fake"), SimpleNamespace(request=request),
+        sleeper=fake_time.sleep, monotonic_clock=fake_time.monotonic)
+    run = {"token":"fake", "started":-80.0, "calls":0}
+    reader._get(run, "/billing/first")
+    with pytest.raises(MercadoFinanceReaderError, match="finance_read_budget_exceeded"):
+        reader._get(run, "/billing/second")
+    assert fake_time.sleeps == [] and len(calls) == 1 and run["calls"] == 1

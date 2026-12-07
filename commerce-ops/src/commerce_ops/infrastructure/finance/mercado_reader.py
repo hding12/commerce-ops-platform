@@ -16,6 +16,7 @@ _PAGE = 1000
 _MAX_PAGES = 100
 _MAX_CALLS = 160
 _MAX_SECONDS = 90.0
+_MIN_BILLING_REQUEST_INTERVAL = 13.0
 _SANTIAGO = ZoneInfo("America/Santiago")
 
 
@@ -29,12 +30,15 @@ class MercadoFinanceReader:
     """Fetch a normalized monthly MLC snapshot using the configured token/transport."""
 
     def __init__(self, token_provider: object, transport: object, *, clock: Callable[[], datetime] | None = None,
-                 sleeper: Callable[[float], None] | None = None):
+                 sleeper: Callable[[float], None] | None = None,
+                 monotonic_clock: Callable[[], float] | None = None):
         if not callable(getattr(token_provider, "token_for", None)) or not callable(getattr(transport, "request", None)):
             raise TypeError("token_provider and transport must provide token_for/request")
         self._tokens, self._transport = token_provider, transport
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._sleep = sleeper or sleep
+        self._monotonic = monotonic_clock or monotonic
+        self._last_billing_request_at: float | None = None
 
     def fetch_month(self, account: object, month: str) -> dict[str, Any]:
         self._validate_account(account)
@@ -46,7 +50,7 @@ class MercadoFinanceReader:
             raise MercadoFinanceReaderError("credential_unavailable") from None
         if not isinstance(token, str) or not token or any(ch.isspace() for ch in token):
             raise MercadoFinanceReaderError("credential_unavailable")
-        run = {"token": token, "started": monotonic(), "calls": 0}
+        run = {"token": token, "started": self._monotonic(), "calls": 0}
         who = self._get(run, "/users/me")
         seller = _scalar_id(who.get("id")) if isinstance(who, Mapping) and who.get("site_id") == "MLC" else None
         profile = getattr(account, "config_profile", {}) or {}
@@ -187,17 +191,30 @@ class MercadoFinanceReader:
     def _get(self, run: Mapping[str, str], path: str, params: Mapping[str, Any] | None = None) -> Any:
         url = _ROOT + path + ("?" + urlencode(params) if params else "")
         for retry in range(3):
-            elapsed = monotonic() - run["started"]
+            now = self._monotonic()
+            elapsed = now - run["started"]
             if elapsed >= _MAX_SECONDS or run["calls"] >= _MAX_CALLS:
                 raise MercadoFinanceReaderError("finance_read_budget_exceeded")
+            if "/billing/" in path and self._last_billing_request_at is not None:
+                pacing_wait = max(0.0, self._last_billing_request_at + _MIN_BILLING_REQUEST_INTERVAL - now)
+                if pacing_wait:
+                    if elapsed + pacing_wait >= _MAX_SECONDS or run["calls"] >= _MAX_CALLS:
+                        raise MercadoFinanceReaderError("finance_read_budget_exceeded")
+                    self._sleep(pacing_wait)
+                    now = self._monotonic()
+                    elapsed = now - run["started"]
+                    if elapsed >= _MAX_SECONDS:
+                        raise MercadoFinanceReaderError("finance_read_budget_exceeded")
             run["calls"] += 1
+            if "/billing/" in path:
+                self._last_billing_request_at = now
             try:
                 response = self._transport.request("GET", url, headers={"Authorization": f"Bearer {run['token']}", "Accept": "application/json"}, body_bytes=None, timeout_seconds=min(45.0, _MAX_SECONDS - elapsed))
                 break
             except HttpFailure as exc:
                 if exc.status == 429 and retry < 2:
                     delay = 2.0 * (retry + 1)
-                    remaining = _MAX_SECONDS - (monotonic() - run["started"])
+                    remaining = _MAX_SECONDS - (self._monotonic() - run["started"])
                     if run["calls"] >= _MAX_CALLS or remaining <= delay:
                         raise MercadoFinanceReaderError("finance_read_budget_exceeded") from None
                     self._sleep(delay)

@@ -201,7 +201,10 @@ def test_fetch_month_uses_summary_shape_last_id_and_normal_order_money():
             return SimpleNamespace(status=200, body_bytes=json.dumps(responses.pop(0)).encode())
     transport=Transport()
     account=SimpleNamespace(channel="mercado_libre",status="enabled",config_profile={"site_id":"MLC"},credential_ref="fake-ref",channel_account_key="acct")
-    snapshot=MercadoFinanceReader(Tokens(), transport).fetch_month(account,"2026-02")
+    fake_time = {"now": 0.0, "sleeps": []}
+    def sleep_for(delay): fake_time["sleeps"].append(delay); fake_time["now"] += delay
+    snapshot=MercadoFinanceReader(Tokens(), transport, sleeper=sleep_for,
+        monotonic_clock=lambda: fake_time["now"]).fetch_month(account,"2026-02")
     assert snapshot["orders"][0]["gross_amount"] == "20"
     assert snapshot["orders"][0]["refund_amount"] == "0"
     assert snapshot["charges"][0]["amount"] == "3"

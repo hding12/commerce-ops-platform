@@ -7,3 +7,5 @@
 官方依据：https://developers.mercadolibre.cl/es_cl/buenas-practicas-para-el-consumo-de-las-apis-de-reportes-de-facturacion 以及 https://developers.mercadolibre.cl/provisiones 。当前可访问的官方检索正文说明游标使用 last_id/from_id 直至空页、避免密集请求；不以页面总数推断结束。缺少 document_type 的422错误由受控 Application 诊断证实。
 
 保留：金额严格对账、完整分页、账号校验、GET限定、调用和时间预算、旧快照失败保护、手动同步。账期不等于自然月时仍明确提示，不强行给出可靠利润。测试只用合成输入；不包含正式财务明细或凭证。
+
+补充实测：上游429响应明确限定每分钟5次请求。账单读取采用同一reader内13秒最小间隔（包含重试、跨月份保留节流状态），仍受90秒及调用次数预算约束；超预算保留旧快照，不以汇总金额相同代替完整分页。通过受控Application完成一次低频真实采集，各document_type及合并总计严格对账后保存成功。正式发布前仍需既有C类发布门禁。
