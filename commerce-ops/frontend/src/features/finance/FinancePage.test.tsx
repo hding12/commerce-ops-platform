@@ -155,3 +155,25 @@ it("keeps a failed sync submission single and offers a read-only status check", 
   await screen.findByText(/没有找到此筛选条件的同步任务/);
   expect(posts).toHaveLength(1);
 });
+
+it("release progress filters local orders and opens their ledger", async () => {
+  document.head.innerHTML = '<meta name="app-role" content="admin">';
+  const requests = mockApi();
+  const original = globalThis.fetch;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), window.location.origin);
+    if (url.pathname.endsWith("/overview")) return new Response(JSON.stringify({ data: { ...overview, release_progress: { total: 3, released: 1, pending: 1, partial: 1, not_applicable: 0, unknown: 1, percent: 100/3, checked_at: "2026-12-07T00:00:00Z" } } }), { headers: {"content-type":"application/json"} });
+    if (url.pathname.endsWith("/orders")) {
+      requests.push(url.search);
+      return new Response(JSON.stringify({ data: {items: [{order_id:"o1",account_key:"a1",occurred_at:null,product_title:"部分到账商品",status:"paid",release_status:"partial",release_checked_at:null,gross_amount:"1000",refund_amount:"0",cost_amount:"200",contribution:null}],total:1,page:1,page_size:25}}), { headers: {"content-type":"application/json"} });
+    }
+    return original(input, init);
+  }));
+  render(<MemoryRouter><FinancePage /></MemoryRouter>);
+  expect(await screen.findByRole("progressbar")).toHaveAttribute("value", "1");
+  fireEvent.click(screen.getByRole("button", {name:"待释放 1"}));
+  fireEvent.click(await screen.findByRole("button", {name:/部分到账商品/}));
+  expect(await screen.findByRole("article", {name:"订单完整账目"})).toBeInTheDocument();
+  expect(requests.some(url => url.includes("release_status=pending"))).toBe(true);
+  expect(requests.some(url => url.includes("/sync") && !url.includes("latest"))).toBe(false);
+});

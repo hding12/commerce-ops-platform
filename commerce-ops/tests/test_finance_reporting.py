@@ -191,3 +191,14 @@ def test_overview_exposes_selected_document_periods_and_legacy_bill_period_witho
     legacy_result = summary([legacy])
     assert len(legacy_result["billing_periods"]) == 1
     assert legacy_result["billing_periods"][0]["document_type"] == "BILL"
+
+
+def test_cash_summary_is_separate_and_cost_is_not_multiplied_again():
+    rows=[snapshot()]
+    rows[0]['payload']['cash']={'complete':True,'as_of':'2026-12-07T02:59:59Z','orders':{'order-1':[
+        {'DATE':'2026-11-01T10:00:00-04:00','SOURCE_ID':'p1','RECORD_TYPE':'release','DESCRIPTION':'payment','NET_CREDIT_AMOUNT':'9000','NET_DEBIT_AMOUNT':'0','MP_FEE_AMOUNT':'-1000','SHIPPING_FEE_AMOUNT':'0'}]},'unassigned_movements':0,'ambiguous_movements':0}
+    cash=summary(rows)['cash']
+    assert cash['net']=='9000' and cash['goods_cost']=='2400' and cash['contribution']=='6600'
+    assert detail(rows)['cash']['movements'][0]['commission']=='-1000'
+    rows[0]['payload']['cost_facts']=[]
+    assert summary(rows)['cash']['contribution'] is None

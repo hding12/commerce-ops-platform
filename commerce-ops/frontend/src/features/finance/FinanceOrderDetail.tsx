@@ -1,3 +1,4 @@
+import { releaseLabels } from "./FinanceReleaseProgress";
 import type { OrderDetail } from "./financeTypes";
 import { Link } from "react-router-dom";
 
@@ -8,6 +9,8 @@ export function FinanceOrderDetail({ detail, onClose }: { detail: OrderDetail; o
     <button type="button" onClick={onClose}>返回账单</button>
     <h3>{detail.order_id} · 单笔账</h3>
     <p>{detail.occurred_at?.slice(0, 10) ?? "日期未知"} · {({ paid: "已支付", cancelled: "已取消", refunded: "已退款", payment_required: "待付款", payment_in_process: "付款处理中" } as Record<string, string>)[detail.status] ?? "状态待核对"}</p>
+    <p>资金状态：{releaseLabels[detail.release?.status ?? "unknown"]}</p>
+    {detail.cash && <section aria-label="订单到账流水"><h4>到账流水</h4><table><thead><tr><th>时间</th><th>类型</th><th>入账</th><th>扣款</th></tr></thead><tbody>{detail.cash.movements.map((m,i)=><tr key={`${m.payment_id}:${i}`}><td>{new Date(m.date).toLocaleString("zh-CN",{timeZone:"America/Santiago"})}</td><td>{m.description}</td><td>{formatMoney(m.credit)}</td><td>{formatMoney(m.debit)}</td></tr>)}</tbody></table><p className="finance-foot">智利时间 · 以下账单费用供对照，已从到账金额扣除的费用不重复计入。</p></section>}
     <div className="finance-detail-columns"><section><h4>收入</h4>
     {detail.income.map((row) => <p className="finance-detail-row" key={row.key}><span>{row.label}</span><strong>{formatMoney(row.amount)}</strong></p>)}
     </section><section><h4>支出</h4>

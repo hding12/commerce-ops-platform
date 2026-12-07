@@ -16,6 +16,7 @@ from . import reporting
 _PERIOD = re.compile(r"^(20\d{2})(?:-(0[1-9]|1[0-2]))?$")
 _KEY = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _CATEGORIES = frozenset({"gross", "refunds", "goods", "shipping", "commission", "ads", "other", "unclassified", "cancel"})
+_RELEASE_STATUSES = frozenset({"all", "released", "pending", "partial", "not_applicable", "unknown"})
 _JOB_FIELDS = ("job_id", "period", "account_keys", "status", "completed_months", "total_months",
                "last_error_code", "created_at", "updated_at", "replayed")
 _SANTIAGO = ZoneInfo("America/Santiago")
@@ -27,9 +28,10 @@ class FinanceGateway(Protocol):
 
 class FinanceService:
     def __init__(self, *, accounts: object, sales: object, store: object, gateway: FinanceGateway,
-                 write_gate: object, clock: Callable[[], datetime] = utc_now) -> None:
+                 write_gate: object, clock: Callable[[], datetime] = utc_now, cash_source: object | None = None) -> None:
         self._accounts, self._sales, self._store = accounts, sales, store
         self._gateway, self._gate, self._clock = gateway, write_gate, clock
+        self._cash_source = cash_source
 
     @staticmethod
     def _identity(context: ExecutionContext, *, sync: bool = False) -> None:
@@ -90,6 +92,17 @@ class FinanceService:
         snapshots, keys, months = self._load(context, period, account_key)
         return reporting.entries(snapshots, period=period, months=months, account_keys=keys,
                                  category=category, page=page, page_size=page_size)
+
+    def orders(self, context: ExecutionContext, *, period: str, release_status: str = "all",
+               account_key: str | None = None, page: int = 1, page_size: int = 25) -> dict[str, Any]:
+        if release_status not in _RELEASE_STATUSES:
+            raise InvalidArgumentError("Finance release status is invalid", details={"reason": "invalid_release_status"})
+        if (isinstance(page, bool) or not isinstance(page, int) or not 1 <= page <= 100000
+                or isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 200):
+            raise InvalidArgumentError("Finance pagination is invalid", details={"reason": "invalid_paging"})
+        snapshots, keys, months = self._load(context, period, account_key)
+        return reporting.orders(snapshots, months=months, account_keys=keys, release_status=release_status,
+                                page=page, page_size=page_size)
 
     def order_detail(self, context: ExecutionContext, order_id: str, *, account_key: str,
                      period: str) -> dict[str, Any]:
@@ -156,6 +169,14 @@ class FinanceService:
                         payload = dict(payload)
                         order_ids = list(dict.fromkeys(str(row["order_id"]) for row in payload["orders"]))
                         payload["cost_facts"] = self._store.local_cost_facts(account_key, order_ids)
+                        if self._cash_source is not None:
+                            try:
+                                payload["cash"] = self._cash_source.collect(context,account_key=account_key,month=month,orders=payload["orders"])
+                            except Exception as cash_error:
+                                payload["cash"] = {"complete":False,"as_of":None,"orders":{},"reports":[],"reason":_safe_error(cash_error)}
+                                last_error = _safe_error(cash_error)
+                            if not payload["cash"].get("complete"):
+                                incomplete, last_error = True, last_error or "cash_report_pending"
                         self._store.save_month(context=context, job_id=job_id, account_key=account_key,
                                                month=month, payload=payload, now=self._clock(), write_gate=self._gate)
                         saved += 1

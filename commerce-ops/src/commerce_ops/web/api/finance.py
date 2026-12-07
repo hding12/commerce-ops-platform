@@ -45,6 +45,15 @@ def create_finance_router(service: Any) -> APIRouter:
         return response(service.entries(context, period=period, category=category,
                                         account_key=account_key, page=page, page_size=page_size))
 
+    @router.get("/orders")
+    def orders(period: str = Query(..., min_length=4, max_length=7),
+               release_status: str = Query("all", max_length=32),
+               account_key: str | None = Query(None, min_length=1, max_length=128),
+               page: int = Query(1, ge=1, le=100000), page_size: int = Query(25, ge=1, le=200),
+               context: ExecutionContext = Depends(web_execution_context)):
+        return response(service.orders(context, period=period, account_key=account_key,
+                                       release_status=release_status, page=page, page_size=page_size))
+
     @router.get("/orders/{order_id}")
     def order_detail(order_id: str, period: str = Query(..., min_length=4, max_length=7),
                      account_key: str = Query(..., min_length=1, max_length=128),

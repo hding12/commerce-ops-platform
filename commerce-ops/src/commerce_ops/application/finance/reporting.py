@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from .cash import summarize_cash
 
 ZERO = Decimal(0)
 LABELS = {"gross": "商品销售额", "refunds": "退款／取消返还", "goods": "已售商品成本",
@@ -229,6 +230,14 @@ def _entry(identity, row, category, amount):
 
 def overview(snapshots, *, period, months, account_keys):
     result = _collect(snapshots, months, account_keys)
+    release_rows = [row["raw"].get("release") if isinstance(row["raw"].get("release"), Mapping) else {} for row in result["orders"].values()]
+    release_statuses = [row.get("status") if row.get("status") in {"released", "pending", "partial", "not_applicable"} else "unknown" for row in release_rows]
+    released = release_statuses.count("released")
+    partial = release_statuses.count("partial")
+    pending = release_statuses.count("pending") + partial
+    not_applicable = release_statuses.count("not_applicable")
+    unknown = release_statuses.count("unknown")
+    release_checks = [row.get("checked_at") for row in release_rows if isinstance(row.get("checked_at"), str)]
     wanted = {(account, month) for account in account_keys for month in months}
     billing_periods = []
     for snapshot in snapshots:
@@ -264,7 +273,12 @@ def overview(snapshots, *, period, months, account_keys):
             "income": [_category(k, result["values"][k], result["known"][k]) for k in ("gross", "refunds")],
             "expenses": [_category(k, result["values"][k], result["known"][k], result["income"]) for k in EXPENSES],
             "months": monthly, "quality": {"order_count": len(result["orders"]), "issues": result["issues"]},
-            "cancel_loss": text(result["cancel"]), "billing_periods": billing_periods}
+            "cancel_loss": text(result["cancel"]), "billing_periods": billing_periods,
+            "cash": summarize_cash(snapshots, account_keys, months, result["orders"]),
+            "release_progress": {"total": len(release_statuses), "released": released, "pending": pending,
+                "partial": partial, "not_applicable": not_applicable, "unknown": unknown,
+                "percent": 100 * released / len(release_statuses) if release_statuses else 0,
+                "checked_at": min(release_checks) if release_checks else None}}
 
 
 def entries(snapshots, *, period, months, account_keys, category, page, page_size):
@@ -302,4 +316,54 @@ def order_detail(snapshots, *, period, months, account_key, order_id):
                        _category("refunds", -row["refund"] if row["refund"] is not None else None, -(row["refund"] or ZERO))],
             "expenses": [_category("goods", row["cost"], row["known_cost"])] +
                         [_category(k, fees[k] if row["source_complete"] else None, fees[k] or ZERO) for k in EXPENSES[1:]],
-            "contribution": text(row["contribution"]), "evidence": evidence, "issues": row_issues}
+            "contribution": text(row["contribution"]), "evidence": evidence, "issues": row_issues,
+            "release": _release_projection(row["raw"].get("release")),
+            "cash": _cash_order(snapshots, account_key, order_id)}
+
+
+def _release_projection(value):
+    if not isinstance(value, Mapping):
+        return {"status": "unknown", "checked_at": None, "payments": []}
+    status = value.get("status") if value.get("status") in {"released", "pending", "partial", "not_applicable"} else "unknown"
+    payments = []
+    for payment in (value.get("payments") or []):
+        if isinstance(payment, Mapping):
+            payments.append({"payment_id": str(payment["payment_id"]) if payment.get("payment_id") is not None else None,
+                "status": str(payment["status"]) if payment.get("status") is not None else None,
+                "released_at": str(payment["released_at"]) if payment.get("released_at") is not None else None})
+    result = {"status": status, "checked_at": value.get("checked_at") if isinstance(value.get("checked_at"), str) else None,
+        "payments": payments}
+    if isinstance(value.get("reason"), str): result["reason"] = value["reason"]
+    return result
+
+
+def orders(snapshots, *, months, account_keys, release_status="all", page=1, page_size=25):
+    result = _collect(snapshots, months, account_keys)
+    rows = []
+    for (account, order_id), row in result["orders"].items():
+        release = _release_projection(row["raw"].get("release"))
+        status = release["status"]
+        if release_status != "all" and not (release_status == "pending" and status in {"pending", "partial"}) and status != release_status:
+            continue
+        rows.append({"order_id": order_id, "account_key": account, "occurred_at": row["raw"].get("occurred_at"),
+            "product_title": _title(row), "status": row["raw"].get("status", "unknown"), "release_status": status,
+            "release_checked_at": release["checked_at"], "gross_amount": text(row["gross"]),
+            "refund_amount": text(row["refund"]), "cost_amount": text(row["cost"]),
+            "contribution": text(row["contribution"])})
+    rows.sort(key=lambda row: (row["occurred_at"] or "", row["account_key"], row["order_id"]), reverse=True)
+    start = (page - 1) * page_size
+    return {"items": rows[start:start + page_size], "total": len(rows), "page": page, "page_size": page_size}
+
+
+def _cash_order(snapshots, account, order_id):
+    for snapshot in snapshots:
+        if snapshot.get("account_key") != account: continue
+        cash = snapshot.get("payload",{}).get("cash")
+        if not isinstance(cash, Mapping): continue
+        rows = cash.get("orders",{}).get(order_id,[])
+        if not rows: continue
+        return {"complete": cash.get("complete") is True, "as_of":cash.get("as_of"),
+            "movements":[{"date":r["DATE"],"payment_id":r["SOURCE_ID"],"kind":r["RECORD_TYPE"],
+                "description":r["DESCRIPTION"],"credit":r["NET_CREDIT_AMOUNT"],"debit":r["NET_DEBIT_AMOUNT"],
+                "commission":r["MP_FEE_AMOUNT"],"shipping":r["SHIPPING_FEE_AMOUNT"]} for r in rows]}
+    return None

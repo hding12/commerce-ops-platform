@@ -15,7 +15,7 @@ from mercado_ops.adapters.v2.transport import HttpFailure, TransportFailure
 _PAGE = 1000
 _MAX_PAGES = 100
 _MAX_CALLS = 160
-_MAX_SECONDS = 90.0
+_MAX_SECONDS = 240.0
 _MIN_BILLING_REQUEST_INTERVAL = 13.0
 _SANTIAGO = ZoneInfo("America/Santiago")
 
@@ -41,54 +41,7 @@ class MercadoFinanceReader:
         self._last_billing_request_at: float | None = None
 
     def fetch_month(self, account: object, month: str) -> dict[str, Any]:
-        self._validate_account(account)
-        start, end = self._month_window(month)
-        ref = account.credential_ref
-        try:
-            token = self._tokens.token_for(ref)
-        except Exception:
-            raise MercadoFinanceReaderError("credential_unavailable") from None
-        if not isinstance(token, str) or not token or any(ch.isspace() for ch in token):
-            raise MercadoFinanceReaderError("credential_unavailable")
-        run = {"token": token, "started": self._monotonic(), "calls": 0}
-        who = self._get(run, "/users/me")
-        seller = _scalar_id(who.get("id")) if isinstance(who, Mapping) and who.get("site_id") == "MLC" else None
-        profile = getattr(account, "config_profile", {}) or {}
-        expected_owner = _scalar_id(profile.get("seller_id")) if isinstance(profile, Mapping) else None
-        if seller is None or (expected_owner is not None and seller != expected_owner):
-            raise MercadoFinanceReaderError("account_owner_mismatch")
-
-        orders: dict[str, dict[str, Any]] = {}
-        offset, total = 0, None
-        for _ in range(_MAX_PAGES):
-            page = self._get(run, "/orders/search", {"seller": seller, "order.date_created.from": start,
-                "order.date_created.to": end, "sort": "date_desc", "offset": offset, "limit": 50})
-            if not isinstance(page, Mapping) or not isinstance(page.get("results"), list) or not isinstance(page.get("paging"), Mapping):
-                raise MercadoFinanceReaderError("invalid_order_page")
-            paging = page["paging"]
-            page_total, page_offset = self._integer(paging.get("total")), self._integer(paging.get("offset"))
-            if page_total is None or page_offset != offset or len(page["results"]) > 50 or (total is not None and total != page_total):
-                raise MercadoFinanceReaderError("invalid_order_paging")
-            total = page_total
-            for row in page["results"]:
-                if not isinstance(row, Mapping): raise MercadoFinanceReaderError("invalid_order")
-                order_seller = _scalar_id(row.get("seller_id"))
-                if order_seller is None and isinstance(row.get("seller"), Mapping):
-                    order_seller = _scalar_id(row["seller"].get("id"))
-                if order_seller != seller:
-                    raise MercadoFinanceReaderError("order_not_owned")
-                order = self._order(row, account.channel_account_key)
-                occurred = self._parse_datetime(order["occurred_at"])
-                if occurred is None or not (datetime.fromisoformat(start) <= occurred < self._month_window(month, exclusive=True)):
-                    continue
-                old = orders.get(order["order_id"])
-                if old is not None and old != order:
-                    raise MercadoFinanceReaderError("conflicting_order_duplicate")
-                orders[order["order_id"]] = order
-            offset += len(page["results"])
-            if offset >= total: break
-            if not page["results"]: raise MercadoFinanceReaderError("incomplete_order_paging")
-        else: raise MercadoFinanceReaderError("order_page_limit_exceeded")
+        run, seller, orders = self._read_orders(account, month)
 
         summaries: dict[str, dict[str, Any]] = {}
         summary_periods: dict[str, dict[str, str | None]] = {}
@@ -159,12 +112,103 @@ class MercadoFinanceReader:
             issues.append({"code":"billing_period_mismatch", "document_type":"CREDIT_NOTE", "message":"BILL 与 CREDIT_NOTE 账期不同，不能视为同一自然月账单"})
         sums = {k: self._money(v) for k, v in summary_totals.items()}
         issues.extend(issue for charge in charges.values() for issue in charge.pop("issues", []))
+        self._attach_releases(run, orders, issues, seller=seller)
         result = {"account_key": account.channel_account_key, "month": month, "currency": "CLP",
             "orders": sorted(orders.values(), key=lambda o: o["order_id"]), "charges": sorted(charges.values(), key=lambda c: c["detail_id"]),
             "summary": {"charges": self._money(sums.get("charges")), "bonuses": self._money(sums.get("bonuses")), "total": self._money(sums.get("total"))},
             "document_summaries": summaries, "document_periods": summary_periods, "billing_period":billing_period, "source_issues": issues, "complete": True, "fetched_at": self._clock().isoformat()}
         self._check_summary(result)
         return result
+
+    def _read_orders(self, account, month):
+        self._validate_account(account)
+        start, end = self._month_window(month)
+        ref = account.credential_ref
+        try:
+            token = self._tokens.token_for(ref)
+        except Exception:
+            raise MercadoFinanceReaderError("credential_unavailable") from None
+        if not isinstance(token, str) or not token or any(ch.isspace() for ch in token):
+            raise MercadoFinanceReaderError("credential_unavailable")
+        run = {"token": token, "started": self._monotonic(), "calls": 0}
+        who = self._get(run, "/users/me")
+        seller = _scalar_id(who.get("id")) if isinstance(who, Mapping) and who.get("site_id") == "MLC" else None
+        profile = getattr(account, "config_profile", {}) or {}
+        expected_owner = _scalar_id(profile.get("seller_id")) if isinstance(profile, Mapping) else None
+        if seller is None or (expected_owner is not None and seller != expected_owner):
+            raise MercadoFinanceReaderError("account_owner_mismatch")
+
+        orders: dict[str, dict[str, Any]] = {}
+        offset, total = 0, None
+        for _ in range(_MAX_PAGES):
+            page = self._get(run, "/orders/search", {"seller": seller, "order.date_created.from": start,
+                "order.date_created.to": end, "sort": "date_desc", "offset": offset, "limit": 50})
+            if not isinstance(page, Mapping) or not isinstance(page.get("results"), list) or not isinstance(page.get("paging"), Mapping):
+                raise MercadoFinanceReaderError("invalid_order_page")
+            paging = page["paging"]
+            page_total, page_offset = self._integer(paging.get("total")), self._integer(paging.get("offset"))
+            if page_total is None or page_offset != offset or len(page["results"]) > 50 or (total is not None and total != page_total):
+                raise MercadoFinanceReaderError("invalid_order_paging")
+            total = page_total
+            for row in page["results"]:
+                if not isinstance(row, Mapping): raise MercadoFinanceReaderError("invalid_order")
+                order_seller = _scalar_id(row.get("seller_id"))
+                if order_seller is None and isinstance(row.get("seller"), Mapping):
+                    order_seller = _scalar_id(row["seller"].get("id"))
+                if order_seller != seller:
+                    raise MercadoFinanceReaderError("order_not_owned")
+                order = self._order(row, account.channel_account_key)
+                occurred = self._parse_datetime(order["occurred_at"])
+                if occurred is None or not (datetime.fromisoformat(start) <= occurred < self._month_window(month, exclusive=True)):
+                    continue
+                old = orders.get(order["order_id"])
+                if old is not None and old != order:
+                    raise MercadoFinanceReaderError("conflicting_order_duplicate")
+                orders[order["order_id"]] = order
+            offset += len(page["results"])
+            if offset >= total: break
+            if not page["results"]: raise MercadoFinanceReaderError("incomplete_order_paging")
+        else: raise MercadoFinanceReaderError("order_page_limit_exceeded")
+
+        return run, seller, orders
+
+    def fetch_release_month(self, account, month):
+        run, seller, orders = self._read_orders(account, month)
+        issues = []
+        self._attach_releases(run, orders, issues, seller=seller)
+        return {"orders": sorted(orders.values(), key=lambda o:o["order_id"]),
+                "source_issues": issues, "checked_at": self._clock().isoformat()}
+
+    def _attach_releases(self, run, orders, issues, *, seller):
+        from .release_status import classify_release
+        checked_at = self._clock().isoformat()
+        ids = sorted(orders, reverse=True)
+        found = {}
+        for offset in range(0, len(ids), 60):
+            batch = ids[offset:offset + 60]
+            try:
+                page = self._get(run, "/billing/integration/group/ML/order/details", {"order_ids": ",".join(batch), "seller_id": seller})
+                rows = page.get("results") if isinstance(page, Mapping) else None
+                if not isinstance(rows, list): raise MercadoFinanceReaderError("invalid_release_page")
+                for row in rows:
+                    oid = _scalar_id(row.get("order_id")) if isinstance(row, Mapping) else None
+                    if oid is None: raise MercadoFinanceReaderError("invalid_release_order")
+                    # Billing can expand a requested pack to sibling orders. Only
+                    # accept exact requested orders, already owner-checked above.
+                    if oid not in batch: continue
+                    if oid in found and found[oid] != row.get("payment_info"):
+                        raise MercadoFinanceReaderError("conflicting_release_duplicate")
+                    found[oid] = row.get("payment_info")
+            except MercadoFinanceReaderError as exc:
+                if exc.code in {"release_order_not_requested", "conflicting_release_duplicate"}: raise
+                issues.append({"code": "release_status_incomplete", "message": "部分订单资金状态未能核实", "count": len(batch)})
+                if exc.code in {"unauthorized", "forbidden", "rate_limited", "finance_read_budget_exceeded"}:
+                    break
+                continue
+        for oid, order in orders.items():
+            evidence = order.pop("_payment_evidence", [])
+            order["payment_ids"] = [p["payment_id"] for p in evidence if p.get("payment_id")]
+            order["release"] = classify_release(order, evidence, found.get(oid), checked_at)
 
     @staticmethod
     def _validate_account(account: object) -> None:
@@ -347,7 +391,7 @@ class MercadoFinanceReader:
                        and Decimal(total_amount) == item_gross and (unpaid_cancel or bool(successes)))
         if not gross_known:
             issues.append({"code":"order_total_mismatch","message":"商品行合计与平台 total_amount 不一致", "count":1})
-        return {"order_id":oid,"account_key":account_key,"occurred_at":_text(row.get("date_created")) or None,"status":_text(row.get("status")),"currency":"CLP","gross_amount":format(gross if not unpaid_cancel else Decimal(0),"f") if gross_known else None,"refund_amount":format(refund,"f") if refund is not None else None,"items":items,"issues":issues}
+        return {"order_id":oid,"account_key":account_key,"occurred_at":_text(row.get("date_created")) or None,"status":_text(row.get("status")),"currency":"CLP","gross_amount":format(gross if not unpaid_cancel else Decimal(0),"f") if gross_known else None,"refund_amount":format(refund,"f") if refund is not None else None,"items":items,"issues":issues,"_payment_evidence":[{"payment_id":_scalar_id(p.get("id")),"status":p.get("status")} for p in successes]}
 
     @classmethod
     def _charge(cls, row: Any, doc_type: str) -> dict[str, Any]:

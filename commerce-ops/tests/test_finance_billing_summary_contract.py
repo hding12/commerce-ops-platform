@@ -112,7 +112,8 @@ def test_billing_pacing_wait_that_exceeds_budget_does_not_sleep_or_request():
     def request(*args, **kwargs): calls.append(1); return SimpleNamespace(status=200, body_bytes=b'{}')
     reader = MercadoFinanceReader(SimpleNamespace(token_for=lambda _: "fake"), SimpleNamespace(request=request),
         sleeper=fake_time.sleep, monotonic_clock=fake_time.monotonic)
-    run = {"token":"fake", "started":-80.0, "calls":0}
+    from commerce_ops.infrastructure.finance.mercado_reader import _MAX_SECONDS
+    run = {"token":"fake", "started":-(_MAX_SECONDS - 10), "calls":0}
     reader._get(run, "/billing/first")
     with pytest.raises(MercadoFinanceReaderError, match="finance_read_budget_exceeded"):
         reader._get(run, "/billing/second")

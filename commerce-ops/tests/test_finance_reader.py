@@ -190,6 +190,7 @@ def test_fetch_month_uses_summary_shape_last_id_and_normal_order_money():
         {"period":{"date_from":"2026-02-19","date_to":"2026-03-18","key":"2026-02"},
          "bill_includes": {"charges": [], "bonuses": [], "total_amount": "0"}},
         {"results": [], "last_id": "cursor-next"},
+        {"results": [{"order_id": 11, "payment_info": []}]},
     ]
 
     class Tokens:
