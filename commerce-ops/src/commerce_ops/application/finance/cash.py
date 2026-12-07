@@ -34,10 +34,18 @@ def reconcile_cash(orders, reports):
                 ambiguous+=int(len(candidates)>1);unassigned+=int(not candidates);continue
             oid=next(iter(candidates))
             ledger[oid].append({**row,'report_id':str(report['metadata']['id'])})
-    complete=bool(reports) and all('movements' in r for r in reports) and ambiguous==0
+    missing=[]
+    for oid,order in targets.items():
+        if ledger.get(oid): continue
+        status=order.get('release',{}).get('status')
+        if status in {'pending','not_applicable'}: continue
+        if Decimal(str(order.get('gross_amount') or '0')) > 0:
+            missing.append(oid)
+    complete=bool(reports) and all('movements' in r for r in reports) and ambiguous==0 and not missing
     return {'complete':complete,'as_of':min((r['metadata'].get('end_date','') for r in reports),default=None) if not complete else max(r['metadata']['end_date'] for r in reports),
         'reports':[r['metadata'] for r in reports], 'orders':dict(ledger),
-        'unassigned_movements':unassigned,'ambiguous_movements':ambiguous}
+        'unassigned_movements':unassigned,'ambiguous_movements':ambiguous,'missing_cash_order_ids':missing,
+        'reason':'cash_order_unmatched' if missing else 'cash_report_pending' if not complete else None}
 
 
 class FinanceCashCollector:
@@ -85,4 +93,5 @@ def summarize_cash(snapshots, account_keys, months, collected_orders=None):
         'goods_cost':str(cost) if complete and cost_known else None,'known_goods_cost':str(cost),
         'contribution':str(credit-debit-cost) if complete and cost_known else None,
         'unassigned_movements':sum(c.get('unassigned_movements',0) for c in sources),
-        'ambiguous_movements':sum(c.get('ambiguous_movements',0) for c in sources)}
+        'ambiguous_movements':sum(c.get('ambiguous_movements',0) for c in sources),
+        'missing_cash_orders':sum(len(c.get('missing_cash_order_ids',[])) for c in sources)}

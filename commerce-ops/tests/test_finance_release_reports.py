@@ -95,3 +95,48 @@ def test_cash_collector_waits_on_same_task_without_recreating():
     result=source.collect(None,account_key='a',month='2026-10',orders=[])
     assert result['complete'] is True
     assert calls==['prepare','read','read']
+
+@pytest.mark.parametrize('failure',[None,'owner','range','ambiguous','incomplete'])
+def test_read_resolves_generated_file_separately_from_pending_task(failure):
+    calls=[]
+    task={**INTERVAL,'id':11,'user_id':123,'currency_id':'CLP','status':'data-ready','format':'CSV'}
+    report={**task,'id':22,'status':'enabled','file_name':'synthetic.csv'}
+    if failure=='owner':report['user_id']=456
+    if failure=='range':report['end_date']='2026-11-02T02:59:59Z'
+    class Gateway:
+        def request(self,method,path,payload=None,**kw):
+            calls.append((method,path))
+            assert method=='GET'
+            if path=='/config':return CONFIG
+            if path=='/task/11':return task
+            if path=='/search':
+                assert kw['params']==INTERVAL
+                rows=[report,report] if failure=='ambiguous' else [report]
+                return {'paging':{'total':5 if failure=='incomplete' else len(rows),'offset':0},'results':rows}
+            if path=='/synthetic.csv':return b'synthetic csv'
+            raise AssertionError(path)
+    finance=SimpleNamespace(_identity=lambda c,**kw:None,_account_keys=lambda c,a:[a],_accounts=SimpleNamespace(get_account=lambda a:a))
+    service=FinanceReleaseReports(finance,None,lambda a:(Gateway(),'123'),CONFIG)
+    if failure:
+        with pytest.raises(Exception):service.read(None,account_key='shop',task_ids=[11],decoder=lambda *a,**k:[])
+        assert ('GET','/synthetic.csv') not in calls
+    else:
+        result=service.read(None,account_key='shop',task_ids=[11],decoder=lambda *a,**k:[])
+        assert result[0]['metadata']['status']=='data-ready'
+        assert result[0]['metadata']['report_id']==22
+        assert 'movements' in result[0]
+
+
+def test_report_search_is_bounded_before_network():
+    gateway=MercadoReleaseReports('synthetic')
+    for params in [None,{}, {'begin_date':'bad','end_date':'bad'}, {**INTERVAL,'account_id':'other'}]:
+        with pytest.raises(ReleaseReportError):gateway.request('GET','/search',params=params)
+
+
+def test_cash_is_not_complete_when_released_order_has_no_movement():
+    from commerce_ops.application.finance.cash import reconcile_cash
+    orders=[{'order_id':'o1','payment_ids':['p1'],'gross_amount':'10','release':{'status':'released'}},
+            {'order_id':'o2','payment_ids':['p2'],'gross_amount':'10','release':{'status':'pending'}}]
+    result=reconcile_cash(orders,[{'metadata':{'id':1,'end_date':'2026-12-07T00:00:00Z'},'movements':[]}])
+    assert result['complete'] is False
+    assert result['missing_cash_order_ids']==['o1']

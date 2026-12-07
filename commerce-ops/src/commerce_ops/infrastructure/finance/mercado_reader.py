@@ -67,29 +67,7 @@ class MercadoFinanceReader:
             sums["total"] = Decimal(self._money(includes.get("total_amount"))) if self._money(includes.get("total_amount")) is not None else None
             if any(sums[k] is None for k in ("charges", "bonuses", "total")): raise MercadoFinanceReaderError("invalid_billing_summary")
             summaries[doc_type] = {k: self._money(v) for k, v in sums.items()}
-            doc_charges: dict[str, dict[str, Any]] = {}
-            from_id = "0"
-            for _ in range(_MAX_PAGES):
-                page = self._get(run, f"/billing/integration/periods/key/{month}-01/group/ML/details",
-                    {"document_type": doc_type, "limit": _PAGE, "from_id": from_id, "sort_by": "ID", "order_by": "ASC"})
-                rows = page.get("results") if isinstance(page, Mapping) else None
-                if not isinstance(rows, list): raise MercadoFinanceReaderError("invalid_billing_page")
-                if not rows: break
-                for row in rows:
-                    charge = self._charge(row, doc_type)
-                    prior = doc_charges.get(charge["detail_id"])
-                    if prior is not None:
-                        comparable_prior = {k:v for k,v in prior.items() if k != "document_type"}
-                        comparable_charge = {k:v for k,v in charge.items() if k != "document_type"}
-                        if comparable_prior != comparable_charge: raise MercadoFinanceReaderError("conflicting_charge_duplicate")
-                    else:
-                        doc_charges[charge["detail_id"]] = charge
-                next_id = _scalar_id(page.get("last_id"))
-                if next_id is None or next_id == from_id: raise MercadoFinanceReaderError("invalid_billing_cursor")
-                from_id = next_id
-            else: raise MercadoFinanceReaderError("billing_page_limit_exceeded")
-            doc_result = {"summary": summaries[doc_type], "charges": list(doc_charges.values())}
-            self._check_summary(doc_result)
+            doc_charges = self._read_billing_document(run, month, doc_type, summaries[doc_type])
             document_charges[doc_type] = doc_charges
             for did, charge in doc_charges.items():
                 prior = charges.get(did)
@@ -119,6 +97,52 @@ class MercadoFinanceReader:
             "document_summaries": summaries, "document_periods": summary_periods, "billing_period":billing_period, "source_issues": issues, "complete": True, "fetched_at": self._clock().isoformat()}
         self._check_summary(result)
         return result
+
+    def _read_billing_document(self, run, month, doc_type, summary):
+        if Decimal(summary["charges"]) - Decimal(summary["bonuses"]) != Decimal(summary["total"]):
+            raise MercadoFinanceReaderError("billing_summary_mismatch")
+        # Retry only read-only completeness failures, with the original time/call budget.
+        # Never union partial attempts: that could hide inconsistent upstream snapshots.
+        for attempt in range(3):
+            try:
+                return self._read_billing_attempt(run, month, doc_type, summary)
+            except MercadoFinanceReaderError as exc:
+                if attempt == 2 or exc.code not in {"incomplete_billing_paging", "billing_summary_mismatch"}:
+                    raise
+
+    def _read_billing_attempt(self, run, month, doc_type, summary):
+        doc_charges: dict[str, dict[str, Any]] = {}
+        from_id = "0"
+        expected_count = None
+        for _ in range(_MAX_PAGES):
+            page = self._get(run, f"/billing/integration/periods/key/{month}-01/group/ML/details",
+                {"document_type": doc_type, "limit": _PAGE, "from_id": from_id, "sort_by": "ID", "order_by": "ASC"})
+            rows = page.get("results") if isinstance(page, Mapping) else None
+            if not isinstance(rows, list): raise MercadoFinanceReaderError("invalid_billing_page")
+            if from_id == "0" and "total" in page:
+                expected_count = self._integer(page["total"])
+                if expected_count is None: raise MercadoFinanceReaderError("invalid_billing_page")
+            if not rows: break
+            for row in rows:
+                charge = self._charge(row, doc_type)
+                prior = doc_charges.get(charge["detail_id"])
+                if prior is not None:
+                    comparable_prior = {k:v for k,v in prior.items() if k != "document_type"}
+                    comparable_charge = {k:v for k,v in charge.items() if k != "document_type"}
+                    if comparable_prior != comparable_charge: raise MercadoFinanceReaderError("conflicting_charge_duplicate")
+                else:
+                    doc_charges[charge["detail_id"]] = charge
+            if expected_count is not None and len(doc_charges) == expected_count:
+                break
+            next_id = _scalar_id(page.get("last_id"))
+            if next_id is None or next_id == from_id: raise MercadoFinanceReaderError("invalid_billing_cursor")
+            from_id = next_id
+        else: raise MercadoFinanceReaderError("billing_page_limit_exceeded")
+        if expected_count is not None and len(doc_charges) != expected_count:
+            raise MercadoFinanceReaderError("incomplete_billing_paging")
+        doc_result = {"summary": summary, "charges": list(doc_charges.values())}
+        self._check_summary(doc_result)
+        return doc_charges
 
     def _read_orders(self, account, month):
         self._validate_account(account)

@@ -80,8 +80,31 @@ class FinanceReleaseReports:
             metadata=self._metadata(gateway.request('GET','/task/'+str(task_id)),seller)
             if str(metadata['id'])!=str(task_id): raise InvalidStateError('Report task identity mismatch')
             if metadata['format']!='CSV': raise InvalidStateError('Report format not supported')
+            ready = metadata['status']=='processed' and bool(metadata['file_name'])
+            if not ready:
+                found = gateway.request('GET','/search',params={k:metadata[k] for k in ('begin_date','end_date')})
+                if not isinstance(found,Mapping) or not isinstance(found.get('results'),list):
+                    raise InvalidStateError('Invalid report search')
+                paging=found.get('paging',{})
+                if paging.get('total') != len(found['results']) or paging.get('offset',0) != 0:
+                    raise InvalidStateError('Incomplete report search')
+                matches=[]
+                for candidate in found['results']:
+                    checked=self._metadata(candidate,seller)
+                    if not str(checked['id']).isdigit(): raise InvalidStateError('Invalid report identity')
+                    if any(not self._same_date(checked[k],metadata[k]) for k in ('begin_date','end_date')):
+                        raise InvalidStateError('Report search date mismatch')
+                    if checked['format']!='CSV': raise InvalidStateError('Report format not supported')
+                    if metadata['report_id'] is not None and str(checked['id'])!=str(metadata['report_id']):
+                        continue
+                    if checked['status']=='enabled' and checked['file_name']: matches.append(checked)
+                if len(matches)>1: raise InvalidStateError('Ambiguous report range')
+                if matches:
+                    metadata={**metadata,'report_id':matches[0]['id'],'file_name':matches[0]['file_name'],
+                              'report_status':matches[0]['status']}
+                    ready=True
             row={'metadata':metadata}
-            if metadata['status']=='processed' and metadata['file_name'] and decoder:
+            if ready and decoder:
                 row['movements']=decoder(gateway.request('GET','/'+metadata['file_name']),separator=config['separator'])
             output.append(row)
         return output

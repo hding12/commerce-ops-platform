@@ -176,7 +176,7 @@ class FinanceService:
                                 payload["cash"] = {"complete":False,"as_of":None,"orders":{},"reports":[],"reason":_safe_error(cash_error)}
                                 last_error = _safe_error(cash_error)
                             if not payload["cash"].get("complete"):
-                                incomplete, last_error = True, last_error or "cash_report_pending"
+                                incomplete, last_error = True, last_error or payload["cash"].get("reason") or "cash_report_pending"
                         self._store.save_month(context=context, job_id=job_id, account_key=account_key,
                                                month=month, payload=payload, now=self._clock(), write_gate=self._gate)
                         saved += 1
@@ -240,7 +240,7 @@ def _safe_error(exc: Exception) -> str:
     if code in {"billing_request_invalid", "upstream_unavailable", "upstream_error", "response_lost", "malformed_response"}:
         return code
     if code in {"credential_unavailable", "rate_limited", "unauthorized", "forbidden", "request_budget_exceeded",
-                "billing_summary_mismatch", "invalid_billing_summary", "account_owner_mismatch",
+                "billing_summary_mismatch", "incomplete_billing_paging", "invalid_billing_summary", "account_owner_mismatch",
                 "unsupported_account", "timeout", "disconnect", "invalid_paging", "invalid_order_paging",
                 "incomplete_response", "invalid_json_response"}:
         return code

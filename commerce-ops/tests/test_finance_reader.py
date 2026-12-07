@@ -283,3 +283,38 @@ def test_split_payments_with_duplicate_identity_remain_unknown():
         "order_items": [{"item": {"id": "MLC77"}, "unit_price": "100", "quantity": 1}],
         "payments": [{"id": 1, "status": "approved", "transaction_amount": "50", "transaction_amount_refunded": "0", "currency_id": "CLP"}] * 2}
     assert MercadoFinanceReader._order(order, "acct")["refund_amount"] is None
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_incomplete_billing_document_restarts_bounded_without_merging_attempts(recover):
+    detail = {"charge_info": {"detail_id": "1", "detail_type": "CHARGE", "detail_amount": "3"},
+              "currency_info": {"currency_id": "CLP"}}
+    pages = [{"results": [], "total": 1},
+             {"results": [detail] if recover else [], "total": 1, "last_id": "next"}]
+    if not recover: pages.append({"results": [], "total": 1})
+    calls=[]
+    reader=MercadoFinanceReader(SimpleNamespace(token_for=lambda r:"fake"),SimpleNamespace(request=lambda *a:None))
+    def get(run,path,params):
+        calls.append(params["from_id"])
+        return pages.pop(0)
+    reader._get=get
+    summary={"charges":"3","bonuses":"0","total":"3"}
+    if recover:
+        rows=reader._read_billing_document({},"2026-10","BILL",summary)
+        assert list(rows)==["1"]
+        assert calls==["0","0"]
+    else:
+        with pytest.raises(MercadoFinanceReaderError,match="incomplete_billing_paging"):
+            reader._read_billing_document({},"2026-10","BILL",summary)
+        assert calls==["0","0","0"]
+
+
+def test_billing_retry_does_not_combine_inconsistent_attempts():
+    def row(i):return {"charge_info":{"detail_id":str(i),"detail_type":"CHARGE","detail_amount":"1"},"currency_info":{"currency_id":"CLP"}}
+    pages=iter([{"results":[row(1)],"last_id":"a"},{"results":[]},
+                {"results":[row(2)],"last_id":"b"},{"results":[]},
+                {"results":[row(2)],"last_id":"b"},{"results":[]}])
+    reader=MercadoFinanceReader(SimpleNamespace(token_for=lambda r:"fake"),SimpleNamespace(request=lambda *a:None))
+    reader._get=lambda *a:next(pages)
+    with pytest.raises(MercadoFinanceReaderError,match="billing_summary_mismatch"):
+        reader._read_billing_document({},"2026-10","BILL",{"charges":"2","bonuses":"0","total":"2"})
