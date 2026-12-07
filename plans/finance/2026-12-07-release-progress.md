@@ -83,3 +83,17 @@
   - https://www.mercadopago.cl/developers/en/reference/releases-report/search-report/get — 精确时间区间查询、分页、`enabled` 文件记录。
   - https://www.mercadopago.cl/developers/es/reference/releases-report/download-report/get — 按返回的 `file_name` 下载。
 - 代码修复不等于部署或全部财务数据验收；实际现金缺口未解释前，不将经营盈余标为已核准。
+
+### 付款级只读核验补充
+
+- 账单接口未确认释放状态时，使用官方 `GET https://api.mercadopago.com/v1/payments/{id}` 补查已属于授权订单的付款；逐笔校验付款ID、collector归属和CLP，只保留状态与释放时间，不保存买家字段。
+- 沿用原同步总时间/请求预算；付款状态相对订单发生变化时保留未知，401/403/429停止备用读取。此入口不开放退款、转账、修改支付或新机器权限。
+- 付款接口的净额不作为报表缺失行自动补账；现金完整性还需覆盖每笔应释放付款的 `payment` 记录，单独出现退款/扣款记录不能证明收入完整。
+- 官方依据（2026-12-07）：https://www.mercadopago.cl/developers/en/reference/online-payments/checkout-api-payments/get-payment/get 。正式结果仍以受控账号读取核验；当前业务数据缺口不以测试通过代替验收。
+
+### 报表身份与历史成本修复
+
+- `/list` 返回的已生成报表 ID 与 POST 返回的生成任务 ID 分开处理。已有创建回执优先沿用任务 ID；无回执的已有报表经精确区间搜索核验后下载，不再将报表 ID 传入 `/task/{id}`。
+- `data-check-ready` 等中间状态继续在原等待预算内只读轮询，不创建第二份相同报表。
+- 缺失的财务成本证据只允许从同一已绑定实物 SKU、销售时间之前已生效的成本历史补读；沿用销售成本的有效时间/录入时间/记录ID排序，核对商品行、数量和包装倍数。保留已有已知成本，不改库存流水或成本账本；无SKU或无历史成本继续未知。
+- 界面将“流水已保存但付款尚未对齐”与采集失败区分，避免误称整个账期未返回。

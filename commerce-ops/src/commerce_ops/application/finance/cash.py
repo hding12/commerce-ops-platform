@@ -36,10 +36,14 @@ def reconcile_cash(orders, reports):
             ledger[oid].append({**row,'report_id':str(report['metadata']['id'])})
     missing=[]
     for oid,order in targets.items():
-        if ledger.get(oid): continue
-        status=order.get('release',{}).get('status')
+        release=order.get('release',{})
+        status=release.get('status')
         if status in {'pending','not_applicable'}: continue
-        if Decimal(str(order.get('gross_amount') or '0')) > 0:
+        if Decimal(str(order.get('gross_amount') or '0')) <= 0: continue
+        pending={str(p['payment_id']) for p in release.get('payments',[]) if p.get('status')=='pending'}
+        expected=set(map(str,order.get('payment_ids',[])))-pending
+        covered={r['SOURCE_ID'] for r in ledger.get(oid,[]) if r.get('DESCRIPTION')=='payment'}
+        if not expected or not expected<=covered:
             missing.append(oid)
     complete=bool(reports) and all('movements' in r for r in reports) and ambiguous==0 and not missing
     return {'complete':complete,'as_of':min((r['metadata'].get('end_date','') for r in reports),default=None) if not complete else max(r['metadata']['end_date'] for r in reports),
@@ -61,9 +65,11 @@ class FinanceCashCollector:
         prepared=self._reports.prepare(context,account_key=account_key,intervals=intervals)
         deadline=self._timer()+self._wait
         while True:
-            data=self._reports.read(context,account_key=account_key,task_ids=[r['id'] for r in prepared['reports']],decoder=self._decoder)
+            tasks=[r['id'] for r in prepared['reports'] if r.get('resource_type')!='report']
+            data=self._reports.read(context,account_key=account_key,task_ids=tasks,decoder=self._decoder) if tasks else []
+            data.extend(self._reports.read_generated(context,account_key=account_key,report=r,decoder=self._decoder)
+                        for r in prepared['reports'] if r.get('resource_type')=='report')
             if all('movements' in r for r in data) or self._timer()>=deadline:break
-            if any(r['metadata']['status'] not in {'pending','data-ready','processing'} for r in data if 'movements' not in r):break
             self._sleep(min(30,deadline-self._timer()))
         return reconcile_cash(orders,data)
 

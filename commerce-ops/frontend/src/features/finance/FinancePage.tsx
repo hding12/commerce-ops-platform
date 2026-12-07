@@ -228,6 +228,7 @@ export function FinancePage() {
 
 function jobStatusMessage(job: Job) {
   if (job.status === "succeeded") return `同步完成：${job.completed_months}/${job.total_months} 月。`;
+  if (job.status === "partial" && job.last_error_code === "cash_order_unmatched") return "订单、账单和资金流水已保存；部分付款尚未与流水对齐，暂不计算最终盈余。";
   if (job.status === "partial" && job.last_error_code === "cash_report_pending") return "订单与账单已保存；资金报表仍在生成或待核对，下次手动同步将读取原任务结果。";
   if (job.status === "partial") return `同步部分完成：${job.completed_months}/${job.total_months} 月。失败月份未返回，本地快照可能不完整。`;
   if (job.status === "failed") return `同步失败：${safeJobError(job.last_error_code)}。现有财务快照保持可查。`;
@@ -237,7 +238,7 @@ function jobStatusMessage(job: Job) {
 
 function safeJobError(code: string | null) {
   const messages: Record<string, string> = {
-    unauthorized: "平台认证失败", credential_unavailable: "平台凭证不可用", write_not_allowed: "当前为只读模式", billing_summary_mismatch: "账单明细与平台汇总不一致", invalid_billing_summary: "平台账单格式待核对", request_budget_exceeded: "本次读取超出时间或分页上限", forbidden: "账号权限不足", rate_limited: "平台限流，请稍后查看状态", incomplete_response: "平台账单响应不完整", interrupted: "任务中断",
+    unauthorized: "平台认证失败", credential_unavailable: "平台凭证不可用", write_not_allowed: "当前为只读模式", billing_summary_mismatch: "账单明细与平台汇总不一致", incomplete_billing_paging: "平台账单记录不完整", invalid_billing_summary: "平台账单格式待核对", request_budget_exceeded: "本次读取超出时间或分页上限", forbidden: "账号权限不足", rate_limited: "平台限流，请稍后查看状态", incomplete_response: "平台账单响应不完整", interrupted: "任务中断",
     billing_request_invalid: "平台账单请求参数未被接受", upstream_unavailable: "平台暂时不可用，请稍后查看状态", upstream_error: "平台请求未完成", disconnect: "连接中断，请先查看任务状态", response_lost: "平台响应中断，请先查看任务状态", malformed_response: "平台响应格式异常",
   };
   return code ? messages[code] ?? "服务未能完成任务" : "服务未能完成任务";

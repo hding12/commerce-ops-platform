@@ -43,10 +43,19 @@ class FinanceReleaseReports:
         if not isinstance(reports,list): raise InvalidStateError('Invalid report list')
         output=[]
         for interval in intervals:
+            # Creation receipts contain task IDs; /list may contain generated report IDs.
+            receipt=self._journal.receipt(self._journal.key(account_key,'report',interval))
+            if receipt:
+                if not str(receipt.get('id','')).isdigit() or receipt.get('currency_id')!='CLP' or any(not self._same_date(receipt.get(k),interval[k]) for k in ('begin_date','end_date')):
+                    raise InvalidStateError('Invalid saved report task identity')
+                output.append(receipt)
+                continue
             matches=[r for r in reports if isinstance(r,Mapping) and self._same_date(r.get('begin_date'),interval['begin_date']) and self._same_date(r.get('end_date'),interval['end_date'])]
             if matches:
                 if len(matches)!=1: raise InvalidStateError('Ambiguous report range')
-                output.append(self._metadata(matches[0],seller))
+                projected=self._metadata(matches[0],seller)
+                if projected['status']=='enabled':projected['resource_type']='report'
+                output.append(projected)
             else: output.append(send('report',interval))
         return {'config':config,'reports':output}
 
@@ -108,3 +117,22 @@ class FinanceReleaseReports:
                 row['movements']=decoder(gateway.request('GET','/'+metadata['file_name']),separator=config['separator'])
             output.append(row)
         return output
+
+    def read_generated(self, context, *, account_key, report, decoder):
+        f=self._finance
+        f._identity(context,sync=True);f._account_keys(context,account_key)
+        gateway,seller=self._factory(f._accounts.get_account(account_key))
+        config=self._configuration(gateway.request('GET','/config'))
+        found=gateway.request('GET','/search',params={k:report[k] for k in ('begin_date','end_date')})
+        if not isinstance(found,Mapping) or not isinstance(found.get('results'),list):raise InvalidStateError('Invalid report search')
+        paging=found.get('paging',{})
+        if paging.get('total')!=len(found['results']) or paging.get('offset',0)!=0:raise InvalidStateError('Incomplete report search')
+        matches=[]
+        for candidate in found['results']:
+            row=self._metadata(candidate,seller)
+            if any(not self._same_date(row[k],report[k]) for k in ('begin_date','end_date')):raise InvalidStateError('Report date mismatch')
+            if str(row['id'])==str(report['id']):matches.append(row)
+        if len(matches)!=1:raise InvalidStateError('Report identity is not unique')
+        row=matches[0]
+        if row['status']!='enabled' or row['format']!='CSV' or not row['file_name']:raise InvalidStateError('Report is not available')
+        return {'metadata':{**row,'resource_type':'report'},'movements':decoder(gateway.request('GET','/'+row['file_name']),separator=config['separator'])}

@@ -31,7 +31,7 @@ class MercadoFinanceReader:
 
     def __init__(self, token_provider: object, transport: object, *, clock: Callable[[], datetime] | None = None,
                  sleeper: Callable[[float], None] | None = None,
-                 monotonic_clock: Callable[[], float] | None = None):
+                 monotonic_clock: Callable[[], float] | None = None, payment_reader=None):
         if not callable(getattr(token_provider, "token_for", None)) or not callable(getattr(transport, "request", None)):
             raise TypeError("token_provider and transport must provide token_for/request")
         self._tokens, self._transport = token_provider, transport
@@ -39,6 +39,7 @@ class MercadoFinanceReader:
         self._sleep = sleeper or sleep
         self._monotonic = monotonic_clock or monotonic
         self._last_billing_request_at: float | None = None
+        self._payment_reader = payment_reader
 
     def fetch_month(self, account: object, month: str) -> dict[str, Any]:
         run, seller, orders = self._read_orders(account, month)
@@ -229,10 +230,39 @@ class MercadoFinanceReader:
                 if exc.code in {"unauthorized", "forbidden", "rate_limited", "finance_read_budget_exceeded"}:
                     break
                 continue
+        payments = {}
+        fallback_stopped = False
         for oid, order in orders.items():
             evidence = order.pop("_payment_evidence", [])
             order["payment_ids"] = [p["payment_id"] for p in evidence if p.get("payment_id")]
             order["release"] = classify_release(order, evidence, found.get(oid), checked_at)
+            if order["release"]["status"] != "unknown" or not self._payment_reader or fallback_stopped:
+                continue
+            if not evidence or any(not p.get("payment_id") for p in evidence): continue
+            verified=[]
+            try:
+                for expected in evidence:
+                    pid=expected["payment_id"]
+                    if pid not in payments:
+                        remaining=_MAX_SECONDS-(self._monotonic()-run["started"])
+                        if remaining<=0 or run["calls"]>=_MAX_CALLS:
+                            raise MercadoFinanceReaderError("finance_read_budget_exceeded")
+                        run["calls"]+=1
+                        payments[pid]=self._payment_reader(run["token"],pid,seller,min(30,remaining))
+                    payment=payments[pid]
+                    if payment.get("status") != expected.get("status"):
+                        raise MercadoFinanceReaderError("payment_state_changed")
+                    verified.append({"payment_id":pid,"money_release_status":payment.get("money_release_status"),
+                                     "money_release_date":payment.get("money_release_date")})
+                order["release"]=classify_release(order,evidence,verified,self._clock().isoformat())
+                order["release"]["source"]="mercado_pago_payment"
+            except Exception as exc:
+                if getattr(exc,"http_status",None) in {401,403,429} or getattr(exc,"code",None)=="finance_read_budget_exceeded":
+                    fallback_stopped=True
+        issues[:]=[i for i in issues if i.get("code")!="release_status_incomplete"]
+        unknown=sum(o["release"]["status"]=="unknown" for o in orders.values())
+        if unknown:issues.append({"code":"release_status_incomplete","message":"部分订单资金状态未能核实","count":unknown})
+
 
     @staticmethod
     def _validate_account(account: object) -> None:

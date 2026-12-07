@@ -28,10 +28,11 @@ class FinanceGateway(Protocol):
 
 class FinanceService:
     def __init__(self, *, accounts: object, sales: object, store: object, gateway: FinanceGateway,
-                 write_gate: object, clock: Callable[[], datetime] = utc_now, cash_source: object | None = None) -> None:
+                 write_gate: object, clock: Callable[[], datetime] = utc_now, cash_source: object | None = None, purchase_costs: object | None = None) -> None:
         self._accounts, self._sales, self._store = accounts, sales, store
         self._gateway, self._gate, self._clock = gateway, write_gate, clock
         self._cash_source = cash_source
+        self._purchase_costs = purchase_costs
 
     @staticmethod
     def _identity(context: ExecutionContext, *, sync: bool = False) -> None:
@@ -169,6 +170,9 @@ class FinanceService:
                         payload = dict(payload)
                         order_ids = list(dict.fromkeys(str(row["order_id"]) for row in payload["orders"]))
                         payload["cost_facts"] = self._store.local_cost_facts(account_key, order_ids)
+                        if self._purchase_costs is not None:
+                            from .costs import resolve_historical_costs
+                            payload["cost_facts"]=resolve_historical_costs(payload["cost_facts"],payload["orders"],self._purchase_costs)
                         if self._cash_source is not None:
                             try:
                                 payload["cash"] = self._cash_source.collect(context,account_key=account_key,month=month,orders=payload["orders"])

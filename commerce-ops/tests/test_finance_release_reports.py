@@ -81,7 +81,8 @@ def test_cash_linking_never_subtracts_embedded_fees_twice_or_guesses_shared_paym
     assert total['known_net']=='-20' # Not -40: embedded commission is not deducted twice.
 
 
-def test_cash_collector_waits_on_same_task_without_recreating():
+@pytest.mark.parametrize("pending_status",["pending","data-check-ready"])
+def test_cash_collector_waits_on_same_task_without_recreating(pending_status):
     from commerce_ops.application.finance.cash import FinanceCashCollector
     calls=[];clock=[0]
     class Reports:
@@ -140,3 +141,79 @@ def test_cash_is_not_complete_when_released_order_has_no_movement():
     result=reconcile_cash(orders,[{'metadata':{'id':1,'end_date':'2026-12-07T00:00:00Z'},'movements':[]}])
     assert result['complete'] is False
     assert result['missing_cash_order_ids']==['o1']
+
+@pytest.mark.parametrize('owner',['123','other'])
+def test_payment_evidence_is_owner_checked_and_privacy_minimized(owner):
+    import json
+    from commerce_ops.infrastructure.finance.payments import read_payment
+    class Response:
+        status=200
+        def __enter__(self):return self
+        def __exit__(self,*a):pass
+        def read(self,n):return json.dumps({'id':7,'collector_id':owner,'currency_id':'CLP','status':'approved','money_release_status':'released','payer':{'email':'private@example.invalid'}}).encode()
+    class Opener:
+        def open(self,request,**kwargs):
+            assert request.get_method()=='GET'
+            assert request.full_url=='https://api.mercadopago.com/v1/payments/7'
+            return Response()
+    if owner=='123':
+        result=read_payment('synthetic','7','123',10,opener=Opener())
+        assert result['money_release_status']=='released'
+        assert 'payer' not in result
+    else:
+        with pytest.raises(ReleaseReportError,match='owner_mismatch'):read_payment('synthetic','7','123',10,opener=Opener())
+
+
+def test_release_fallback_reconciles_only_unknown_and_removes_stale_warning():
+    from commerce_ops.infrastructure.finance.mercado_reader import MercadoFinanceReader
+    calls=[]
+    def payment(token,pid,seller,timeout):
+        calls.append(pid)
+        return {'id':pid,'status':'approved','money_release_status':'released','money_release_date':'2026-10-09T12:00:00-04:00'}
+    reader=MercadoFinanceReader(SimpleNamespace(token_for=lambda r:'fake'),SimpleNamespace(request=lambda *a:None),payment_reader=payment,monotonic_clock=lambda:0)
+    reader._get=lambda *a:{'results':[]}
+    orders={'o1':{'status':'paid','gross_amount':'10','_payment_evidence':[{'payment_id':'7','status':'approved'}]}}
+    issues=[]
+    reader._attach_releases({'token':'fake','started':0,'calls':0},orders,issues,seller='123')
+    assert calls==['7'] and orders['o1']['release']['status']=='released' and issues==[]
+
+
+def test_refund_movement_alone_does_not_prove_payment_coverage():
+    from commerce_ops.application.finance.cash import reconcile_cash
+    orders=[{'order_id':'o1','payment_ids':['p1','p2'],'gross_amount':'20','release':{'status':'released'}}]
+    rows=[{'SOURCE_ID':'p1','EXTERNAL_REFERENCE':'o1','DESCRIPTION':'payment','NET_CREDIT_AMOUNT':'10','NET_DEBIT_AMOUNT':'0'},
+          {'SOURCE_ID':'p2','EXTERNAL_REFERENCE':'o1','DESCRIPTION':'refund','NET_CREDIT_AMOUNT':'0','NET_DEBIT_AMOUNT':'10'}]
+    result=reconcile_cash(orders,[{'metadata':{'id':1,'end_date':'2026-12-07T00:00:00Z'},'movements':rows}])
+    assert not result['complete'] and result['missing_cash_order_ids']==['o1']
+
+
+def test_preparation_keeps_task_receipt_when_list_returns_report_identity(tmp_path):
+    journal=FinanceReportJournal(make_db(tmp_path));ctx=ExecutionContext(actor='admin',source=Source.CLI)
+    task={**INTERVAL,'id':11,'currency_id':'CLP','status':'pending'}
+    key=journal.key('shop','report',INTERVAL)
+    assert journal.claim(ctx,key,'shop','report',INTERVAL,NOW,Gate())
+    journal.record(ctx,key,task,NOW,Gate())
+    class Gateway:
+        def request(self,method,path,payload=None):
+            assert method=='GET'
+            if path=='/config':return CONFIG
+            return [{**INTERVAL,'id':22,'user_id':123,'currency_id':'CLP','status':'enabled','file_name':'synthetic.csv'}]
+    finance=SimpleNamespace(_identity=lambda c,**kw:None,_account_keys=lambda c,a:[a],_accounts=SimpleNamespace(get_account=lambda a:a),_clock=lambda:NOW,_gate=Gate())
+    reports=FinanceReleaseReports(finance,journal,lambda a:(Gateway(),'123'),CONFIG)
+    assert reports.prepare(ctx,account_key='shop',intervals=[INTERVAL])['reports'][0]['id']==11
+
+
+def test_generated_report_is_downloaded_without_querying_task_id():
+    report={**INTERVAL,'id':22,'user_id':123,'currency_id':'CLP','format':'CSV','status':'enabled','file_name':'synthetic.csv'}
+    calls=[]
+    class Gateway:
+        def request(self,method,path,payload=None,**kw):
+            calls.append(path);assert method=='GET'
+            if path=='/config':return CONFIG
+            if path=='/search':return {'paging':{'total':1,'offset':0},'results':[report]}
+            if path=='/synthetic.csv':return b'fake'
+            raise AssertionError(path)
+    finance=SimpleNamespace(_identity=lambda c,**kw:None,_account_keys=lambda c,a:[a],_accounts=SimpleNamespace(get_account=lambda a:a))
+    service=FinanceReleaseReports(finance,None,lambda a:(Gateway(),'123'),CONFIG)
+    result=service.read_generated(None,account_key='shop',report=report,decoder=lambda *a,**kw:[])
+    assert 'movements' in result and not any('/task/' in c for c in calls)

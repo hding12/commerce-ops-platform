@@ -13,13 +13,15 @@ def build_finance_service(runtime, *, sales_service=None, credential_resolver=No
     from .sales_composition import build_sales_service
 
     resolver = credential_resolver if credential_resolver is not None else _default_credential_resolver(runtime)
+    from commerce_ops.infrastructure.finance.payments import read_payment
     gateway = MercadoFinanceReader(token_provider=MercadoStringTokenProvider(resolver),
-                                   transport=transport if transport is not None else MercadoSalesTransport())
+                                   transport=transport if transport is not None else MercadoSalesTransport(),
+                                   payment_reader=read_payment if transport is None else None)
     kwargs = {} if clock is None else {"clock": clock}
     service = FinanceService(accounts=runtime.channel_store,
                           sales=sales_service if sales_service is not None else build_sales_service(runtime),
                           store=SQLiteFinanceRepository(runtime.database), gateway=gateway,
-                          write_gate=runtime.maintenance_gate, **kwargs)
+                          write_gate=runtime.maintenance_gate, purchase_costs=runtime.purchase_costs, **kwargs)
 
     from commerce_ops.application.finance.release_reports import FinanceReleaseReports
     from commerce_ops.application.finance.cash import FinanceCashCollector
