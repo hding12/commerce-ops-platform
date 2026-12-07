@@ -12,11 +12,11 @@
 - 新 GET `/api/v1/finance/orders?period=YYYY-MM&release_status=all|released|pending|partial|not_applicable|unknown&page=1&page_size=25`；沿用角色、账号授权，不增加机器入口。
 - 旧快照兼容为待核实。新增字段仅在既有快照 JSON 内，不修改 schema。
 
-## 到账流水尚需完成的接入
+## 到账流水接入
 
 真实到账采用 Mercado Pago Released money report 的 NET_CREDIT_AMOUNT / NET_DEBIT_AMOUNT，按 ORDER_ID 或经过核实的付款身份映射到订单。净额已含的手续费只展示拆解，不能再减一次。释放后的退款、投诉扣款必须累加；成本沿用成交历史成本，未知不作零。未关联流水和公共费用保留，不能任意摊给订单。
 
-当前只读核验：报告列表为空，配置 GET 返回404。不能由此断言已生成报表或已取得到账金额。现有总收入/总支出仍为旧账单口径，不改名伪装实际收益。
+首次核验时列表为空且配置404；后续已按用户授权初始化并接入。旧平台账单单列参考，不能改名冒充实际收益。
 
 ### 初始化方案（用户已明确授权）
 
@@ -69,8 +69,8 @@
 - 独立工作树完成；未改变库存、订单、退款、渠道刊登或机器凭证权限。
 - 后端 Finance 定向回归86项通过；新增/调整边界又完成31项定向复验。前端9项通过、TypeScript通过。
 - 本地真实 Chromium 验证进度筛选、订单详情、到账扣款展开和刷新；使用合成数据。
-- 正式账号已完成配置初始化及三个报表请求；外部生成仍需等待可下载文件，真实 CSV 内容和10月到账金额尚未验收。
-- 目前没有发布新版本。用户要求先核对10月再部署，该条件尚未满足。
+- 正式账号已完成报表初始化、下载及按购物包核对；发布前须经 Application 保存并回读本轮快照。
+- 发布顺序仍为：实际对账通过、快照回读、C类兼容发布；动态运行状态以发布证据为准。
 - 测试均使用临时数据根、假凭证和合成数据；未读取或输出真实凭证正文。正式读取和报表准备经已授权 Admin Application、配置凭证与审计入口执行。
 
 ### 同步完整性修复（12月7日）
@@ -88,7 +88,7 @@
 
 - 账单接口未确认释放状态时，使用官方 `GET https://api.mercadopago.com/v1/payments/{id}` 补查已属于授权订单的付款；逐笔校验付款ID、collector归属和CLP，只保留状态与释放时间，不保存买家字段。
 - 沿用原同步总时间/请求预算；付款状态相对订单发生变化时保留未知，401/403/429停止备用读取。此入口不开放退款、转账、修改支付或新机器权限。
-- 付款接口的净额不作为报表缺失行自动补账；现金完整性还需覆盖每笔应释放付款的 `payment` 记录，单独出现退款/扣款记录不能证明收入完整。
+- 付款接口的净额不作为报表缺失行自动补账；现金完整性需单笔到账证据或下节的完整购物包守恒证据；单独出现退款/扣款不能证明收入完整。
 - 官方依据（2026-12-07）：https://www.mercadopago.cl/developers/en/reference/online-payments/checkout-api-payments/get-payment/get 。正式结果仍以受控账号读取核验；当前业务数据缺口不以测试通过代替验收。
 
 ### 报表身份与历史成本修复
@@ -97,3 +97,17 @@
 - `data-check-ready` 等中间状态继续在原等待预算内只读轮询，不创建第二份相同报表。
 - 缺失的财务成本证据只允许从同一已绑定实物 SKU、销售时间之前已生效的成本历史补读；沿用销售成本的有效时间/录入时间/记录ID排序，核对商品行、数量和包装倍数。保留已有已知成本，不改库存流水或成本账本；无SKU或无历史成本继续未知。
 - 界面将“流水已保存但付款尚未对齐”与采集失败区分，避免误称整个账期未返回。
+
+
+### 合并结算对账（2026-12-07）
+
+- Released money 是现金总账；Todas las transacciones 是结算拆分证据。先按 `GET /packs/{id}` 验证完整成员与物流身份，再核对每笔付款、订单、币种、释放状态及日期覆盖。组内结算净额必须与现金净额逐分相等；缺成员、重复记录、冲突或差额均保留未核对。
+- 现金总额只累加原始到账/扣款一次。可逐笔归属时保留原始退款、冻结、解冻日期；仅确有合并付款时按交易报表的明确 ORDER_ID 展示拆分，不平均分摊、不凭支付净额补现金。订单详情、列表与总览的贡献统一为已核对净入账减历史商品成本。
+- 官方资料未列举本账号出现的 `SHIPPING` 无释放日期变体。兼容仅接受同 SOURCE_ID、ORDER_ID、金额及正负方向完全一致且唯一的实际 `refund/shipping_cancel` 现金记录，时间使用该现金记录；其它情况不猜测。
+- 交易报表使用独立固定 origin `/v1/account/settlement_report` 与独立审计命名空间。只读 `/list` 核对精确 ID、账号、CLP、日期和返回文件名；不将其不同形状的 `/task` 响应套用到账报表合同。保持 scheduled=false，不发邮件；原不确定请求不重发。
+- 官方依据（2026-12-07，官方搜索索引正文可读，直开受阻）：
+  - https://developers.mercadolibre.cl/es_ar/gestiona-ventas/gestion-packs ：包、订单、付款、物流的关联。
+  - https://www.mercadopago.cl/developers/en/docs/reports/account-money/report-fields ：SETTLEMENT_NET_AMOUNT 为含手续费后的余额影响；IS_RELEASED 为该交易资金释放状态。
+  - https://www.mercadopago.cl/developers/en/docs/reports/account-money/how-to-use ：结算、退款、投诉及运输交易类型。
+  - https://www.mercadopago.cl/developers/es/docs/reports/released-money/report-fields ：SOURCE_ID、EXTERNAL_REFERENCE 与实际余额日期。
+- 合并抵扣规则是受控实测并经金额守恒验证的账号行为，不声称官方保证所有账号均如此。未知成本及待确认退货成本继续保留未知，不把完成资金对账等同于最终盈利已确定。

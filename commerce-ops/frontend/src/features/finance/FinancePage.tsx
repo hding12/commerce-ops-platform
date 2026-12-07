@@ -228,7 +228,7 @@ export function FinancePage() {
 
 function jobStatusMessage(job: Job) {
   if (job.status === "succeeded") return `同步完成：${job.completed_months}/${job.total_months} 月。`;
-  if (job.status === "partial" && job.last_error_code === "cash_order_unmatched") return "订单、账单和资金流水已保存；部分付款尚未与流水对齐，暂不计算最终盈余。";
+  if (job.status === "partial" && ["cash_order_unmatched", "cash_group_unverified"].includes(job.last_error_code ?? "")) return "订单、账单和资金流水已保存；部分付款尚未与流水对齐，暂不计算最终盈余。";
   if (job.status === "partial" && job.last_error_code === "cash_report_pending") return "订单与账单已保存；资金报表仍在生成或待核对，下次手动同步将读取原任务结果。";
   if (job.status === "partial") return `同步部分完成：${job.completed_months}/${job.total_months} 月。失败月份未返回，本地快照可能不完整。`;
   if (job.status === "failed") return `同步失败：${safeJobError(job.last_error_code)}。现有财务快照保持可查。`;

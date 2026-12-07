@@ -200,5 +200,10 @@ def test_cash_summary_is_separate_and_cost_is_not_multiplied_again():
     cash=summary(rows)['cash']
     assert cash['net']=='9000' and cash['goods_cost']=='2400' and cash['contribution']=='6600'
     assert detail(rows)['cash']['movements'][0]['commission']=='-1000'
+    assert detail(rows)['contribution']=='6600'
+    assert reporting.orders(rows,months=['2026-10'],account_keys=['shop-a'])['items'][0]['contribution']=='6600'
+    rows[0]['payload']['cash']['complete']=False
+    assert detail(rows)['contribution'] is None
+    rows[0]['payload']['cash']['complete']=True
     rows[0]['payload']['cost_facts']=[]
     assert summary(rows)['cash']['contribution'] is None

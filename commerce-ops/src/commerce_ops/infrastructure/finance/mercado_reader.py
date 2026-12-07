@@ -197,6 +197,29 @@ class MercadoFinanceReader:
 
         return run, seller, orders
 
+    def read_pack_members(self, account, pack_ids):
+        self._validate_account(account)
+        if len(pack_ids)>100 or any(not str(p).isdigit() for p in pack_ids):
+            raise MercadoFinanceReaderError("invalid_cash_pack_range")
+        run={"token":self._tokens.token_for(account.credential_ref),"started":self._monotonic(),"calls":0}
+        who=self._get(run,"/users/me")
+        seller=_scalar_id(who.get("id"))
+        expected=(getattr(account,"config_profile",{}) or {}).get("seller_id")
+        if not seller or who.get("site_id")!="MLC" or (expected and str(expected)!=seller):
+            raise MercadoFinanceReaderError("account_owner_mismatch")
+        result={}
+        for pid in sorted(set(pack_ids)):
+            row=self._get(run,"/packs/"+str(pid))
+            if str(row.get("id"))!=str(pid) or not isinstance(row.get("orders"),list):
+                raise MercadoFinanceReaderError("invalid_cash_pack")
+            ids=[_scalar_id(o.get("id")) for o in row["orders"] if isinstance(o,Mapping)]
+            if not ids or len(ids)!=len(row["orders"]) or any(i is None for i in ids) or len(set(ids))!=len(ids):
+                raise MercadoFinanceReaderError("invalid_cash_pack")
+            # No buyer or foreign-order fields are retained. The reconciler requires
+            # exact equality with the already seller-validated order cohort.
+            result[str(pid)]={"order_ids":ids,"shipment_id":_scalar_id((row.get("shipment") or {}).get("id"))}
+        return result
+
     def fetch_release_month(self, account, month):
         run, seller, orders = self._read_orders(account, month)
         issues = []
@@ -445,7 +468,7 @@ class MercadoFinanceReader:
                        and Decimal(total_amount) == item_gross and (unpaid_cancel or bool(successes)))
         if not gross_known:
             issues.append({"code":"order_total_mismatch","message":"商品行合计与平台 total_amount 不一致", "count":1})
-        return {"order_id":oid,"account_key":account_key,"occurred_at":_text(row.get("date_created")) or None,"status":_text(row.get("status")),"currency":"CLP","gross_amount":format(gross if not unpaid_cancel else Decimal(0),"f") if gross_known else None,"refund_amount":format(refund,"f") if refund is not None else None,"items":items,"issues":issues,"_payment_evidence":[{"payment_id":_scalar_id(p.get("id")),"status":p.get("status")} for p in successes]}
+        return {"order_id":oid,"pack_id":_scalar_id(row.get("pack_id")),"shipment_id":_scalar_id((row.get("shipping") or {}).get("id")),"account_key":account_key,"occurred_at":_text(row.get("date_created")) or None,"status":_text(row.get("status")),"currency":"CLP","gross_amount":format(gross if not unpaid_cancel else Decimal(0),"f") if gross_known else None,"refund_amount":format(refund,"f") if refund is not None else None,"items":items,"issues":issues,"_payment_evidence":[{"payment_id":_scalar_id(p.get("id")),"status":p.get("status")} for p in successes]}
 
     @classmethod
     def _charge(cls, row: Any, doc_type: str) -> dict[str, Any]:

@@ -217,3 +217,16 @@ def test_generated_report_is_downloaded_without_querying_task_id():
     service=FinanceReleaseReports(finance,None,lambda a:(Gateway(),'123'),CONFIG)
     result=service.read_generated(None,account_key='shop',report=report,decoder=lambda *a,**kw:[])
     assert 'movements' in result and not any('/task/' in c for c in calls)
+
+
+def test_collector_preserves_interval_order_with_mixed_report_and_task_ids():
+    from commerce_ops.application.finance.cash import FinanceCashCollector
+    first={**INTERVAL,'id':22,'resource_type':'report'}
+    second={'begin_date':'2026-11-01T03:00:00Z','end_date':'2026-12-01T02:59:59Z','id':11}
+    class Reports:
+        def prepare(self,*a,**k):return {'reports':[first,second]}
+        def read(self,*a,**k):return [{'metadata':second,'movements':[]}]
+        def read_generated(self,*a,**k):return {'metadata':first,'movements':[]}
+    source=FinanceCashCollector(Reports(),None,lambda:NOW)
+    rows=source._read(None,'shop',[],source._reports,None)
+    assert [r['metadata']['id'] for r in rows]==[22,11]

@@ -39,5 +39,15 @@ def build_finance_service(runtime, *, sales_service=None, credential_resolver=No
             raise ReleaseReportError("account_owner_mismatch")
         return (report_client_factory or MercadoReleaseReports)(token),seller
     reports=FinanceReleaseReports(service,FinanceReportJournal(runtime.database),report_gateway,CONFIG)
-    service._cash_source=FinanceCashCollector(reports,parse_report,service._clock,wait_seconds=300)
+    from commerce_ops.application.finance.settlement_reports import FinanceSettlementReports, SettlementJournal
+    from commerce_ops.infrastructure.finance.settlement_reports import MercadoSettlementReports, CONFIG as SETTLEMENT_CONFIG, parse_settlement
+    def settlement_gateway(account):
+        client,seller=report_gateway(account)
+        return MercadoSettlementReports(client._token),seller
+    settlements=FinanceSettlementReports(service,SettlementJournal(FinanceReportJournal(runtime.database)),settlement_gateway,SETTLEMENT_CONFIG)
+    def pack_reader(context,account_key,pack_ids):
+        service._identity(context,sync=True);service._account_keys(context,account_key)
+        return gateway.read_pack_members(runtime.channel_store.get_account(account_key),pack_ids)
+    service._cash_source=FinanceCashCollector(reports,parse_report,service._clock,wait_seconds=300,
+        settlement_reports=settlements,settlement_decoder=parse_settlement,pack_reader=pack_reader)
     return service

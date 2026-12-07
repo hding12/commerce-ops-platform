@@ -174,6 +174,13 @@ def _collect(snapshots, months, account_keys):
                                if row["net"] is not None and row["cost"] is not None
                                and source_complete and periods_match and not row["shared"]
                                and all(c["amount"] is not None for c in row["fees"]) else None)
+        # Once cash evidence is available, every order view uses the same cash
+        # contribution as the overview; reference billing fees are not deducted twice.
+        if any(s.get("account_key")==identity[0] and s.get("month") in months and
+               isinstance(s.get("payload",{}).get("cash"),Mapping) for s in snapshots):
+            cash=_cash_order(snapshots,identity[0],identity[1])
+            row["contribution"]=(sum((money(m["credit"])-money(m["debit"]) for m in cash["movements"]),ZERO)-row["cost"]
+                if cash and cash["complete"] and row["cost"] is not None else None)
         for category, value in (("gross", row["gross"]), ("refunds", -row["refund"] if row["refund"] is not None else None), ("goods", row["cost"])):
             entries_out.append(_entry(identity, row, category, value))
     for c in charges:
@@ -362,7 +369,9 @@ def _cash_order(snapshots, account, order_id):
         if not isinstance(cash, Mapping): continue
         rows = cash.get("orders",{}).get(order_id,[])
         if not rows: continue
-        return {"complete": cash.get("complete") is True, "as_of":cash.get("as_of"),
+        group=next((g for g in cash.get("reconciled_groups",{}).values() if order_id in g["order_ids"]),None)
+        return {"complete": group is not None or cash.get("complete") is True, "as_of":cash.get("as_of"),
+            "group": {"order_count":len(group["order_ids"]),"net":group["net"]} if group else None,
             "movements":[{"date":r["DATE"],"payment_id":r["SOURCE_ID"],"kind":r["RECORD_TYPE"],
                 "description":r["DESCRIPTION"],"credit":r["NET_CREDIT_AMOUNT"],"debit":r["NET_DEBIT_AMOUNT"],
                 "commission":r["MP_FEE_AMOUNT"],"shipping":r["SHIPPING_FEE_AMOUNT"]} for r in rows]}

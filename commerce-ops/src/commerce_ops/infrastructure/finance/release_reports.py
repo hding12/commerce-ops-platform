@@ -26,12 +26,14 @@ class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs): return None
 
 class MercadoReleaseReports:
+    ROOT = ROOT
+    CONFIG = CONFIG
     def __init__(self, token): self._token = token
     def request(self, method, suffix='', payload=None, *, params=None):
         permitted = (method == 'GET' and (suffix in ('/config', '/list', '/search') or re.fullmatch(r'/task/[0-9]{1,30}', suffix) or re.fullmatch(r'/[A-Za-z0-9_.-]{1,250}', suffix))) or (method == 'POST' and suffix in ('', '/config'))
         if not permitted or '..' in suffix or (method == 'GET' and payload is not None):
             raise ReleaseReportError('report_request_not_allowed')
-        if method == 'POST' and ((suffix == '/config' and payload != CONFIG) or (not suffix and (not isinstance(payload, dict) or set(payload) != {'begin_date','end_date'}))):
+        if method == 'POST' and ((suffix == '/config' and payload != self.CONFIG) or (not suffix and (not isinstance(payload, dict) or set(payload) != {'begin_date','end_date'}))):
             raise ReleaseReportError('report_payload_not_allowed')
         query = ''
         if suffix == '/search':
@@ -52,7 +54,7 @@ class MercadoReleaseReports:
             headers['Content-Type'] = 'application/json'
             body = json.dumps(payload, separators=(',',':')).encode()
         try:
-            with build_opener(NoRedirect()).open(Request(ROOT+suffix+query, data=body, headers=headers, method=method), timeout=45) as response:
+            with build_opener(NoRedirect()).open(Request(self.ROOT+suffix+query, data=body, headers=headers, method=method), timeout=45) as response:
                 raw = response.read(16*1024*1024+1)
                 if len(raw) > 16*1024*1024: raise ReleaseReportError('report_response_too_large')
                 if method == 'POST' and response.status not in (200,201,202):

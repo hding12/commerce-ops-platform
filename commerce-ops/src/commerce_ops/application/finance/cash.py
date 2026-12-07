@@ -20,22 +20,27 @@ def report_intervals(month, now):
     return result
 
 
-def reconcile_cash(orders, reports):
+def reconcile_cash(orders, reports, *, settlements=None, pack_evidence=None):
     targets={str(o['order_id']):o for o in orders}
     payment_orders=defaultdict(set)
     for oid,order in targets.items():
         for pid in order.get('payment_ids',[]):payment_orders[str(pid)].add(oid)
+    rows=[{**r,'report_id':str(report['metadata']['id'])} for report in reports for r in report.get('movements',[])]
+    from .cash_groups import group_cash
+    groups,group_orders,consumed,failed=group_cash(orders,rows,settlements or [],pack_evidence or {},reports)
     ledger=defaultdict(list);unassigned=0;ambiguous=0
-    for report in reports:
-        for row in report.get('movements',[]):
-            candidates=set(payment_orders.get(row['SOURCE_ID'],set()))
-            if row['EXTERNAL_REFERENCE'] in targets:candidates.add(row['EXTERNAL_REFERENCE'])
-            if len(candidates)!=1:
-                ambiguous+=int(len(candidates)>1);unassigned+=int(not candidates);continue
-            oid=next(iter(candidates))
-            ledger[oid].append({**row,'report_id':str(report['metadata']['id'])})
+    for index,row in enumerate(rows):
+        if index in consumed:continue
+        candidates=set(payment_orders.get(row['SOURCE_ID'],set()))
+        if row['EXTERNAL_REFERENCE'] in targets:candidates.add(row['EXTERNAL_REFERENCE'])
+        if len(candidates)!=1:
+            ambiguous+=int(len(candidates)>1);unassigned+=int(not candidates);continue
+        oid=next(iter(candidates))
+        ledger[oid].append(row)
+    ledger.update(group_orders)
     missing=[]
     for oid,order in targets.items():
+        if oid in group_orders:continue
         release=order.get('release',{})
         status=release.get('status')
         if status in {'pending','not_applicable'}: continue
@@ -43,35 +48,65 @@ def reconcile_cash(orders, reports):
         pending={str(p['payment_id']) for p in release.get('payments',[]) if p.get('status')=='pending'}
         expected=set(map(str,order.get('payment_ids',[])))-pending
         covered={r['SOURCE_ID'] for r in ledger.get(oid,[]) if r.get('DESCRIPTION')=='payment'}
-        if not expected or not expected<=covered:
+        if oid in failed or not expected or not expected<=covered:
             missing.append(oid)
     complete=bool(reports) and all('movements' in r for r in reports) and ambiguous==0 and not missing
     return {'complete':complete,'as_of':min((r['metadata'].get('end_date','') for r in reports),default=None) if not complete else max(r['metadata']['end_date'] for r in reports),
         'reports':[r['metadata'] for r in reports], 'orders':dict(ledger),
+        'reconciled_groups':groups, 'settlement_reports':[r['metadata'] for r in settlements or []],
         'unassigned_movements':unassigned,'ambiguous_movements':ambiguous,'missing_cash_order_ids':missing,
         'reason':'cash_order_unmatched' if missing else 'cash_report_pending' if not complete else None}
 
 
 class FinanceCashCollector:
-    def __init__(self, reports, decoder, clock, *, wait_seconds=0, sleeper=sleep, timer=monotonic):
+    def __init__(self, reports, decoder, clock, *, wait_seconds=0, sleeper=sleep, timer=monotonic, settlement_reports=None, settlement_decoder=None, pack_reader=None):
         self._reports,self._decoder,self._clock=reports,decoder,clock
         self._wait,self._sleep,self._timer=wait_seconds,sleeper,timer
+        self._settlement_reports,self._settlement_decoder,self._pack_reader=settlement_reports,settlement_decoder,pack_reader
     def collect(self,context,*,account_key,month,orders):
         intervals=report_intervals(month,self._clock())
         if not intervals:return {'complete':False,'as_of':None,'orders':{},'reports':[],'unassigned_movements':0,'ambiguous_movements':0}
         # Bound each explicit synchronization; older cohorts need separately
         # scheduled reconciliation rather than an unbounded remote traversal.
         if len(intervals)>12:return {'complete':False,'as_of':None,'orders':{},'reports':[],'reason':'cash_range_too_large','unassigned_movements':0,'ambiguous_movements':0}
-        prepared=self._reports.prepare(context,account_key=account_key,intervals=intervals)
+        data=self._read(context,account_key,intervals,self._reports,self._decoder)
+        base=reconcile_cash(orders,data)
+        if self._settlement_reports is None or self._pack_reader is None:return base
+        by_pack=defaultdict(list)
+        for order in orders:
+            if order.get('pack_id'):by_pack[str(order['pack_id'])].append(order)
+        references={r.get('EXTERNAL_REFERENCE') for report in data for r in report.get('movements',[])}
+        missing=set(base['missing_cash_order_ids'])
+        candidates=[pid for pid,members in by_pack.items() if len(members)>1 or any(
+            o['order_id'] in missing or (o.get('shipment_id') and str(o['shipment_id']) in references) for o in members)]
+        if not candidates:return base
+        try:
+            details=self._read(context,account_key,intervals,self._settlement_reports,self._settlement_decoder)
+            proof=self._pack_reader(context,account_key,candidates)
+        except Exception:
+            # A second source failing must not erase the valid release evidence.
+            base.update(complete=False,reason='cash_group_unverified')
+            return base
+        return reconcile_cash(orders,data,settlements=details,pack_evidence=proof)
+
+    def _read(self,context,account_key,intervals,reports,decoder):
+        prepared=reports.prepare(context,account_key=account_key,intervals=intervals)
         deadline=self._timer()+self._wait
         while True:
             tasks=[r['id'] for r in prepared['reports'] if r.get('resource_type')!='report']
-            data=self._reports.read(context,account_key=account_key,task_ids=tasks,decoder=self._decoder) if tasks else []
-            data.extend(self._reports.read_generated(context,account_key=account_key,report=r,decoder=self._decoder)
-                        for r in prepared['reports'] if r.get('resource_type')=='report')
+            data=reports.read(context,account_key=account_key,task_ids=tasks,decoder=decoder) if tasks else []
+            if len(data)!=len(tasks):raise ValueError('report_count_mismatch')
+            tasks_iter=iter(data)
+            data=[reports.read_generated(context,account_key=account_key,report=r,decoder=decoder)
+                  if r.get('resource_type')=='report' else next(tasks_iter) for r in prepared['reports']]
+            for row,expected in zip(data,prepared['reports']):
+                for key in ('begin_date','end_date'):
+                    if expected.get(key) and datetime.fromisoformat(row['metadata'][key].replace('Z','+00:00'))!=datetime.fromisoformat(expected[key].replace('Z','+00:00')):
+                        raise ValueError('report_interval_mismatch')
             if all('movements' in r for r in data) or self._timer()>=deadline:break
             self._sleep(min(30,deadline-self._timer()))
-        return reconcile_cash(orders,data)
+        return data
+
 
 
 def summarize_cash(snapshots, account_keys, months, collected_orders=None):
@@ -88,10 +123,12 @@ def summarize_cash(snapshots, account_keys, months, collected_orders=None):
             if value is None:cost_known=False
             else:cost+=value
     for source in sources:
-        for rows in source.get('orders',{}).values():
-            count+=bool(rows)
-            for r in rows:
-                credit+=Decimal(r['NET_CREDIT_AMOUNT']);debit+=Decimal(r['NET_DEBIT_AMOUNT'])
+        grouped={oid for group in source.get('reconciled_groups',{}).values() for oid in group['order_ids']}
+        count+=sum(bool(rows) for rows in source.get('orders',{}).values())
+        raw=[r for oid,rows in source.get('orders',{}).items() if oid not in grouped for r in rows]
+        raw.extend(r for group in source.get('reconciled_groups',{}).values() for r in group['movements'])
+        for r in raw:
+            credit+=Decimal(r['NET_CREDIT_AMOUNT']);debit+=Decimal(r['NET_DEBIT_AMOUNT'])
     # These are cash movements, not profit. Cost and common expenses are separate.
     return {'complete':complete,'as_of':min((c['as_of'] for c in sources if c.get('as_of')),default=None),
         'credits':str(credit) if complete else None,'debits':str(debit) if complete else None,
