@@ -637,8 +637,9 @@ class ProductCatalogQueryService:
     - ``catalog``：``ProductCatalogRepository``（``list_active_revisions``）。
     - ``products``：``ProductRevisionReader``（严格 Product Revision 解码）。
 
-    每次查询独立完成「活动 Revision 元数据 → 严格 Product 解码 → 身份核验 →
-    结构投影」链路，不缓存、不共享状态、不做一致性写入。全部失败走稳定
+    商品列表与详情每次独立完成「活动 Revision 元数据 → 严格 Product 解码 →
+    身份核验 → 结构投影」链路；分类查询先读身份，只有需要建议的商品解码正文。
+    不缓存、不共享状态、不做一致性写入。全部失败走稳定
     ``CommerceOpsError``。
     """
 
