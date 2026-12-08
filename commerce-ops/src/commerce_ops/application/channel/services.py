@@ -1362,6 +1362,14 @@ class ChannelQueryService:
         self._require_read(context)
         return _checked_tuple(self._store.list_accounts(), ChannelAccount, "account")
 
+    def catalog_publication_summary(self, context: object) -> dict[str, object]:
+        self._require_read(context)
+        reader=getattr(self._store,"catalog_publication_summary_rows",None)
+        if not callable(reader):
+            raise InvalidStateError("catalog publication summary is unavailable", details={"reason":"store_invalid"})
+        from .catalog_publications import summarize_publications
+        return summarize_publications(reader())
+
     def list_listings_for_product(
         self, context: object, product_key: object
     ) -> tuple[ChannelListing, ...]:

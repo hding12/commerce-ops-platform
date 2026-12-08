@@ -2040,6 +2040,9 @@ def _execute_catalog_publications(
     Submission 状态只用于区分待发布与结果待核实；这里绝不调用渠道实时查询。
     """
     _require_read(ctx)
+    summary = getattr(query_service, "catalog_publication_summary", None)
+    if callable(summary):
+        return _json_data(summary(ctx))
     accounts = _checked_rows(query_service.list_accounts(ctx), ChannelAccount, "account")
     plans_by_product: dict[str, list[ListingPlan]] = {}
     listings_by_product: dict[str, list[ChannelListing]] = {}

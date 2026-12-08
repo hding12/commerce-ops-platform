@@ -7677,3 +7677,18 @@ class SQLiteChannelStore:
             base_units=effect.base_units,
             occurred_at=submission.updated_at,
         )
+
+    def catalog_publication_summary_rows(self):
+        """Read only publication summary fields; never decode frozen payload JSON."""
+        conn=self._database.connect()
+        try:
+            _require_schema(conn)
+            accounts=[dict(r) for r in conn.execute("SELECT channel_account_key,channel,display_name FROM channel_accounts ORDER BY channel,channel_account_key")]
+            plans=[dict(r) for r in conn.execute("SELECT p.plan_id,p.channel_account_key,p.product_key,p.channel,s.status FROM listing_plans p LEFT JOIN listing_plan_snapshots s ON s.plan_id=p.plan_id AND s.snapshot_seq=(SELECT MAX(x.snapshot_seq) FROM listing_plan_snapshots x WHERE x.plan_id=p.plan_id) ORDER BY p.plan_id")]
+            listings=[dict(r) for r in conn.execute("SELECT channel_account_key,listing_key,channel,product_key,created_from_plan_id,external_listing_id FROM channel_listings")]
+            submissions=[dict(r) for r in conn.execute("SELECT channel_account_key,channel,listing_key,plan_id,status FROM submissions")]
+            associations=[dict(r) for r in conn.execute("SELECT a.channel_account_key,c.channel,a.product_key,a.external_listing_id FROM external_listing_associations a JOIN channel_accounts c USING(channel_account_key)")]
+            return {"accounts":accounts,"plans":plans,"listings":listings,"submissions":submissions,"associations":associations}
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally: conn.close()
