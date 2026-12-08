@@ -132,3 +132,50 @@ class SQLiteFinanceRepository:
                 facts.extend(dict(order_id=r[0],item_id=r[1],variation_id=r[2],internal_sku=r[3],units_per_sale=r[4],quantity=r[5],line_cost_amount=r[6],cost_record_id=r[7],cost_status=r[8],product_key=r[10] or r[9]) for r in rows)
             return facts
         finally:c.close()
+
+    def association_cost_facts(self, account_key, orders, facts):
+        c=self._database.connect()
+        try:
+            associations=c.execute("SELECT product_key,external_listing_id,mapping_json FROM external_listing_associations WHERE channel_account_key=?",(account_key,)).fetchall()
+            mappings=[(str(r["external_listing_id"]),str(m.get("external_variation_id") or ""),m.get("internal_sku"),r["product_key"]) for r in associations for m in json.loads(r["mapping_json"])]
+            result=[dict(f) for f in facts]; indexed={(str(f.get("order_id")),str(f.get("item_id")),str(f.get("variation_id") or "")): f for f in result}
+            for order in orders:
+                oid=str(order.get("order_id") or "")
+                for item in order.get("items",[]):
+                    iid=str(item.get("item_id") or ""); variation=str(item.get("variation_id") or ""); key=(oid,iid,variation)
+                    old=indexed.get(key)
+                    if sum((str(f.get("order_id")),str(f.get("item_id")),str(f.get("variation_id") or "")) == key for f in result) > 1: continue
+                    if old and (old.get("cost_status")=="known" or old.get("internal_sku")): continue
+                    matches=[m for m in mappings if m[0]==iid and m[1]==variation and m[2]]
+                    qty=item.get("quantity")
+                    if len(matches)!=1 or isinstance(qty,bool) or not isinstance(qty,int) or qty<1: continue
+                    sku,product=matches[0][2],matches[0][3]
+                    valid=c.execute("SELECT 1 FROM sku_assignments a JOIN sku_product_allocations p ON p.product_id=a.product_id WHERE a.internal_sku=? AND p.product_key=?",(sku,product)).fetchone()
+                    if valid:
+                        if old:
+                            old.update(internal_sku=sku,units_per_sale=1,quantity=qty,product_key=product)
+                        else:
+                            result.append(dict(order_id=oid,item_id=iid,variation_id=variation,internal_sku=sku,units_per_sale=1,quantity=qty,line_cost_amount=None,cost_record_id=None,cost_status="missing",product_key=product))
+                            indexed[key]=result[-1]
+            return result
+        finally:c.close()
+
+    def replace_local_cost_snapshot(self,*,context,job_id,account_key,month,expected_payload,payload,now,write_gate):
+        if not isinstance(payload,dict) or payload.get("account_key")!=account_key or payload.get("month")!=month or not payload.get("complete"):
+            raise InvalidArgumentError("Finance snapshot identity is invalid")
+        immutable=lambda d: {k:v for k,v in d.items() if k not in {"cost_facts","local_cost_refresh"}}
+        if immutable(payload)!=immutable(expected_payload):
+            raise InvalidArgumentError("Local refresh may only change cost evidence")
+        raw=self._json(payload); fp=hashlib.sha256(raw.encode()).hexdigest(); stamp=_stamp(now); c=self._database.connect()
+        try:
+            with self._database.transaction(c):
+                self._gate(write_gate,context,c)
+                job=c.execute("SELECT status,actor,lease_until,account_keys_json,months_json FROM finance_sync_jobs WHERE job_id=?",(job_id,)).fetchone()
+                current=c.execute("SELECT s.snapshot_id,s.payload_json,s.fetched_at FROM finance_month_current p JOIN finance_month_snapshots s USING(snapshot_id) WHERE p.account_key=? AND p.month=?",(account_key,month)).fetchone()
+                if not job or job["actor"]!=context.actor or job["status"]!="running" or job["lease_until"]<=stamp or account_key not in json.loads(job["account_keys_json"]) or month not in json.loads(job["months_json"]) or not current or json.loads(current["payload_json"])!=expected_payload:
+                    raise ConflictError("Finance snapshot changed during local refresh")
+                sid=str(uuid.uuid4()); c.execute("INSERT INTO finance_month_snapshots VALUES(?,?,?,?,?,?,?,?,?)",(sid,job_id,account_key,month,raw,fp,1,current["fetched_at"],stamp))
+                cur=c.execute("UPDATE finance_month_current SET snapshot_id=?,last_attempt_at=?,last_attempt_complete=1 WHERE account_key=? AND month=? AND snapshot_id=?",(sid,stamp,account_key,month,current["snapshot_id"]))
+                if cur.rowcount!=1: raise ConflictError("Finance snapshot changed during local refresh")
+                self._audit_event(c,context,"finance.local_costs.refreshed",job_id,now,{"account_key":account_key,"month":month,"fingerprint":fp})
+        finally:c.close()
