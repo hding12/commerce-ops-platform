@@ -475,6 +475,8 @@ def main(
         from .ops_client import ops_client_command
         registrar_impl.register(machine_identity_command())
         registrar_impl.register(ops_client_command())
+        from .channel_stock import channel_stock_command
+        registrar_impl.register(channel_stock_command())
     else:
         registrar_impl = registrar
     return _run(registrar_impl, effective_argv, dispatch)

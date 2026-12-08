@@ -313,3 +313,33 @@ def test_stock_identity_lock_blocks_a_second_plan_and_crash_stays_reconcilable(t
     assert recovered["rows"][0]["status"] == "UNKNOWN"
     assert recovered["rows"][1]["status"] == "STALE"
     assert gateway.writes == []
+
+
+def test_shared_group_one_write_and_all_member_reconciliation(tmp_path):
+    service, gateway, _ = setup(tmp_path)
+    original = gateway.read
+    propagated = [False]
+    def read(account, item, variant):
+        row = original(account, 'MLC2', None)
+        return {**row, 'item_id':item, 'variation_id':variant,
+                'stock_identity':'shared-up', 'affected_item_ids':['MLC2','MLC3','MLC4'],
+                'closed_item_ids':['MLC4'], 'group_verified': row['quantity']==2 or propagated[0]}
+    gateway.read = read
+    targets=[{'item_id':item,'quantity':0,'expected_quantity':2} for item in ('MLC2','MLC3')]
+    editor=context('editor',{Capability.READ,Capability.PRODUCT_WRITE},'shared-preview')
+    plan=service.preview(editor,'acct-1',targets,'synthetic zero')
+    assert len(plan['rows'])==1
+    publisher=context('publisher',{Capability.READ,Capability.CHANNEL_PUBLISH},'shared-confirm')
+    result=service.confirm(publisher,'acct-1',plan['plan_id'],plan['version'])
+    assert result['rows'][0]['status']=='UNKNOWN' and len(gateway.writes)==1
+    propagated[0]=True
+    result=service.reconcile(publisher,'acct-1',plan['plan_id'])
+    assert result['rows'][0]['status']=='SUCCEEDED' and len(gateway.writes)==1
+
+
+def test_group_reconcile_rejects_changed_members_and_closed_status():
+    row={'item_id':'MLC1','target_quantity':0,'stock_identity':'up','affected_item_ids':['MLC1','MLC2'],'closed_item_ids':['MLC2']}
+    observed={'quantity':0,'stock_identity':'up','group_verified':True,'affected_item_ids':['MLC1','MLC2'],'closed_item_ids':['MLC2']}
+    assert DirectChannelStockService._target_verified(row,observed)
+    assert not DirectChannelStockService._target_verified(row,{**observed,'closed_item_ids':[]})
+    assert not DirectChannelStockService._target_verified(row,{**observed,'affected_item_ids':['MLC1']})

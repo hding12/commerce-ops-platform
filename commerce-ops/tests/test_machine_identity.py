@@ -81,6 +81,27 @@ def test_role_scope_intersection_is_enforced(identity_runtime, role, scopes):
         service.issue(context=_admin(), name="worker", role=role, scopes=scopes, expires_in_seconds=3, reason="approved")
 
 
+@pytest.mark.parametrize(("role", "scope", "allowed"), [
+    (Role.VIEWER, "channel.stock.read", True),
+    (Role.VIEWER, "channel.stock.draft", False),
+    (Role.EDITOR, "channel.stock.read", True),
+    (Role.EDITOR, "channel.stock.draft", True),
+    (Role.EDITOR, "channel.stock.execute", False),
+    (Role.PUBLISHER, "channel.stock.execute", True),
+    (Role.PUBLISHER, "channel.stock.draft", True),
+])
+def test_channel_stock_scope_role_grants(identity_runtime, role, scope, allowed):
+    _, service, _, _ = identity_runtime
+    if allowed:
+        issued = service.issue(context=_admin(), name="stock-worker", role=role,
+                               scopes={scope}, expires_in_seconds=30, reason="synthetic test")
+        assert service.authenticate(issued.token).scopes == frozenset({scope})
+    else:
+        with pytest.raises(InvalidArgumentError):
+            service.issue(context=_admin(), name="stock-worker", role=role,
+                          scopes={scope}, expires_in_seconds=30, reason="synthetic test")
+
+
 def test_expiry_revoke_and_admin_context(identity_runtime):
     database, service, _, _ = identity_runtime
     issued = service.issue(context=_admin(), name="worker", role="viewer", scopes={"catalog.read"}, expires_in_seconds=2, reason="approved")

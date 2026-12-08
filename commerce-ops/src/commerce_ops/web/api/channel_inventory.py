@@ -60,32 +60,32 @@ def create_channel_inventory_router(catalog, service):
     def accounts(ctx: ExecutionContext = Depends(web_execution_context)):
         return {"data": catalog.accounts(ctx)}
 
-    @router.get("/accounts/{account_key}/catalog")
+    @router.get("/accounts/{account_key}/catalog", name="channel_inventory_catalog")
     def listings(account_key: str, ctx: ExecutionContext = Depends(web_execution_context)):
         return {"data": catalog.catalog(ctx, account_key)}
 
-    @router.post("/accounts/{account_key}/read")
+    @router.post("/accounts/{account_key}/read", name="channel_inventory_read")
     def read(account_key: str, body: _Read, ctx: ExecutionContext = Depends(web_execution_context)):
         return {"data": service.read(ctx, account_key, [row.model_dump() for row in body.targets])}
 
-    @router.post("/accounts/{account_key}/preview")
+    @router.post("/accounts/{account_key}/preview", name="channel_inventory_preview")
     def preview(account_key: str, body: _Preview, ctx: ExecutionContext = Depends(web_execution_context)):
         return {"data": service.preview(ctx, account_key, [row.model_dump() for row in body.targets], body.reason)}
 
-    @router.get("/accounts/{account_key}/plans")
+    @router.get("/accounts/{account_key}/plans", name="channel_inventory_history")
     def history(account_key: str, ctx: ExecutionContext = Depends(web_execution_context)):
         result = service.list(ctx, account_key)
         return {"data": result if isinstance(result, dict) else {"plans": result}}
 
-    @router.get("/accounts/{account_key}/plans/{plan_id}")
+    @router.get("/accounts/{account_key}/plans/{plan_id}", name="channel_inventory_plan")
     def plan(account_key: str, plan_id: str, ctx: ExecutionContext = Depends(web_execution_context)):
         return {"data": service.get(ctx, account_key, plan_id)}
 
-    @router.post("/accounts/{account_key}/plans/{plan_id}/confirm")
+    @router.post("/accounts/{account_key}/plans/{plan_id}/confirm", name="channel_inventory_confirm")
     def confirm(account_key: str, plan_id: str, body: _Confirm, ctx: ExecutionContext = Depends(web_execution_context)):
         return {"data": service.confirm(ctx, account_key, plan_id, body.expected_version)}
 
-    @router.post("/accounts/{account_key}/plans/{plan_id}/reconcile")
+    @router.post("/accounts/{account_key}/plans/{plan_id}/reconcile", name="channel_inventory_reconcile")
     def reconcile(account_key: str, plan_id: str, body: _Body, ctx: ExecutionContext = Depends(web_execution_context)):
         return {"data": service.reconcile(ctx, account_key, plan_id)}
 

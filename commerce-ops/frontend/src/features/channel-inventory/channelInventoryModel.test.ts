@@ -39,6 +39,7 @@ describe("channel inventory catalog model", () => {
     expect(supportsChannelInventory("Mercado Libre")).toBe(true);
     expect(supportsChannelInventory("ML")).toBe(true);
     expect(supportsChannelInventory("Paris")).toBe(false);
+    expect(supportsChannelInventory("unknown")).toBe(false);
   });
   it("accepts only controlled same-origin product images or HTTPS mlstatic hosts", () => {
     expect(safeImageUrl("https://http2.mlstatic.com/image.jpg", "https://ops.example")).toBe("https://http2.mlstatic.com/image.jpg");

@@ -205,6 +205,10 @@ def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | N
         "channel.content_preview": ("_Preview",),
         "channel.content_confirm": ("_Confirm",),
         "channel.content_reconcile": ("_Body",),
+        "channel.stock_read": ("_Read",),
+        "channel.stock_preview": ("_Preview",),
+        "channel.stock_confirm": ("_Confirm",),
+        "channel.stock_reconcile": ("_Body",),
         "channel.paris_content_preview": ("_Preview",),
         "channel.paris_content_confirm": ("_Confirm",),
         "channel.paris_content_reconcile": ("_Empty",),
@@ -248,7 +252,8 @@ def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | N
             return None
     if route.body_field is not None:
         try:
-            return TypeAdapter(route.body_field.type_).json_schema()
+            body_type = getattr(route.body_field, "type_", None) or getattr(route.body_field, "outer_type_", None)
+            return TypeAdapter(body_type).json_schema() if body_type is not None else None
         except (TypeError, ValueError):
             return None
     return None
