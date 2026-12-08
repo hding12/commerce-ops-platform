@@ -2,6 +2,7 @@ import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ProductProfilePage } from "./ProductProfilePage";
+import { ProductIdentityContext, ProductWorkspaceContext } from "../../shared/components/productWorkspaceContext";
 
 const detail = { product_key: "p-1", name: "Zapato", product_type_key: "calzado", status: "active", revision_id: "rev-1", revision_number: 1, style_count: 1, variant_count: 2, active_variant_count: 2, thumbnail_sha256: null, thumbnail_hero_version_name: null, merged_target: null };
 const management = { product_key: "p-1", revision_id: "rev-1", status: "active", name: "Zapato", description: "Formal", editable_fields: ["description"], actions: ["edit", "archive", "restore", "resume"], blockers: [] };
@@ -23,6 +24,15 @@ function installProfileFetch(post: (url: string, init: RequestInit) => Response 
 }
 
 describe("ProductProfilePage", () => {
+  it("uses the workspace detail on first render without requesting it again", async () => {
+    document.head.innerHTML = '<meta name="app-actor" content="alice"><meta name="app-role" content="EDITOR">';
+    sessionStorage.clear();
+    const fetchMock = installProfileFetch();
+    render(<MemoryRouter><ProductWorkspaceContext value={true}><ProductIdentityContext value={{ detail, status: "ready", setDetail: vi.fn(), refresh: vi.fn() }}><ProductProfilePage productKey="p-1" /></ProductIdentityContext></ProductWorkspaceContext></MemoryRouter>);
+    expect(await screen.findByText("Formal")).toBeVisible();
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith("/detail"))).toHaveLength(0);
+    expect(fetchMock.mock.calls.filter(([input]) => /\/(management|source-description|intake-notes)$/.test(String(input)))).toHaveLength(3);
+  });
   it("shows the saved description and the existing channel entry without entering edit", async () => {
     document.head.innerHTML = '<meta name="app-actor" content="alice"><meta name="app-role" content="EDITOR">';
     sessionStorage.clear(); installProfileFetch();
