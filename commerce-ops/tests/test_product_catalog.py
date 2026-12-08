@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from commerce_ops.adapters.product_core import ProductCoreRevisionAdapter
-from commerce_ops.application.contracts import InvalidStateError
+from commerce_ops.application.contracts import Capability, ExecutionContext, InvalidStateError, PermissionDeniedError, Source
 from commerce_ops.application.product.catalog import ProductCatalogQueryService
 from commerce_ops.infrastructure.sqlite import SQLiteProductCatalogRepository
 from commerce_ops.infrastructure.sqlite.repositories import encode_datetime
@@ -88,6 +88,30 @@ def test_classification_projection_is_fresh_and_skips_hero_reader(tmp_path: Path
         hero_versions=HeroSpy())
     result = query.list_classification_products(_read_context())
     assert result == (type(result[0])("classify-fresh", "Newest name", "calzado-deportivo"),)
+
+
+def test_classification_identity_listing_is_authoritative_and_fails_closed(tmp_path: Path) -> None:
+    runtime = _seeded_runtime(tmp_path)
+    _RevisionSeeder(runtime).seed(_product("identity", "Current"), revision_id="identity-r1", revision_number=1, mutation_id="identity-m1")
+    query = runtime.product_catalog_query
+    identities = query.list_classification_identities(_read_context())
+    assert [(item.product_key, item.revision_id) for item in identities] == [("identity", "identity-r1")]
+    assert query.get_classification_product(identities[0], _read_context()).name == "Current"
+
+    class BadCatalog:
+        def __init__(self, rows): self.rows, self.calls = rows, 0
+        def list_active_revisions(self): self.calls += 1; return self.rows
+    for rows in ((object(),), (identities[0], identities[0])):
+        bad = BadCatalog(rows)
+        query._catalog = bad
+        with pytest.raises(InvalidStateError): query.list_classification_identities(_read_context())
+        assert bad.calls == 1
+
+    denied_catalog = BadCatalog(())
+    query._catalog = denied_catalog
+    denied = ExecutionContext(actor="viewer", source=Source.WEB, capabilities=frozenset())
+    with pytest.raises(PermissionDeniedError): query.list_classification_identities(denied)
+    assert denied_catalog.calls == 0
 
 
 def test_legacy_catalog_without_optional_batch_port_keeps_missing_time(tmp_path: Path) -> None:
