@@ -12,8 +12,8 @@ from urllib.parse import urlsplit
 from commerce_ops.application.contracts import Capability, ExecutionContext, PermissionDeniedError, Source
 from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError, NotFoundError
 
-_ITEM_ID = re.compile(r"MLC[0-9]{1,24}\Z")
-_VARIATION_ID = re.compile(r"[0-9]{1,24}\Z")
+_ITEM_ID = re.compile(r"(?:MLC[0-9]{1,24}|MK[A-Z0-9]{1,30})\Z")
+_VARIATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _SAFE_REASON_CODE = re.compile(r"[a-zA-Z0-9_:-]{1,64}\Z")
 _SAFE_USER_PRODUCT_ID = re.compile(r"ML[A-Z]U[0-9]{1,24}\Z")
 _MAX_QUANTITY = 2_147_483_647

@@ -246,6 +246,14 @@ def test_channel_routes_mount_only_exact_shared_handlers_and_scope_filtered_sche
             for name in ("read", "preview", "get", "confirm", "reconcile")
         }),
     )
+    Identity.scopes = Identity.scopes | frozenset({"channel.stock.read"})
+    stock_client = TestClient(app, base_url="http://machine.internal")
+    stock_headers = {"Authorization": "Bearer " + MACHINE_TOKEN, TRANSPORT_HEADER: TRANSPORT_VALUE, "Idempotency-Key": "synthetic-paris-read-001"}
+    paris_body = {"targets": [{"item_id":"MKTEST0001", "variation_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}]}
+    stock_response = stock_client.post("/machine/v1/channel/inventory/accounts/synthetic-paris/read", headers=stock_headers, json=paris_body)
+    assert stock_response.status_code == 200, stock_response.text
+    paris_body["targets"][0]["variation_id"] = "../unsafe"
+    assert stock_client.post("/machine/v1/channel/inventory/accounts/synthetic-paris/read", headers=stock_headers, json=paris_body).status_code == 400
     mounted = tuple(app.state.machine_operations)
     optional_association_operations = {
         "channel.external_listing_association_preview",

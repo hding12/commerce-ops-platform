@@ -42,7 +42,7 @@ export function canWriteRow(row: CatalogRow | JsonRecord) {
     && Number.isInteger(quantityOf(row)) && Boolean(token(row.external_listing_id)) && !isDeleted(row);
 }
 function obj(value: unknown): JsonRecord { return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : {}; }
-export function supportsChannelInventory(channel: unknown) { return /mercado|meli/i.test(token(channel)) || token(channel).toLowerCase() === "ml"; }
+export function supportsChannelInventory(channel: unknown) { return /mercado|meli/i.test(token(channel)) || ["ml", "paris", "cencosud"].includes(token(channel).toLowerCase()); }
 export function safeImageUrl(value: unknown, origin = globalThis.location?.origin || "http://localhost") {
   if (typeof value !== "string") return "";
   try {

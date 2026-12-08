@@ -38,3 +38,13 @@ commerce-ops channel-stock reconcile --account ACCOUNT --plan-id PLAN --idempote
 ```
 
 先读取最新数量填入 expected_quantity；仅确认 READY 行。共享 UP 同一数量合并为一次写入，预览列出 affected_item_ids 和 closed_item_ids。UNKNOWN 仅使用 reconcile，不重新预览重发。确认不修改本地库存或渠道占用。
+
+## Paris
+
+同一入口现支持 Paris：`item_id` 为 MK 开头的商品编号，`variation_id` 为该商品尺码变体 UUID（从商品渠道刊登查询取得），不是内部 SKU。示例为合成值：
+
+```json
+{"targets":[{"item_id":"MKTEST0001","variation_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","quantity":0,"expected_quantity":10}],"reason":"明确确认指定尺码库存清零"}
+```
+
+预览核对 seller、父商品、变体、marketplace SKU、库存行及单仓身份；仅修改官方 stock.quantity，不改同刊登其他尺码、价格、内容或状态。Full、多仓、库存数量与可售量冲突会保持只读。确认超时或未回读到目标值时只做 reconcile，不重发。店铺清零不隐式释放本地占用或更改实物库存。

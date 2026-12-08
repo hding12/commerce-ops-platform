@@ -29,8 +29,8 @@ class _Body(BaseModel):
 
 
 class _Target(_Body):
-    item_id: str = Field(pattern=r"^MLC[0-9]{1,24}$")
-    variation_id: str | None = Field(default=None, pattern=r"^[0-9]{1,24}$")
+    item_id: str = Field(pattern=r"^(?:MLC[0-9]{1,24}|MK[A-Z0-9]{1,30})$")
+    variation_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
 class _Read(_Body):

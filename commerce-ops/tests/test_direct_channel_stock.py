@@ -343,3 +343,27 @@ def test_group_reconcile_rejects_changed_members_and_closed_status():
     assert DirectChannelStockService._target_verified(row,observed)
     assert not DirectChannelStockService._target_verified(row,{**observed,'closed_item_ids':[]})
     assert not DirectChannelStockService._target_verified(row,{**observed,'affected_item_ids':['MLC1']})
+
+
+def test_paris_variant_identity_and_zero_replay(tmp_path):
+    service, gateway, store = setup(tmp_path)
+    gateway.quantities[("MKTEST0001", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")] = 10
+    ctx = context("admin", {Capability.READ, Capability.PRODUCT_WRITE, Capability.CHANNEL_PUBLISH})
+    from dataclasses import replace
+    ctx = replace(ctx, idempotency_key="paris-preview")
+    targets = [{"item_id":"MKTEST0001","variation_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","quantity":0,"expected_quantity":10}]
+    plan = service.preview(ctx, "acct-1", targets, "synthetic zero")
+    ctx = replace(ctx, idempotency_key="paris-confirm")
+    result = service.confirm(ctx,"acct-1",plan["plan_id"],1)
+    assert result["status"] == "SUCCEEDED"
+    assert result["rows"][0]["observed"]["quantity"] == 0
+    assert service.confirm(ctx,"acct-1",plan["plan_id"],1)["status"] == "SUCCEEDED"
+    assert len(gateway.writes) == 1
+
+
+@pytest.mark.parametrize("item,variant",[("MKTEST/evil","abc"),("MKTEST0001","../abc"),("MLC1","a-b")])
+def test_channel_stock_rejects_unsafe_or_wrong_ml_identity(tmp_path,item,variant):
+    service, gateway, _ = setup(tmp_path)
+    with pytest.raises(InvalidArgumentError):
+        service.read(context("admin",{Capability.READ}),"acct-1",[{"item_id":item,"variation_id":variant}])
+    assert gateway.writes == []
