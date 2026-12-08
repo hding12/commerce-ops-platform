@@ -110,6 +110,8 @@ def build_product_management_service(runtime: Any, product_types: Any | None = N
 
     from commerce_ops.infrastructure.sqlite.existing_listing_binding import SQLiteExistingListingBindingRepository
     bindings = SQLiteExistingListingBindingRepository(runtime.database)
+    from commerce_ops.infrastructure.sqlite.product_management_references import SQLiteProductManagementReferenceQuery
+    product_reference_query = SQLiteProductManagementReferenceQuery(runtime.database)
     return ProductManagementService(
         product_reader=products,
         revision_metadata=runtime.revision_metadata_repository,
@@ -123,6 +125,7 @@ def build_product_management_service(runtime: Any, product_types: Any | None = N
         media_evidence_factory=_RuntimeMediaEvidence(runtime),
         binding_archive_proof=bindings.archive_proof,
         binding_target=bindings.canonical_product_key,
+        product_reference_query=product_reference_query,
     )
 
 

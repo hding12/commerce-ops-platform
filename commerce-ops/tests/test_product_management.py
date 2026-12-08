@@ -110,6 +110,8 @@ def test_archive_restore_uses_revision_and_keeps_sku_assignment(tmp_path, monkey
 
 def test_management_get_reports_only_registered_edit_fields(tmp_path, monkeypatch) -> None:
     _runtime_obj, service = _runtime(tmp_path, monkeypatch)
+    from commerce_ops.infrastructure.sqlite.product_management_references import SQLiteProductManagementReferenceQuery
+    assert isinstance(service._product_reference_query, SQLiteProductManagementReferenceQuery)
     view = service.get(PRODUCT_KEY, _context("read-edit-fields"))
     assert view.to_public()["editable_fields"] in (["name"], ["name", "description"])
     assert view.to_public()["actions"] == list(view.actions)
@@ -362,6 +364,7 @@ class _FakeChannelReferences:
 @pytest.mark.parametrize("reference", ("plan", "listing"))
 def test_any_channel_history_blocks_archive_with_truthful_message(tmp_path, monkeypatch, reference) -> None:
     _runtime_obj, service = _runtime(tmp_path, monkeypatch)
+    service._product_reference_query = None
     if reference == "plan":
         service._references = _FakeChannelReferences(
             plans=(SimpleNamespace(product_key=PRODUCT_KEY, status="succeeded"),)
@@ -498,6 +501,7 @@ def test_resume_requires_full_product_type_validation(tmp_path, monkeypatch) -> 
 
 def test_complete_binding_proof_only_exempts_covered_history(tmp_path, monkeypatch):
     _, service = _runtime(tmp_path, monkeypatch)
+    service._product_reference_query = None
     service._references = _FakeChannelReferences(
         plans=(SimpleNamespace(product_key=PRODUCT_KEY, plan_id="historic-plan"),),
         listings=(SimpleNamespace(product_key=PRODUCT_KEY, listing_key="historic-listing"),),
@@ -509,6 +513,45 @@ def test_complete_binding_proof_only_exempts_covered_history(tmp_path, monkeypat
     assert "archive" in service.get(PRODUCT_KEY, _context("merged-history")).actions
     service._references.plans += (SimpleNamespace(product_key=PRODUCT_KEY, plan_id="new-plan"),)
     assert "archive" not in service.get(PRODUCT_KEY, _context("new-history")).actions
+
+
+def test_scoped_reference_query_checks_only_target_rows_and_preserves_proof_coverage(tmp_path, monkeypatch):
+    _, service = _runtime(tmp_path, monkeypatch)
+    calls = []
+
+    class ScopedReferences:
+        def list_product_references(self, product_key):
+            calls.append(product_key)
+            return {
+                "plans": ({"product_key": product_key, "channel_account_key": "acct-a", "plan_id": "covered-plan"},),
+                "listings": ({"product_key": product_key, "channel_account_key": "acct-b", "listing_key": "covered-listing"},),
+            }
+
+    service._product_reference_query = ScopedReferences()
+    service._references = object()  # Fast path must not enumerate account-wide data.
+    service._binding_archive_proof = lambda key: {
+        "product_key": key, "target_product_key": "synthetic-target",
+        "covered_plan_ids": ["covered-plan"], "covered_listing_keys": ["covered-listing"],
+    }
+    assert "archive" in service.get(PRODUCT_KEY, _context("scoped-covered-history")).actions
+    assert calls == [PRODUCT_KEY]
+
+    service._product_reference_query = ScopedReferences()
+    service._binding_archive_proof = lambda key: {
+        "product_key": key, "target_product_key": "synthetic-target",
+        "covered_plan_ids": ["different-plan"], "covered_listing_keys": ["covered-listing"],
+    }
+    assert "archive" not in service.get(PRODUCT_KEY, _context("scoped-uncovered-history")).actions
+
+
+def test_scoped_reference_query_malformed_result_fails_closed(tmp_path, monkeypatch):
+    _, service = _runtime(tmp_path, monkeypatch)
+    service._product_reference_query = SimpleNamespace(
+        list_product_references=lambda _key: {"plans": ({"product_key": "other", "plan_id": "p", "channel_account_key": "a"},), "listings": ()}
+    )
+    with pytest.raises(InvalidStateError) as error:
+        service.get(PRODUCT_KEY, _context("scoped-invalid-reference"))
+    assert error.value.details["reason"] == "reference_store_invalid"
 
 
 def test_binding_proof_never_exempts_remaining_inventory_exposure(tmp_path, monkeypatch):
