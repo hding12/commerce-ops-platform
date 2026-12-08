@@ -1386,8 +1386,8 @@ def test_workspace_viewer_and_editor_shape_and_capabilities() -> None:
             assert caps == {"receive": False, "issue": False, "stocktake": False,
                             "record_cost": False, "reallocate": False}
         else:
-            assert caps == {"receive": True, "issue": True, "stocktake": True,
-                            "record_cost": True, "reallocate": True}
+            assert caps == {"receive": False, "issue": False, "stocktake": False,
+                            "record_cost": True, "reallocate": False}
         # Viewer/Editor 商品媒体查询各被调用一次且收到可信上下文。
         assert len(harness.media_query.calls) == 1
         assert harness.media_query.calls[0][1].actor == user  # type: ignore[attr-defined]

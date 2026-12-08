@@ -37,7 +37,7 @@ from .listings import (
 )
 from .payload import FrozenPayload, freeze_payload
 from .permissions import require_listing_editor, require_price_editor, require_publisher
-from .plans import ListingContent, ListingPlan, ListingMode, PlanMember, PlanValidation
+from .plans import ListingContent, ListingPlan, ListingMode, PlanMember, PlanValidation, InventoryPolicy
 from .prices import ChannelPriceRecord, PriceHistory
 from .submissions import Submission, SubmissionOperation
 
@@ -152,6 +152,7 @@ def create_plan_draft(
         created_at=created_at,
         packaging_id=packaging_id,
         packaging_version=packaging_version,
+        inventory_policy=InventoryPolicy.CHANNEL_DIRECT,
     )
 
 

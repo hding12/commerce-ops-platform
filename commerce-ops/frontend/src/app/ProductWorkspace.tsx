@@ -68,7 +68,8 @@ function ProductWorkspaceContent({ productKey }: { productKey: string }) {
   useLayoutEffect(() => {
     if (window.scrollY > 0) window.scrollTo({ top: 0, behavior: "instant" });
   }, [pathname]);
-  const currentPath = pathname.slice(base.length).replace(/^\//, "");
+  const rawCurrentPath = pathname.slice(base.length).replace(/^\//, "");
+  const currentPath = rawCurrentPath === "cost" ? "inventory" : rawCurrentPath;
   const inImages = imageSections.some(([path]) => path === currentPath);
   useLayoutEffect(() => {
     for (const ref of [navigation, imageNavigation]) {

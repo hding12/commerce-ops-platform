@@ -73,7 +73,7 @@ describe("ChannelInventoryPage", () => {
     fireEvent.click(expanders[0]!);
     expect(await screen.findByText("Color: Azul · Talla: M")).toBeInTheDocument();
     expect(screen.getByText(/SKU-1/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "复制 MLCID" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "复制刊登编号" })).toBeInTheDocument();
     const tableScroll = screen.getByLabelText("渠道销售项目表格，可横向滚动");
     expect(tableScroll).toHaveAttribute("tabindex", "0");
   });

@@ -1244,11 +1244,11 @@ _CONTENT_DOC_REQUIRED_KEYS: frozenset[str] = frozenset(
     }
 )
 _CONTENT_DOC_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {"variation_attributes", "paris_classification", "paris_pricing", "paris_description_attribute_id"} | _CONTENT_DOC_REQUIRED_KEYS
+    {"variation_attributes", "paris_classification", "paris_pricing", "paris_description_attribute_id", "inventory_policy"} | _CONTENT_DOC_REQUIRED_KEYS
 )
 
 
-def _content_doc(content: ListingContent) -> dict[str, object]:
+def _content_doc(content: ListingContent, inventory_policy: object = "legacy_local") -> dict[str, object]:
     """ListingContent → content_json 文档；缺省可选字段不改变旧文档形状。"""
     document: dict[str, object] = {
         "category_id": content.category_id,
@@ -1261,6 +1261,9 @@ def _content_doc(content: ListingContent) -> dict[str, object]:
             for sku, per_sku in content.variation_attributes.items()
         },
     }
+    policy = getattr(inventory_policy, "value", inventory_policy)
+    if policy != "legacy_local":
+        document["inventory_policy"] = policy
     if content.paris_classification is not None:
         document["paris_classification"] = content.paris_classification.to_public()
     if content.paris_pricing is not None:
@@ -1286,6 +1289,8 @@ def _decode_content_doc(doc: object) -> ListingContent:
     if not _CONTENT_DOC_REQUIRED_KEYS.issubset(mapping) or (
         set(mapping) - _CONTENT_DOC_ALLOWED_KEYS
     ):
+        _fail()
+    if "inventory_policy" in mapping and mapping["inventory_policy"] not in ("legacy_local", "channel_direct"):
         _fail()
     for key in ("category_id", "title", "description"):
         if not isinstance(mapping[key], str):
@@ -1620,6 +1625,8 @@ def _decode_plan_snapshot(
                 or _int_column(bundle_row, "packaging_version") != packaging_version
             ):
                 raise _corrupt_record()
+        content_doc = _doc_mapping(_doc_column(snapshot, "content_json"), field="content")
+        inventory_policy = content_doc.get("inventory_policy", "legacy_local")
         return ListingPlan(
             plan_id=plan_id,
             channel=parse_channel(_canonical_text(identity, "channel")),
@@ -1651,6 +1658,7 @@ def _decode_plan_snapshot(
             canceled_at=_optional_ts(snapshot, "canceled_at"),
             packaging_id=packaging_id,
             packaging_version=packaging_version,
+            inventory_policy=inventory_policy,
         )
     except _DecodeFailure:
         raise _corrupt_record() from None
@@ -1848,7 +1856,7 @@ class SQLiteListingPlanRepository:
                 plan.status.value,
                 1 if plan.stale else 0,
                 _doc_text(_string_list_doc(plan.stale_reasons)),
-                _doc_text(_content_doc(plan.content)),
+                _doc_text(_content_doc(plan.content, plan.inventory_policy)),
                 _doc_text(
                     {key: item for key, item in (plan.account_config_snapshot or {}).items()}
                 ),
@@ -4607,6 +4615,8 @@ def _store_expected_occupancy_effects_locked(
     members = _members_for_submission_listing(plan, submission, listing)
     if members is None:
         raise _invalid_state("submission_listing_binding")
+    if plan.inventory_policy.value == "channel_direct":
+        return ()
     by_sku: dict[str, int] = {}
     for member in members:
         for internal_sku, quantity in member.required_inventory().items():

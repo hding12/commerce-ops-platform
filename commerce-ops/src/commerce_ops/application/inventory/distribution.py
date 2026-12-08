@@ -351,17 +351,20 @@ class InventoryProductSource(Protocol):
 class InventoryDistributionService:
     """受控预览、Publisher 确认和显式对账应用服务。"""
 
-    __slots__ = ("_store", "_source", "_products", "_skus", "_ledger", "_allocation", "_gate", "_clock")
+    __slots__ = ("_store", "_source", "_products", "_skus", "_ledger", "_allocation", "_gate", "_clock", "_allow_new_distributions")
 
     def __init__(self, *, store: InventoryDistributionStore, source: InventoryDistributionSource,
                  products: InventoryProductSource, skus: SkuRegistryPort, ledger: object,
-                 allocation: object, maintenance_gate: InventoryWriteGate, clock: object) -> None:
+                 allocation: object, maintenance_gate: InventoryWriteGate, clock: object, allow_new_distributions: bool = True) -> None:
         for name, value, port in (("store", store, InventoryDistributionStore),
                                   ("source", source, InventoryDistributionSource),
                                   ("products", products, InventoryProductSource)):
             if not isinstance(value, port):
                 raise TypeError(f"{name} does not satisfy its inventory distribution port")
         self._store, self._source, self._products, self._skus, self._ledger = store, source, products, skus, ledger
+        if not isinstance(allow_new_distributions, bool):
+            raise TypeError("allow_new_distributions must be boolean")
+        self._allow_new_distributions = allow_new_distributions
         self._allocation, self._gate, self._clock = allocation, maintenance_gate, clock
 
     def channels(self, context: object, product_key: str) -> dict[str, Any]:
@@ -523,8 +526,8 @@ class InventoryDistributionService:
                                   for item in sorted(distributions_by_id.values(),
                                                      key=lambda value: (value.created_at, value.distribution_id),
                                                      reverse=True)],
-                "capabilities": {"preview": ctx.has_capability(Capability.PRODUCT_WRITE),
-                                  "confirm": ctx.has_capability(Capability.CHANNEL_PUBLISH)}}
+                "capabilities": {"preview": self._allow_new_distributions and ctx.has_capability(Capability.PRODUCT_WRITE),
+                                  "confirm": self._allow_new_distributions and ctx.has_capability(Capability.CHANNEL_PUBLISH)}}
 
     def _fixed_bundle_channel_row(self, account: object, listing: object, member: object,
                                   internal_sku: str, allocation: ChannelAllocation | None,
@@ -642,6 +645,9 @@ class InventoryDistributionService:
                 raise ConflictError("the idempotency key was already used for different distribution content", details={"reason": "idempotency_conflict"})
             return self._project(existing, self._distribution_version(existing))
         self._gate.require_write_allowed(ctx, "inventory.write")
+        if not self._allow_new_distributions:
+            raise InvalidStateError("Local stock allocation is retired; use channel stock",
+                                    details={"reason": "local_inventory_retired"})
         if isinstance(request, BundleDistributionPreviewRequest):
             return self._preview_bundle(ctx, product, request, distribution_id)
         registered = self._skus.get_product_allocation(product)
@@ -1101,6 +1107,9 @@ class InventoryDistributionService:
         ctx = self._require_capability(context, Capability.CHANNEL_PUBLISH)
         self._gate.require_write_allowed(ctx, "channel.write")
         plan = self._require_plan(product_key, distribution_id)
+        if not self._allow_new_distributions and plan.status == DistributionStatus.PREVIEW:
+            raise InvalidStateError("Local stock allocation is retired; use channel stock",
+                                    details={"reason": "local_inventory_retired"})
         if ctx.idempotency_key is None:
             raise InvalidArgumentError("an idempotency key is required", details={"field": "idempotency_key", "reason": "required"})
         self._store.confirm(plan, expected_status=DistributionStatus.PREVIEW,

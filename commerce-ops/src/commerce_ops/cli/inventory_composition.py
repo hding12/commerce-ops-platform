@@ -361,6 +361,7 @@ def build_inventory_api_services(runtime: "Runtime") -> "InventoryApiServices":
         costs=runtime.purchase_costs,
         skus=sku_registry,
         maintenance_gate=runtime.maintenance_gate,
+        local_stock_enabled=False,
     )
     allocation_query = AllocationQueryService(
         skus=sku_registry,
@@ -374,6 +375,7 @@ def build_inventory_api_services(runtime: "Runtime") -> "InventoryApiServices":
         skus=sku_registry,
         ledger=runtime.inventory_ledger,
         maintenance_gate=runtime.maintenance_gate,
+        allow_new_allocations=False,
     )
 
     # ---- 组装 bundle 并逐字段窄校验（Router runtime Protocol 词表） ----------

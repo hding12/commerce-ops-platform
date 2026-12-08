@@ -1,0 +1,258 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { Link } from "react-router-dom";
+import { apiRequest } from "../../shared/api/client";
+import {
+  fetchChannelAccounts, fetchChannelCatalog, fetchChannelPlans, readChannelInventory,
+  previewChannelInventory, confirmChannelPlan, fetchChannelPlan, reconcileChannelPlan,
+  newChannelInventoryKey,
+} from "./channelInventoryApi";
+import { makeReadTargets, supportsChannelInventory, targetKey, safeImageUrl } from "./channelInventoryModel";
+import type { CatalogRow, ChannelAccount, JsonRecord } from "./channelInventoryModel";
+import { workspaceEnvelopeSchema } from "../product-structure-manage/productStructureManageDomain";
+import "./productChannelInventory.css";
+
+type Cell = { row: CatalogRow; live: JsonRecord; quantity: number | null; canWrite: boolean; draft: string; status?: string; error?: string };
+type Intent = { version: 1; actor: string; accountKey: string; kind: "preview" | "confirm" | "reconcile"; key: string; body: JsonRecord; planId?: string; expectedVersion?: number };
+type Pending = Intent | { invalid: true; accountKey: string };
+const obj = (v: unknown): JsonRecord => v && typeof v === "object" && !Array.isArray(v) ? v as JsonRecord : {};
+const arr = (v: unknown): JsonRecord[] => Array.isArray(v) ? v.filter(x => x && typeof x === "object" && !Array.isArray(x)) as JsonRecord[] : [];
+const meta = (name: string) => document.querySelector<HTMLMetaElement>(`meta[name="${name}"]`)?.content || "";
+const intentKey = (actor: string, account: string, kind: string) => `commerce-ops:channel-inventory:${encodeURIComponent(actor)}:${encodeURIComponent(account)}:${kind}`;
+const cellKey = (account: string, row: CatalogRow) => `${account}:${targetKey(row.external_listing_id, row.external_member_id)}`;
+const kinds = ["confirm", "reconcile", "preview"] as const;
+const sameIds = (a: unknown, b: unknown) => Array.isArray(a) && Array.isArray(b) && JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+const uncertain = (plan: JsonRecord) => ["RUNNING", "UNKNOWN"].includes(String(plan.status)) || arr(plan.rows).some(r => ["SENDING", "UNKNOWN"].includes(String(r.status)));
+function readPending(actor: string, account: string): Pending | null {
+  try {
+    for (const kind of kinds) {
+      const raw = sessionStorage.getItem(intentKey(actor, account, kind));
+      if (!raw) continue;
+      const value = obj(JSON.parse(raw));
+      if (value.version !== 1 || value.actor !== actor || value.accountKey !== account || value.kind !== kind || typeof value.key !== "string" || !value.key || !value.body || Array.isArray(value.body) || typeof value.body !== "object") throw new Error();
+      if (kind !== "preview" && (typeof value.planId !== "string" || !value.planId)) throw new Error();
+      return value as Intent;
+    }
+    return null;
+  } catch { return { invalid: true, accountKey: account }; }
+}
+function cellFrom(row: CatalogRow, live: JsonRecord, error?: string): Cell {
+  const q = typeof live.quantity === "number" && Number.isSafeInteger(live.quantity) && live.quantity >= 0 ? live.quantity : null;
+  const canWrite = q !== null && live.can_write === true && typeof live.stock_identity === "string" && !!live.stock_identity && typeof live.fingerprint === "string" && !!live.fingerprint && ["active", "paused"].includes(String(live.listing_status)) && live.group_verified === true;
+  return { row, live, quantity: q, draft: q === null ? "" : String(q), canWrite, error: error || (q === null ? "读取失败" : canWrite ? undefined : "此刊登暂不可修改") };
+}
+
+export function ProductChannelInventoryPage({ productKey }: { productKey: string }) {
+  const actor = meta("app-actor");
+  const writable = !!actor && ["publisher", "admin"].includes(meta("app-role").toLowerCase());
+  const [accounts, setAccounts] = useState<ChannelAccount[]>([]);
+  const [structure, setStructure] = useState<JsonRecord[]>([]);
+  const [cells, setCells] = useState<Record<string, Cell>>({});
+  const [accountErrors, setAccountErrors] = useState<Record<string, string>>({});
+  const [pending, setPending] = useState<Record<string, Pending>>({});
+  const [busyAccounts, setBusyAccounts] = useState<string[]>([]);
+  const busy = useRef(new Set<string>());
+  const [loading, setLoading] = useState(true);
+  const [loadedProduct, setLoadedProduct] = useState("");
+  const [message, setMessage] = useState("");
+  const [updatedAt, setUpdatedAt] = useState("");
+  const [reload, setReload] = useState(0);
+  const generation = useRef(0);
+  const refreshPending = useCallback((account: string) => {
+    const value = readPending(actor, account);
+    setPending(old => { const next = { ...old }; if (value) next[account] = value; else delete next[account]; return next; });
+  }, [actor]);
+  useEffect(() => {
+    const id = ++generation.current;
+    const controller = new AbortController();
+    let stopped = false;
+    setLoading(true); setMessage(""); setLoadedProduct("");
+    void (async () => {
+      try {
+        const [rawAccounts, workspace] = await Promise.all([
+          fetchChannelAccounts(controller.signal),
+          apiRequest(`/api/v1/products/${encodeURIComponent(productKey)}/media-workspace`, { signal: controller.signal, schema: workspaceEnvelopeSchema }),
+        ]);
+        if (stopped) return;
+        if (workspace.data.product_key !== productKey) throw new Error("商品身份不匹配，已停止读取。");
+        const available = rawAccounts.filter(a => supportsChannelInventory(a.channel));
+        setAccounts(available); setStructure(workspace.data.styles as unknown as JsonRecord[]);
+        const nextPending: Record<string, Pending> = {};
+        available.forEach(a => { const item = readPending(actor, a.channel_account_key); if (item) nextPending[a.channel_account_key] = item; });
+        setPending(nextPending);
+        const next: Record<string, Cell> = {}; const errors: Record<string, string> = {};
+        await Promise.all(available.map(async account => {
+          const key = account.channel_account_key;
+          try {
+            const catalog = await fetchChannelCatalog(key, controller.signal);
+            if (obj(catalog.account).channel_account_key !== key) throw new Error("店铺目录身份不匹配");
+            // Catalog is local. Only this product's exact links may reach channel reads.
+            const rows = arr(catalog.rows).filter(r => r.product_key === productKey) as CatalogRow[];
+            const targets = makeReadTargets(rows);
+            rows.forEach(row => { next[cellKey(key, row)] = cellFrom({ ...row, channel_account_key: key }, {}); });
+            for (let offset = 0; offset < targets.length && !stopped; offset += 20) {
+              const chunk = targets.slice(offset, offset + 20);
+              try {
+                const response = await readChannelInventory(key, chunk, newChannelInventoryKey(), controller.signal);
+                for (const target of chunk) {
+                  const matching = rows.filter(r => targetKey(r.external_listing_id, r.external_member_id) === targetKey(target.item_id, target.variation_id));
+                  const live = arr(response.rows).filter(r => targetKey(r.item_id, r.variation_id) === targetKey(target.item_id, target.variation_id));
+                  if (matching.length !== 1 || live.length !== 1) continue;
+                  const row = matching[0]!;
+                  next[cellKey(key, row)] = cellFrom({ ...row, channel_account_key: key }, live[0]!);
+                }
+              } catch { /* Exact missing targets remain visibly unreadable; other shops continue. */ }
+            }
+          } catch (e) { errors[key] = e instanceof Error ? e.message : "店铺目录读取失败"; }
+        }));
+        if (stopped || id !== generation.current) return;
+        setAccountErrors(errors); setLoadedProduct(productKey);
+        setCells(old => {
+          for (const [key, cell] of Object.entries(next)) {
+            const prior = old[key];
+            if (prior && prior.draft !== String(prior.quantity ?? "")) cell.draft = prior.draft;
+          }
+          return next;
+        });
+        setUpdatedAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+      } catch (e) { if (!stopped) setMessage(e instanceof Error ? e.message : "库存读取失败，请重试。"); }
+      finally { if (!stopped) setLoading(false); }
+    })();
+    return () => { stopped = true; generation.current++; controller.abort(); };
+  }, [actor, productKey, reload]);
+
+  const bySku = useMemo(() => {
+    const result = new Map<string, JsonRecord>();
+    for (const style of structure) for (const v of arr(style.variants)) if (typeof v.internal_sku === "string") result.set(v.internal_sku, { ...v, ...obj(v.dimensions), style });
+    return result;
+  }, [structure]);
+  const currentScope = (account: string, row: JsonRecord) => loadedProduct === productKey && Object.values(cells).some(c => c.row.channel_account_key === account && targetKey(c.row.external_listing_id, c.row.external_member_id) === targetKey(row.item_id, row.variation_id));
+  const persist = (intent: Intent) => sessionStorage.setItem(intentKey(actor, intent.accountKey, intent.kind), JSON.stringify(intent));
+  const change = (key: string, draft: string) => setCells(old => ({ ...old, [key]: { ...old[key]!, draft, error: undefined, status: undefined } }));
+  const save = async (key: string) => {
+    const cell = cells[key]; const account = String(cell?.row.channel_account_key || "");
+    const info = bySku.get(String(cell?.row.internal_sku));
+    if (!cell || !writable || !cell.canWrite || cell.quantity === null || !info || info.status !== "active" || obj(info.style).status !== "active" || pending[account] || busy.current.has(account) || loading || loadedProduct !== productKey) return;
+    const quantity = /^\d+$/.test(cell.draft) ? Number(cell.draft) : NaN;
+    if (!Number.isSafeInteger(quantity) || quantity < 0 || quantity > 2147483647) { setCells(old => ({ ...old, [key]: { ...old[key]!, error: "请输入有效的非负整数" } })); return; }
+    if (quantity === cell.quantity) return;
+    const id = generation.current;
+    busy.current.add(account); setBusyAccounts([...busy.current]);
+    setCells(old => ({ ...old, [key]: { ...old[key]!, status: "保存中…", error: undefined } }));
+    try {
+      if (readPending(actor, account)) throw new Error("此店铺有原请求待核对。");
+      const history = await fetchChannelPlans(account);
+      if (id !== generation.current) return;
+      if (history.some(uncertain)) throw new Error("此店铺有库存请求待核对，请先核对原结果。");
+      const target = { item_id: String(cell.row.external_listing_id), variation_id: cell.row.external_member_id == null ? null : String(cell.row.external_member_id), quantity, expected_quantity: cell.quantity };
+      const body = { targets: [target], reason: "商品详情库存调整" };
+      const previewIntent: Intent = { version: 1, actor, accountKey: account, kind: "preview", key: newChannelInventoryKey(), body };
+      persist(previewIntent);
+      const plan = await previewChannelInventory(account, body, previewIntent.key);
+      if (id !== generation.current) return;
+      if (plan.account_key !== account || typeof plan.plan_id !== "string" || !plan.plan_id || plan.status !== "PREVIEW" || !Number.isInteger(plan.version) || arr(plan.rows).length !== 1) throw new Error("预览结果身份不匹配，未提交修改。");
+      previewIntent.planId = plan.plan_id; persist(previewIntent);
+      const row = arr(plan.rows)[0]!;
+      if (targetKey(row.item_id, row.variation_id) !== targetKey(target.item_id, target.variation_id) || row.target_quantity !== quantity || row.stock_identity !== cell.live.stock_identity || !sameIds(row.affected_item_ids, cell.live.affected_item_ids) || !sameIds(row.closed_item_ids, cell.live.closed_item_ids)) throw new Error("渠道关联范围已变化，未提交修改，请刷新核对。");
+      if (row.status !== "READY" || row.before_quantity !== cell.quantity) {
+        sessionStorage.removeItem(intentKey(actor, account, "preview"));
+        throw new Error("渠道库存已变化，请刷新后重新保存。");
+      }
+      const intent: Intent = { version: 1, actor, accountKey: account, kind: "confirm", key: newChannelInventoryKey(), body: { expected_version: plan.version }, expectedVersion: Number(plan.version), planId: plan.plan_id };
+      persist(intent); sessionStorage.removeItem(intentKey(actor, account, "preview"));
+      let done: JsonRecord;
+      try { done = await confirmChannelPlan(account, plan.plan_id, Number(plan.version), intent.key); }
+      catch { done = await fetchChannelPlan(account, plan.plan_id); }
+      if (id !== generation.current) return;
+      if (done.account_key !== account || done.plan_id !== plan.plan_id || arr(done.rows).length !== 1) throw new Error("结果身份未能核实，请核对原请求。");
+      const finished = arr(done.rows)[0]!;
+      if (done.status !== "SUCCEEDED" || !["SUCCEEDED", "UNCHANGED"].includes(String(finished.status)) || targetKey(finished.item_id, finished.variation_id) !== targetKey(target.item_id, target.variation_id) || finished.target_quantity !== quantity) throw new Error("结果待核对，不会重复发送。");
+      setCells(old => ({ ...old, [key]: { ...old[key]!, status: "核对中…" } }));
+      const result = await readChannelInventory(account, [{ item_id: target.item_id, variation_id: target.variation_id }]);
+      if (id !== generation.current) return;
+      const live = arr(result.rows).find(r => targetKey(r.item_id, r.variation_id) === targetKey(target.item_id, target.variation_id));
+      if (!live || live.quantity !== quantity || live.stock_identity !== row.stock_identity || live.group_verified !== true || !sameIds(live.affected_item_ids, row.affected_item_ids) || !sameIds(live.closed_item_ids, row.closed_item_ids)) throw new Error("渠道尚未完整回读到目标库存，请核对结果。");
+      sessionStorage.removeItem(intentKey(actor, account, "confirm"));
+      setCells(old => {
+        const next = { ...old };
+        for (const [k, item] of Object.entries(next)) if (item.row.channel_account_key === account && item.live.stock_identity === row.stock_identity) next[k] = { ...cellFrom(item.row, live), status: "✓ 已更新" };
+        return next;
+      });
+      setUpdatedAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+    } catch (e) { if (id === generation.current) setCells(old => ({ ...old, [key]: { ...old[key]!, status: undefined, error: e instanceof Error ? e.message : "保存失败" } })); }
+    finally {
+      busy.current.delete(account);
+      if (id === generation.current) { setBusyAccounts([...busy.current]); refreshPending(account); }
+    }
+  };
+  const checkPending = async (item: Pending) => {
+    if ("invalid" in item || !item.planId || busy.current.has(item.accountKey)) return;
+    const id = generation.current; busy.current.add(item.accountKey); setBusyAccounts([...busy.current]);
+    try {
+      let plan: JsonRecord = await fetchChannelPlan(item.accountKey, item.planId);
+      if (id !== generation.current) return;
+      if (plan.account_key !== item.accountKey || plan.plan_id !== item.planId || !arr(plan.rows).length || !arr(plan.rows).every(row => currentScope(item.accountKey, row))) throw new Error("原请求不完全属于当前商品，请到渠道库存核对。");
+      if (uncertain(plan) && writable) {
+        const intent: Intent = { version: 1, actor, accountKey: item.accountKey, kind: "reconcile", key: newChannelInventoryKey(), body: {}, planId: item.planId };
+        persist(intent);
+        plan = await reconcileChannelPlan(item.accountKey, item.planId, intent.key);
+      }
+      if (id !== generation.current) return;
+      if (plan.account_key !== item.accountKey || plan.plan_id !== item.planId || !arr(plan.rows).length || !arr(plan.rows).every(row => currentScope(item.accountKey, row))) throw new Error("原请求返回范围不匹配，记录保留。");
+      if (uncertain(plan) || plan.status === "PREVIEW") throw new Error("结果仍待核对，原请求已保留，不会重发。");
+      if (!["SUCCEEDED", "FAILED", "PARTIAL"].includes(String(plan.status))) throw new Error("计划状态未知，记录保留。");
+      for (const kind of kinds) {
+        const raw = sessionStorage.getItem(intentKey(actor, item.accountKey, kind));
+        if (raw && obj(JSON.parse(raw)).planId === item.planId) sessionStorage.removeItem(intentKey(actor, item.accountKey, kind));
+      }
+      refreshPending(item.accountKey); setReload(n => n + 1);
+    } catch (e) { if (id === generation.current) setMessage(e instanceof Error ? e.message : "核对失败，请稍后重试。"); }
+    finally { busy.current.delete(item.accountKey); if (id === generation.current) { setBusyAccounts([...busy.current]); refreshPending(item.accountKey); } }
+  };
+
+  type SkuRow = { info: JsonRecord; entries: Map<string, Array<{ key: string; cell: Cell }>> };
+  const skuRows = new Map<string, SkuRow>();
+  for (const [sku, info] of bySku) if (info.status === "active" && obj(info.style).status === "active") skuRows.set(sku, { info, entries: new Map() });
+  for (const [key, cell] of Object.entries(cells)) {
+    const sku = String(cell.row.internal_sku || cell.row.row_key);
+    const entry: SkuRow = skuRows.get(sku) || { info: bySku.get(sku) || { style: { style_id: "unmapped", name: "关联待核对" }, color: "未匹配规格", size: sku }, entries: new Map() };
+    const account = String(cell.row.channel_account_key);
+    const prior = entry.entries.get(account) || [];
+    const identical = prior.some(p => p.cell.canWrite && cell.canWrite && p.cell.live.stock_identity === cell.live.stock_identity && p.cell.quantity === cell.quantity && sameIds(p.cell.live.affected_item_ids, cell.live.affected_item_ids) && sameIds(p.cell.live.closed_item_ids, cell.live.closed_item_ids));
+    if (!identical) prior.push({ key, cell });
+    entry.entries.set(account, prior); skuRows.set(sku, entry);
+  }
+  const groups = new Map<string, { name: string; colors: Map<string, SkuRow[]> }>();
+  for (const entry of skuRows.values()) {
+    const style = obj(entry.info.style), key = String(style.style_id);
+    const group = groups.get(key) || { name: String(style.name || "款式"), colors: new Map() };
+    const color = String(entry.info.color || "默认颜色");
+    group.colors.set(color, [...(group.colors.get(color) || []), entry]); groups.set(key, group);
+  }
+  return <main id="main" className="pci-page">
+    <header><h1>渠道库存</h1><div className="pci-toolbar"><Link to={`/products/${encodeURIComponent(productKey)}/cost`}>采购成本</Link>{updatedAt && <span>读取于 {updatedAt}</span>}<button type="button" disabled={loading || busyAccounts.length > 0} onClick={() => setReload(n => n + 1)}>{loading ? "读取中…" : "↻ 刷新库存"}</button></div></header>
+    {message && <p role="alert" className="pci-alert">{message}</p>}
+    {Object.values(pending).map(item => <aside className="pci-pending" key={item.accountKey}><strong>{accounts.find(a => a.channel_account_key === item.accountKey)?.display_name || item.accountKey}：结果待核对</strong>{!("invalid" in item) && item.planId && <button type="button" disabled={busyAccounts.includes(item.accountKey)} onClick={() => void checkPending(item)}>核对结果</button>}<Link to="/channel/inventory">查看原请求</Link></aside>)}
+    {loading && !structure.length && <p role="status">正在读取商品规格与库存…</p>}
+    {!loading && accounts.length === 0 && <p>暂无可访问的 ML 或 Paris 店铺。</p>}
+    {accounts.length > 0 && <section className="pci-grid" role="region" aria-label="各店铺库存，可横向滚动" tabIndex={0} style={{ "--pci-columns": `minmax(150px,1.1fr) repeat(${accounts.length},minmax(170px,1fr))`, "--pci-width": `${150 + accounts.length * 180}px` } as CSSProperties}>
+      <div className="pci-head"><span>颜色 / 尺码</span>{accounts.map(a => <div key={a.channel_account_key}><b>{a.display_name || a.channel_account_key}</b><small>{a.channel === "mercado_libre" ? "Mercado Libre" : "Paris"}</small></div>)}</div>
+      {[...groups].map(([styleId, group]) => <section className="pci-style" key={styleId}><h2>{group.name}</h2>{[...group.colors].map(([color, items]) => {
+        const thumb = items.flatMap(i => [...i.entries.values()].flatMap(v => v)).map(e => safeImageUrl(e.cell.live.thumbnail || e.cell.row.thumbnail)).find(Boolean);
+        return <details className="pci-color" key={color} open><summary><span className="pci-thumb">{thumb ? <img src={thumb} alt="" loading="lazy" onError={e => { e.currentTarget.style.display = "none"; }} /> : <span aria-hidden="true">◇</span>}</span><strong>{color}</strong><small>{items.length} 个尺码</small><span className="pci-chevron">⌄</span></summary>{items.map((item, index) => <div className="pci-row" key={String(item.info.internal_sku || index)}><strong>{String(item.info.size || "均码")}</strong>{accounts.map(account => {
+          const entries = item.entries.get(account.channel_account_key) || [];
+          if (accountErrors[account.channel_account_key]) return <div className="pci-cell-error" key={account.channel_account_key} title={accountErrors[account.channel_account_key]}>读取失败</div>;
+          return <div className="pci-cell" key={account.channel_account_key}>{entries.length === 0 ? <span className="pci-empty">{loading ? "读取中…" : "未发布"}</span> : entries.map(({ key, cell }) => {
+            const disabled = !writable || !cell.canWrite || !bySku.has(String(cell.row.internal_sku)) || item.info.status !== "active" || obj(item.info.style).status !== "active" || loading || loadedProduct !== productKey || busyAccounts.includes(account.channel_account_key) || !!pending[account.channel_account_key];
+            const affected = Array.isArray(cell.live.affected_item_ids) ? cell.live.affected_item_ids : [];
+            return <div className="pci-identity" key={key}>{entries.length > 1 && <small>{String(cell.row.packaging_name || (Number(cell.row.units_per_sale) > 1 ? `${cell.row.units_per_sale} 件装` : "单件"))} · {String(cell.row.external_listing_id)}</small>}
+              <div className="pci-input"><input aria-label={`${color} ${String(item.info.size || "")} ${account.display_name} ${String(cell.row.external_listing_id)} 库存`} className={cell.quantity === 0 ? "is-zero" : ""} type="number" min="0" max="2147483647" step="1" value={cell.draft} disabled={disabled} onChange={e => change(key, e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void save(key); } }} />{cell.draft !== String(cell.quantity ?? "") && <button type="button" disabled={disabled} onClick={() => void save(key)}>保存</button>}</div>
+              {affected.length > 1 && <details className="pci-shared"><summary>{affected.length} 条刊登共用库存</summary><span>{affected.join("、")}</span></details>}
+              {(cell.error || cell.status) && <small className={cell.error ? "pci-cell-error" : "pci-success"} role={cell.error ? "alert" : "status"}>{cell.error || cell.status}</small>}
+            </div>;
+          })}</div>;
+        })}</div>)}</details>;
+      })}</section>)}
+    </section>}
+    <footer><span>{writable ? "修改后按 Enter 或保存" : "当前身份只读"}</span><span>库存按刊登销售单位填写</span></footer>
+  </main>;
+}

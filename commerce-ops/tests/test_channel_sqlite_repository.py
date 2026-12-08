@@ -36,7 +36,7 @@ import threading
 import pytest
 
 import commerce_ops.application.channel as ch
-from commerce_ops.application.channel.plans import ParisClassification, ParisPricing
+from commerce_ops.application.channel.plans import InventoryPolicy, ParisClassification, ParisPricing
 from commerce_ops.application.channel import (
     Channel,
     ChannelAccount,
@@ -158,6 +158,7 @@ def validated_plan(plan_id: str = "plan-1", **overrides: object) -> ListingPlan:
         "adapter_version": "mercado.adapter.v1",
         "rules_version": "rules.v3",
         "schema_version": "mercado.publish.v1",
+        "inventory_policy": InventoryPolicy.LEGACY_LOCAL,
         "created_by": "alice",
         "created_at": t(1),
     }
@@ -1162,6 +1163,44 @@ def test_plan_legacy_five_key_content_doc_reads_losslessly(database) -> None:
     assert loaded.content.variation_attributes == {}
     assert loaded.content == legacy
     assert loaded.status is ch.ListingPlanStatus.DRAFT
+    assert loaded.inventory_policy is InventoryPolicy.LEGACY_LOCAL
+
+
+def test_plan_inventory_policy_roundtrips_and_old_json_defaults_to_legacy(database, db_path) -> None:
+    repo = SQLiteListingPlanRepository(database)
+    direct = dataclasses.replace(
+        validated_plan(plan_id="plan-direct-policy"),
+        inventory_policy=InventoryPolicy.CHANNEL_DIRECT,
+    )
+
+    repo.create(direct)
+
+    loaded = repo.get(direct.plan_id)
+    assert loaded == direct
+    assert loaded.inventory_policy is InventoryPolicy.CHANNEL_DIRECT
+    conn = _raw(db_path)
+    try:
+        row = conn.execute(
+            "SELECT content_json FROM listing_plan_snapshots WHERE plan_id = ?",
+            (direct.plan_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    assert json.loads(row[0])["inventory_policy"] == "channel_direct"
+
+
+def test_plan_rejects_unknown_inventory_policy_in_stored_json(database) -> None:
+    repo = SQLiteListingPlanRepository(database)
+    content = _content_doc_for(make_content())
+    _insert_plan_rows(
+        database,
+        "plan-invalid-policy",
+        content_doc={**content, "inventory_policy": "unrecognized"},
+    )
+
+    with pytest.raises(ConfigurationError):
+        repo.get("plan-invalid-policy")
 
 
 def test_plan_six_key_content_doc_roundtrips_multi_sku_isolation(database) -> None:

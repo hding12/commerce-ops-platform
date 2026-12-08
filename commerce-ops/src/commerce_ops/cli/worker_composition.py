@@ -221,13 +221,29 @@ def _build_availability(bundle: "WorkerBundle") -> object:
     from commerce_ops.adapters.inventory.channel_availability import (
         InventoryAvailabilityAdapter,
     )
+    from commerce_ops.adapters.product_core.revision_adapter import (
+        ProductCoreRevisionAdapter,
+    )
+    from commerce_ops.application.contracts import utc_now
     from commerce_ops.infrastructure.sqlite.allocation_repository import (
         SQLiteChannelAllocationRepository,
     )
+    from commerce_ops.infrastructure.sqlite.sku_repository import (
+        SQLiteSkuRegistryRepository,
+    )
+    from commerce_ops.cli.inventory_composition import _SkuRegistryAllocationGate
 
+    sku_registry = SQLiteSkuRegistryRepository(
+        bundle.database,
+        clock=utc_now,
+        write_guard=_SkuRegistryAllocationGate(bundle.runtime),
+    )
     return InventoryAvailabilityAdapter(
         ledger=bundle.inventory_ledger,
         allocations=SQLiteChannelAllocationRepository(bundle.database),
+        revision_metadata=bundle.runtime.revision_metadata_repository,
+        products=ProductCoreRevisionAdapter(bundle.revision_files),
+        sku_registry=sku_registry,
     )
 
 
@@ -293,10 +309,12 @@ def build_channel_worker(
     inventory_worker = build_inventory_distribution_worker(
         bundle, adapters=adapters, clock=clock
     )
+    availability = _build_availability(bundle)
     worker = ChannelWorker(
         store=bundle.channel_store,
         adapters=adapters,
-        availability=_build_availability(bundle),
+        availability=availability,
+        sku_eligibility=availability,
         write_gate=bundle.maintenance_gate,
         clock=clock.now,
         inventory_distribution_worker=inventory_worker,

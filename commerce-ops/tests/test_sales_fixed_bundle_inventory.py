@@ -231,3 +231,17 @@ def test_scalar_listing_migrated_to_bundle_uses_sale_time_and_all_components(tmp
     assert ledger.get_balance('SKU-1').on_hand == (18 if before_cutover else 20)
     assert ledger.get_balance('SKU-A').on_hand == (10 if before_cutover else 9)
     assert ledger.get_balance('SKU-B').on_hand == (10 if before_cutover else 8)
+
+
+def test_channel_stock_mode_records_bundle_cost_without_movement(tmp_path):
+    db = _bundle_sales_db(tmp_path / "sales.sqlite", second_sku_on_hand=0)
+    result = _service(db, track_local_stock=False).process_order(_context(), "acct-1", "order-1")
+    assert result.applied_items == 1 and result.pending_items == 0
+    assert _service(db, track_local_stock=False).process_order(_context(), "acct-1", "order-1") == result
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_bundle_component'").fetchone()[0] == 0
+        assert conn.execute("SELECT reason_code FROM sales_inventory_order_items").fetchone()[0] == "cost_recorded"
+        assert conn.execute("SELECT count(*) FROM sales_inventory_bundle_facts").fetchone()[0] == 1
+    finally:
+        conn.close()

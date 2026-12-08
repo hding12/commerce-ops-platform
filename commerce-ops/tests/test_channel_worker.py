@@ -33,6 +33,7 @@ from commerce_ops.application.channel.adapter import (
     ListingUpdateResult,
 )
 from commerce_ops.application.channel.services import ChannelCommandService
+from commerce_ops.application.channel.plans import InventoryPolicy
 from commerce_ops.adapters.channel.bridge import ChannelBridgeError
 from commerce_ops.adapters.channel.mercado import MercadoChannelAdapterBridge
 from commerce_ops.application.contracts import (
@@ -195,6 +196,21 @@ class _MonotonicClock:
         return now
 
 
+class FakeProductSkuEligibility:
+    """Direct publish 的商品 Revision / SKU 身份检查 fake。"""
+
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.error = error
+        self.calls: list[tuple[str, str, frozenset[str]]] = []
+
+    def require_product_skus(
+        self, product_key: str, source_revision_id: str, sku_set: object
+    ) -> None:
+        self.calls.append((product_key, source_revision_id, frozenset(sku_set)))  # type: ignore[arg-type]
+        if self.error is not None:
+            raise self.error
+
+
 class Harness:
     """一次发布场景的完整装配：store / ledger / ports / svc / adapter / worker。"""
 
@@ -204,6 +220,7 @@ class Harness:
         on_hand: dict[str, int] | None = None,
         adapter: AdapterHarness | None = None,
         gate: object = None,
+        sku_eligibility: FakeProductSkuEligibility | None = None,
         clock_at: int = 1000,
     ) -> None:
         # store 与台账共享同一 LedgerInventory：占用只经 store.finalize_execution
@@ -212,10 +229,12 @@ class Harness:
         self.store = make_store_with_account(ledger=self.ledger)
         self.adapter = adapter or AdapterHarness()
         self.svc = ChannelCommandService(store=self.store, write_gate=AllowWriteGate())
+        self.availability = FakeAvailabilityPort(self.ledger)
         self.worker = ChannelWorker(
             store=self.store,
             adapters={ch.Channel.MERCADO_LIBRE: self.adapter},
-            availability=FakeAvailabilityPort(self.ledger),
+            availability=self.availability,
+            sku_eligibility=sku_eligibility,
             write_gate=gate if gate is not None else AllowWriteGate(),
             clock=_MonotonicClock(clock_at),
         )
@@ -225,7 +244,8 @@ class Harness:
                                    internal_sku=sku, amount=amount, occurred_at=t(5))
 
     def confirm(self, plan_id: str = "plan-1", sku: str = "sku-1", quantity: int = 5,
-                price: int = 10990, doc: object | None = None) -> svc_mod.PlanConfirmResult:
+                price: int = 10990, doc: object | None = None,
+                inventory_policy: InventoryPolicy = InventoryPolicy.LEGACY_LOCAL) -> svc_mod.PlanConfirmResult:
         """草稿 → 售价 → 确认发布（单 Listing；可显式传该 Listing 的渠道文档）。"""
         return confirm_scenario(
             self.store,
@@ -234,6 +254,7 @@ class Harness:
             members=(make_member(sku, price=price, publish_quantity=quantity),),
             payload_doc=doc,
             price_amount=price,
+            inventory_policy=inventory_policy,
         )[0]
 
 
@@ -274,6 +295,38 @@ def test_worker_publishes_frozen_payload_and_confirms_everything() -> None:
     # 不二次执行：
     assert env.worker.run_once() is False
     assert len(env.adapter.calls) == 1
+
+
+def test_direct_worker_requires_current_sku_identity_without_balance_or_occupancy() -> None:
+    checker = FakeProductSkuEligibility()
+    env = Harness(on_hand={}, sku_eligibility=checker)
+    result = env.confirm(inventory_policy=InventoryPolicy.CHANNEL_DIRECT)
+
+    assert env.worker.run_once() is True
+
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    assert submission.status is ch.SubmissionStatus.SUCCEEDED
+    assert checker.calls == [("prod-1", "rev-9", frozenset({"sku-1"}))]
+    assert env.availability.calls == []  # 未查询余额或占用
+    assert env.ledger.exposure("sku-1") == (0, 0)  # direct 不新增本地占用
+    assert env.adapter.calls[0][0] == "publish"
+
+
+def test_direct_worker_blocks_product_binding_drift_before_channel_send() -> None:
+    checker = FakeProductSkuEligibility(
+        InvalidStateError("product sku identity drift", details={"reason": "product_sku_mismatch"})
+    )
+    env = Harness(on_hand={}, sku_eligibility=checker)
+    result = env.confirm(inventory_policy=InventoryPolicy.CHANNEL_DIRECT)
+
+    assert env.worker.run_once() is True
+
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    assert submission.status is ch.SubmissionStatus.BLOCKED
+    assert "库存可用性查询失败" in submission.blocked_reason
+    assert checker.calls == [("prod-1", "rev-9", frozenset({"sku-1"}))]
+    assert env.availability.calls == []
+    assert env.adapter.calls == []
 
 
 def test_worker_attempt_exchange_is_sanitized_public_structure() -> None:
@@ -823,3 +876,25 @@ def test_interrupted_reconcile_recovery_rejects_unproven_or_forbidden(fault: str
         env.svc.reconcile_submission(_viewer_ctx(), submission_id=sub.submission_id, at=t(1002))
     assert env.adapter.calls == []
     assert env.ledger.exposure("sku-1") == (0, 5)
+
+
+def test_direct_timeout_keeps_unknown_without_local_exposure_or_auto_resend() -> None:
+    env = Harness(on_hand={}, sku_eligibility=FakeProductSkuEligibility(),
+                  adapter=AdapterHarness(on_publish=TimeoutError("synthetic timeout")))
+    result = env.confirm(inventory_policy=InventoryPolicy.CHANNEL_DIRECT)
+    assert env.worker.run_once() is True
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    assert submission.status is ch.SubmissionStatus.UNKNOWN
+    assert env.ledger.exposure("sku-1") == (0, 0)
+    assert len(env.adapter.calls) == 1
+    assert env.worker.run_once() is False
+    assert len(env.adapter.calls) == 1
+
+
+def test_direct_worker_missing_identity_dependency_fails_closed() -> None:
+    env = Harness(on_hand={})
+    result = env.confirm(inventory_policy=InventoryPolicy.CHANNEL_DIRECT)
+    assert env.worker.run_once() is True
+    assert env.store.get_submission(result.submissions[0].submission_id).status is ch.SubmissionStatus.BLOCKED
+    assert env.adapter.calls == []
+    assert env.availability.calls == []

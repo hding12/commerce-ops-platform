@@ -676,10 +676,11 @@ def _build_plan_checks(
     )
     from commerce_ops.adapters.product_core.media_context_adapter import MediaProductContextAdapter
     from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
+    revision_reader = ProductCoreRevisionAdapter(runtime.revision_files)
     heroes = ProductCoreHeroSelectionChecker(
         skus=sku_registry,
         heroes=runtime.hero_versions,
-        contexts=MediaProductContextAdapter(metadata=runtime.revision_metadata_repository, products=ProductCoreRevisionAdapter(runtime.revision_files)),
+        contexts=MediaProductContextAdapter(metadata=runtime.revision_metadata_repository, products=revision_reader),
     )
     prices = CurrentPriceReader(
         prices=SQLiteChannelPriceRepository(runtime.database)
@@ -687,6 +688,9 @@ def _build_plan_checks(
     availability = InventoryAvailabilityAdapter(
         ledger=runtime.inventory_ledger,
         allocations=SQLiteChannelAllocationRepository(runtime.database),
+        revision_metadata=runtime.revision_metadata_repository,
+        products=revision_reader,
+        sku_registry=sku_registry,
     )
     adapter_registry = ChannelAdapterRegistry(adapters=real_adapters)
     return ChannelPlanChecksService(
@@ -694,6 +698,7 @@ def _build_plan_checks(
         prices=prices,
         heroes=heroes,
         inventory=availability,
+        sku_eligibility=availability,
         resolver=adapter_registry,
         clock=clock,
     )

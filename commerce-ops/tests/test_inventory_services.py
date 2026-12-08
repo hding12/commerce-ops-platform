@@ -1361,3 +1361,17 @@ class TestServiceSurface:
         assert "CAL-0001" not in repr(view)
         with pytest.raises(FrozenInstanceError):
             view.balance = None  # type: ignore[misc]
+
+
+def test_retired_local_quantities_reject_but_cost_records_remain_writable(world):
+    commands = InventoryCommandService(ledger=world.ledger, costs=world.costs,
+        skus=world.registry, maintenance_gate=world.gate, local_stock_enabled=False)
+    request = _adjustment_request(lines=(InventoryAdjustmentLine(
+        internal_sku=world.sku_a, movement_type=MovementType.RECEIPT,
+        quantity_delta=10, expected_balance_revision=1),), idempotency_key="retired-receive")
+    with pytest.raises(InvalidStateError) as caught:
+        commands.receive(_editor(idempotency_key="retired-receive"), world.product_a, request)
+    assert caught.value.details["reason"] == "local_inventory_retired"
+    record = _cost_record(sku=world.sku_a)
+    commands.record_cost(_pricing_only(idempotency_key="cost-still-supported"), world.product_a, record)
+    assert world.query.get_product_inventory(world.product_a, _viewer())[0].cost_current.amount == record.amount
