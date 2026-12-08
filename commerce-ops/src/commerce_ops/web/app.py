@@ -1016,7 +1016,7 @@ _REACT_RELEASE_PATHS = (
     "/products/{productKey}/sales-packaging", "/products/{productKey}/gallery",
     "/products/{productKey}/hero", "/products/{productKey}/detail-media",
     "/products/{productKey}/media/diagnostics",
-    "/products/{productKey}/inventory", "/products/{productKey}/channels",
+    "/products/{productKey}/inventory", "/products/{productKey}/cost", "/products/{productKey}/channels",
     "/products/{productKey}", "/channel", "/channel/accounts/{channelAccountKey}",
     "/channel/listings/{channelAccountKey}/{listingKey}", "/channel/size-grids",
     "/channel/size-grids/new", "/channel/content", "/channel/costing",
