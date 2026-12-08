@@ -6398,20 +6398,22 @@ class SQLiteChannelStore:
                     members = _members_for_submission_listing(stored_plan, stored_sub, stored_listing)
                     if members is None:
                         raise _invalid_state("send_reservation_binding_invalid")
-                    by_sku: dict[str, int] = {}
-                    for member in members:
-                        for internal_sku, quantity in member.required_inventory().items():
-                            by_sku[internal_sku] = by_sku.get(internal_sku, 0) + quantity
-                    reservation_effects = tuple(
-                        SkuOccupancyEffect(
-                            internal_sku=internal_sku,
-                            channel_account_key=stored_sub.channel_account_key,
-                            base_units=quantity,
-                            kind=OccupancyEffectKind.RESERVE,
+                    # Direct plans keep identity/CAS checks but never reserve local stock.
+                    if stored_plan.inventory_policy.value != "channel_direct":
+                        by_sku: dict[str, int] = {}
+                        for member in members:
+                            for internal_sku, quantity in member.required_inventory().items():
+                                by_sku[internal_sku] = by_sku.get(internal_sku, 0) + quantity
+                        reservation_effects = tuple(
+                            SkuOccupancyEffect(
+                                internal_sku=internal_sku,
+                                channel_account_key=stored_sub.channel_account_key,
+                                base_units=quantity,
+                                kind=OccupancyEffectKind.RESERVE,
+                            )
+                            for internal_sku, quantity in sorted(by_sku.items())
                         )
-                        for internal_sku, quantity in sorted(by_sku.items())
-                    )
-                    self._apply_occupancy_effects_locked(conn, stored_sub, reservation_effects)
+                        self._apply_occupancy_effects_locked(conn, stored_sub, reservation_effects)
                 cursor = conn.execute(
                     "UPDATE channel_jobs SET status = 'running', started_at = ?,"
                     " updated_at = ?, lease_owner = ?, lease_expires_at = ?"
