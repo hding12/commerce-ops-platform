@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -55,13 +56,21 @@ _CJK_RANGES: Final[tuple[tuple[int, int], ...]] = (
 )
 
 
+# 与原范围逐字符判断等价；让正则引擎一次扫描，避免全库读取时的 Python 嵌套循环。
+_CJK_PATTERN: Final = re.compile("[" + "".join(
+    f"{chr(lo)}-{chr(hi)}" for lo, hi in _CJK_RANGES
+) + "]")
+_CONTROL_PATTERN: Final = re.compile(r"[\x00-\x1f\x7f]")
+_FORMAL_CONTROL_PATTERN: Final = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
+
+
 def contains_cjk(text: str) -> bool:
     """判定文本是否含 CJK 字符（用于拒绝中文进入 es-CL 正式值）。"""
-    return any(lo <= ord(ch) <= hi for ch in text for lo, hi in _CJK_RANGES)
+    return _CJK_PATTERN.search(text) is not None
 
 
 def _has_control(text: str) -> bool:
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+    return _CONTROL_PATTERN.search(text) is not None
 
 
 def clean_es_cl_text(value: object, *, field: str, max_length: int) -> str:
@@ -77,8 +86,7 @@ def clean_es_cl_text(value: object, *, field: str, max_length: int) -> str:
                                    field=field, details={"reason": "invalid_type"})
     normalized = unicodedata.normalize("NFC", value)
     normalized = normalized.replace("\r\n", "\n").replace("\r", "\n")
-    if any((ord(ch) < 0x20 or ord(ch) == 0x7F) and ch != "\n"
-           for ch in normalized):
+    if _FORMAL_CONTROL_PATTERN.search(normalized) is not None:
         raise InvalidArgumentError(
             "formal text must not contain control characters other than LF",
             field=field, details={"reason": "control_chars"})

@@ -646,3 +646,37 @@ def test_core_v2_public_surface_does_not_expose_helpers() -> None:
     # 只暴露纯领域符号；不暴露任何持久化/生成/IO 助手。
     for name in ("generate_sku", "allocate", "persist", "load", "save", "delete"):
         assert not hasattr(core.v2, name)
+
+
+@pytest.mark.parametrize("lo,hi", [
+    (0x2E80, 0x2EFF), (0x3000, 0x303F), (0x3400, 0x4DBF),
+    (0x4E00, 0x9FFF), (0xF900, 0xFAFF), (0xFF00, 0xFFEF),
+    (0x20000, 0x2FA1F),
+])
+def test_cjk_detection_preserves_range_boundaries(lo, hi):
+    from core.v2.fields import contains_cjk
+    for codepoint in (lo, (lo + hi) // 2, hi):
+        assert contains_cjk("Descripción española " + chr(codepoint) + " final")
+    for codepoint in (lo - 1, hi + 1):
+        assert not contains_cjk(chr(codepoint))
+
+
+@pytest.mark.parametrize("codepoint", [*range(32), 127])
+def test_formal_text_control_character_contract(codepoint):
+    value = "inicio" + chr(codepoint) + "final"
+    if codepoint in (10, 13):
+        assert FormalText(value).value == "inicio\nfinal"
+    else:
+        with pytest.raises(InvalidArgumentError) as exc:
+            FormalText(value)
+        assert exc.value.details["reason"] == "control_chars"
+
+
+def test_formal_text_long_spanish_and_supplementary_characters():
+    from core.v2.fields import contains_cjk
+    value = ("Descripción áéíóú ñ — suave.\n" * 500) + "😀"
+    assert FormalText(value).value == value
+    assert not contains_cjk("")
+    with pytest.raises(InvalidArgumentError) as exc:
+        FormalText(value + "中")
+    assert exc.value.details["reason"] == "non_es_cl_text"
