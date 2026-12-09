@@ -46,7 +46,7 @@ class ParisDerivedMediaService:
     def __init__(self, *, channel_media, store, media_services, renderer, public_base_url):
         self.channel, self.store, self.media, self.renderer = channel_media, store, media_services, renderer
         self.profile = getattr(renderer, "profile", PROFILE)
-        if self.profile not in (PROFILE, "paris-background-v1"):
+        if self.profile not in (PROFILE, "paris-outpaint-v2", "paris-background-v1", "paris-background-v2"):
             raise InvalidStateError("unsupported Paris derivative profile")
         parts = urlsplit(public_base_url)
         if (parts.scheme != 'https' or not parts.hostname or parts.username or parts.password
@@ -60,18 +60,34 @@ class ParisDerivedMediaService:
         account = self.store.get_account(plan.channel_account_key)
         if (account is None or not account.enabled or account.channel.value != 'paris'
                 or plan.channel.value != 'paris' or plan.status.value not in ({'draft', 'confirmed'} if preparing else {'confirmed'})
-                or len(plan.hero_version_refs) != 1 or (len(plan.members) != 1 and not preparing)
+                or len(plan.hero_version_refs) != 1
                 or not plan.members or any(not m.internal_sku or type(m.units_per_sale) is not int or m.units_per_sale < 1
                        or getattr(m, "packaging_kind", "uniform") != "uniform" for m in plan.members)):
             raise InvalidStateError('a single-SKU confirmed Paris plan with one hero version is required')
         return plan
 
-    def _hero_id(self, plan):
+    def _hero_id(self, plan, assets=None):
         identity = [self.profile, plan.product_key, plan.hero_version_refs[0]]
-        if self.profile == 'paris-background-v1':
-            selected, _ = self.channel.media.reference_inputs(plan)
-            identity.append(sorted(a.sha256 for a in selected.assets))
+        if self.profile in ('paris-background-v1', 'paris-outpaint-v2', 'paris-background-v2'):
+            if assets is None:
+                selected, _ = self.channel.media.reference_inputs(plan)
+                assets = selected.assets
+            identity.append(sorted(a.sha256 for a in assets))
         return 'paris-' + fingerprint(identity)[:32]
+
+    def _assets_for_listing(self, plan, listing):
+        if len(listing.members) != 1:
+            raise InvalidStateError('replacement requires one exact SKU listing')
+        sku = listing.members[0].internal_sku
+        members = [m for m in plan.members if m.internal_sku == sku]
+        if len(members) != 1:
+            raise ConflictError('the listing SKU is not uniquely present in the frozen plan')
+        selected, _ = self.channel.media.reference_inputs(plan)
+        assets = sorted((a for a in selected.assets if a.internal_sku == sku),
+                        key=lambda a:(a.role.value != 'hero', a.ordinal))
+        if not 2 <= len(assets) <= 10:
+            raise InvalidStateError('replacement requires two to ten images for the exact listing SKU')
+        return members[0], assets
 
     def _context(self, ctx, product, stage):
         return replace(ctx, idempotency_key='paris-derive-' + fingerprint([product, self.profile, stage]))
@@ -88,8 +104,22 @@ class ParisDerivedMediaService:
             raise ConflictError('the derivative encoding differs from the stored profile')
         return expected
 
-    def prepare(self, ctx, *, plan_id):
-        plan = self._plan(ctx, plan_id, preparing=True)
+    def prepare(self, ctx, *, publish_submission_id=None, plan_id=None):
+        if (publish_submission_id is None) == (plan_id is None):
+            raise InvalidStateError('prepare requires exactly one publish submission or plan id')
+        if publish_submission_id is not None:
+            source, _, listing, _ = _source_submission(
+                self.store, publish_submission_id, allow_completed_manual_retry=True)
+            plan = self._plan(ctx, source.plan_id, preparing=True)
+            _, assets = self._assets_for_listing(plan, listing)
+        else:
+            if self.profile != PROFILE:
+                raise InvalidStateError('this profile requires an explicit successful publish submission')
+            plan = self._plan(ctx, plan_id, preparing=True)
+            if len(plan.members) != 1:
+                raise InvalidStateError('multi-SKU plans require an explicit successful publish submission')
+            selected, _ = self.channel.media.reference_inputs(plan)
+            assets = tuple(selected.assets)
         if Capability.PRODUCT_WRITE not in ctx.capabilities:
             from commerce_ops.application.contracts import PermissionDeniedError
             raise PermissionDeniedError('derivative preparation requires product write')
@@ -98,21 +128,20 @@ class ParisDerivedMediaService:
         original = self.media.hero_query.get(product, plan.hero_version_refs[0], ctx)
         if original.status.value not in ('ready', 'archived'):
             raise InvalidStateError('the source hero must be immutable')
-        selected, _ = self.channel.media.reference_inputs(plan)
-        selected_hashes = {asset.sha256 for asset in selected.assets}
+        selected_hashes = {asset.sha256 for asset in assets}
         gallery = {a.sha256: a for a in self.media.gallery_query.list(product, ctx)}
         bindings = {}
         for b in original.bindings:
             a = gallery.get(b.sha256)
             # Unselected non-square source bindings are preserved, not published
             # or asserted compliant. Only selected assets enter replacement rows.
-            if a and b.sha256 not in selected_hashes and (a.width != a.height or self.profile == 'paris-background-v1'):
+            if b.sha256 not in selected_hashes:
                 bindings[b.variant_id] = b.sha256
             else:
                 bindings[b.variant_id] = self._derive(ctx, product, b.sha256)
-        for asset in selected.assets:
+        for asset in assets:
             self._derive(ctx, product, asset.sha256)
-        hero_id = self._hero_id(plan)
+        hero_id = self._hero_id(plan, assets)
         def mutate(action, stage, **kw):
             return self.media.hero_mutation.execute(HeroMutationCommand(action=action,
                 context=self._context(ctx, product, [hero_id, stage]), mutation_id='pdh-'+fingerprint([hero_id, stage]),
@@ -122,7 +151,7 @@ class ParisDerivedMediaService:
         except NotFoundError:
             source_name = ''.join(c if c.isalnum() or c in '-_' else '-' for c in original.version_name)
             mutate(HeroMutationAction.CLONE_DRAFT, 'clone', source_version_id=original.hero_version_id,
-                   version_name=('Paris换背景-商品像素保留-' if self.profile == 'paris-background-v1' else 'Paris扩图-原像素保留-')+source_name[:30])
+                   version_name=('Paris换背景-商品像素保留-' if self.profile in ('paris-background-v1','paris-background-v2') else 'Paris扩图-原像素保留-')+source_name[:30])
             hero = self.media.hero_query.get(product, hero_id, ctx)
         if hero.status.value == 'draft':
             workspace = self.media.workspace_query.query(product, ctx)
@@ -152,7 +181,9 @@ class ParisDerivedMediaService:
 
     @staticmethod
     def _validate_package(plan, source, listing):
-        member = plan.members[0]
+        member = next((m for m in plan.members if m.internal_sku == listing.members[0].internal_sku), None)
+        if member is None:
+            raise ConflictError('the listing SKU is not present in the frozen plan')
         if member.units_per_sale == 1:
             return
         from decimal import Decimal, InvalidOperation
@@ -183,16 +214,13 @@ class ParisDerivedMediaService:
                 or listing.source_revision_id != source.source_revision_id):
             raise ConflictError('the original publish identity changed')
         self._validate_package(plan, source, listing)
-        hero_id = self._hero_id(plan)
+        _, assets = self._assets_for_listing(plan, listing)
+        hero_id = self._hero_id(plan, assets)
         hero = self.media.hero_query.get(plan.product_key, hero_id, ctx)
         if hero.status.value != 'ready':
             raise InvalidStateError('the Paris derivative hero must first be ready')
         source_hero = self.media.hero_query.get(plan.product_key, plan.hero_version_refs[0], ctx)
         gallery = self.media.gallery_query.list(plan.product_key, ctx)
-        selected, _ = self.channel.media.reference_inputs(plan)
-        assets = sorted(selected.assets, key=lambda a:(a.role.value != 'hero', a.ordinal))
-        if len(listing.members) != 1 or not 2 <= len(assets) <= 10:
-            raise InvalidStateError('replacement requires two to ten images for one exact SKU')
         if manual_recovery_reason is not None and (not recovery_submission_id or recover_preflight_conflict):
             raise InvalidStateError('Manual recovery requires a source and cannot combine recovery modes')
         if accept_delayed_effects and manual_recovery_reason is None:
@@ -253,10 +281,10 @@ class ParisDerivedMediaService:
             crop = self.renderer.crop_evidence(asset.sha256) if hasattr(self.renderer, 'crop_evidence') else None
             if crop is not None:
                 rows[-1]['source_crop'] = crop
-            if self.profile == 'paris-background-v1':
+            if self.profile in ('paris-background-v1','paris-background-v2'):
                 evidence = self.renderer.foreground_evidence(asset.sha256)
-                if asset.role.value == 'hero' and evidence is None:
-                    raise InvalidStateError('background profile requires explicit hero pixel protection')
+                if (self.profile == 'paris-background-v2' or asset.role.value == 'hero') and evidence is None:
+                    raise InvalidStateError('background profile requires explicit pixel protection for selected media')
                 if evidence is not None:
                     rows[-1]['foreground_preservation'] = evidence
         live=self.channel.live.query(account,listing)

@@ -6701,7 +6701,8 @@ class SQLiteChannelStore:
                     (source.submission_id,),
                 ).fetchall()
                 source_jobs_complete = bool(source_jobs) and all(row['status'] == JobStatus.SUCCEEDED.value for row in source_jobs)
-                if schema == 'paris.derived_media_replace.v1' and source.resubmits_submission_id is not None:
+                if schema in ('paris.derived_media_replace.v1', 'paris.review_resubmit.v1',
+                              'paris.public_review_resubmit.v1') and source.resubmits_submission_id is not None:
                     from commerce_ops.application.channel.manual_publish_retry import completed_manual_retry_jobs
                     source_jobs_complete = completed_manual_retry_jobs(tuple(_load_job(conn,row['job_id']) for row in source_jobs))
                 if not source_jobs_complete:
@@ -6747,7 +6748,8 @@ class SQLiteChannelStore:
                 elif recovery:
                     raise _conflict('paris_derived_recovery_source_missing')
                 approved_prior = source.submission_id
-                if schema == 'paris.derived_media_replace.v1' and source.resubmits_submission_id is not None:
+                if schema in ('paris.derived_media_replace.v1', 'paris.review_resubmit.v1',
+                              'paris.public_review_resubmit.v1') and source.resubmits_submission_id is not None:
                     from .paris_derived_evidence import validate_completed_publish_recovery
                     approved_prior = validate_completed_publish_recovery(conn, source)
                 if schema in ('paris.public_media_recovery.v1', 'paris.public_media_validation_recovery.v1'):

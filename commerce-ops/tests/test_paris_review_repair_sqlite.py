@@ -133,3 +133,28 @@ def test_repair_claim_refuses_another_unsettled_listing_submission(tmp_path):
     assert error.value.details["reason"] == "paris_review_repair_listing_has_unsettled_submission"
     assert len(store.list_submissions_for_listing(_ACCOUNT, listing.listing_key)) == 2
     assert audit.list(limit=20) == []
+
+
+def test_sqlite_review_claim_accepts_proven_completed_manual_publish_recovery(tmp_path):
+    from test_manual_publish_retry import (
+        _prepare_paris_source, _service as retry_service, _confirm as confirm_retry,
+    )
+    db, store, gate, ambiguous = _prepare_paris_source(
+        str(tmp_path / 'manual-recovery-review.sqlite'), needs_review=True)
+    recovered = confirm_retry(retry_service(store, gate), ambiguous, key='review-source-retry')
+    recovery_id = recovered['submission']['submission_id']
+    worker = ChannelWorker(store=store, adapters={ch.Channel.PARIS: AdapterHarness()},
+        availability=SqliteAvailabilityPort(db), write_gate=gate, clock=_MonotonicClock(3000))
+    assert worker.run_once() is True
+    source = store.get_submission(recovery_id)
+    assert source.status is ch.SubmissionStatus.SUCCEEDED
+    from commerce_ops.application.channel.paris_derived_media import _source_submission
+    assert _source_submission(store, recovery_id)[0] == source
+    repair = ParisReviewRepairService(store=store, gateway=Gateway(), write_gate=gate,
+        audit_repository=SQLiteAuditEventRepository(db))
+    assert repair.preview(_admin('review-from-recovery'), publish_submission_id=recovery_id)['publish_submission_id'] == recovery_id
+    result = repair.confirm(_admin('review-from-recovery'), publish_submission_id=recovery_id,
+        expected_remote_fingerprint='a'*64, reason='synthetic operator confirmation')
+    claim = store.get_submission(result['submission']['submission_id'])
+    assert claim.resubmits_submission_id == recovery_id
+    assert claim.status is ch.SubmissionStatus.QUEUED

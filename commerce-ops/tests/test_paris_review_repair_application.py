@@ -137,6 +137,36 @@ def test_preview_uses_only_bound_successful_source_and_returns_safe_facts():
     assert gateway.calls[0][2] is store.source.payload
 
 
+def test_preview_accepts_only_a_proven_completed_manual_publish_recovery():
+    from dataclasses import replace
+    from commerce_ops.application.channel.attempts import AttemptOutcome, UncertainReason
+    from commerce_ops.application.channel.manual_publish_retry import ManualPublishRetryService
+    store, gateway = Store(), Gateway()
+    parent = replace(store.source, status=__import__('commerce_ops.application.channel.submissions', fromlist=['SubmissionStatus']).SubmissionStatus.NEEDS_REVIEW,
+        needs_review_reason='synthetic ambiguous publish',
+        attempts=(replace(store.source.attempts[-1], outcome=AttemptOutcome.UNKNOWN,
+                          uncertain_reason=UncertainReason.RESPONSE_PARSE_FAILED),))
+    retry_key = 'approved-retry-key'
+    retry_id = ManualPublishRetryService._retry_id(parent.submission_id, store.source.created_by, retry_key)
+    child = replace(store.source,
+        submission_id=retry_id,
+        attempts=tuple(replace(a, submission_id=retry_id) for a in store.source.attempts),
+        resubmits_submission_id=parent.submission_id, idempotency_key=retry_key)
+    store.source, store.parent = child, parent
+    get_submission = store.get_submission
+    store.get_submission = lambda sid: parent if sid == parent.submission_id else get_submission(sid)
+    service = ParisReviewRepairService(store=store, gateway=gateway, write_gate=AllowWriteGate(), audit_repository=object())
+    assert service.preview(_context(), publish_submission_id=child.submission_id)['publish_submission_id'] == child.submission_id
+    forged = replace(child, submission_id='forged-retry', idempotency_key='forged',
+                     attempts=tuple(replace(a, submission_id='forged-retry') for a in child.attempts))
+    store.source = forged
+    with pytest.raises(InvalidStateError) as error:
+        service.preview(_context(), publish_submission_id=forged.submission_id)
+    assert 'completed manual publish recovery binding is invalid' in str(error.value)
+
+
+
+
 def test_confirm_fails_closed_until_bff_full_context_is_verified():
     store, gateway = Store(), Gateway(repair_supported=False)
     service = ParisReviewRepairService(store=store, gateway=gateway, write_gate=AllowWriteGate(), audit_repository=object())

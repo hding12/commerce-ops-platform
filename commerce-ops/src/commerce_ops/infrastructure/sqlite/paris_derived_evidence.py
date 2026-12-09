@@ -42,7 +42,7 @@ def validate_derived_media_claim(conn, envelope, source, listing):
         raise InvalidStateError("paris_derived_media_payload_invalid")
     rows = envelope.get("rows")
     if (not isinstance(rows, list) or not 2 <= len(rows) <= 10
-            or envelope.get("profile") not in ("paris-outpaint-v1", "paris-background-v1")
+            or envelope.get("profile") not in ("paris-outpaint-v1", "paris-outpaint-v2", "paris-background-v1", "paris-background-v2")
             or not isinstance(envelope.get("expected_remote_fingerprint"), str)
             or not _SHA.fullmatch(envelope["expected_remote_fingerprint"])):
         raise InvalidStateError("paris_derived_media_rows_invalid")
@@ -54,8 +54,11 @@ def validate_derived_media_claim(conn, envelope, source, listing):
             or envelope.get("product_key") != plan.product_key
             or envelope.get("source_hero_version_id") not in plan.hero_version_refs):
         _conflict("paris_derived_media_source_binding_changed")
-    if len(listing.members) != 1 or len(plan.members) != 1:
+    if len(listing.members) != 1:
         _conflict("paris_derived_media_requires_single_sku")
+    plan_members = [m for m in plan.members if m.internal_sku == listing.members[0].internal_sku]
+    if len(plan_members) != 1:
+        _conflict("paris_derived_media_sku_binding_changed")
     sid, origin = envelope.get("submission_id"), envelope.get("delivery_origin")
     if not isinstance(sid, str) or not re.fullmatch(r"dmr-[0-9a-f]{24}", sid) or not isinstance(origin, str):
         _conflict("paris_derived_media_delivery_invalid")
@@ -125,10 +128,15 @@ def validate_derived_media_claim(conn, envelope, source, listing):
             " JOIN media_asset_facts maf USING(sha256) WHERE pga.product_key=? AND pga.sha256=?",
             (plan.product_key, target),
         ).fetchone()
-        if (src_gallery is None or gallery is None or src_gallery['width'] < 1000
+        small_source_profile = envelope['profile'] in ('paris-outpaint-v2','paris-background-v2')
+        min_source_width = 800 if small_source_profile else 1000
+        output_width = max(1000,src_gallery['width']) if src_gallery and small_source_profile else (src_gallery['width'] if src_gallery else 0)
+        expected_output = ((output_width,(output_width*7+4)//5) if small_source_profile
+                           else (src_gallery['width'],(src_gallery['width']*7+4)//5) if src_gallery else None)
+        if (src_gallery is None or gallery is None or src_gallery['width'] < min_source_width
                 or src_gallery['width'] != src_gallery['height']
                 or (gallery['basename'],gallery['image_format'],gallery['width'],gallery['height']) !=
-                   (f"{envelope['profile']}-{src}.png",'png',src_gallery['width'],(src_gallery['width']*7+4)//5)
+                   (f"{envelope['profile']}-{src}.png",'png',*expected_output)
                 or type(row.get('width')) is not int or type(row.get('height')) is not int
                 or (row['width'],row['height']) != (gallery['width'],gallery['height'])):
             _conflict("paris_derived_media_gallery_facts_changed")
@@ -136,12 +144,14 @@ def validate_derived_media_claim(conn, envelope, source, listing):
         if foreground is not None:
             from commerce_ops.application.channel.paris_foreground import validate_foreground
             try:
-                if envelope['profile'] != 'paris-background-v1' or row.get('source_crop') is not None:
+                if envelope['profile'] not in ('paris-background-v1','paris-background-v2') or row.get('source_crop') is not None:
                     raise ValueError
-                validate_foreground(foreground,src_gallery['width'],src_gallery['height'],target)
+                validate_foreground(foreground,src_gallery['width'],src_gallery['height'],target,profile=envelope['profile'])
             except (ValueError,TypeError,KeyError):
                 _conflict('paris_foreground_evidence_invalid')
         if envelope['profile'] == 'paris-background-v1' and row['role'] == 'hero' and foreground is None:
+            _conflict('paris_foreground_evidence_missing')
+        if envelope['profile'] == 'paris-background-v2' and foreground is None:
             _conflict('paris_foreground_evidence_missing')
         crop = row.get('source_crop')
         if crop is not None and (not isinstance(crop, dict) or set(crop) != {'retain_height','reason'}

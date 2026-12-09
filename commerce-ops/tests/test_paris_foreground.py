@@ -22,6 +22,54 @@ def test_background_accepts_only_bound_lossless_foreground():
     assert r.profile=='paris-background-v1' and r.verify(a,b)==(1000,1400)
     with pytest.raises(InvalidStateError):PreparedParisOutpaintRenderer().verify(a,b)
 
+
+def test_background_v2_accepts_reviewed_shifted_800px_view_without_resizing():
+    source=Image.new('RGBA',(800,800),(210,20,30,255))
+    polygon=[[200,200],[600,200],[600,600],[200,600]]
+    target=Image.new('RGBA',(1000,1400),(10,200,30,255))
+    mask=Image.new('L',source.size);ImageDraw.Draw(mask).polygon([tuple(p) for p in polygon],fill=255)
+    target.paste(source,(-100,100),mask)
+    a,b=png(source),png(target)
+    evidence={'polygon':polygon,'offset':[-100,100],'derived_sha256':hashlib.sha256(b).hexdigest()}
+    renderer=PreparedParisOutpaintRenderer(profile='paris-background-v2',
+        approved_foregrounds={hashlib.sha256(a).hexdigest():evidence})
+    assert renderer.profile=='paris-background-v2'
+    assert renderer.verify(a,b)==(1000,1400)
+
+
+def test_background_v2_grows_canvas_for_1254px_source_without_resizing_product():
+    source=Image.new('RGBA',(1254,1254),(210,20,30,255))
+    polygon=[[200,200],[1000,200],[1000,1000],[200,1000]]
+    target=Image.new('RGBA',(1254,1756),(10,200,30,255))
+    mask=Image.new('L',source.size);ImageDraw.Draw(mask).polygon([tuple(p) for p in polygon],fill=255)
+    target.paste(source,(0,100),mask)
+    a,b=png(source),png(target)
+    evidence={'polygon':polygon,'offset':[0,100],'derived_sha256':hashlib.sha256(b).hexdigest()}
+    renderer=PreparedParisOutpaintRenderer(profile='paris-background-v2',
+        approved_foregrounds={hashlib.sha256(a).hexdigest():evidence})
+    assert renderer.verify(a,b)==(1254,1756)
+
+
+@pytest.mark.parametrize('change',['too_small','outside_canvas','too_many_points','missing'])
+def test_background_v2_rejects_invalid_selection_evidence(change):
+    source=Image.new('RGBA',(800,800),(210,20,30,255));polygon=[[100,100],[500,100],[500,500],[100,500]]
+    target=Image.new('RGBA',(1000,1400),(10,200,30,255));mask=Image.new('L',source.size)
+    ImageDraw.Draw(mask).polygon([tuple(p) for p in polygon],fill=255);target.paste(source,(100,100),mask)
+    a,b=png(source),png(target)
+    evidence={'polygon':polygon,'offset':[100,100],'derived_sha256':hashlib.sha256(b).hexdigest()}
+    if change=='too_small':evidence['polygon']=[[100,100],[200,100],[200,200],[100,200]]
+    if change=='outside_canvas':evidence['offset']=[600,100]
+    if change=='too_many_points':evidence['polygon']=[[100+(i%2),100+i] for i in range(129)]
+    approvals={} if change=='missing' else {hashlib.sha256(a).hexdigest():evidence}
+    with pytest.raises(InvalidStateError):
+        PreparedParisOutpaintRenderer(profile='paris-background-v2',approved_foregrounds=approvals).verify(a,b)
+
+
+def test_background_profile_choice_is_not_overridden_by_evidence():
+    a,b,e=fixture();approvals={hashlib.sha256(a).hexdigest():e}
+    with pytest.raises(InvalidStateError):
+        PreparedParisOutpaintRenderer(profile='paris-outpaint-v1',approved_foregrounds=approvals)
+
 @pytest.mark.parametrize('change',['pixel','alpha','offset','small','target','outside'])
 def test_background_rejects_corruption_even_with_refreshed_file_hash(change):
     a,b,e=fixture();im=Image.open(BytesIO(b)).convert('RGBA')

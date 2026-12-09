@@ -56,7 +56,7 @@ class PublicDerivedMediaService:
             if (sub.payload.payload_schema_version != _SCHEMA
                     or not isinstance(env, dict) or env.get("submission_id") != submission_id
                     or env.get("publish_submission_id") != source.submission_id
-                    or env.get("profile") not in (_PROFILE, "paris-background-v1") or not isinstance(env.get("product_key"), str) or not env.get("product_key")
+                    or env.get("profile") not in (_PROFILE, "paris-outpaint-v2", "paris-background-v1", "paris-background-v2") or not isinstance(env.get("product_key"), str) or not env.get("product_key")
                     or env.get("external_listing_id") is None
                     or env.get("hero_version_id") is None):
                 raise _not_found()

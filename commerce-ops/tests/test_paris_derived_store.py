@@ -42,8 +42,10 @@ def _case(tmp_path, kind, *, wrong_binding=None, setup=None, profile="paris-outp
         gallery=SQLiteProductGalleryRepository(db);heroes=SQLiteHeroVersionRepository(db)
         # Real identities are distinct: plan variant_key versus immutable Hero variant_id.
         variant_id='var-'+member.internal_sku
-        for sha,basename,width,height in [('a'*64,'source-a.png',1254,1254),('b'*64,'source-b.png',1254,1254),
-                ('c'*64,profile+'-'+('a'*64)+'.png',1254,1756),('d'*64,profile+'-'+('b'*64)+'.png',1254,1756)]:
+        source_width = 800 if profile in ('paris-outpaint-v2','paris-background-v2') else 1254
+        target_width,target_height = (1000,1400) if profile in ('paris-outpaint-v2','paris-background-v2') else (1254,1756)
+        for sha,basename,width,height in [('a'*64,'source-a.png',source_width,source_width),('b'*64,'source-b.png',source_width,source_width),
+                ('c'*64,profile+'-'+('a'*64)+'.png',target_width,target_height),('d'*64,profile+'-'+('b'*64)+'.png',target_width,target_height)]:
             gallery.register(ProductGalleryAsset(product_key=plan.product_key,sha256=sha,basename=basename,
                 image_format='png' if basename.endswith('.png') else 'png',width=width,height=height,byte_size=1000,
                 created_by='admin:test',created_at=now))
@@ -58,7 +60,7 @@ def _case(tmp_path, kind, *, wrong_binding=None, setup=None, profile="paris-outp
         origin='https://example.test';rows=[]
         for i,(src,target) in enumerate([('a'*64,'c'*64),('b'*64,'d'*64)],1):
             rows.append(dict(source_sha256=src,sha256=target,internal_sku=member.internal_sku,position=i,
-                role='hero' if i==1 else 'detail',width=1254,height=1756,public_url=f'{origin}/public/channel-media/{sid}/{target}.png'))
+                role='hero' if i==1 else 'detail',width=target_width,height=target_height,public_url=f'{origin}/public/channel-media/{sid}/{target}.png'))
         base={'product':{'name':'Synthetic','sellerSku':'seller-parent','category':'cat','familyId':'fam','attributes':[]},
               'variants':[{'skuSeller':member.effective_seller_sku,'status':'DISABLED','attributes':[],'medias':[]}]}
         doc=deepcopy(base);doc['variants'][0]['medias']=[{'position':r['position'],'src':r['public_url'],'name':r['sha256']+'.png'} for r in rows]
@@ -68,6 +70,9 @@ def _case(tmp_path, kind, *, wrong_binding=None, setup=None, profile="paris-outp
         schema='paris.derived_media_replace.v1';method=store.create_paris_derived_media_step
     if kind == 'derived' and profile == 'paris-background-v1':
         env['rows'][0]['foreground_preservation']={'polygon':[[100,100],[1100,100],[1100,1100],[100,1100]],'offset':[0,100],'derived_sha256':'c'*64}
+    if kind == 'derived' and profile == 'paris-background-v2':
+        for row in env['rows']:
+            row['foreground_preservation']={'polygon':[[100,100],[500,100],[500,500],[100,500]],'offset':[100,100],'derived_sha256':row['sha256']}
     env['preview_fingerprint']=_fingerprint(env)
     ctx=_admin('claim-'+kind)
     sub=Submission(submission_id=sid,channel=Channel.PARIS,channel_account_key=source.channel_account_key,
@@ -88,6 +93,20 @@ def test_real_claim_success_replay_and_actor_binding(tmp_path,kind):
     assert len(audit.list(limit=20))==1
     assert method(sub,job,event,ctx,Gate()) is False
     with pytest.raises(ConflictError):method(sub,job,event,replace(ctx,actor='other-admin'),Gate())
+
+
+def test_sqlite_claim_accepts_explicit_v2_foreground_proof_for_each_image(tmp_path):
+    db,store,audit,method,sub,job,event,ctx,_=_case(tmp_path,'derived',profile='paris-background-v2')
+    assert method(sub,job,event,ctx,Gate()) is True
+    assert store.get_submission(sub.submission_id)==sub
+    assert len(audit.list(limit=20))==1
+
+
+def test_sqlite_claim_accepts_800px_outpaint_v2_profile(tmp_path):
+    db,store,audit,method,sub,job,event,ctx,_=_case(tmp_path,'derived',profile='paris-outpaint-v2')
+    assert method(sub,job,event,ctx,Gate()) is True
+    assert store.get_submission(sub.submission_id)==sub
+    assert len(audit.list(limit=20))==1
     with pytest.raises(ConflictError):method(sub,job,event,replace(ctx,idempotency_key='different'),Gate())
     second=replace(sub,submission_id=sub.submission_id+'x')
     second_job=replace(job,job_id=second.submission_id+'.job.1',submission_id=second.submission_id)

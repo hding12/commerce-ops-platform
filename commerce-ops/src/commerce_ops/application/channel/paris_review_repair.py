@@ -92,7 +92,8 @@ class ParisReviewRepairService:
     def preview(self, context: object, *, publish_submission_id: object,
                 refresh_media: bool = False) -> Mapping[str, Any]:
         _require_admin_cli(context)
-        source, account, listing, _ = _source_submission(self._store, publish_submission_id)
+        source, account, listing, _ = _source_submission(
+            self._store, publish_submission_id, allow_completed_manual_retry=True)
         snapshot = self._snapshot(account, listing, source.payload)
         result = {"channel_account_key": source.channel_account_key, "listing_key": listing.listing_key,
                 "external_listing_id": listing.external_listing_id, "publish_submission_id": source.submission_id,
@@ -117,7 +118,8 @@ class ParisReviewRepairService:
             raise InvalidArgumentError("an idempotency key is required", details={"field": "idempotency_key", "reason": "required"})
         if not isinstance(reason, str) or not reason.strip():
             raise InvalidArgumentError("a confirmation reason is required", details={"field": "reason", "reason": "required"})
-        source, account, listing, _ = _source_submission(self._store, publish_submission_id)
+        source, account, listing, _ = _source_submission(
+            self._store, publish_submission_id, allow_completed_manual_retry=True)
         # The durable claim wins over fresh remote state on an idempotent retry. This
         # prevents a lost CLI response from creating a second PATCH after status changed.
         existing_repairs = [s for s in self._store.list_submissions_for_listing(source.channel_account_key, source.listing_key)

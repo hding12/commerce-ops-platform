@@ -153,9 +153,12 @@ class PlanPublicMediaReferences:
         gallery = {a.sha256:a for a in self._gallery.list(plan.product_key, ctx)}
         # Selecting a ready Paris outpaint hero explicitly selects that rendition
         # profile for its accompanying detail images. Original revisions stay intact.
-        prefix = 'paris-outpaint-v1-'
         heroes = [gallery.get(a.sha256) for a in selection.assets if getattr(getattr(a, 'role', None), 'value', None) == 'hero']
-        use_derivatives = bool(heroes) and all(h and getattr(h, 'basename', '').startswith(prefix) for h in heroes)
+        prefixes = {profile: f'{profile}-' for profile in ('paris-outpaint-v1', 'paris-outpaint-v2', 'paris-background-v1', 'paris-background-v2')}
+        selected_profiles = {profile for profile,prefix in prefixes.items()
+                             if heroes and all(h and getattr(h, 'basename', '').startswith(prefix) for h in heroes)}
+        use_derivatives = len(selected_profiles) == 1
+        prefix = prefixes[next(iter(selected_profiles))] if use_derivatives else None
         refs = {}
         for asset in selection.assets:
             if asset.sha256 in refs:
