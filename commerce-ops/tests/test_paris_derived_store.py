@@ -15,12 +15,12 @@ from commerce_ops.infrastructure.sqlite.paris_derived_evidence import _fingerpri
 from test_paris_review_repair_sqlite import _admin, _prepare, Gate
 
 
-def _case(tmp_path, kind, *, wrong_binding=None, setup=None, profile="paris-outpaint-v1", group_only=False, duplicate_group=False, frozen_hero="a"*64):
+def _case(tmp_path, kind, *, wrong_binding=None, setup=None, profile="paris-outpaint-v1", group_only=False, group_side=None, duplicate_group=False, frozen_hero="a"*64):
     import test_paris_review_repair_sqlite as fixture
     make_member=fixture.make_member
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(fixture,'make_member',lambda sku,**kw:replace(make_member(sku,**kw),variant_key='vk-'+sku))
-        if group_only:
+        if group_only or group_side:
             original_confirm = fixture.per_sku_confirm_scenario
             def with_public_hero(*args, **kwargs):
                 kwargs['docs'] = {sku: {**doc, 'variants': [{'skuSeller': sku, 'medias': [
@@ -61,16 +61,17 @@ def _case(tmp_path, kind, *, wrong_binding=None, setup=None, profile="paris-outp
         for hero_id,sha in [(plan.hero_version_refs[0],'a'*64),('paris-derived','c'*64)]:
             mid='hero-'+hero_id;_seed_mutation(db,mid)
             side='source' if hero_id==plan.hero_version_refs[0] else 'derived'
+            use_group = group_only or group_side == side
             binding_id='other-immutable-id' if side==wrong_binding else variant_id
             draft=HeroVersion(hero_version_id=hero_id,product_key=plan.product_key,version_name=hero_id,
                 created_by='admin:test',created_at=now,
-                bindings=() if group_only else (HeroVersionBinding(variant_id=binding_id,sha256=sha),),
+                bindings=() if use_group else (HeroVersionBinding(variant_id=binding_id,sha256=sha),),
                 group_bindings=((HeroGroupBinding(media_group_id=group_id,sha256=sha),) +
-                    ((HeroGroupBinding(media_group_id='mg-'+'2'*64,sha256=sha),) if duplicate_group else ())) if group_only else ())
+                    ((HeroGroupBinding(media_group_id='mg-'+'2'*64,sha256=sha),) if duplicate_group else ())) if use_group else ())
             heroes.create_draft(draft,source_mutation_id=mid)
-            resolved = replace(draft, bindings=draft.resolved_bindings({variant_id:group_id})) if group_only else draft
-            promoted = resolved.promote(active_variant_ids=[variant_id if group_only else binding_id],at=now+timedelta(seconds=1))
-            if group_only:
+            resolved = replace(draft, bindings=draft.resolved_bindings({variant_id:group_id})) if use_group else draft
+            promoted = resolved.promote(active_variant_ids=[variant_id if use_group else binding_id],at=now+timedelta(seconds=1))
+            if use_group:
                 promoted = replace(promoted,bindings=())
             heroes.save(draft,promoted)
         origin='https://example.test';rows=[]
@@ -89,7 +90,7 @@ def _case(tmp_path, kind, *, wrong_binding=None, setup=None, profile="paris-outp
     if kind == 'derived' and profile == 'paris-background-v2':
         for row in env['rows']:
             row['foreground_preservation']={'polygon':[[100,100],[500,100],[500,500],[100,500]],'offset':[100,100],'derived_sha256':row['sha256']}
-    if kind == 'derived' and group_only:
+    if kind == 'derived' and (group_only or group_side):
         env['rows'][0]['source_media_group_id']='mg-'+'1'*64
     env['preview_fingerprint']=_fingerprint(env)
     ctx=_admin('claim-'+kind)
@@ -472,3 +473,22 @@ def test_group_claim_rejects_hero_not_from_frozen_sku_publish(tmp_path):
     with pytest.raises(ConflictError,match='source_group_binding_changed'):
         method(sub,job,event,ctx,Gate())
     assert store.get_submission(sub.submission_id) is None
+
+
+@pytest.mark.parametrize("group_side", ["source", "derived"])
+def test_claim_accepts_mixed_legacy_variant_and_shared_group_heroes(tmp_path, group_side):
+    db,store,audit,method,sub,job,event,ctx,env=_case(tmp_path,"derived",group_side=group_side)
+    assert method(sub,job,event,ctx,Gate()) is True
+    assert store.get_submission(sub.submission_id)==sub
+    assert len(audit.list(limit=20))==1
+
+@pytest.mark.parametrize("group_side", ["source", "derived"])
+@pytest.mark.parametrize("bad", ["wrong_variant", "duplicate_group", "wrong_frozen_hero"])
+def test_mixed_binding_claim_preserves_sku_and_unique_group_proof(tmp_path, group_side,bad):
+    kwargs={"group_side":group_side}
+    if bad=="wrong_variant":kwargs["wrong_binding"]="derived" if group_side=="source" else "source"
+    if bad=="duplicate_group":kwargs["duplicate_group"]=True
+    if bad=="wrong_frozen_hero":kwargs["frozen_hero"]="f"*64
+    db,store,audit,method,sub,job,event,ctx,env=_case(tmp_path,"derived",**kwargs)
+    with pytest.raises(ConflictError):method(sub,job,event,ctx,Gate())
+    assert store.get_submission(sub.submission_id) is None and not audit.list(limit=20)

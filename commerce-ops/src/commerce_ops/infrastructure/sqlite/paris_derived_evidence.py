@@ -181,9 +181,16 @@ def validate_derived_media_claim(conn, envelope, source, listing):
                     and url.path.rsplit('/',1)[-1].split('.')[0] == src)
             except (KeyError, TypeError, ValueError, IndexError):
                 source_hero_matches = False
+        # A clone of a legacy variant-bound Hero is stored by the current
+        # shared-colour mutation as group bindings. Validate each side against
+        # its actual representation; keep the frozen SKU image and uniqueness
+        # proof when either side uses a group.
+        source_matches = (source_bindings.get(variant_ids[sku]) == src
+                          or [g for g,h in source_groups.items() if h == src] == [proof_group])
+        target_matches = (derived_bindings.get(variant_ids[sku]) == target
+                          or [g for g,h in derived_groups.items() if h == target] == [proof_group])
         group_matches = (isinstance(proof_group,str) and source_hero_matches
-                         and [g for g,h in source_groups.items() if h == src] == [proof_group]
-                         and derived_groups.get(proof_group)==target)
+                         and source_matches and target_matches)
         direct_matches = (source_bindings.get(variant_ids[sku]) == src and derived_bindings.get(variant_ids[sku]) == target)
         if proof_group is not None and not group_matches and not direct_matches:
             _conflict('paris_derived_media_source_group_binding_changed')
