@@ -87,6 +87,43 @@ def _fingerprint(plan: ListingPlan, rows: Sequence[Submission],
     return hashlib.sha256(canonical_json_bytes(document)).hexdigest()
 
 
+def _reconcile_prefix(row: Submission) -> Submission | None:
+    """Undo exactly one trailing read-only UNKNOWN reconcile for hash comparison."""
+    if (row.status is not SubmissionStatus.NEEDS_REVIEW or len(row.attempts) < 2
+            or row.attempts[-1].kind is not AttemptKind.RECONCILE
+            or row.attempts[-1].outcome is not AttemptOutcome.UNKNOWN):
+        return None
+    previous = row.attempts[:-1]
+    if (previous[-1].kind is not AttemptKind.SEND
+            or previous[-1].outcome is not AttemptOutcome.FAILED):
+        return None
+    return replace(row, status=SubmissionStatus.FAILED, attempts=previous,
+                   updated_at=previous[-1].finished_at, needs_review_reason=None)
+
+
+def _source_binding_matches(plan: ListingPlan, rows: Sequence[Submission],
+                            listings: Sequence[Any], selected_ids: Sequence[str],
+                            original: str, *, context: object) -> bool:
+    """Keep the immutable binding; prove only one appended read-only reconcile."""
+    if _fingerprint(plan, rows, listings, selected_ids) == original:
+        return True
+    if (not isinstance(context, ExecutionContext) or context.source is not Source.CLI
+            or context.actor.startswith("machine:") or not context.has_capability(Capability.ADMIN)):
+        return False
+    selected = set(selected_ids)
+    chosen = [row for row in rows if row.submission_id in selected]
+    if len(chosen) != len(selected) or not selected:
+        return False
+    keys = {row.listing_key for row in chosen}
+    if any(row.external_listing_id for row in listings if row.listing_key in keys):
+        return False
+    prefixes = {row.submission_id: _reconcile_prefix(row) for row in chosen}
+    if any(row is None for row in prefixes.values()):
+        return False
+    historical = tuple(prefixes.get(row.submission_id, row) for row in rows)
+    return _fingerprint(plan, historical, listings, selected_ids) == original
+
+
 def _latest_send(row: Submission) -> Any | None:
     return next((a for a in reversed(row.attempts) if a.kind.value == "send"), None)
 
@@ -252,6 +289,9 @@ class ParisPublishRecoveryService:
         listings = tuple(self._store.list_listings_for_plan(source.plan_id))
         selected = tuple(metadata["source_submission_ids"])
         actual = _fingerprint(source, rows, listings, selected)
+        compatible = (child.status is ListingPlanStatus.DRAFT
+                      and not self._store.list_submissions_for_plan(child.plan_id)
+                      and _source_binding_matches(source, rows, listings, selected, expected, context=context))
         selected_rows = [self._store.get_submission(item) for item in selected]
         unknown = [row.submission_id for row in selected_rows if row and _needs_attestation(row)]
         differences = []
@@ -262,8 +302,10 @@ class ParisPublishRecoveryService:
         return {
             "source_plan_id": source.plan_id,
             "source_submission_ids": list(selected),
-            "source_fingerprint": expected,
-            "source_changed_since_draft": actual != expected,
+            "source_fingerprint": actual if compatible else expected,
+            "source_changed_since_draft": actual != expected and not compatible,
+            "source_reconcile_only": actual != expected and compatible,
+            "original_source_fingerprint": expected,
             "differences": differences,
             "units": [{"source_submission_id": row.submission_id,
                        "listing_key": row.listing_key,
@@ -367,7 +409,9 @@ class ParisPublishRecoveryService:
         listings = tuple(self._store.list_listings_for_plan(source.plan_id))
         selected_ids = tuple(metadata["source_submission_ids"])
         actual = _fingerprint(source, rows, listings, selected_ids)
-        if confirmation.get("expected_source_fingerprint") != actual or actual != metadata["source_fingerprint"]:
+        if (confirmation.get("expected_source_fingerprint") != actual
+                or not _source_binding_matches(source, rows, listings, selected_ids,
+                                               str(metadata["source_fingerprint"]), context=ctx)):
             raise ConflictError("the source publish changed after recovery preview",
                                 details={"field": "source_fingerprint", "reason": "source_changed_since_preview"})
         selected = [self._store.get_submission(item) for item in selected_ids]

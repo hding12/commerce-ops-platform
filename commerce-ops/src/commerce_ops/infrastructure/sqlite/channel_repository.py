@@ -7037,7 +7037,7 @@ class SQLiteChannelStore:
     ) -> None:
         """CAS and persist a recovery publish bundle, linkage, and audit atomically."""
         from commerce_ops.application.audit import AuditEvent
-        from commerce_ops.application.channel.paris_publish_recovery import _fingerprint, _needs_attestation
+        from commerce_ops.application.channel.paris_publish_recovery import _fingerprint, _needs_attestation, _source_binding_matches
         from commerce_ops.infrastructure.audit.sqlite_repository import SQLiteAuditEventRepository
 
         if (not isinstance(previous_plan, ListingPlan) or not isinstance(confirmed_plan, ListingPlan)
@@ -7069,9 +7069,11 @@ class SQLiteChannelStore:
                 source = _load_latest_plan_snapshot(conn, source_id)
                 source_rows = tuple(_load_submissions_for_plan(conn, source_id))
                 source_listings = tuple(_load_listings_for_plan(conn, source_id))
-                if (source is None or _fingerprint(source, source_rows, source_listings, selected_ids)
-                        != str(association["source_fingerprint"])
-                        or recovery_confirmation.get("expected_source_fingerprint") != str(association["source_fingerprint"])):
+                if (source is None
+                        or not _source_binding_matches(source, source_rows, source_listings, selected_ids,
+                                                       str(association["source_fingerprint"]), context=context)
+                        or recovery_confirmation.get("expected_source_fingerprint")
+                        != _fingerprint(source, source_rows, source_listings, selected_ids)):
                     raise _conflict("publish_recovery_source_changed")
                 selected = [_load_submission(conn, item) for item in selected_ids]
                 if any(row is None for row in selected):

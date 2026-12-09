@@ -2846,7 +2846,7 @@ class ChannelCommandService:
         if plan.channel.value != "paris" or not isinstance(confirmation, Mapping):
             raise InvalidArgumentError("recovery confirmation is required",
                                        details={"field": "recovery_confirmation", "reason": "required"})
-        from .paris_publish_recovery import _fingerprint
+        from .paris_publish_recovery import _fingerprint, _source_binding_matches
         source = self._store.get_plan(str(metadata.get("source_plan_id", "")))
         if not isinstance(source, ListingPlan):
             raise ConflictError("the source plan is no longer available",
@@ -2855,7 +2855,8 @@ class ChannelCommandService:
         source_listings = tuple(self._store.list_listings_for_plan(source.plan_id))
         source_ids = tuple(metadata.get("source_submission_ids", ()))
         actual = _fingerprint(source, source_rows, source_listings, source_ids)
-        if (actual != metadata.get("source_fingerprint")
+        if (not _source_binding_matches(source, source_rows, source_listings, source_ids,
+                                        str(metadata.get("source_fingerprint")), context=context)
                 or confirmation.get("expected_source_fingerprint") != actual):
             raise ConflictError("the source publish changed after recovery preview",
                                 details={"field": "source_fingerprint", "reason": "source_changed_since_preview"})
@@ -3281,6 +3282,7 @@ class ChannelCommandService:
                 "source_plan_id": recovery_metadata["source_plan_id"],
                 "source_submission_ids": list(recovery_metadata["source_submission_ids"]),
                 "source_fingerprint": recovery_metadata["source_fingerprint"],
+                "confirmed_source_fingerprint": attestation.get("expected_source_fingerprint"),
                 "unknown_submission_ids": list(unknown_ids),
                 "manual_not_found_attested": bool(attestation.get("manual_not_found")),
                 "duplicate_publish_risk_acknowledged": bool(attestation.get("duplicate_risk_acknowledged")),
