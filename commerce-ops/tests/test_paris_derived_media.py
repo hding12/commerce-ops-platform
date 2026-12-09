@@ -142,7 +142,9 @@ def test_v1_prepare_keeps_legacy_single_sku_plan_id_compatibility(monkeypatch):
 
 def test_prepare_validates_publish_recovery_through_existing_parent_proof(monkeypatch):
     import commerce_ops.application.channel.paris_derived_media as module
+    real_wrapper = module._source_submission
     svc, _, _, plan, _ = build(monkeypatch)
+    monkeypatch.setattr(module, '_source_submission', real_wrapper)
     calls = []
     source = SimpleNamespace(submission_id='publish-a', plan_id=plan.plan_id)
     account = SimpleNamespace(channel_account_key='account-a')
@@ -152,7 +154,7 @@ def test_prepare_validates_publish_recovery_through_existing_parent_proof(monkey
         calls.append((submission_id, allow_completed_manual_retry))
         assert allow_completed_manual_retry is True
         return source, account, listing, jobs
-    monkeypatch.setattr(module, '_source_submission', checked)
+    monkeypatch.setattr(module, '_initial_source_submission', checked)
     svc.prepare(ctx(), publish_submission_id='publish-a')
     assert calls == [('publish-a', True)]
 

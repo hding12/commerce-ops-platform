@@ -108,8 +108,7 @@ class ParisDerivedMediaService:
         if (publish_submission_id is None) == (plan_id is None):
             raise InvalidStateError('prepare requires exactly one publish submission or plan id')
         if publish_submission_id is not None:
-            source, _, listing, _ = _source_submission(
-                self.store, publish_submission_id, allow_completed_manual_retry=True)
+            source, _, listing, _ = _source_submission(self.store, publish_submission_id)
             plan = self._plan(ctx, source.plan_id, preparing=True)
             _, assets = self._assets_for_listing(plan, listing)
         else:
