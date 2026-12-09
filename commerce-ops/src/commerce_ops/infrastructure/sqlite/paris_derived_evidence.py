@@ -83,10 +83,14 @@ def validate_derived_media_claim(conn, envelope, source, listing):
     source_hero = envelope.get("source_hero_version_id")
     hero_id = envelope.get("hero_version_id")
     hero_rows = conn.execute(
-        "SELECT hv.hero_version_id,hv.product_key,hv.status,hvb.variant_id,hvb.media_sha256"
-        " FROM hero_versions hv JOIN hero_version_bindings hvb USING(hero_version_id)"
-        " WHERE hv.hero_version_id IN (?,?) ORDER BY hv.hero_version_id,hvb.variant_id",
-        (source_hero, hero_id),
+        "SELECT hv.hero_version_id,hv.product_key,hv.status,'variant' AS binding_kind,"
+        "hvb.variant_id,NULL AS media_group_id,hvb.media_sha256 FROM hero_versions hv "
+        "JOIN hero_version_bindings hvb USING(hero_version_id) WHERE hv.hero_version_id IN (?,?) "
+        "UNION ALL SELECT hv.hero_version_id,hv.product_key,hv.status,'group' AS binding_kind,"
+        "NULL AS variant_id,hcb.media_group_id,hcb.media_sha256 FROM hero_versions hv "
+        "JOIN hero_color_media_bindings hcb USING(hero_version_id) WHERE hv.hero_version_id IN (?,?) "
+        "ORDER BY hero_version_id,binding_kind,variant_id,media_group_id",
+        (source_hero, hero_id, source_hero, hero_id),
     ).fetchall()
     heroes = {}
     for r in hero_rows:
@@ -97,8 +101,10 @@ def validate_derived_media_claim(conn, envelope, source, listing):
             or any(r["status"] not in ("ready", "archived") for r in heroes[source_hero])
             or any(r["status"] != "ready" for r in heroes[hero_id])):
         _conflict("paris_derived_media_hero_binding_changed")
-    source_bindings = {r["variant_id"]: r["media_sha256"] for r in heroes[source_hero]}
-    derived_bindings = {r["variant_id"]: r["media_sha256"] for r in heroes[hero_id]}
+    source_bindings = {r["variant_id"]: r["media_sha256"] for r in heroes[source_hero] if r['binding_kind']=='variant'}
+    derived_bindings = {r["variant_id"]: r["media_sha256"] for r in heroes[hero_id] if r['binding_kind']=='variant'}
+    source_groups = {r["media_group_id"]: r["media_sha256"] for r in heroes[source_hero] if r['binding_kind']=='group'}
+    derived_groups = {r["media_group_id"]: r["media_sha256"] for r in heroes[hero_id] if r['binding_kind']=='group'}
     positions = set()
     source_hashes, target_hashes, hero_roles = set(), set(), []
     if len({r.get("internal_sku") for r in rows if isinstance(r, dict)}) != 1:
@@ -159,9 +165,30 @@ def validate_derived_media_claim(conn, envelope, source, listing):
                 or type(crop.get('retain_height')) is not int
                 or not src_gallery['height']//2 <= crop['retain_height'] < src_gallery['height']):
             _conflict('paris_derived_media_crop_evidence_invalid')
-        if row.get("role") == "hero" and derived_bindings.get(variant_ids[sku]) != target:
+        proof_group = row.get('source_media_group_id')
+        # Group-only claims need a unique stored group AND the exact SKU's
+        # immutable original publish hero. Never infer ownership from any group.
+        source_hero_matches = False
+        if proof_group is not None:
+            try:
+                from commerce_ops.application.channel.public_media_reference import PUBLIC_PUBLISH_PATH
+                original = json.loads(source.payload.payload_bytes)
+                matches = [v for v in original['variants'] if v.get('skuSeller') == bound[sku].effective_seller_sku]
+                medias = [m for m in matches[0]['medias'] if m.get('position') == 1] if len(matches) == 1 else []
+                url = urlsplit(medias[0]['src']) if len(medias) == 1 else None
+                source_hero_matches = bool(url and url.scheme == 'https' and not url.query and not url.fragment
+                    and re.fullmatch(PUBLIC_PUBLISH_PATH, url.path)
+                    and url.path.rsplit('/',1)[-1].split('.')[0] == src)
+            except (KeyError, TypeError, ValueError, IndexError):
+                source_hero_matches = False
+        group_matches = (isinstance(proof_group,str) and source_hero_matches
+                         and [g for g,h in source_groups.items() if h == src] == [proof_group]
+                         and derived_groups.get(proof_group)==target)
+        if proof_group is not None and not group_matches:
+            _conflict('paris_derived_media_source_group_binding_changed')
+        if row.get("role") == "hero" and derived_bindings.get(variant_ids[sku]) != target and not group_matches:
             _conflict("paris_derived_media_hero_binding_changed")
-        if row.get("role") == "hero" and source_bindings.get(variant_ids[sku]) != src:
+        if row.get("role") == "hero" and source_bindings.get(variant_ids[sku]) != src and not group_matches:
             _conflict("paris_derived_media_source_hero_binding_changed")
         if row.get("public_url") != f"{envelope.get('delivery_origin','').rstrip('/')}/public/channel-media/{envelope.get('submission_id')}/{target}.png":
             _conflict("paris_derived_media_delivery_binding_changed")

@@ -19,3 +19,7 @@
 ## 官方依据
 
 2026-12-09 已阅读 Paris 官方拒审说明 `https://ayuda.marketplace.paris.cl/rechazo-de-productos/` 与发布最佳实践 `https://ayuda.marketplace.paris.cl/buenas-practicas-de-publicacion/`：IMV 要求纵版尺寸，IM0 表示无图，IM2 要求至少两张图。已阅读官方 OpenAPI 1.0.11：PATCH 需要完整上下文，未声明幂等保证。因而本修复限定为单 listing 媒体更新，并保留现有 UNKNOWN、claim、审计与人工对账保护；不以超时或 5xx 自动重发。
+
+## 共享颜色主图的确认事务
+
+group-only Hero 通过 `hero_color_media_bindings` 读取。预览仅对存在组绑定的源 Hero 查询正式商品上下文，绑定唯一 SKU/variant 的明确组 ID；确认事务要求该组在源/派生 Hero 的哈希对应、源图哈希只对应唯一组，且该 SKU 的冻结发布载荷 position=1 公开图片 URL 精确包含同一源图哈希。旧无哈希来源不据任意颜色组推断，保留拒绝；原直接 Variant 绑定路径不增加该条件。预览与确认失败均不排队、不向 Paris 发送。

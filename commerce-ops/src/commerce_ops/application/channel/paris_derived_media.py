@@ -89,6 +89,18 @@ class ParisDerivedMediaService:
             raise InvalidStateError('replacement requires two to ten images for the exact listing SKU')
         return members[0], assets
 
+    def _media_group_for_member(self, plan, member, ctx):
+        workspace = self.media.workspace_query.query(plan.product_key, ctx)
+        variants = [variant for style in workspace.styles
+                    if getattr(style.status, 'value', style.status) == 'active'
+                    for variant in style.variants
+                    if getattr(variant.status, 'value', variant.status) == 'active'
+                    and getattr(variant, 'variant_key', None) == member.variant_key
+                    and getattr(variant, 'internal_sku', None) == member.internal_sku]
+        if len(variants) != 1:
+            raise ConflictError('the selected listing variant is not unique in the current Product Revision')
+        return getattr(variants[0], 'media_group_id', None)
+
     def _context(self, ctx, product, stage):
         return replace(ctx, idempotency_key='paris-derive-' + fingerprint([product, self.profile, stage]))
 
@@ -213,12 +225,14 @@ class ParisDerivedMediaService:
                 or listing.source_revision_id != source.source_revision_id):
             raise ConflictError('the original publish identity changed')
         self._validate_package(plan, source, listing)
-        _, assets = self._assets_for_listing(plan, listing)
+        member, assets = self._assets_for_listing(plan, listing)
         hero_id = self._hero_id(plan, assets)
         hero = self.media.hero_query.get(plan.product_key, hero_id, ctx)
         if hero.status.value != 'ready':
             raise InvalidStateError('the Paris derivative hero must first be ready')
         source_hero = self.media.hero_query.get(plan.product_key, plan.hero_version_refs[0], ctx)
+        media_group_id = (self._media_group_for_member(plan, member, ctx)
+                          if getattr(source_hero, 'group_bindings', ()) else None)
         gallery = self.media.gallery_query.list(plan.product_key, ctx)
         if manual_recovery_reason is not None and (not recovery_submission_id or recover_preflight_conflict):
             raise InvalidStateError('Manual recovery requires a source and cannot combine recovery modes')
@@ -277,6 +291,8 @@ class ParisDerivedMediaService:
                 'internal_sku':asset.internal_sku,'role':asset.role.value,'position':position,
                 'width':derived.width,'height':derived.height,
                 'public_url':f'{self.origin}/public/channel-media/{sid}/{derived.sha256}.png'})
+            if asset.role.value == 'hero' and media_group_id is not None:
+                rows[-1]['source_media_group_id'] = media_group_id
             crop = self.renderer.crop_evidence(asset.sha256) if hasattr(self.renderer, 'crop_evidence') else None
             if crop is not None:
                 rows[-1]['source_crop'] = crop

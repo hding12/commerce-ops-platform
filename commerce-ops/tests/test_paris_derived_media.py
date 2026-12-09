@@ -83,6 +83,8 @@ def build(monkeypatch, *, approval="rejected", rows=None, hero_matches=True):
     renderer=lambda content:b"jpeg-"+content
     derived={sha:__import__('hashlib').sha256(renderer(b"synthetic-media-"+sha.encode())).hexdigest() for sha in (source_asset.sha256,detail.sha256)}
     media=Media(original,[])
+    media.workspace_query.query=lambda *_:SimpleNamespace(styles=(SimpleNamespace(status=SimpleNamespace(value='active'),
+        variants=(SimpleNamespace(status=SimpleNamespace(value='active'),variant_key='variant-a',variant_id='variant-id-a',media_group_id=None),)),))
     hero_id='paris-'+module.fingerprint([PROFILE,plan.product_key,plan.hero_version_refs[0]])[:32]
     bindings=(SimpleNamespace(variant_id="variant-id-a",sha256=derived[source_asset.sha256]),) if hero_matches else ()
     media.heroes[hero_id]=media.hero(hero_id,bindings)
