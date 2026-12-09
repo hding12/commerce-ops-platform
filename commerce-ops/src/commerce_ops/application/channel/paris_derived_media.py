@@ -97,6 +97,8 @@ class ParisDerivedMediaService:
                     if getattr(variant.status, 'value', variant.status) == 'active'
                     and getattr(variant, 'variant_key', None) == member.variant_key
                     and getattr(variant, 'internal_sku', None) == member.internal_sku]
+        if not variants:
+            return None  # Legacy immutable variant bindings remain independently verifiable.
         if len(variants) != 1:
             raise ConflictError('the selected listing variant is not unique in the current Product Revision')
         return getattr(variants[0], 'media_group_id', None)
@@ -231,8 +233,8 @@ class ParisDerivedMediaService:
         if hero.status.value != 'ready':
             raise InvalidStateError('the Paris derivative hero must first be ready')
         source_hero = self.media.hero_query.get(plan.product_key, plan.hero_version_refs[0], ctx)
-        media_group_id = (self._media_group_for_member(plan, member, ctx)
-                          if getattr(source_hero, 'group_bindings', ()) else None)
+        # HeroVersionView intentionally exposes resolved variant bindings only.
+        media_group_id = self._media_group_for_member(plan, member, ctx)
         gallery = self.media.gallery_query.list(plan.product_key, ctx)
         if manual_recovery_reason is not None and (not recovery_submission_id or recover_preflight_conflict):
             raise InvalidStateError('Manual recovery requires a source and cannot combine recovery modes')

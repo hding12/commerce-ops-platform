@@ -414,3 +414,11 @@ def test_explicit_manual_preview_binds_risk_and_keeps_source_images(monkeypatch)
     assert p['envelope']['rows'][0]['sha256']==first['envelope']['rows'][0]['sha256']
     result=svc.confirm(ctx(idem='manual'),expected_fingerprint=p['fingerprint'],accept_delayed_effects=True,**kwargs)
     assert not result['replayed'] and len(store.created)==2
+
+
+def test_preview_resolves_group_from_workspace_when_hero_view_omits_group_bindings(monkeypatch):
+    svc, _, _, _, media = build(monkeypatch)
+    media.workspace_query=SimpleNamespace(query=lambda *_:SimpleNamespace(styles=(SimpleNamespace(status='active',variants=(SimpleNamespace(status='active',variant_key='variant-a',internal_sku='sku-a',media_group_id='mg-'+'1'*64),)),)))
+    svc.prepare(ctx(),publish_submission_id='publish-a')
+    result=svc.preview(ctx(),publish_submission_id='publish-a')
+    assert result['envelope']['rows'][0]['source_media_group_id']=='mg-'+'1'*64

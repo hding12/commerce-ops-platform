@@ -184,7 +184,8 @@ def validate_derived_media_claim(conn, envelope, source, listing):
         group_matches = (isinstance(proof_group,str) and source_hero_matches
                          and [g for g,h in source_groups.items() if h == src] == [proof_group]
                          and derived_groups.get(proof_group)==target)
-        if proof_group is not None and not group_matches:
+        direct_matches = (source_bindings.get(variant_ids[sku]) == src and derived_bindings.get(variant_ids[sku]) == target)
+        if proof_group is not None and not group_matches and not direct_matches:
             _conflict('paris_derived_media_source_group_binding_changed')
         if row.get("role") == "hero" and derived_bindings.get(variant_ids[sku]) != target and not group_matches:
             _conflict("paris_derived_media_hero_binding_changed")
