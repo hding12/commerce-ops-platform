@@ -44,6 +44,11 @@ class ParisDirectStockGateway:
         # One account session, and one product GET per distinct parent, for this call only.
         try:
             public = self._public(account)
+            auth_data = _result(public.authenticate())
+            jwt = auth_data.get("jwtPayload") if isinstance(auth_data, dict) else None
+            seller_id = jwt.get("seller_id") if isinstance(jwt, dict) else None
+            if not isinstance(seller_id, str) or not seller_id:
+                raise ValueError("seller identity unavailable")
             products = {}
             for _, row in valid:
                 parent = row.get("item_id")
@@ -51,7 +56,19 @@ class ParisDirectStockGateway:
                     products[parent] = _result(public.get_product(parent))
             for index, row in valid:
                 results[index] = self._read_with(account, row["item_id"], row["variation_id"], public,
-                                                 products.get(row["item_id"]))
+                                                 products.get(row["item_id"]), seller_id=seller_id, defer_stock=True)
+            candidates = {}
+            for index, row in valid:
+                result = results[index]
+                variant = result.get("_variant") if isinstance(result, dict) else None
+                if isinstance(variant, dict) and isinstance(variant.get("official_sku"), str):
+                    candidates.setdefault(variant["official_sku"], []).append(index)
+            if candidates:
+                stock_rows = self._stock_rows_many(public, list(candidates))
+                for sku, indexes in candidates.items():
+                    rows = None if stock_rows is None else stock_rows.get(sku)
+                    for index in indexes:
+                        results[index] = self._finish_stock(account, results[index], rows)
         except Exception:
             for index, row in valid:
                 results[index] = self._unavailable(row)
@@ -93,7 +110,7 @@ class ParisDirectStockGateway:
         except Exception:
             return self._unavailable({"item_id": item_id, "variation_id": variation_id})
 
-    def _read_with(self, account, item_id, variation_id, public, product):
+    def _read_with(self, account, item_id, variation_id, public, product, *, seller_id=None, defer_stock=False):
         out = {"item_id": item_id, "variation_id": variation_id, "quantity": None,
                "can_write": False, "reason": "read_failed", "observed_at": _now(),
                "fingerprint": None, "stock_identity": None, "listing_status": None}
@@ -105,11 +122,12 @@ class ParisDirectStockGateway:
         view = parse_product_view(product)
         if view.get("external_id") != item_id:
             out["reason"] = "item_identity_mismatch"; return out
-        auth_data = _result(public.authenticate())
-        jwt = auth_data.get("jwtPayload") if isinstance(auth_data, dict) else None
-        expected_owner = jwt.get("seller_id") if isinstance(jwt, dict) else None
+        if seller_id is None:
+            auth_data = _result(public.authenticate())
+            jwt = auth_data.get("jwtPayload") if isinstance(auth_data, dict) else None
+            seller_id = jwt.get("seller_id") if isinstance(jwt, dict) else None
         owner = root.get("sellerId")
-        if not isinstance(expected_owner, str) or not expected_owner or owner != expected_owner:
+        if not isinstance(seller_id, str) or not seller_id or owner != seller_id:
             out["reason"] = "account_mismatch"; return out
         variants = view.get("variants")
         if not isinstance(variants, list) or not variation_id:
@@ -122,7 +140,15 @@ class ParisDirectStockGateway:
         seller_sku = variant.get("seller_sku")
         if not isinstance(sku, str) or not _SKU.fullmatch(sku) or not isinstance(seller_sku, str) or not seller_sku:
             out["reason"] = "sku_identity_unavailable"; return out
-        rows = self._stock_rows(public, sku)
+        out.update(_variant=variant, _product_status=view.get("status"))
+        if defer_stock:
+            return out
+        return self._finish_stock(account, out, self._stock_rows(public, sku), sku=sku)
+
+    def _finish_stock(self, account, out, rows, *, sku=None):
+        variant = out.get("_variant") if isinstance(out, dict) else None
+        sku = sku or (variant.get("official_sku") if isinstance(variant, dict) else None)
+        seller_sku = variant.get("seller_sku") if isinstance(variant, dict) else None
         if rows is None:
             out["reason"] = "read_failed"; return out
         if len(rows) != 1:
@@ -143,12 +169,12 @@ class ParisDirectStockGateway:
         warehouse = stock.get("warehouseName")
         if stock.get("isFulfillment") is not False or not isinstance(warehouse, str) or not warehouse:
             out["reason"] = "unsupported_stock_model"; return out
-        raw_status = view.get("status")
+        raw_status = out.pop("_product_status", None)
         # The existing Paris product contract uses ENABLED/DISABLED, not ML active/paused.
         # Project ENABLED to the stock service's writable "active" sentinel; DISABLED
         # remains visibly read-only. Unknown/null states are preserved and cannot write.
         status = {"ENABLED": "active", "DISABLED": "paused"}.get(raw_status, raw_status)
-        fpdata = {"account": _account_key(account), "parent": item_id, "variant": str(variation_id),
+        fpdata = {"account": _account_key(account), "parent": out["item_id"], "variant": str(out["variation_id"]),
                   "marketplace_sku": sku, "seller_sku": seller_sku, "quantity": q,
                   "available": available, "warehouse": warehouse, "fulfillment": stock.get("isFulfillment"),
                   "product_status": status}
@@ -159,6 +185,29 @@ class ParisDirectStockGateway:
                    stock_identity=_hash({"account": _account_key(account), "sku": sku, "warehouse": warehouse}),
                    _variant=variant)
         return out
+
+    def _stock_rows_many(self, public, skus):
+        if not skus or any(not isinstance(sku, str) or not _SKU.fullmatch(sku) for sku in skus): return None
+        rows, offset, seen, total = [], 0, set(), None
+        for _ in range(_MAX_PAGES):
+            data = _result(public.get_stock({"sku": ",".join(skus), "limit": str(_PAGE_SIZE), "offset": str(offset)}))
+            if not isinstance(data, dict) or not isinstance(data.get("skus"), list) or not isinstance(data.get("pagging"), dict): return None
+            page = data["skus"]
+            if len(page) > _PAGE_SIZE or any(not isinstance(row, dict) or row.get("sku") not in skus for row in page): return None
+            marker = json.dumps(page, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            if marker in seen: return None
+            seen.add(marker); rows.extend(page)
+            paging = data["pagging"]; count = _to_integer(paging.get("quantity")); page_offset = _to_integer(paging.get("offset")); page_limit = _to_integer(paging.get("limit"))
+            if count is None or count < 0 or page_offset != offset or page_limit != _PAGE_SIZE or (total is not None and total != count): return None
+            total = count
+            if offset + len(page) > count: return None
+            if offset + len(page) == count:
+                grouped = {sku: [] for sku in skus}
+                for row in rows: grouped[row["sku"]].append(row)
+                return grouped
+            if not page: return None
+            offset += len(page)
+        return None
 
     def _stock_rows(self, public, sku):
         rows, offset, seen, total = [], 0, set(), None

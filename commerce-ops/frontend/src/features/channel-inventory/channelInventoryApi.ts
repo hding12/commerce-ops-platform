@@ -53,8 +53,9 @@ export async function fetchChannelAccounts(signal?: AbortSignal): Promise<Channe
   const data = await channelInventoryRequest<JsonRecord>(base, { signal });
   return Array.isArray(data.accounts) ? data.accounts.filter((value): value is ChannelAccount => !!value && typeof value === "object" && typeof (value as JsonRecord).channel_account_key === "string") : [];
 }
-export function fetchChannelCatalog(account: string, signal?: AbortSignal) {
-  return channelInventoryRequest<JsonRecord>(`${accountPath(account)}/catalog`, { signal });
+export function fetchChannelCatalog(account: string, signal?: AbortSignal, productKey?: string) {
+  const query = productKey ? `?product_key=${encodeURIComponent(productKey)}` : "";
+  return channelInventoryRequest<JsonRecord>(`${accountPath(account)}/catalog${query}`, { signal });
 }
 export function readChannelInventory(account: string, targets: Array<{ item_id: string; variation_id: string | null }>, key = newChannelInventoryKey(), signal?: AbortSignal) {
   return channelInventoryRequest<JsonRecord>(`${accountPath(account)}/read`, { method: "POST", body: { targets }, key, signal });

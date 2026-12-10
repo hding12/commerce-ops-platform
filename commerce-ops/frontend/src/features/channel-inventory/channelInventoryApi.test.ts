@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ChannelInventoryError, confirmChannelPlan, fetchChannelAccounts, fetchChannelPlan, previewChannelInventory, readChannelInventory, reconcileChannelPlan } from "./channelInventoryApi";
+import { ChannelInventoryError, confirmChannelPlan, fetchChannelAccounts, fetchChannelCatalog, fetchChannelPlan, previewChannelInventory, readChannelInventory, reconcileChannelPlan } from "./channelInventoryApi";
 
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
 const mockCsrf = () => vi.spyOn(document, "querySelector").mockImplementation((selector) => selector.includes("csrf-token") ? { content: "synthetic-csrf" } as HTMLMetaElement : null);
@@ -13,6 +13,14 @@ describe("channel inventory API contract", () => {
     await expect(fetchChannelPlan("acct 1", "p/1")).resolves.toMatchObject({ plan_id: "p/1" });
     expect(String(fetch.mock.calls[0]?.[0])).toBe("/api/v1/channel/inventory/accounts");
     expect(String(fetch.mock.calls[1]?.[0])).toBe("/api/v1/channel/inventory/accounts/acct%201/plans/p%2F1");
+  });
+  it("can request a product-scoped catalog while preserving the unfiltered route", async () => {
+    const fetch = vi.fn().mockImplementation(() => Promise.resolve(json({ data: { rows: [] } })));
+    vi.stubGlobal("fetch", fetch);
+    await fetchChannelCatalog("acct 1");
+    await fetchChannelCatalog("acct 1", undefined, "alfombra ovalada");
+    expect(String(fetch.mock.calls[0]?.[0])).toBe("/api/v1/channel/inventory/accounts/acct%201/catalog");
+    expect(String(fetch.mock.calls[1]?.[0])).toBe("/api/v1/channel/inventory/accounts/acct%201/catalog?product_key=alfombra%20ovalada");
   });
   it("sends read, preview, confirm, and reconcile DTOs with CSRF and stable idempotency headers", async () => {
     mockCsrf();

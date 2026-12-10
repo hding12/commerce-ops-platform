@@ -113,5 +113,51 @@ describe("product channel inventory", () => {
     api.read.mockImplementation(async (_a,targets)=>({rows:targets.map((t:{item_id:string})=>live(t.item_id,0))}));
     finish(plan());expect(await screen.findByText('✓ 已更新')).toBeInTheDocument();expect(api.confirm).toHaveBeenCalledTimes(1);
   });
+  it("uses the exact SKU variant gallery image when channel thumbnails are absent", async () => {
+    const sha = "a".repeat(64);
+    api.accounts.mockResolvedValue([accounts[0]]);
+    const mediaVariant = { ...variant(), detail_media: [{ sha256: sha }] } as unknown as ReturnType<typeof variant>;
+    api.workspace.mockResolvedValue({ data: { product_key: "p1", revision_id: "r1", styles: [style("s1", [mediaVariant])] } });
+    api.read.mockImplementation(async (_a: string, targets: Array<{ item_id: string }>) => ({ rows: targets.map(t => ({ ...live(t.item_id), thumbnail: null })) }));
+    renderPage(); await inputA();
+    await waitFor(() => expect(document.querySelector(".pci-thumb img")).toHaveAttribute("src", `/api/v1/products/p1/gallery/${sha}?rendition=thumbnail`));
+  });
+  it("reads small chunks and publishes completed quantities before later chunks finish", async () => {
+    api.accounts.mockResolvedValue([accounts[0]]);
+    api.catalog.mockResolvedValue({ account: { channel_account_key: "a" }, rows: Array.from({ length: 9 }, (_, i) => catalogRow("a", `item-${i + 1}`)) });
+    let finishSecond!: (value: { rows: ReturnType<typeof live>[] }) => void;
+    api.read.mockImplementationOnce(async (_a: string, targets: Array<{ item_id: string }>) => ({ rows: targets.map(t => live(t.item_id, 50)) }))
+      .mockImplementationOnce(() => new Promise(resolve => { finishSecond = resolve; }));
+    renderPage();
+    const first = await screen.findByRole("spinbutton", { name: "Blue M Store a item-1 库存" });
+    await waitFor(() => expect(first).toHaveValue(50));
+    expect(api.read.mock.calls[0]![1]).toHaveLength(8);
+    expect(api.read.mock.calls[1]![1]).toHaveLength(1);
+    const third = await screen.findByRole("spinbutton", { name: "Blue M Store a item-9 库存" });
+    expect(third).toHaveValue(null);
+    expect(screen.getByText("正在读取")).toBeInTheDocument();
+    finishSecond({ rows: [] });
+    expect(await screen.findByText("渠道未返回该库存项；数量未知，可刷新重试")).toBeInTheDocument();
+    expect(third).toHaveValue(null);
+  });
+  it("does not let an aborted product read overwrite the new product scope", async () => {
+    api.accounts.mockResolvedValue([accounts[0]]);
+    api.workspace.mockImplementation(async (url: string) => { const key = url.includes("/p2/") ? "p2" : "p1"; return { data: { product_key: key, revision_id: "r1", styles: [style("s1", [variant(`SKU-${key}`)])] } }; });
+    api.catalog.mockImplementation(async (_account: string, _signal: AbortSignal, productKey: string) => ({
+      account: { channel_account_key: "a" }, rows: [catalogRow("a", `item-${productKey}`, `SKU-${productKey}`, productKey)],
+    }));
+    let finishOld!: (value: { rows: ReturnType<typeof live>[] }) => void;
+    api.read.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; }))
+      .mockImplementation(async (_account: string, targets: Array<{ item_id: string }>) => ({ rows: targets.map(t => live(t.item_id, 22)) }));
+    const view = render(<MemoryRouter><ProductChannelInventoryPage productKey="p1" /></MemoryRouter>);
+    await waitFor(() => expect(api.read).toHaveBeenCalledTimes(1));
+    view.rerender(<MemoryRouter><ProductChannelInventoryPage productKey="p2" /></MemoryRouter>);
+    const current = await screen.findByRole("spinbutton", { name: "Blue M Store a item-p2 库存" });
+    await waitFor(() => expect(current).toHaveValue(22));
+    finishOld({ rows: [{ ...live("item-p1", 99) }] });
+    await Promise.resolve();
+    expect(current).toHaveValue(22);
+    expect(screen.queryByRole("spinbutton", { name: "Blue M Store a item-p1 库存" })).not.toBeInTheDocument();
+  });
 
 });

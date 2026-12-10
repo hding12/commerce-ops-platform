@@ -80,27 +80,49 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
         available.forEach(a => { const item = readPending(actor, a.channel_account_key); if (item) nextPending[a.channel_account_key] = item; });
         setPending(nextPending);
         const next: Record<string, Cell> = {}; const errors: Record<string, string> = {};
+        const publishCells = () => {
+          if (stopped || id !== generation.current) return;
+          setCells(old => {
+          const merged = { ...old };
+          for (const [key, cell] of Object.entries(next)) {
+            const prior = old[key];
+            if (prior && prior.draft !== String(prior.quantity ?? "")) cell.draft = prior.draft;
+            merged[key] = { ...cell };
+          }
+            return merged;
+          });
+        };
         await Promise.all(available.map(async account => {
           const key = account.channel_account_key;
           try {
-            const catalog = await fetchChannelCatalog(key, controller.signal);
+            const catalog = await fetchChannelCatalog(key, controller.signal, productKey);
             if (obj(catalog.account).channel_account_key !== key) throw new Error("店铺目录身份不匹配");
             // Catalog is local. Only this product's exact links may reach channel reads.
             const rows = arr(catalog.rows).filter(r => r.product_key === productKey) as CatalogRow[];
             const targets = makeReadTargets(rows);
-            rows.forEach(row => { next[cellKey(key, row)] = cellFrom({ ...row, channel_account_key: key }, {}); });
-            for (let offset = 0; offset < targets.length && !stopped; offset += 20) {
-              const chunk = targets.slice(offset, offset + 20);
+            rows.forEach(row => { next[cellKey(key, row)] = cellFrom({ ...row, channel_account_key: key }, {}, "正在读取"); });
+            publishCells();
+            for (let offset = 0; offset < targets.length && !stopped; offset += 8) {
+              const chunk = targets.slice(offset, offset + 8);
               try {
                 const response = await readChannelInventory(key, chunk, newChannelInventoryKey(), controller.signal);
                 for (const target of chunk) {
                   const matching = rows.filter(r => targetKey(r.external_listing_id, r.external_member_id) === targetKey(target.item_id, target.variation_id));
                   const live = arr(response.rows).filter(r => targetKey(r.item_id, r.variation_id) === targetKey(target.item_id, target.variation_id));
-                  if (matching.length !== 1 || live.length !== 1) continue;
+                  if (matching.length !== 1) continue;
                   const row = matching[0]!;
-                  next[cellKey(key, row)] = cellFrom({ ...row, channel_account_key: key }, live[0]!);
+                  next[cellKey(key, row)] = live.length === 1
+                    ? cellFrom({ ...row, channel_account_key: key }, live[0]!)
+                    : cellFrom({ ...row, channel_account_key: key }, {}, "渠道未返回该库存项；数量未知，可刷新重试");
                 }
-              } catch { /* Exact missing targets remain visibly unreadable; other shops continue. */ }
+                publishCells();
+              } catch {
+                for (const target of chunk) {
+                  const row = rows.find(r => targetKey(r.external_listing_id, r.external_member_id) === targetKey(target.item_id, target.variation_id));
+                  if (row) next[cellKey(key, row)] = cellFrom({ ...row, channel_account_key: key }, {}, "渠道库存读取失败；数量未知，可刷新重试");
+                }
+                publishCells();
+              }
             }
           } catch (e) { errors[key] = e instanceof Error ? e.message : "店铺目录读取失败"; }
         }));
@@ -237,7 +259,15 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
     {accounts.length > 0 && <section className="pci-grid" role="region" aria-label="各店铺库存，可横向滚动" tabIndex={0} style={{ "--pci-columns": `minmax(150px,1.1fr) repeat(${accounts.length},minmax(170px,1fr))`, "--pci-width": `${150 + accounts.length * 180}px` } as CSSProperties}>
       <div className="pci-head"><span>颜色 / 尺码</span>{accounts.map(a => <div key={a.channel_account_key}><b>{a.display_name || a.channel_account_key}</b><small>{a.channel === "mercado_libre" ? "Mercado Libre" : "Paris"}</small></div>)}</div>
       {[...groups].map(([styleId, group]) => <section className="pci-style" key={styleId}><h2>{group.name}</h2>{[...group.colors].map(([color, items]) => {
-        const thumb = items.flatMap(i => [...i.entries.values()].flatMap(v => v)).map(e => safeImageUrl(e.cell.live.thumbnail || e.cell.row.thumbnail)).find(Boolean);
+        const entries = items.flatMap(i => [...i.entries.values()].flatMap(v => v));
+        const channelThumb = entries.map(e => safeImageUrl(e.cell.live.thumbnail || e.cell.row.thumbnail)).find(Boolean);
+        const galleryThumb = entries.map(e => {
+          const variant = bySku.get(String(e.cell.row.internal_sku));
+          const media = arr(variant?.detail_media)[0];
+          const sha = typeof media?.sha256 === "string" ? media.sha256 : "";
+          return /^[a-f0-9]{64}$/i.test(sha) ? `/api/v1/products/${encodeURIComponent(productKey)}/gallery/${encodeURIComponent(sha)}?rendition=thumbnail` : "";
+        }).find(Boolean);
+        const thumb = channelThumb || galleryThumb;
         return <details className="pci-color" key={color} open><summary><span className="pci-thumb">{thumb ? <img src={thumb} alt="" loading="lazy" onError={e => { e.currentTarget.style.display = "none"; }} /> : <span aria-hidden="true">◇</span>}</span><strong>{color}</strong><small>{items.length} 个尺码</small><span className="pci-chevron">⌄</span></summary>{items.map((item, index) => <div className="pci-row" key={String(item.info.internal_sku || index)}><strong>{String(item.info.size || "均码")}</strong>{accounts.map(account => {
           const entries = item.entries.get(account.channel_account_key) || [];
           if (accountErrors[account.channel_account_key]) return <div className="pci-cell-error" key={account.channel_account_key} title={accountErrors[account.channel_account_key]}>读取失败</div>;

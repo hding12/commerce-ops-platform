@@ -17,7 +17,8 @@ class Service:
     def accounts(self, ctx):
         return {"accounts": []}
 
-    def catalog(self, ctx, account_key):
+    def catalog(self, ctx, account_key, *, product_key=None):
+        self.calls.append(("catalog", account_key, product_key))
         return {"rows": []}
 
     def read(self, ctx, account_key, targets):
@@ -84,6 +85,13 @@ def test_read_and_history_shapes(api):
     assert client.get(ROOT + "/plans", headers=headers(app)).json() == {"data": {"plans": []}}
 
 
+def test_web_catalog_accepts_optional_product_filter(api):
+    app, service = api
+    response = TestClient(app).get(ROOT + "/catalog", headers=headers(app), params={"product_key": "product-1"})
+    assert response.status_code == 200
+    assert service.calls == [("catalog", "account-1", "product-1")]
+
+
 def test_extra_write_fields_and_csrf_fail_closed(api):
     app, service = api
     client = TestClient(app)
@@ -101,3 +109,5 @@ def test_old_machine_inventory_scope_does_not_register_new_write(api):
     app, _ = api
     names = {op.name for op in app.state.machine_operations}
     assert not any("direct_stock" in name or "channel_inventory" in name for name in names)
+    stock_catalog = next(op for op in app.state.machine_operations if op.name == "channel.stock_catalog")
+    assert stock_catalog.allowed_query_fields == ()

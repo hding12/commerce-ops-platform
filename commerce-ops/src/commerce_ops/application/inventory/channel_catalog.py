@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from commerce_ops.application.contracts import ExecutionContext, utc_now
 from commerce_ops.application.contracts.errors import CommerceOpsError, InvalidArgumentError, PermissionDeniedError
+from commerce_ops.application.channel._common import clean_identity_token
 
 
 class ChannelInventoryCatalogService:
@@ -38,10 +39,16 @@ class ChannelInventoryCatalogService:
                                "channel": account.channel.value,
                                "status": account.status.value} for account in rows]}
 
-    def catalog(self, context: ExecutionContext, account_key: str) -> dict[str, Any]:
+    def catalog(self, context: ExecutionContext, account_key: str, *, product_key: str | None = None) -> dict[str, Any]:
+        if product_key is not None:
+            product_key = clean_identity_token(product_key, field="product_key")
         account = self._query.get_account(context, account_key)
         listings = self._query.list_listings_for_account(context, account_key)
-        sales_allowed, coverage = self._sales_access(context, account_key)
+        # Keep account authorization/query scope authoritative, then narrow before
+        # snapshot and packaging reads. Product pages do not show sales analytics.
+        if product_key is not None:
+            listings = tuple(row for row in listings if row.product_key == product_key)
+        sales_allowed, coverage = self._sales_access(context, account_key) if product_key is None else (False, None)
         now = self._clock()
         if not isinstance(now, datetime) or now.tzinfo is None:
             raise InvalidArgumentError("Channel inventory clock must return an aware datetime",
@@ -50,7 +57,7 @@ class ChannelInventoryCatalogService:
         until = today.isoformat()
         since = (today - timedelta(days=29)).isoformat()
         aggregate = (self._sales_repository.sales_by_item_variation(account_key, since=since, until=until)
-                    if sales_allowed else None)
+                    if sales_allowed and product_key is None else None)
         complete = bool(aggregate and aggregate.get("sales_complete"))
         sold = {(row["item_id"], row.get("variation_id")): row["sold_quantity"]
                 for row in (aggregate or {}).get("rows", ())}
@@ -111,8 +118,8 @@ class ChannelInventoryCatalogService:
                     "listing_status": _snapshot_listing_status(values),
                     "sold_quantity_30d": (sold.get((listing.external_listing_id, variant), 0)
                                            if sales_allowed and complete else None),
-                    "sales_as_of": (aggregate or {}).get("sales_as_of") if sales_allowed else None,
-                    "sales_complete": complete if sales_allowed else False,
+                    "sales_as_of": (aggregate or {}).get("sales_as_of") if sales_allowed and product_key is None else None,
+                    "sales_complete": complete if sales_allowed and product_key is None else False,
                     "packaging_name": effective_name,
                     "units_per_sale": units,
                     "binding_version_id": facts.get("binding_version_id") if isinstance(facts, Mapping) else None,
@@ -130,9 +137,9 @@ class ChannelInventoryCatalogService:
         return {"account": {"channel_account_key": account.channel_account_key,
                             "display_name": account.display_name, "channel": account.channel.value},
                 "rows": rows,
-                "sales_coverage": coverage if sales_allowed else None,
-                "sales_as_of": (aggregate or {}).get("sales_as_of") if sales_allowed else None,
-                "sales_complete": complete if sales_allowed else False}
+                "sales_coverage": coverage if sales_allowed and product_key is None else None,
+                "sales_as_of": (aggregate or {}).get("sales_as_of") if sales_allowed and product_key is None else None,
+                "sales_complete": complete if sales_allowed and product_key is None else False}
 
     def _sales_access(self, context: ExecutionContext, account_key: str) -> tuple[bool, Any]:
         if self._sales is None:

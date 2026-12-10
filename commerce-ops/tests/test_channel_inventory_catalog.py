@@ -30,16 +30,20 @@ class _Query:
 class _Snapshots:
     def __init__(self, rows):
         self.rows = rows
+        self.calls = []
 
     def get(self, account, listing):
+        self.calls.append((account, listing))
         return self.rows.get((account, listing))
 
 
 class _Sales:
     def __init__(self, rows):
         self.rows = rows
+        self.calls = 0
 
     def accounts(self, _context):
+        self.calls += 1
         return self.rows
 
 
@@ -192,6 +196,40 @@ def test_catalog_sorts_complete_sales_descending():
     assert [(row["row_key"], row["sold_quantity_30d"]) for row in rows] == [
         ("l1:m1", 2), ("l2:m2", 0),
     ]
+
+
+def test_product_filtered_catalog_skips_sales_and_unmatched_snapshots():
+    target = _listing("target-listing", "a", _member())
+    other = _listing("other-listing", "a", _member("m2", variant="v2"))
+    other.product_key = "p2"
+    service, repo = _service(sales=_Sales([{"channel_account_key": "a", "coverage": {}}]),
+                             listings={"a": [target, other]})
+    sales = service._sales
+
+    result = service.catalog(ExecutionContext("editor", Source.WEB), "a", product_key="p1")
+
+    assert [row["listing_key"] for row in result["rows"]] == ["target-listing"]
+    assert service._snapshots.calls == [("a", "target-listing")]
+    assert repo.calls == []
+    assert sales.calls == 0
+    assert result["sales_complete"] is False
+    assert result["sales_as_of"] is None
+    assert result["sales_coverage"] is None
+    assert result["rows"][0]["sold_quantity_30d"] is None
+
+
+def test_unfiltered_catalog_preserves_full_account_snapshot_and_sales_behavior():
+    target = _listing("target-listing", "a", _member())
+    other = _listing("other-listing", "a", _member("m2", variant="v2"))
+    other.product_key = "p2"
+    service, repo = _service(sales=_Sales([{"channel_account_key": "a", "coverage": {}}]),
+                             listings={"a": [target, other]})
+
+    result = service.catalog(ExecutionContext("editor", Source.WEB), "a")
+
+    assert {row["listing_key"] for row in result["rows"]} == {"target-listing", "other-listing"}
+    assert service._snapshots.calls == [("a", "target-listing"), ("a", "other-listing")]
+    assert len(repo.calls) == 1
 
 
 def test_sqlite_sales_aggregation_dedupes_orders_variations_and_excludes_cancelled(tmp_path: Path):

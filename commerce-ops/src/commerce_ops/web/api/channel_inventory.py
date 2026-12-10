@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 from commerce_ops.application.contracts import ExecutionContext, ConfigurationError
 from ..deps import web_execution_context
@@ -21,7 +21,7 @@ class ChannelStockProtocol(Protocol):
 @runtime_checkable
 class ChannelStockCatalogProtocol(Protocol):
     def accounts(self, ctx): ...
-    def catalog(self, ctx, account_key): ...
+    def catalog(self, ctx, account_key, *, product_key: str | None = None): ...
 
 
 class _Body(BaseModel):
@@ -61,8 +61,11 @@ def create_channel_inventory_router(catalog, service):
         return {"data": catalog.accounts(ctx)}
 
     @router.get("/accounts/{account_key}/catalog", name="channel_inventory_catalog")
-    def listings(account_key: str, ctx: ExecutionContext = Depends(web_execution_context)):
-        return {"data": catalog.catalog(ctx, account_key)}
+    def listings(account_key: str, request: Request, ctx: ExecutionContext = Depends(web_execution_context)):
+        product_key = request.query_params.get("product_key")
+        if product_key is None:
+            return {"data": catalog.catalog(ctx, account_key)}
+        return {"data": catalog.catalog(ctx, account_key, product_key=product_key)}
 
     @router.post("/accounts/{account_key}/read", name="channel_inventory_read")
     def read(account_key: str, body: _Read, ctx: ExecutionContext = Depends(web_execution_context)):

@@ -15,12 +15,14 @@ class Public:
         self.pages = pages or [{"pagging": {"quantity": 1, "limit": 100, "offset": 0},
                                  "skus": [{"sku": "MK-7", "quantity": 4, "availableStock": 4,
                                            "warehouseName": "Store", "isFulfillment": False}]}]
-        self.calls, self.writes = [], []
+        self.calls, self.writes, self.auth_calls = [], [], 0
 
     def get_product(self, pid):
         self.calls.append(("product", pid)); return Result(self.product)
 
-    def authenticate(self): return Result({"accessToken": "synthetic-token", "jwtPayload": {"seller_id": "seller"}})
+    def authenticate(self):
+        self.auth_calls += 1
+        return Result({"accessToken": "synthetic-token", "jwtPayload": {"seller_id": "seller"}})
 
     def get_stock(self, params):
         self.calls.append(("stock", dict(params)))
@@ -53,6 +55,90 @@ def test_read_many_reuses_parent_product_within_batch_only():
     gateway.read_many(account, [{"item_id": "MK-PARENT", "variation_id": "7"},
                                 {"item_id": "MK-PARENT", "variation_id": "7"}])
     assert [c for c in public.calls if c[0] == "product"] == [("product", "MK-PARENT")]
+    assert public.auth_calls == 1
+    assert [c for c in public.calls if c[0] == "stock"] == [
+        ("stock", {"sku": "MK-7", "limit": "100", "offset": "0"})]
+
+
+def test_read_many_batches_exact_skus_and_maps_reordered_rows_without_defaulting_missing():
+    product = {"id": "MK-PARENT", "sellerId": "seller", "status": "ENABLED", "variants": [
+        {"id": "7", "sku": "MK-7", "skuSeller": "S-7"},
+        {"id": "8", "sku": "MK-8", "skuSeller": "S-8"},
+    ]}
+    rows = [
+        {"sku": "MK-8", "quantity": 8, "availableStock": 8, "warehouseName": "Store", "isFulfillment": False},
+        {"sku": "MK-7", "quantity": 7, "availableStock": 7, "warehouseName": "Store", "isFulfillment": False},
+    ]
+    page = {"pagging": {"quantity": 2, "limit": 100, "offset": 0}, "skus": rows}
+    gateway, account, public = setup(Public(product=product, pages=[page]))
+    result = gateway.read_many(account, [{"item_id": "MK-PARENT", "variation_id": "7"},
+                                       {"item_id": "MK-PARENT", "variation_id": "8"}])
+    assert [row["quantity"] for row in result] == [7, 8]
+    assert public.auth_calls == 1
+    assert [call[1]["sku"] for call in public.calls if call[0] == "stock"] == ["MK-7,MK-8"]
+    single_page = {"pagging": {"quantity": 1, "limit": 100, "offset": 0}, "skus": [rows[1]]}
+    single_gateway, single_account, _ = setup(Public(product=product, pages=[single_page]))
+    single = single_gateway.read(single_account, "MK-PARENT", "7")
+    assert result[0]["fingerprint"] == single["fingerprint"]
+    assert single_gateway.write(single_account, "MK-PARENT", "7", 0, result[0]["fingerprint"])["status"] == "accepted"
+
+    missing = {"pagging": {"quantity": 1, "limit": 100, "offset": 0}, "skus": [rows[0]]}
+    gateway, account, _ = setup(Public(product=product, pages=[missing]))
+    result = gateway.read_many(account, [{"item_id": "MK-PARENT", "variation_id": "7"},
+                                       {"item_id": "MK-PARENT", "variation_id": "8"}])
+    assert [row["quantity"] for row in result] == [None, 8]
+
+
+def test_read_many_authentication_failure_stops_before_product_and_stock_reads():
+    class AuthFailure(Public):
+        def authenticate(self):
+            self.auth_calls += 1
+            return Result(None, status=401, ok=False)
+    gateway, account, public = setup(AuthFailure())
+    result = gateway.read_many(account, [{"item_id": "MK-PARENT", "variation_id": "7"}])
+    assert result[0]["quantity"] is None
+    assert public.auth_calls == 1
+    assert public.calls == []
+
+
+def test_read_many_owner_mismatch_does_not_query_stock_for_foreign_product():
+    product = {"id": "MK-PARENT", "sellerId": "another-seller", "status": "ENABLED",
+               "variants": [{"id": "7", "sku": "MK-7", "skuSeller": "S-7"}]}
+    gateway, account, public = setup(Public(product=product))
+    result = gateway.read_many(account, [{"item_id": "MK-PARENT", "variation_id": "7"}])
+    assert result[0]["reason"] == "account_mismatch"
+    assert not any(call[0] == "stock" for call in public.calls)
+
+
+def test_read_many_rejects_duplicate_extra_sku_and_inconsistent_pagination():
+    product = {"id": "MK-PARENT", "sellerId": "seller", "status": "ENABLED", "variants": [
+        {"id": "7", "sku": "MK-7", "skuSeller": "S-7"},
+        {"id": "8", "sku": "MK-8", "skuSeller": "S-8"},
+    ]}
+    target = [{"item_id": "MK-PARENT", "variation_id": "7"},
+              {"item_id": "MK-PARENT", "variation_id": "8"}]
+    row = {"sku": "MK-7", "quantity": 3, "availableStock": 3, "warehouseName": "Store", "isFulfillment": False}
+    duplicate = {"pagging": {"quantity": 2, "limit": 100, "offset": 0}, "skus": [row, dict(row)]}
+    gateway, account, _ = setup(Public(product=product, pages=[duplicate]))
+    result = gateway.read_many(account, target)
+    assert [entry["reason"] for entry in result] == ["stock_ambiguous", "stock_unavailable"]
+
+    extra = {"pagging": {"quantity": 1, "limit": 100, "offset": 0},
+             "skus": [dict(row, sku="UNREQUESTED") ]}
+    gateway, account, _ = setup(Public(product=product, pages=[extra]))
+    assert all(entry["reason"] == "read_failed" for entry in gateway.read_many(account, target))
+
+    class ChangingTotal(Public):
+        def get_stock(self, params):
+            self.calls.append(("stock", dict(params)))
+            offset = int(params["offset"])
+            if offset == 0:
+                return Result({"pagging": {"quantity": 2, "limit": 100, "offset": 0}, "skus": [row]})
+            return Result({"pagging": {"quantity": 3, "limit": 100, "offset": 1},
+                           "skus": [dict(row, sku="MK-8")]})
+    gateway, account, public = setup(ChangingTotal(product=product))
+    assert all(entry["reason"] == "read_failed" for entry in gateway.read_many(account, target))
+    assert [call[1]["offset"] for call in public.calls if call[0] == "stock"] == ["0", "1"]
 
 
 def test_write_sends_only_stock_fields_and_accepts_zero_target():
