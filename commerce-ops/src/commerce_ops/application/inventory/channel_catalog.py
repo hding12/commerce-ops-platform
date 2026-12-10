@@ -66,8 +66,13 @@ class ChannelInventoryCatalogService:
         sold = {(row["item_id"], row.get("variation_id")): row["sold_quantity"]
                 for row in (aggregate or {}).get("rows", ())}
         rows: list[dict[str, Any]] = []
+        snapshot_reader = getattr(self._snapshots, "get_many", None)
+        snapshots = snapshot_reader(account_key, [row.listing_key for row in listings]) if callable(snapshot_reader) else None
+        packaging_reader = getattr(self._packaging, "get_confirmed_member_packaging_many", None)
+        packaging = packaging_reader(account_key, [(row.listing_key, m.member_key) for row in listings
+                                     for m in row.members if m.packaging_kind != "fixed_bundle"]) if callable(packaging_reader) else None
         for listing in listings:
-            snapshot = self._snapshots.get(account_key, listing.listing_key)
+            snapshot = snapshots.get(listing.listing_key) if snapshots is not None else self._snapshots.get(account_key, listing.listing_key)
             values = snapshot.values if snapshot is not None else {}
             if not isinstance(values, Mapping):
                 values = {}
@@ -80,7 +85,8 @@ class ChannelInventoryCatalogService:
                 facts = None
                 if member.packaging_kind != "fixed_bundle" and self._packaging is not None:
                     try:
-                        facts = self._packaging.get_confirmed_member_packaging(account_key, listing.listing_key, member.member_key)
+                        facts = (packaging.get((listing.listing_key, member.member_key)) if packaging is not None else
+                                 self._packaging.get_confirmed_member_packaging(account_key, listing.listing_key, member.member_key))
                     except CommerceOpsError:
                         facts = None
                     candidate = facts.get("units_per_sale") if isinstance(facts, Mapping) else None

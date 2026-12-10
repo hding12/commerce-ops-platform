@@ -4129,6 +4129,25 @@ class SQLiteObservedSnapshotRepository:
             conn.close()
 
 
+    def get_many(self, channel_account_key: str, listing_keys):
+        account = _clean_key(channel_account_key, field="channel_account_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            conn.execute("BEGIN")
+            result = {}
+            for key in listing_keys:
+                cleaned = _clean_key(key, field="listing_key")
+                row = conn.execute(_SNAPSHOT_SELECT + " WHERE channel_account_key=? AND listing_key=?",
+                                   (account, cleaned)).fetchone()
+                result[cleaned] = _decode_snapshot_row(row) if row is not None else None
+            return result
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+
 def _ensure_aware(value: datetime, *, field: str) -> datetime:
     """把显式时间参数归一为 tz-aware UTC 值（naive 属编程错误，抛稳定错误）。"""
     if not isinstance(value, datetime):
@@ -5175,17 +5194,41 @@ class SQLiteChannelStore:
             as_of=self._binding_clock() if self._binding_resolver is not None else None,
         )
 
-    def get_confirmed_member_packaging(
+    def get_confirmed_member_packaging(self, channel_account_key: str, listing_key: str,
+                                       member_key: str, *, as_of: datetime | None = None):
+        return self._get_confirmed_member_packaging(channel_account_key, listing_key, member_key, as_of=as_of)
+
+    def get_confirmed_member_packaging_many(self, channel_account_key: str, members):
+        from commerce_ops.application.contracts.errors import CommerceOpsError
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            conn.execute("BEGIN")
+            cache, result = {}, {}
+            as_of = self._binding_clock()
+            for listing_key, member_key in members:
+                try:
+                    result[(listing_key, member_key)] = self._get_confirmed_member_packaging(
+                        channel_account_key, listing_key, member_key, as_of=as_of, _conn=conn, _cache=cache)
+                except CommerceOpsError:
+                    # Same fail-closed display semantics as the per-member catalog.
+                    result[(listing_key, member_key)] = None
+            return result
+        finally:
+            conn.close()
+
+    def _get_confirmed_member_packaging(
         self, channel_account_key: str, listing_key: str, member_key: str,
-        *, as_of: datetime | None = None,
+        *, as_of: datetime | None = None, _conn=None, _cache=None,
     ) -> Mapping[str, object] | None:
         """Resolve a member's immutable confirmed plan facts; never infer from current package state."""
         account = _clean_key(channel_account_key, field="channel_account_key")
         listing_id = _clean_key(listing_key, field="listing_key")
         member_id = _clean_key(member_key, field="member_key")
-        conn = self._database.connect()
+        conn = _conn if _conn is not None else self._database.connect()
         try:
-            _require_schema(conn)
+            if _conn is None:
+                _require_schema(conn)
             listing = _load_listing(conn, account, listing_id)
             if listing is None:
                 return None
@@ -5205,7 +5248,12 @@ class SQLiteChannelStore:
             ).fetchall()
             if len(snapshots) != 1:
                 raise _invalid_state("confirmed_plan_snapshot_ambiguous")
-            confirmed = _decode_plan_snapshot(conn, identity, snapshots[0])
+            cache_key = (listing.created_from_plan_id, _int_column(snapshots[0], "snapshot_seq"))
+            confirmed = _cache.get(cache_key) if _cache is not None else None
+            if confirmed is None:
+                confirmed = _decode_plan_snapshot(conn, identity, snapshots[0])
+                if _cache is not None:
+                    _cache[cache_key] = confirmed
             plan_members = [row for row in confirmed.members if row.internal_sku == members[0].internal_sku]
             if len(plan_members) != 1 or confirmed.channel_account_key != account:
                 raise _invalid_state("confirmed_member_identity_mismatch")
@@ -5283,7 +5331,8 @@ class SQLiteChannelStore:
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:
-            conn.close()
+            if _conn is None:
+                conn.close()
 
     def get_link_occupancy(
         self, channel_account_key: str, listing_key: str, member_key: str,

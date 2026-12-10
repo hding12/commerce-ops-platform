@@ -2588,3 +2588,27 @@ def test_listing_product_scope_is_applied_before_decoding(database):
     assert repo.list_by_account("acct-1", product_key=listing.product_key) == (listing,)
     assert repo.list_by_account("acct-1", product_key="unrelated") == ()
     assert repo.list_by_account("other", product_key=listing.product_key) == ()
+
+
+def test_packaging_batch_reuses_only_request_local_validated_plan(database, monkeypatch):
+    import commerce_ops.infrastructure.sqlite.channel_repository as module
+    _seed_confirmed_plan(database)
+    listing = SQLiteChannelListingRepository(database).create(make_listing())
+    store = SQLiteChannelStore(database)
+    member_key = listing.members[0].member_key
+    expected = store.get_confirmed_member_packaging("acct-1", "L-1", member_key)
+    assert expected is not None
+    original = module._decode_plan_snapshot
+    decoded = []
+    def decode(*args):
+        decoded.append(1)
+        return original(*args)
+    monkeypatch.setattr(module, "_decode_plan_snapshot", decode)
+    pairs = [("L-1", member_key), ("L-1", member_key), ("L-1", "missing")]
+    result = store.get_confirmed_member_packaging_many("acct-1", pairs)
+    assert result[("L-1", member_key)] == expected
+    assert result[("L-1", "missing")] is None
+    assert len(decoded) == 1
+    assert store.get_confirmed_member_packaging_many("acct-1", pairs) == result
+    assert len(decoded) == 2  # never reuse a previous request's data
+    assert store.get_confirmed_member_packaging_many("other", pairs)[("L-1", member_key)] is None
