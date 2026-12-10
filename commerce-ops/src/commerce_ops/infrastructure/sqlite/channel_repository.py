@@ -6729,8 +6729,12 @@ class SQLiteChannelStore:
                         manual_prior = validate_manual_media_history(submission, history)
                         for item in history:
                             jobs = conn.execute("SELECT job_type,status FROM channel_jobs WHERE submission_id = ?", (item.submission_id,)).fetchall()
-                            if (len(jobs) != 1 or jobs[0]['job_type'] != 'channel.update'
-                                    or jobs[0]['status'] != item.status.value):
+                            expected_jobs = [('channel.update', item.status.value)]
+                            if item.status is SubmissionStatus.NEEDS_REVIEW:
+                                # validate_manual_media_history already checked the exact
+                                # SEND/UNKNOWN then RECONCILE/UNKNOWN attempt history.
+                                expected_jobs = [('channel.reconcile', 'unknown'), ('channel.update', 'unknown')]
+                            if sorted((row['job_type'], row['status']) for row in jobs) != expected_jobs:
                                 raise _conflict('paris_manual_media_history_jobs_changed')
                     else:
                         if len(prior) != 1:
