@@ -128,7 +128,15 @@ class ParisDirectStockGateway:
         seller_sku = variant.get("seller_sku")
         if not isinstance(sku, str) or not _SKU.fullmatch(sku) or not isinstance(seller_sku, str) or not seller_sku:
             out["reason"] = "sku_identity_unavailable"; return out
-        out.update(_variant=variant, _product_status=view.get("status"))
+        # Display metadata only: never used to relax the stock write gate or fingerprint.
+        approvals = [str(v or "").lower() for v in (view.get("approval"), variant.get("approval"))]
+        approval = next((v for v in ("rejected", "pending", "approved") if v in approvals), None)
+        reasons = [r.get("message") or r.get("code") for r in
+                   [*view.get("rejection_reasons", []), *variant.get("rejection_reasons", [])]]
+        out.update(approval_status=approval,
+                   rejection_reason="; ".join(dict.fromkeys(r for r in reasons if isinstance(r, str)))[:600] or None,
+                   variant_status=variant.get("status"),
+                   _variant=variant, _product_status=view.get("status"))
         return self._finish_stock(account, out, self._stock_rows(public, sku), sku=sku)
 
     def _finish_stock(self, account, out, rows, *, sku=None):

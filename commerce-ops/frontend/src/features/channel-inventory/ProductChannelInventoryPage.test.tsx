@@ -89,7 +89,7 @@ describe("product channel inventory", () => {
   });
   it("does not expose edits for an unverified shared inventory group", async () => {
     api.read.mockImplementation(async (_a, targets) => ({ rows: targets.map((t: {item_id:string}) => ({...live(t.item_id), group_verified:false})) }));
-    renderPage(); expect(await inputA()).toBeDisabled(); expect(api.preview).not.toHaveBeenCalled();
+    renderPage(); await waitFor(() => expect(screen.getAllByText("渠道关联尚未核实，暂不可修改库存")).toHaveLength(3)); expect(screen.queryByRole("spinbutton")).not.toBeInTheDocument(); expect(api.preview).not.toHaveBeenCalled();
   });
   it("rejects negative and fractional quantities without a channel request", async () => {
     renderPage(); const input=await inputA();
@@ -133,12 +133,11 @@ describe("product channel inventory", () => {
     await waitFor(() => expect(first).toHaveValue(50));
     expect(api.read.mock.calls[0]![1]).toHaveLength(8);
     expect(api.read.mock.calls[1]![1]).toHaveLength(1);
-    const third = await screen.findByRole("spinbutton", { name: "Blue M Store a item-9 库存" });
-    expect(third).toHaveValue(null);
+    expect(screen.queryByRole("spinbutton", { name: "Blue M Store a item-9 库存" })).not.toBeInTheDocument();
     expect(screen.getByText("正在读取")).toBeInTheDocument();
     finishSecond({ rows: [] });
     expect(await screen.findByText("渠道未返回该库存项；数量未知，可刷新重试")).toBeInTheDocument();
-    expect(third).toHaveValue(null);
+    expect(screen.queryByRole("spinbutton", { name: "Blue M Store a item-9 库存" })).not.toBeInTheDocument();
   });
   it("does not let an aborted product read overwrite the new product scope", async () => {
     api.accounts.mockResolvedValue([accounts[0]]);
@@ -160,4 +159,25 @@ describe("product channel inventory", () => {
     expect(screen.queryByRole("spinbutton", { name: "Blue M Store a item-p1 库存" })).not.toBeInTheDocument();
   });
 
+});
+
+
+describe("unavailable channel inventory reasons", () => {
+  it.each([
+    ["pending", "paused", null, "待审核，暂不可修改库存"],
+    ["rejected", "paused", "Imagen inválida", "审核未通过：Imagen inválida"],
+    ["rejected", "paused", null, "审核未通过：平台未提供拒审原因"],
+    ["approved", "paused", null, "刊登已停用，当前不支持修改库存"],
+    [null, "closed", null, "刊登已关闭，无法修改库存"],
+    [null, "unknown", null, "渠道状态尚未确认，暂不可修改库存"],
+  ])("shows %s reason instead of an unavailable quantity", async (approval, status, rejection, message) => {
+    api.read.mockImplementation(async (_a, targets) => ({rows: targets.map((t: {item_id: string}) => ({
+      ...live(t.item_id, 50), can_write: false, approval_status: approval,
+      listing_status: status, rejection_reason: rejection,
+    }))}));
+    renderPage();
+    await waitFor(() => expect(screen.getAllByText(message)).toHaveLength(3));
+    expect(screen.queryByRole("spinbutton")).not.toBeInTheDocument();
+    expect(api.preview).not.toHaveBeenCalled();
+  });
 });

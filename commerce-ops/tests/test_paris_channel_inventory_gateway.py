@@ -243,3 +243,28 @@ def test_default_paris_session_builder_uses_account_config_and_resolver(monkeypa
     result = gateway.write(account, "MK-PARENT", "7", 0, row["fingerprint"])
     assert result["status"] == "accepted"
     assert gateway.read(account, "MK-PARENT", "7")["quantity"] == 0
+
+
+def test_disabled_listing_preserves_approval_without_changing_write_gate():
+    for approval in ("pending", "rejected", "approved", None):
+        gateway, account, public = setup()
+        public.product.update(status="DISABLED", statusApproval=approval)
+        public.product["variants"][0].update(status="LOCKED", statusApproval=approval,
+            rejectionReasons=[{"code": "IMAGE", "message": "Imagen inválida"}] if approval == "rejected" else [])
+        row = gateway.read(account, "MK-PARENT", "7")
+        assert row["approval_status"] == approval
+        assert row["variant_status"] == "LOCKED"
+        assert row["quantity"] == 4 and row["can_write"] is False
+        assert row["reason"] == "listing_not_writable"
+        assert row["rejection_reason"] == ("Imagen inválida" if approval == "rejected" else None)
+        assert gateway.write(account, "MK-PARENT", "7", 0, row["fingerprint"])["status"] == "rejected"
+        assert public.writes == []
+
+
+def test_approval_metadata_survives_unavailable_stock():
+    gateway, account, public = setup()
+    public.product.update(status="DISABLED", statusApproval="pending")
+    public.pages = [{"pagging": {"quantity": 0}, "skus": []}]
+    row = gateway.read(account, "MK-PARENT", "7")
+    assert row["approval_status"] == "pending"
+    assert row["quantity"] is None and not row["can_write"]

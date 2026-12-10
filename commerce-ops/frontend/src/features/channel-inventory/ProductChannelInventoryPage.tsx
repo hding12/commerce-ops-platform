@@ -35,10 +35,22 @@ function readPending(actor: string, account: string): Pending | null {
     return null;
   } catch { return { invalid: true, accountKey: account }; }
 }
+function unavailableReason(live: JsonRecord): string {
+  const approval = String(live.approval_status || "");
+  if (approval === "rejected") return `审核未通过：${String(live.rejection_reason || "平台未提供拒审原因")}`;
+  if (approval === "pending") return "待审核，暂不可修改库存";
+  const status = String(live.listing_status || "").toLowerCase();
+  if (["closed", "deleted"].includes(status)) return "刊登已关闭，无法修改库存";
+  if (["paused", "disabled", "inactive"].includes(status)) return "刊登已停用，当前不支持修改库存";
+  if (String(live.variant_status || "").toUpperCase() === "LOCKED") return "渠道已锁定此变体，暂不可修改库存";
+  if (live.quantity === null || live.quantity === undefined) return "库存读取失败，请刷新重试";
+  if (live.group_verified === false) return "渠道关联尚未核实，暂不可修改库存";
+  return "渠道状态尚未确认，暂不可修改库存";
+}
 function cellFrom(row: CatalogRow, live: JsonRecord, error?: string): Cell {
   const q = typeof live.quantity === "number" && Number.isSafeInteger(live.quantity) && live.quantity >= 0 ? live.quantity : null;
   const canWrite = q !== null && live.can_write === true && typeof live.stock_identity === "string" && !!live.stock_identity && typeof live.fingerprint === "string" && !!live.fingerprint && ["active", "paused"].includes(String(live.listing_status)) && live.group_verified === true;
-  return { row, live, quantity: q, draft: q === null ? "" : String(q), canWrite, error: error || (q === null ? "读取失败" : canWrite ? undefined : "此刊登暂不可修改") };
+  return { row, live, quantity: q, draft: q === null ? "" : String(q), canWrite, error: error || (canWrite ? undefined : unavailableReason(live)) };
 }
 
 export function ProductChannelInventoryPage({ productKey }: { productKey: string }) {
@@ -275,7 +287,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
             const disabled = !writable || !cell.canWrite || !bySku.has(String(cell.row.internal_sku)) || item.info.status !== "active" || obj(item.info.style).status !== "active" || loading || loadedProduct !== productKey || busyAccounts.includes(account.channel_account_key) || !!pending[account.channel_account_key];
             const affected = Array.isArray(cell.live.affected_item_ids) ? cell.live.affected_item_ids : [];
             return <div className="pci-identity" key={key}>{entries.length > 1 && <small>{String(cell.row.packaging_name || (Number(cell.row.units_per_sale) > 1 ? `${cell.row.units_per_sale} 件装` : "单件"))} · {String(cell.row.external_listing_id)}</small>}
-              <div className="pci-input"><input aria-label={`${color} ${String(item.info.size || "")} ${account.display_name} ${String(cell.row.external_listing_id)} 库存`} className={cell.quantity === 0 ? "is-zero" : ""} type="number" min="0" max="2147483647" step="1" value={cell.draft} disabled={disabled} onChange={e => change(key, e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void save(key); } }} />{cell.draft !== String(cell.quantity ?? "") && <button type="button" disabled={disabled} onClick={() => void save(key)}>保存</button>}</div>
+              {cell.canWrite && <div className="pci-input"><input aria-label={`${color} ${String(item.info.size || "")} ${account.display_name} ${String(cell.row.external_listing_id)} 库存`} className={cell.quantity === 0 ? "is-zero" : ""} type="number" min="0" max="2147483647" step="1" value={cell.draft} disabled={disabled} onChange={e => change(key, e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void save(key); } }} />{cell.draft !== String(cell.quantity ?? "") && <button type="button" disabled={disabled} onClick={() => void save(key)}>保存</button>}</div>}
               {affected.length > 1 && <details className="pci-shared"><summary>{affected.length} 条刊登共用库存</summary><span>{affected.join("、")}</span></details>}
               {(cell.error || cell.status) && <small className={cell.error ? "pci-cell-error" : "pci-success"} role={cell.error ? "alert" : "status"}>{cell.error || cell.status}</small>}
             </div>;

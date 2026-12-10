@@ -367,3 +367,15 @@ def test_channel_stock_rejects_unsafe_or_wrong_ml_identity(tmp_path,item,variant
     with pytest.raises(InvalidArgumentError):
         service.read(context("admin",{Capability.READ}),"acct-1",[{"item_id":item,"variation_id":variant}])
     assert gateway.writes == []
+
+
+def test_read_projects_approval_reason_without_enabling_stock_writes(tmp_path):
+    service, gateway, _ = setup(tmp_path)
+    original = gateway.read
+    gateway.read = lambda *args: {**original(*args), "can_write": False,
+        "approval_status": "rejected", "variant_status": "LOCKED",
+        "rejection_reason": "Imagen inválida", "reason": "listing_not_writable"}
+    row = service.read(context("viewer", {Capability.READ}), "acct-1", [{"item_id": "MLC1", "variation_id": "1"}])["rows"][0]
+    assert row["approval_status"] == "rejected" and row["variant_status"] == "LOCKED"
+    assert row["rejection_reason"] == "Imagen inválida" and not row["can_write"]
+    assert gateway.writes == []
