@@ -1717,6 +1717,18 @@ class ChannelQueryService:
             "listing",
         )
 
+    def list_listings_for_account_product(self, context: object, channel_account_key: object,
+                                          product_key: object) -> tuple[ChannelListing, ...]:
+        self._require_read(context)
+        account = clean_identity_token(channel_account_key, field="channel_account_key")
+        product = clean_identity_token(product_key, field="product_key")
+        reader = getattr(self._store, "list_listings_for_account_product", None)
+        rows = (_checked_tuple(reader(account, product), ChannelListing, "listing") if callable(reader)
+                else tuple(r for r in self.list_listings_for_account(context, account) if r.product_key == product))
+        if any(r.channel_account_key != account or r.product_key != product for r in rows):
+            raise _state("store", _REASON_STORE_INVALID, "the store returned an out-of-scope listing")
+        return rows
+
     def list_submissions_for_account(
         self, context: object, channel_account_key: object
     ) -> tuple[Submission, ...]:

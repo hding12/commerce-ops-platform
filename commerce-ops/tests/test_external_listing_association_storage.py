@@ -213,3 +213,12 @@ def test_write_gate_failure_rolls_back_association_idempotency_and_audit(seeded)
     assert _count(db, "external_listing_associations") == 0
     assert _count(db, "external_listing_association_idempotency") == 0
     assert _count(db, "audit_events") == 0
+
+
+def test_account_projection_is_local_and_scoped(seeded):
+    _, repo = seeded
+    row = _confirm(repo, _WriteGate())
+    assert repo.list_for_account(ACCOUNT_KEY, product_key=PRODUCT_KEY) == (row,)
+    assert repo.list_for_account(ACCOUNT_KEY) == (row,)
+    assert repo.list_for_account("other") == ()
+    assert repo.list_for_account(ACCOUNT_KEY, product_key="other") == ()

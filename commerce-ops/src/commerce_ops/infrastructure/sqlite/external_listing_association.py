@@ -145,6 +145,22 @@ class SQLiteExternalListingAssociationRepository:
         finally:
             conn.close()
 
+    def list_for_account(self, channel_account_key: str, *, product_key: str | None = None) -> tuple[dict[str, Any], ...]:
+        """Local provenance projection only; authorization belongs to Application."""
+        conn = self._database.connect()
+        try:
+            sql = "SELECT association_id,channel_account_key,external_listing_id,product_key,source_revision_id,mapping_json,evidence_json,remote_fingerprint,created_by,created_at FROM external_listing_associations WHERE channel_account_key=?"
+            params = [channel_account_key]
+            if product_key is not None:
+                sql += " AND product_key=?"
+                params.append(product_key)
+            rows = conn.execute(sql + " ORDER BY created_at,association_id", params).fetchall()
+            return tuple(self._project(str(row[0]), row[1:]) for row in rows)
+        except sqlite3.Error as exc:
+            raise ConfigurationError("external listing association store is unavailable", details={"reason": "storage_failure"}) from exc
+        finally:
+            conn.close()
+
     def get(self, *, channel_account_key: str, association_id: str) -> dict[str, Any] | None:
         conn = self._database.connect()
         try:

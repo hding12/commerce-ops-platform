@@ -65,3 +65,30 @@ describe("channel inventory API contract", () => {
     await expect(fetchChannelAccounts()).rejects.toMatchObject<Partial<ChannelInventoryError>>({ message: "系统处于只读维护模式。", unknown: false });
   });
 });
+
+
+describe("inventory read security recovery", () => {
+  afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); document.head.innerHTML = ""; });
+  it("renews expired CSRF once for read only and keeps the original request key", async () => {
+    document.head.innerHTML = '<meta name="csrf-token" content="old">';
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(json({ error: { code: "forbidden", details: { reason: "csrf_expired" } } }, 403))
+      .mockResolvedValueOnce(new Response('<meta name="csrf-token" content="fresh">'))
+      .mockResolvedValueOnce(json({ data: { rows: [] } }));
+    vi.stubGlobal("fetch", fetch);
+    await readChannelInventory("a", [{ item_id: "MLC123", variation_id: null }], "stable");
+    expect(fetch).toHaveBeenCalledTimes(3);
+    const headers = new Headers(fetch.mock.calls[2]![1].headers);
+    expect(headers.get("X-CSRF-Token")).toBe("fresh");
+    expect(headers.get("Idempotency-Key")).toBe("stable");
+  });
+  it("never retries confirmation or origin failures", async () => {
+    const fetch = vi.fn().mockResolvedValue(json({ error: { code: "forbidden", details: { reason: "csrf_expired" } } }, 403));
+    vi.stubGlobal("fetch", fetch);
+    await expect(confirmChannelPlan("a", "p", 1, "stable")).rejects.toMatchObject({ reason: "csrf_expired", unknown: false });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    fetch.mockResolvedValue(json({ error: { code: "forbidden", details: { reason: "origin_mismatch" } } }, 403));
+    await expect(readChannelInventory("a", [], "read")).rejects.toMatchObject({ reason: "origin_mismatch" });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+});

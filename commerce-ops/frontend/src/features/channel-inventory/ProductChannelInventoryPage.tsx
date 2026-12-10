@@ -4,7 +4,7 @@ import { apiRequest } from "../../shared/api/client";
 import {
   fetchChannelAccounts, fetchChannelCatalog, fetchChannelPlans, readChannelInventory,
   previewChannelInventory, confirmChannelPlan, fetchChannelPlan, reconcileChannelPlan,
-  newChannelInventoryKey,
+  newChannelInventoryKey, ChannelInventoryError,
 } from "./channelInventoryApi";
 import { makeReadTargets, supportsChannelInventory, targetKey, safeImageUrl } from "./channelInventoryModel";
 import type { CatalogRow, ChannelAccount, JsonRecord } from "./channelInventoryModel";
@@ -128,12 +128,15 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
                     : cellFrom({ ...row, channel_account_key: key }, {}, "渠道未返回该库存项；数量未知，可刷新重试");
                 }
                 publishCells();
-              } catch {
-                for (const target of chunk) {
+              } catch (error) {
+                const blocked = error instanceof ChannelInventoryError && [401, 403].includes(error.status || 0);
+                const message = error instanceof Error ? error.message : "渠道库存读取失败；数量未知，可刷新重试";
+                for (const target of blocked ? targets.slice(offset) : chunk) {
                   const row = rows.find(r => targetKey(r.external_listing_id, r.external_member_id) === targetKey(target.item_id, target.variation_id));
-                  if (row) next[cellKey(key, row)] = cellFrom({ ...row, channel_account_key: key }, {}, "渠道库存读取失败；数量未知，可刷新重试");
+                  if (row) next[cellKey(key, row)] = cellFrom({ ...row, channel_account_key: key }, {}, message);
                 }
                 publishCells();
+                if (blocked) break;
               }
             }
           } catch (e) { errors[key] = e instanceof Error ? e.message : "店铺目录读取失败"; }

@@ -268,3 +268,17 @@ def test_approval_metadata_survives_unavailable_stock():
     row = gateway.read(account, "MK-PARENT", "7")
     assert row["approval_status"] == "pending"
     assert row["quantity"] is None and not row["can_write"]
+
+
+def test_one_failed_product_does_not_erase_other_inventory_results():
+    class Partial(Public):
+        def get_product(self, pid):
+            if pid == "MK-FAILED":
+                raise TimeoutError("synthetic")
+            return super().get_product(pid)
+    gateway, account, public = setup(Partial())
+    rows = gateway.read_many(account, [{"item_id": "MK-FAILED", "variation_id": "7"},
+                                       {"item_id": "MK-PARENT", "variation_id": "7"}])
+    assert rows[0]["quantity"] is None
+    assert rows[1]["quantity"] == 4
+    assert public.writes == []

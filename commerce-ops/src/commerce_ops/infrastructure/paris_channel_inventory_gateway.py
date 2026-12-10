@@ -53,10 +53,16 @@ class ParisDirectStockGateway:
             for _, row in valid:
                 parent = row.get("item_id")
                 if parent not in products:
-                    products[parent] = _result(public.get_product(parent))
+                    try:
+                        products[parent] = _result(public.get_product(parent))
+                    except Exception:
+                        products[parent] = None
             for index, row in valid:
-                results[index] = self._read_with(account, row["item_id"], row["variation_id"], public,
-                                                 products.get(row["item_id"]), seller_id=seller_id)
+                try:
+                    results[index] = self._read_with(account, row["item_id"], row["variation_id"], public,
+                                                     products.get(row["item_id"]), seller_id=seller_id)
+                except Exception:
+                    results[index] = self._unavailable(row)
         except Exception:
             for index, row in valid:
                 results[index] = self._unavailable(row)

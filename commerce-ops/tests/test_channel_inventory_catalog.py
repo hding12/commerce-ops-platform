@@ -263,3 +263,37 @@ def test_sqlite_sales_aggregation_dedupes_orders_variations_and_excludes_cancell
         {"item_id": "MLC1", "variation_id": "v1", "sold_quantity": 5},
         {"item_id": "MLC1", "variation_id": "v2", "sold_quantity": 1},
     ]
+
+
+def test_catalog_includes_external_associations_without_synthetic_publications():
+    service, _ = _service(listings={"a": [_listing("native", "a", _member(variant=None))]})
+    calls = []
+    def external(account, *, product_key=None):
+        calls.append((account, product_key))
+        return [{"channel_account_key": account, "product_key": "p1", "listing_key": "external:one",
+                 "external_listing_id": "MLC456", "lifecycle_status": "active",
+                 "evidence": {"observed_values": {"family_id": "123", "channel_status": "paused"}},
+                 "members": [{"member_key": "single", "external_variant_id": None, "internal_sku": "sku1"}]}]
+    service._associations = SimpleNamespace(list_for_account=external)
+    rows = service.catalog(ExecutionContext("editor", Source.WEB), "a", product_key="p1")["rows"]
+    assert calls == [("a", "p1")]
+    assert len(rows) == 2  # same SKU does not mean same listing or same stock
+    linked = next(r for r in rows if r.get("origin") == "external_association")
+    assert linked["family_id"] == "123"
+    assert linked["listing_status"] == "paused"
+    assert linked["units_per_sale"] is None
+
+
+def test_catalog_deduplicates_exact_external_identity_and_rejects_mapping_conflict():
+    import pytest
+    from commerce_ops.application.contracts.errors import InvalidArgumentError
+    service, _ = _service(listings={"a": [_listing("native", "a", _member(variant=None))]})
+    member = {"member_key": "single", "external_variant_id": None, "internal_sku": "sku1"}
+    service._associations = SimpleNamespace(list_for_account=lambda *a, **kw: [{
+        "channel_account_key": "a", "product_key": "p1", "listing_key": "external:one",
+        "external_listing_id": "MLC123", "lifecycle_status": "active", "members": [member]}])
+    assert len(service.catalog(ExecutionContext("editor", Source.WEB), "a")["rows"]) == 1
+    member["internal_sku"] = "different"
+    with pytest.raises(InvalidArgumentError) as error:
+        service.catalog(ExecutionContext("editor", Source.WEB), "a")
+    assert error.value.details["reason"] == "listing_mapping_conflict"

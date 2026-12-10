@@ -3,7 +3,8 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { MemoryRouter } from "react-router-dom";
 const api = vi.hoisted(() => ({ workspace: vi.fn(), accounts: vi.fn(), catalog: vi.fn(), read: vi.fn(), preview: vi.fn(), confirm: vi.fn(), plans: vi.fn(), get: vi.fn(), reconcile: vi.fn() }));
 vi.mock("../../shared/api/client", () => ({ apiRequest: api.workspace }));
-vi.mock("./channelInventoryApi", () => ({ fetchChannelAccounts: api.accounts, fetchChannelCatalog: api.catalog, fetchChannelPlans: api.plans, readChannelInventory: api.read, previewChannelInventory: api.preview, confirmChannelPlan: api.confirm, fetchChannelPlan: api.get, reconcileChannelPlan: api.reconcile, newChannelInventoryKey: () => crypto.randomUUID() }));
+vi.mock("./channelInventoryApi", async (importOriginal) => ({ ...(await importOriginal<typeof import("./channelInventoryApi")>()), fetchChannelAccounts: api.accounts, fetchChannelCatalog: api.catalog, fetchChannelPlans: api.plans, readChannelInventory: api.read, previewChannelInventory: api.preview, confirmChannelPlan: api.confirm, fetchChannelPlan: api.get, reconcileChannelPlan: api.reconcile, newChannelInventoryKey: () => crypto.randomUUID() }));
+import { ChannelInventoryError } from "./channelInventoryApi";
 import { ProductChannelInventoryPage } from "./ProductChannelInventoryPage";
 const accounts = ["a", "b", "c"].map((key, i) => ({ channel_account_key: key, display_name: `Store ${key}`, channel: i === 0 ? "mercado_libre" : "paris" }));
 const variant = (sku = "SKU1", size = "M") => ({ variant_id: sku, variant_key: sku, name: size, dimensions: { color: "Blue", size }, internal_sku: sku, status: "active", detail_media: [] });
@@ -180,4 +181,18 @@ describe("unavailable channel inventory reasons", () => {
     expect(screen.queryByRole("spinbutton")).not.toBeInTheDocument();
     expect(api.preview).not.toHaveBeenCalled();
   });
+});
+
+
+it("stops denied account batches and displays the concrete reason without blocking other shops", async () => {
+  api.catalog.mockImplementation(async (a: string) => ({ account: { channel_account_key: a }, rows: a === "a" ? Array.from({length: 20}, (_, i) => catalogRow(a, `item-${i}`)) : [catalogRow(a)] }));
+  api.read.mockImplementation(async (a, targets) => {
+    if (a === "a") throw new ChannelInventoryError("页面安全凭证校验失败，请刷新页面；未修改渠道库存。", {status: 403, reason: "csrf_invalid"});
+    return {rows: targets.map((t: {item_id: string}) => live(t.item_id))};
+  });
+  renderPage();
+  await waitFor(() => expect(screen.getAllByRole("spinbutton")).toHaveLength(2));
+  expect(api.read.mock.calls.filter(c => c[0] === "a")).toHaveLength(1);
+  expect(screen.getAllByText(/页面安全凭证校验失败/).length).toBeGreaterThan(0);
+  expect(api.confirm).not.toHaveBeenCalled();
 });

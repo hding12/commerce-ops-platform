@@ -553,6 +553,12 @@ class SecurityMiddleware:
         else:
             state, err = self._gate.inspect(scope)
         if err is not None:
+            # Fixed route label and server-generated reason only: never log headers,
+            # actor, account, query strings, bodies, or credentials.
+            if scope.get("path", "").startswith("/api/v1/channel/inventory/"):
+                import logging
+                logging.getLogger("commerce_ops.inventory_read").warning(
+                    "inventory_security_rejected status=%s reason=%s", err.status, err.reason)
             response = JSONResponse(status_code=err.status, content=err.to_envelope())
             await response(scope, receive, send)
             return

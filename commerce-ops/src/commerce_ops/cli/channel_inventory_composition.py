@@ -8,6 +8,7 @@ def build_channel_inventory_catalog_service(runtime, *, sales_service=None, cloc
     from commerce_ops.application.inventory.channel_catalog import ChannelInventoryCatalogService
     from commerce_ops.infrastructure.sqlite.channel_repository import SQLiteObservedSnapshotRepository
     from commerce_ops.infrastructure.sqlite.sales_repository import SQLiteSalesRepository
+    from commerce_ops.infrastructure.sqlite.external_listing_association import SQLiteExternalListingAssociationRepository
 
     if sales_service is None:
         from .sales_composition import build_sales_service
@@ -19,6 +20,7 @@ def build_channel_inventory_catalog_service(runtime, *, sales_service=None, cloc
         sales=sales_service,
         sales_repository=SQLiteSalesRepository(runtime.database),
         packaging=runtime.channel_store,
+        associations=SQLiteExternalListingAssociationRepository(runtime.database),
         **kwargs,
     )
 

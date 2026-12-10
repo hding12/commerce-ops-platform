@@ -2771,15 +2771,17 @@ class SQLiteChannelListingRepository:
         finally:
             conn.close()
 
-    def list_by_account(self, channel_account_key: object) -> Sequence[ChannelListing]:
+    def list_by_account(self, channel_account_key: object, *, product_key: str | None = None) -> Sequence[ChannelListing]:
         account_key = _clean_key(channel_account_key, field="channel_account_key")
         conn = self._database.connect()
         try:
             _require_schema(conn)
             rows = conn.execute(
                 _LISTING_SELECT
-                + " WHERE channel_account_key = ? ORDER BY created_at, listing_key",
-                (account_key,),
+                + " WHERE channel_account_key = ?"
+                + (" AND product_key = ?" if product_key is not None else "")
+                + " ORDER BY created_at, listing_key",
+                (account_key, _clean_key(product_key, field="product_key")) if product_key is not None else (account_key,),
             ).fetchall()
             return tuple(_decode_listing_row(conn, row) for row in rows)
         except sqlite3.Error as exc:
@@ -5449,6 +5451,9 @@ class SQLiteChannelStore:
         self, channel_account_key: str
     ) -> Sequence[ChannelListing]:
         return self._listings.list_by_account(channel_account_key)
+
+    def list_listings_for_account_product(self, channel_account_key: str, product_key: str) -> Sequence[ChannelListing]:
+        return self._listings.list_by_account(channel_account_key, product_key=product_key)
 
     def list_external_listing_associations_for_product(self, product_key: str) -> Sequence[dict[str, Any]]:
         """Read association provenance separately; never decode it as ChannelListing."""

@@ -2579,3 +2579,12 @@ def test_paris_publish_recovery_source_attempt_drift_keeps_child_draft_without_w
         conn.close()
     assert jobs_after == jobs_before
     assert occupancy_after == occupancy_before
+
+
+def test_listing_product_scope_is_applied_before_decoding(database):
+    _seed_confirmed_plan(database)
+    repo = SQLiteChannelListingRepository(database)
+    listing = repo.create(make_listing())
+    assert repo.list_by_account("acct-1", product_key=listing.product_key) == (listing,)
+    assert repo.list_by_account("acct-1", product_key="unrelated") == ()
+    assert repo.list_by_account("other", product_key=listing.product_key) == ()
