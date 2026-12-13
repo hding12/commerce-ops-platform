@@ -139,6 +139,13 @@ class ListingPlanStatus(StrEnum):
     CANCELED = "canceled"
 
 
+class InventoryPolicy(StrEnum):
+    """Frozen plan inventory contract; missing legacy data defaults to legacy_local."""
+
+    LEGACY_LOCAL = "legacy_local"
+    CHANNEL_DIRECT = "channel_direct"
+
+
 def parse_listing_plan_status(token: Any) -> ListingPlanStatus:
     """解析 Plan 状态 token；**精确匹配**；未知值拒绝。"""
     if isinstance(token, ListingPlanStatus):
@@ -798,6 +805,7 @@ class ListingPlan:
     canceled_at: datetime | None = None
     packaging_id: str | None = None
     packaging_version: int | None = None
+    inventory_policy: InventoryPolicy = InventoryPolicy.LEGACY_LOCAL
 
     def __post_init__(self) -> None:
         plan_id = clean_identity_token(self.plan_id, field="plan_id")
@@ -806,6 +814,10 @@ class ListingPlan:
         product_key = clean_identity_token(self.product_key, field="product_key")
         source_revision_id = clean_identity_token(self.source_revision_id, field="source_revision_id")
         listing_mode = parse_listing_mode(self.listing_mode)
+        try:
+            inventory_policy = InventoryPolicy(self.inventory_policy)
+        except (TypeError, ValueError):
+            raise _invalid("inventory_policy", "invalid_inventory_policy", "inventory policy is invalid") from None
         members = _normalize_plan_members(self.members)
         if not isinstance(self.content, ListingContent):
             raise _invalid("content", "invalid_content", "content must be a ListingContent")
@@ -919,6 +931,7 @@ class ListingPlan:
         object.__setattr__(self, "product_key", product_key)
         object.__setattr__(self, "source_revision_id", source_revision_id)
         object.__setattr__(self, "listing_mode", listing_mode)
+        object.__setattr__(self, "inventory_policy", inventory_policy)
         object.__setattr__(self, "members", members)
         object.__setattr__(self, "content", self.content)
         object.__setattr__(self, "account_config_snapshot", config)
