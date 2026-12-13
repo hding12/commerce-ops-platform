@@ -196,3 +196,42 @@ it("stops denied account batches and displays the concrete reason without blocki
   expect(screen.getAllByText(/页面安全凭证校验失败/).length).toBeGreaterThan(0);
   expect(api.confirm).not.toHaveBeenCalled();
 });
+
+describe("inventory recovery and progressive reads", () => {
+  const storage = "commerce-ops:channel-inventory:tester:a:confirm";
+  beforeEach(() => sessionStorage.setItem(storage, JSON.stringify({ version: 1, actor: "tester", accountKey: "a", kind: "confirm", key: "original", body: { expected_version: 1 }, planId: "plan1" })));
+  it("retires a completed request without waiting for another account or sending writes", async () => {
+    api.get.mockResolvedValue(plan("SUCCEEDED"));
+    api.catalog.mockImplementation(async (a: string) => a === "b" ? new Promise(() => {}) : { account: {channel_account_key:a}, rows:[catalogRow(a)] });
+    renderPage();
+    expect(await inputA()).toBeEnabled();
+    expect(sessionStorage.getItem(storage)).toBeNull();
+    expect(api.confirm).not.toHaveBeenCalled();
+    expect(api.reconcile).not.toHaveBeenCalled();
+  });
+  it("retains foreign targets, unresolved plans and mismatched identities", async () => {
+    api.get.mockResolvedValue({...plan("SUCCEEDED"), rows:[...plan("SUCCEEDED").rows, live("other")]});
+    renderPage();
+    expect(await inputA()).toBeDisabled();
+    fireEvent.click(screen.getByText("核对结果"));
+    await screen.findByText(/原请求不完全属于/);
+    expect(sessionStorage.getItem(storage)).toBeTruthy();
+    expect(api.reconcile).not.toHaveBeenCalled();
+  });
+  it("groups Paris sizes by parent and limits parallel reads to two", async () => {
+    sessionStorage.clear();
+    api.accounts.mockResolvedValue([accounts[1]]);
+    api.catalog.mockResolvedValue({account:{channel_account_key:"b"},rows:[1,2,3,1,2,3].map((n,i)=>({...catalogRow("b","parent"+n),external_member_id:String(i)}))});
+    let finish!: () => void;
+    const delay = new Promise<void>(resolve=>{finish=resolve;});
+    api.read.mockImplementation(async()=>{await delay;return {rows:[]};});
+    renderPage();
+    await waitFor(()=>expect(api.read).toHaveBeenCalledTimes(2));
+    finish();
+    await waitFor(()=>expect(api.read).toHaveBeenCalledTimes(3));
+    for (const [,batch] of api.read.mock.calls) {
+      expect(batch).toHaveLength(2);
+      expect(batch[0].item_id).toEqual(batch[1].item_id);
+    }
+  });
+});
