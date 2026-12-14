@@ -42,6 +42,22 @@ function readPending(actor: string, account: string): Pending | null {
     return null;
   } catch { return { invalid: true, accountKey: account }; }
 }
+function inactive(cell: Cell) {
+  return ["paused", "closed", "deleted", "inactive", "disabled"].includes(String(cell.live.listing_status).toLowerCase());
+}
+
+function StockLinks({cell}:{cell:Cell}) {
+  const ids = Array.isArray(cell.live.affected_item_ids) ? cell.live.affected_item_ids.map(String) : [];
+  if (ids.length < 2 || cell.live.group_verified !== true) return null;
+  const closed = new Set(Array.isArray(cell.live.closed_item_ids) ? cell.live.closed_item_ids.map(String) : []);
+  const shared = ids.filter(id => !closed.has(id));
+  return <details className="pci-shared">
+    <summary>{shared.length > 1 ? shared.length+" 条刊登同步改库存" : "已关闭的关联刊登"}</summary>
+    {shared.length > 1 && <span>{shared.join("、")} 使用同一份库存，数量不累加。</span>}
+    {ids.filter(id=>closed.has(id)).map(id=><span key={id}>{id} 已关闭，不会重新上架。</span>)}
+  </details>;
+}
+
 function unavailableReason(live: JsonRecord): string {
   const approval = String(live.approval_status || "");
   if (approval === "rejected") return `审核未通过：${String(live.rejection_reason || "平台未提供拒审原因")}`;
@@ -649,8 +665,9 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
     const entry: SkuRow = skuRows.get(sku) || { info: bySku.get(sku) || { style: { style_id: "unmapped", name: "关联待核对" }, color: "未匹配规格", size: sku }, entries: new Map() };
     const account = String(cell.row.channel_account_key);
     const prior = entry.entries.get(account) || [];
-    const identical = prior.some(p => p.cell.canWrite && cell.canWrite && p.cell.live.stock_identity === cell.live.stock_identity && p.cell.quantity === cell.quantity && sameIds(p.cell.live.affected_item_ids, cell.live.affected_item_ids) && sameIds(p.cell.live.closed_item_ids, cell.live.closed_item_ids));
-    if (!identical) prior.push({ key, cell });
+    const identical = prior.findIndex(p => p.cell.canWrite && cell.canWrite && p.cell.live.stock_identity === cell.live.stock_identity && p.cell.quantity === cell.quantity && sameIds(p.cell.live.affected_item_ids, cell.live.affected_item_ids) && sameIds(p.cell.live.closed_item_ids, cell.live.closed_item_ids));
+    if (identical < 0) prior.push({ key, cell });
+    else if (inactive(prior[identical]!.cell) && !inactive(cell)) prior[identical] = {key,cell};
     entry.entries.set(account, prior); skuRows.set(sku, entry);
   }
   const refresh = (account?:string,ids?:string[]) => {
@@ -677,7 +694,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   const match=(r:SkuRow,f:string)=> {
     const list=itemsFor(r);
     if(f==="缺货")return list.some(c=>c.quantity===0&&c.canWrite);
-    if(f==="异常")return Object.keys(accountErrors).length>0||list.some(c=>c.error&&!c.error.startsWith("正在"));
+    if(f==="异常")return Object.keys(accountErrors).length>0||list.some(c=>c.error&&c.error!=="已暂停"&&!c.error.startsWith("正在"));
     if(f==="已修改")return list.some(c=>c.canWrite&&c.draft!==String(c.quantity));
     return true;
   };
@@ -689,7 +706,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   };
   const chosen=visible.filter(r=>selection.includes(String(r.info.internal_sku)));
   const candidates=chosen.flatMap(r=>[...r.entries.entries()].filter(([a])=>!store||a===store).flatMap(([,entries])=>entries));
-  const jobs=candidates.filter(({cell:c})=>c.canWrite&&!accountErrors[String(c.row.channel_account_key)]&&bySku.has(String(c.row.internal_sku))&&!pending[String(c.row.channel_account_key)]&&!storedLocks.current.has(stockKey(c))&&c.quantity!==Number(amount)&&c.draft===String(c.quantity));
+  const jobs=candidates.filter(({cell:c})=>!inactive(c)&&c.canWrite&&!accountErrors[String(c.row.channel_account_key)]&&bySku.has(String(c.row.internal_sku))&&!pending[String(c.row.channel_account_key)]&&!storedLocks.current.has(stockKey(c))&&c.quantity!==Number(amount)&&c.draft===String(c.quantity));
   const unique=new Set(jobs.map(({cell:c})=>JSON.stringify([c.row.channel_account_key,c.live.stock_identity])));
   const runBatch=async()=>{
     if(blocked||!jobs.length||jobs.length!==unique.size)return;
@@ -739,7 +756,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
     {records&&<dialog open className="pci-log"><button onClick={()=>history(null)}>关闭</button><h2>各店最近 50 个计划中的本商品记录</h2>{records.length?records.map((s,i)=><p key={i}>{s}</p>):"暂无记录"}</dialog>}
     {photo&&<dialog open className="pci-log"><button onClick={()=>zoom("")}>关闭</button><img src={photo} alt="放大商品图"/></dialog>}
     {!!chosen.length&&<div className="pci-batch">
-      已选 {chosen.length} 个规格
+      已选 {chosen.length} 个规格 · 仅更新在售刊登
       <select aria-label="批量店铺" value={store} disabled={!!batch} onChange={e=>setStore(e.target.value)}><option value="">全部店铺</option>{accounts.map(a=><option key={a.channel_account_key} value={a.channel_account_key}>{a.display_name}</option>)}</select>
       <input aria-label="批量目标库存" inputMode="numeric" placeholder="目标数量" value={amount} disabled={!!batch} onChange={e=>setAmount(e.target.value)}/>
       <span>{jobs.length} 项将更新 · 跳过 {candidates.length-jobs.length} 项{jobs.some(j=>Number(j.cell.row.units_per_sale)>1)?" · 含套装，按套计":""}</span>
@@ -783,12 +800,16 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
           <div className="pci-lines" hidden={!expanded}>{items.map((item, index) => <div className="pci-row" data-sku={String(item.info.internal_sku)} key={String(item.info.internal_sku || index)}><strong>{writable&&<input type="checkbox" disabled={blocked||!bySku.has(String(item.info.internal_sku))} aria-label={"选择 "+color+" "+String(item.info.size)} checked={chosen.includes(item)} onChange={()=>toggle([item])}/>}{String(item.info.size || "均码")}</strong>{accounts.map(account => {
           const entries = item.entries.get(account.channel_account_key) || [];
           if (accountErrors[account.channel_account_key]) return <div className="pci-cell-error" key={account.channel_account_key} title={accountErrors[account.channel_account_key]}>读取失败</div>;
-          return <div className="pci-cell" key={account.channel_account_key}>{entries.length === 0 ? <span className="pci-empty">{loading ? "读取中…" : "未发布"}</span> : entries.map(({ key, cell }) => {
+          const foldedEntries = entries.filter(({cell}) => inactive(cell) && !unresolved.includes(stockKey(cell))
+            && !(filter==="缺货" && cell.quantity===0 && cell.canWrite)
+            && !(filter==="异常" && cell.error && cell.error!=="已暂停")
+            && !(filter==="已修改" && cell.canWrite && cell.draft!==String(cell.quantity)));
+          const shown = entries.filter(entry => !foldedEntries.includes(entry));
+          const renderListing = ({key,cell}:{key:string;cell:Cell}) => {
             const disabled = !!batch || !writable || !cell.canWrite || !bySku.has(String(cell.row.internal_sku)) || item.info.status !== "active" || obj(item.info.style).status !== "active" || catalogs[account.channel_account_key] !== productKey || busyAccounts.includes(account.channel_account_key) || busyAccounts.includes(stockKey(cell)) || storedLocks.current.has(stockKey(cell)) || unresolved.includes(stockKey(cell)) || !!pending[account.channel_account_key];
-            const affected = Array.isArray(cell.live.affected_item_ids) ? cell.live.affected_item_ids : [];
             const listing = String(cell.row.external_listing_id);
             const pack = Number(cell.row.units_per_sale);
-            const labelled = entries.length > 1 || pack > 1;
+            const labelled = entries.length > 1 || pack > 1 || inactive(cell);
             return <div className="pci-identity" key={key} role={labelled?"group":undefined} aria-label={labelled?"刊登 "+listing:undefined}>
               {labelled && <small className="pci-listing">{pack>1 && <span>{String(cell.row.packaging_name || (pack+" 件装"))}</span>}{listing}</small>}
               <div className="pci-result">
@@ -797,11 +818,21 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
               {cell.canWrite && <div className="pci-input"><input aria-label={`${color} ${String(item.info.size || "")} ${account.display_name} ${String(cell.row.external_listing_id)} 库存`} className={cell.quantity === 0 ? "is-zero" : ""} type="number" min="0" max="2147483647" step="1" value={cell.draft} disabled={disabled} onChange={e => change(key, e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void save(key); } }} />{Number(cell.row.units_per_sale)>1&&<small>套{ /^\d+$/.test(cell.draft)?" · "+Number(cell.draft)*Number(cell.row.units_per_sale)+"件":""}</small>}{cell.draft !== String(cell.quantity ?? "") && <button type="button" disabled={disabled} onClick={() => void save(key)}>保存</button>}</div>}
               {cell.error?.includes("请先核对原结果") && <Link to={`/channel/inventory?account=${encodeURIComponent(account.channel_account_key)}`}>查看原请求</Link>}
               {unresolved.includes(stockKey(cell)) && <button type="button" disabled={blocked} onClick={()=>retryCheck(key,cell)}>重新核对</button>}
-              {affected.length > 1 && <details className="pci-shared"><summary>{affected.length} 条刊登共用库存</summary><span>{affected.join("、")}</span></details>}
+              {cell.canWrite && cell.live.listing_status === "paused" && <small className="pci-paused">已暂停</small>}
+              <StockLinks cell={cell}/>
               {(cell.error || cell.status) && <small className={cell.error==="已暂停" ? "pci-paused" : cell.error?.startsWith("正在") ? "pci-progress" : cell.error ? "pci-cell-error" : "pci-success"} role={cell.error && cell.error!=="已暂停" && !cell.error.startsWith("正在") ? "alert" : "status"}>{cell.error || cell.status}</small>}
               </div>
             </div>;
-          })}</div>;
+          };
+          const onlyPaused = foldedEntries.every(({cell})=>cell.live.listing_status==="paused" && !["rejected","pending"].includes(String(cell.live.approval_status)));
+          return <div className="pci-cell" key={account.channel_account_key}>
+            {!entries.length && <span className="pci-empty">{loading ? "读取中…" : "未发布"}</span>}
+            {shown.map(renderListing)}
+            {!!foldedEntries.length && <details className="pci-inactive">
+              <summary>{onlyPaused ? "已暂停" : "非在售"} · {foldedEntries.length} 条</summary>
+              {foldedEntries.map(renderListing)}
+            </details>}
+          </div>;
         })}</div>)}</div></section>;
       })}</section>)}
     </section>}
