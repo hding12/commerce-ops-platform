@@ -282,3 +282,23 @@ def test_one_failed_product_does_not_erase_other_inventory_results():
     assert rows[0]["quantity"] is None
     assert rows[1]["quantity"] == 4
     assert public.writes == []
+
+
+def test_batch_preserves_safe_failure_stage_and_status():
+    for method, stage in [('authenticate','authentication'),('get_product','product'),('get_stock','stock_check')]:
+        gateway, account, public = setup()
+        setattr(public, method, lambda *args: Result({"private":"not-exported"},429,False))
+        row, = gateway.read_many(account,[{"item_id":"MK-PARENT","variation_id":"7"}])
+        assert row.get("http_status")==429 and row.get("read_stage")==stage
+        assert row["quantity"] is None and not row["can_write"] and "not-exported" not in str(row)
+
+
+def test_batch_timeout_does_not_expose_exception_or_trigger_writes():
+    gateway, account, public = setup()
+    def timeout(*args):
+        raise TimeoutError("private detail")
+    public.get_product = timeout
+    rows = gateway.read_many(account, [{"item_id":"MK-PARENT", "variation_id":str(i)} for i in range(4)])
+    assert len(rows) == 4 and not public.writes
+    assert all(r["read_reason"] == "timeout" and r["read_stage"] == "product" for r in rows)
+    assert "private detail" not in str(rows)

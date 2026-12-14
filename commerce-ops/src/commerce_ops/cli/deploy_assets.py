@@ -930,6 +930,8 @@ def _check_caddyfile_structure_without_derived(text: str) -> tuple[str, ...]:
                 problems.append("配置块缺少块名")
                 continue
             kind = tokens[0]
+            if kind == "transport" and (line != "transport http {" or not stack or stack[-1] != "reverse_proxy"):
+                problems.append("HTTP transport 仅允许在反代块内")
             if kind == "reverse_proxy":
                 if len(tokens) < 2:
                     problems.append("reverse_proxy 缺少上游目标")
@@ -1009,7 +1011,7 @@ def check_caddy_literals(text: str) -> tuple[str, ...]:
             continue
         if line.endswith("{"):
             tokens = line[:-1].strip().split()
-            if not tokens or tokens[0] in block_keywords:
+            if line == "transport http {" or not tokens or tokens[0] in block_keywords:
                 continue
             candidate = tokens[0]
             if candidate == "http://127.0.0.1:8081":

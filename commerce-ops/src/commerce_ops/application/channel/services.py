@@ -1375,9 +1375,7 @@ class ChannelQueryService:
     ) -> tuple[ChannelListing, ...]:
         """按商品聚合全部本地 Listing（只读，不触发渠道查询）。
 
-        该窄面故意复用 ``list_accounts`` 与现有账号级 Listing Port，避免新增
-        Repository/schema；账号遍历顺序与存储顺序保持一致，结果再按 Listing
-        的既有 ``created_at``/``listing_key`` 顺序稳定排序。
+        按当前商品与绑定来源筛选，仍校验原始刊登和成员身份。
         """
         self._require_read(context)
         product = clean_identity_token(product_key, field="product_key")
@@ -1398,11 +1396,14 @@ class ChannelQueryService:
         accounts = _checked_tuple(self._store.list_accounts(), ChannelAccount, "account")
         rows: list[ChannelListing] = []
         for account in accounts:
-            account_rows = _checked_tuple(
-                self._store.list_listings_for_account(account.channel_account_key),
-                ChannelListing,
-                "listing",
-            )
+            key = account.channel_account_key
+            if callable(getattr(self._store, "list_listings_for_account_product", None)):
+                sources = {canonical}
+                sources.update(b["origin_product_key"] for b in binding_rows if b["channel_account_key"] == key)
+                account_rows = tuple(row for source in sorted(sources)
+                                     for row in self.list_listings_for_account_product(context, key, source))
+            else:
+                account_rows = _checked_tuple(self._store.list_listings_for_account(key), ChannelListing, "listing")
             for row in account_rows:
                 if row.channel_account_key != account.channel_account_key:
                     raise _state("store", _REASON_STORE_INVALID,

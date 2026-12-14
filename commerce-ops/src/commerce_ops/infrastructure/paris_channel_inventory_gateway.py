@@ -45,7 +45,7 @@ class ParisDirectStockGateway:
         # One account session, and one product GET per distinct parent, for this call only.
         try:
             public = self._public(account)
-            auth_data = _result(public.authenticate())
+            auth_data = _read_result(public.authenticate())
             jwt = auth_data.get("jwtPayload") if isinstance(auth_data, dict) else None
             seller_id = jwt.get("seller_id") if isinstance(jwt, dict) else None
             if not isinstance(seller_id, str) or not seller_id:
@@ -55,18 +55,22 @@ class ParisDirectStockGateway:
                 parent = row.get("item_id")
                 if parent not in products:
                     try:
-                        products[parent] = _result(public.get_product(parent))
-                    except Exception:
-                        products[parent] = None
+                        products[parent] = _read_result(public.get_product(parent))
+                    except Exception as exc:
+                        products[parent] = _ReadFailure(_status(exc), _reason(exc))
             for index, row in valid:
                 try:
+                    product = products[row["item_id"]]
+                    if isinstance(product, _ReadFailure):
+                        results[index] = self._unavailable(row, stage="product", status=product.status, detail=product.detail)
+                        continue
                     results[index] = self._read_with(account, row["item_id"], row["variation_id"], public,
                                                      products.get(row["item_id"]), seller_id=seller_id)
-                except Exception:
-                    results[index] = self._unavailable(row)
-        except Exception:
+                except Exception as exc:
+                    results[index] = self._unavailable(row, stage="stock_check", status=_status(exc), detail=_reason(exc))
+        except Exception as exc:
             for index, row in valid:
-                results[index] = self._unavailable(row)
+                results[index] = self._unavailable(row, stage="authentication", status=_status(exc), detail=_reason(exc))
         return results
 
     def write(self, account, item_id: str, variation_id: str | None, quantity: int,
@@ -153,7 +157,8 @@ class ParisDirectStockGateway:
         sku = sku or (variant.get("official_sku") if isinstance(variant, dict) else None)
         seller_sku = variant.get("seller_sku") if isinstance(variant, dict) else None
         if rows is None:
-            out["reason"] = "read_failed"; return out
+            out.update(reason="read_failed", read_reason="invalid_response", read_stage="stock_check")
+            return out
         if len(rows) != 1:
             out["reason"] = "stock_ambiguous" if rows else "stock_unavailable"; return out
         stock = rows[0]
@@ -192,7 +197,7 @@ class ParisDirectStockGateway:
     def _stock_rows(self, public, sku):
         rows, offset, seen, total = [], 0, set(), None
         for _ in range(_MAX_PAGES):
-            data = _result(public.get_stock({"sku": sku, "limit": str(_PAGE_SIZE), "offset": str(offset)}))
+            data = _read_result(public.get_stock({"sku": sku, "limit": str(_PAGE_SIZE), "offset": str(offset)}))
             if not isinstance(data, dict) or not isinstance(data.get("skus"), list) or not isinstance(data.get("pagging"), dict):
                 return None
             page = data["skus"]
@@ -224,9 +229,10 @@ class ParisDirectStockGateway:
         return session.public
 
     @staticmethod
-    def _unavailable(row, reason="read_failed"):
+    def _unavailable(row, reason="read_failed", *, stage=None, status=None, detail=None):
         return {"item_id": row.get("item_id"), "variation_id": row.get("variation_id"), "quantity": None,
-                "can_write": False, "reason": reason, "observed_at": _now(), "fingerprint": None,
+                "can_write": False, "reason": reason, "observed_at": _now(),
+                "read_reason": detail or reason, "read_stage": stage, "http_status": status, "fingerprint": None,
                 "stock_identity": None, "listing_status": None}
 
 
@@ -260,6 +266,34 @@ class RoutedDirectStockGateway:
 
     def write(self, account, item_id, variation_id, quantity, expected_fingerprint):
         return self._gateway(account).write(account, item_id, variation_id, quantity, expected_fingerprint)
+
+class _ReadFailure(Exception):
+    def __init__(self, status, detail):
+        self.status = status
+        self.detail = detail
+
+
+def _reason(exc):
+    if isinstance(exc, _ReadFailure):
+        return exc.detail
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, OSError):
+        return "transport_error"
+    return "invalid_response" if isinstance(exc, ValueError) else "adapter_error"
+
+
+def _status(exc):
+    status = getattr(exc, "status", None)
+    return status if type(status) is int and 400 <= status <= 599 else None
+
+
+def _read_result(result):
+    data, status = _result_with_status(result)
+    if not _ok(result) or not isinstance(data, dict):
+        raise _ReadFailure(status, "http_error" if type(status) is int and 400 <= status <= 599 else "invalid_response")
+    return data
+
 
 def _result(result):
     if not _ok(result): return None

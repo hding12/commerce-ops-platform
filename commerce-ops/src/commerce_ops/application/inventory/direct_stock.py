@@ -270,7 +270,7 @@ class DirectChannelStockService:
             if not isinstance(read_reason, str) or not _SAFE_REASON_CODE.fullmatch(read_reason):
                 read_reason = None
             read_stage = row.get("read_stage")
-            if read_stage not in {"stock_check", "related_items", "up_stock"}:
+            if read_stage not in {"stock_check", "related_items", "up_stock", "authentication", "product"}:
                 read_stage = None
             http_status = row.get("http_status")
             if isinstance(http_status, bool) or not isinstance(http_status, int) or not 100 <= http_status <= 599:

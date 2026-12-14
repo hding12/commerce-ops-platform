@@ -99,8 +99,9 @@ def create_channel_inventory_router(catalog, service):
         limited = sum(row.get("http_status") == 429 for row in rows)
         elapsed = monotonic() - start
         if unknown or limited or elapsed >= 1:
-            logger.warning("inventory_read rows=%d unknown=%d limited=%d elapsed_ms=%d request_id=%s",
-                           len(rows), unknown, limited, elapsed * 1000, ctx.request_id)
+            failures = {(r.get("read_stage"), r.get("http_status"), r.get("read_reason")) for r in rows if r.get("quantity") is None}
+            logger.warning("inventory_read rows=%d unknown=%d limited=%d elapsed_ms=%d request_id=%s failures=%s",
+                           len(rows), unknown, limited, elapsed * 1000, ctx.request_id, failures)
         return {"data": data}
 
     @router.post("/accounts/{account_key}/preview", name="channel_inventory_preview")

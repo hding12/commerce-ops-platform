@@ -178,7 +178,7 @@ def test_read_many_preserves_per_target_failures(tmp_path):
     assert rows[1]["quantity"] is None and rows[1]["reason_code"] == "full"
 
 
-@pytest.mark.parametrize("read_stage", ["related_items", "up_stock", "stock_check"])
+@pytest.mark.parametrize("read_stage", ["related_items", "up_stock", "stock_check", "authentication", "product"])
 def test_read_projects_explicit_safe_channel_metadata(tmp_path, read_stage):
     service, gateway, _ = setup(tmp_path)
     gateway.read = lambda account, item, variation: {

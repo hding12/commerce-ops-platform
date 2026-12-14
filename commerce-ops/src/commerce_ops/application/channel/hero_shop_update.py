@@ -362,8 +362,11 @@ class HeroShopUpdateService:
         valid = {(x.channel_account_key, x.listing_key): x.external_listing_id
                  for x in reader(ctx, product_key) if x.product_key == product_key}
         rows = []
+        checked_accounts = set()
         for plan in self.store.hero_plans(product_key):
-            self.query.get_account(ctx, plan['account_key'])
+            if plan['account_key'] not in checked_accounts:
+                self.query.get_account(ctx, plan['account_key'])
+                checked_accounts.add(plan['account_key'])
             if plan['status'] == 'PREVIEW':
                 continue
             for row in plan['rows']:

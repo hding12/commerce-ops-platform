@@ -47,6 +47,7 @@ from collections.abc import Sequence
 from typing import Any, Final, Protocol, runtime_checkable
 
 from fastapi import APIRouter, Depends, Request, Response
+import asyncio
 from fastapi.concurrency import run_in_threadpool
 
 from commerce_ops.application.contracts import (
@@ -480,8 +481,20 @@ def create_gallery_router(
 
     # -- GET 受控媒体读取（先过 READ/关联门禁；未知格式 fail-closed） ---------
 
+    # Queue thumbnails before acquiring a worker. Inventory and auth keep their own pool.
+    thumbnail_slots = asyncio.Semaphore(2)
+
     @router.get("/{sha256}", name="gallery:read")
-    def read_gallery_media(
+    async def read_gallery_media(
+        product_key: str, sha256: str, request: Request,
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        if request.query_params.get("rendition") == "thumbnail":
+            async with thumbnail_slots:
+                return await asyncio.to_thread(render_gallery_media, product_key, sha256, request, ctx)
+        return await run_in_threadpool(render_gallery_media, product_key, sha256, request, ctx)
+
+    def render_gallery_media(
         product_key: str,
         sha256: str,
         request: Request,
