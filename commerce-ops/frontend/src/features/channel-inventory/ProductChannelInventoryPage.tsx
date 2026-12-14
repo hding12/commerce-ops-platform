@@ -204,6 +204,13 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
         const publishCells = (patch: Record<string, Cell>) => {
           if (stopped || id !== generation.current) return;
           for (const [key, cell] of Object.entries(patch)) {
+            if (cell.canWrite) {
+              const lock = stockKey(cell);
+              try {
+                if (sessionStorage.getItem(lock)) storedLocks.current.add(lock);
+                else storedLocks.current.delete(lock);
+              } catch { storedLocks.current.add(lock); }
+            }
             const draft = drafts.current[JSON.stringify([productKey, key])];
             if (draft !== undefined && cell.canWrite) cell.draft = draft;
           }
@@ -373,7 +380,6 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   }, [structure]);
   const currentScope = (account: string, row: JsonRecord) => catalogs[account] === productKey && Object.values(cells).some(c => c.row.channel_account_key === account && targetKey(c.row.external_listing_id, c.row.external_member_id) === targetKey(row.item_id, row.variation_id));
   const persist = (intent: Intent) => sessionStorage.setItem(intentKey(actor, intent.accountKey, intent.kind), JSON.stringify(intent));
-  const change = (key: string, draft: string) => { drafts.current[JSON.stringify([productKey, key])] = draft; setCells(old => ({ ...old, [key]: { ...old[key]!, draft, error: undefined, status: undefined } })); };
   const discardPreview = (item: Intent) => {
     const current=readPending(actor,item.accountKey);
     if(current && !("invalid" in current) && current.kind==="preview" && current.key===item.key && current.body.reason==="商品详情库存调整"){
@@ -381,71 +387,164 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
       refreshPending(item.accountKey);
     }
   };
-  const save = async (key: string, requested?:number) => {
+  const change = (key: string, draft: string) => { drafts.current[JSON.stringify([productKey, key])] = draft; setCells(old => ({ ...old, [key]: { ...old[key]!, draft, error: undefined, status: undefined } })); };
+  const stockKey = (c:Cell) => "stock-save:" + JSON.stringify([actor,productKey,c.row.channel_account_key,c.live.stock_identity]);
+  const storedLocks = useRef(new Set<string>());
+  const [unresolved, setUnresolved] = useState<string[]>([]);
+  const save = async (key: string, requested?:number, resume?:Intent, manual=false) => {
     const cell = cells[key]; const account = String(cell?.row.channel_account_key || "");
     const info = bySku.get(String(cell?.row.internal_sku));
-    if (!cell || !writable || !cell.canWrite || cell.quantity === null || !info || info.status !== "active" || obj(info.style).status !== "active" || accountErrors[account] || pending[account] || busy.current.has(account) || catalogs[account] !== productKey) return;
+    if (!cell || !writable || !cell.canWrite || cell.quantity === null || !info || info.status !== "active" || obj(info.style).status !== "active" || accountErrors[account] || pending[account] || busy.current.has(stockKey(cell)) || busy.current.has(account) || catalogs[account] !== productKey) return;
     const quantity = requested ?? (/^\d+$/.test(cell.draft) ? Number(cell.draft) : NaN);
     if (!Number.isSafeInteger(quantity) || quantity < 0 || quantity > 2147483647) { setCells(old => ({ ...old, [key]: { ...old[key]!, error: "请输入有效的非负整数" } })); return; }
-    if (quantity === cell.quantity) return;
+    if (!resume && quantity === cell.quantity) return;
     const id = generation.current;
-    let ownPreview:Intent|undefined;
-    busy.current.add(account); setBusyAccounts([...busy.current]);
-    setCells(old => ({ ...old, [key]: { ...old[key]!, status: "保存中…", error: undefined } }));
+    const lock = stockKey(cell);
+    if (!resume && storedLocks.current.has(lock)) return;
+    const target = { item_id: String(cell.row.external_listing_id), variation_id: cell.row.external_member_id == null ? null : String(cell.row.external_member_id), quantity, expected_quantity: cell.quantity };
+    let confirming = !!resume;
+    busy.current.add(lock); setBusyAccounts([...busy.current]);
+    const progress = (status:string) => setCells(old => ({ ...old, [key]: {
+      ...old[key]!, status, error: undefined, draft: String(quantity),
+    } }));
+    progress(resume ? "同步中…" : "保存中…");
     try {
-      if (readPending(actor, account)) throw new Error("此店铺有原请求待核对。");
-      const history = await fetchChannelPlans(account);
-      if (id !== generation.current) return;
-      if (history.some(plan => uncertain(plan) && (!Array.isArray(plan.rows) || !plan.rows.length || plan.rows.some(r=>!r?.stock_identity || r.stock_identity === cell.live.stock_identity)))) throw new Error("此店铺有库存请求待核对，请先核对原结果。");
-      const target = { item_id: String(cell.row.external_listing_id), variation_id: cell.row.external_member_id == null ? null : String(cell.row.external_member_id), quantity, expected_quantity: cell.quantity };
-      const body = { targets: [target], reason: "商品详情库存调整" };
-      const previewIntent: Intent = { version: 1, actor, accountKey: account, kind: "preview", key: newChannelInventoryKey(), body };
-      ownPreview=previewIntent; persist(previewIntent);
-      const plan = await previewChannelInventory(account, body, previewIntent.key);
-      if (id !== generation.current) return;
-      const savedIntent = readPending(actor,account);
-      if (!savedIntent || "invalid" in savedIntent || savedIntent.kind!=="preview" || savedIntent.key!==previewIntent.key) throw new Error("预览记录已变化，未提交。");
-      if (plan.account_key !== account || typeof plan.plan_id !== "string" || !plan.plan_id || plan.status !== "PREVIEW" || !Number.isInteger(plan.version) || arr(plan.rows).length !== 1) throw new Error("预览结果身份不匹配，未提交修改。");
-      previewIntent.planId = plan.plan_id; persist(previewIntent);
-      const row = arr(plan.rows)[0]!;
-      if (targetKey(row.item_id, row.variation_id) !== targetKey(target.item_id, target.variation_id) || row.target_quantity !== quantity || row.stock_identity !== cell.live.stock_identity || !sameIds(row.affected_item_ids, cell.live.affected_item_ids) || !sameIds(row.closed_item_ids, cell.live.closed_item_ids)) throw new Error("渠道关联范围已变化，未提交修改，请刷新核对。");
-      if (row.status !== "READY" || row.before_quantity !== cell.quantity) {
-        sessionStorage.removeItem(intentKey(actor, account, "preview"));
-        throw new Error("渠道库存已变化，请刷新后重新保存。");
-      }
-      const intent: Intent = { version: 1, actor, accountKey: account, kind: "confirm", key: newChannelInventoryKey(), body: { expected_version: plan.version }, expectedVersion: Number(plan.version), planId: plan.plan_id };
-      persist(intent); sessionStorage.removeItem(intentKey(actor, account, "preview"));
       let done: JsonRecord;
-      forgetInventoryHints();
-      try { done = await confirmChannelPlan(account, plan.plan_id, Number(plan.version), intent.key); }
-      catch { done = await fetchChannelPlan(account, plan.plan_id); }
+      let planId: string;
+      if (resume) {
+        planId = resume.planId!;
+        done = await fetchChannelPlan(account,planId);
+      } else {
+        if (sessionStorage.getItem(lock)) throw new Error("正在核对原请求");
+        const history = await fetchChannelPlans(account);
+        if (id !== generation.current) return;
+        if (history.some(plan => uncertain(plan) && (!Array.isArray(plan.rows) || !plan.rows.length || plan.rows.some(r=>!r?.stock_identity || r.stock_identity === cell.live.stock_identity)))) throw new Error("此店铺有库存请求待核对，请先核对原结果。");
+        const body = { targets: [target], reason: "商品详情库存调整" };
+        const previewIntent: Intent = { version: 1, actor, accountKey: account, kind: "preview", key: newChannelInventoryKey(), body };
+        sessionStorage.setItem(lock + ":preview", JSON.stringify(previewIntent));
+        const plan = await previewChannelInventory(account, body, previewIntent.key);
+        if (id !== generation.current) return;
+        const savedIntent = JSON.parse(sessionStorage.getItem(lock + ":preview") || "null");
+        if (!savedIntent || "invalid" in savedIntent || savedIntent.kind!=="preview" || savedIntent.key!==previewIntent.key) throw new Error("预览记录已变化，未提交。");
+        if (plan.account_key !== account || typeof plan.plan_id !== "string" || !plan.plan_id || plan.status !== "PREVIEW" || !Number.isInteger(plan.version) || arr(plan.rows).length !== 1) throw new Error("预览结果身份不匹配，未提交修改。");
+        planId = plan.plan_id;
+        const row = arr(plan.rows)[0]!;
+        if (targetKey(row.item_id, row.variation_id) !== targetKey(target.item_id, target.variation_id) || row.target_quantity !== quantity || row.stock_identity !== cell.live.stock_identity || !sameIds(row.affected_item_ids, cell.live.affected_item_ids) || !sameIds(row.closed_item_ids, cell.live.closed_item_ids)) throw new Error("渠道关联范围已变化，未提交修改，请刷新核对。");
+        if (row.status !== "READY" || row.before_quantity !== cell.quantity) {
+          throw new Error("渠道库存已变化，请刷新后重新保存。");
+        }
+        const intent: Intent = { version: 1, actor, accountKey: account, kind: "confirm", key: newChannelInventoryKey(), body: { expected_version: plan.version }, expectedVersion: Number(plan.version), planId: plan.plan_id };
+        intent.body = { ...intent.body, target };
+        sessionStorage.setItem(lock, JSON.stringify(intent));
+        storedLocks.current.add(lock);
+        confirming = true;
+        forgetInventoryHints();
+        try { done = await confirmChannelPlan(account, planId, Number(plan.version), intent.key, true); }
+        catch (error) {
+          if (error instanceof ChannelInventoryError && [401,403].includes(error.status || 0)) {
+            sessionStorage.removeItem(lock);
+            storedLocks.current.delete(lock);
+            confirming = false;
+            throw error;
+          }
+          done = await fetchChannelPlan(account, planId);
+        }
+      }
       if (id !== generation.current) return;
-      if (done.account_key !== account || done.plan_id !== plan.plan_id || arr(done.rows).length !== 1) throw new Error("结果身份未能核实，请核对原请求。");
+      const matches = (result:JsonRecord) => {
+        const rows = arr(result.rows), row = rows[0];
+        return result.account_key === account && result.plan_id === planId && rows.length === 1 && row &&
+          targetKey(row.item_id,row.variation_id) === targetKey(target.item_id,target.variation_id) &&
+          row.target_quantity === quantity && row.stock_identity === cell.live.stock_identity &&
+          sameIds(row.affected_item_ids,cell.live.affected_item_ids) && sameIds(row.closed_item_ids,cell.live.closed_item_ids);
+      };
+      if (manual && matches(done) && uncertain(done)) {
+        done = await reconcileChannelPlan(account,planId,newChannelInventoryKey());
+        if (id !== generation.current) return;
+      }
+      if (!manual && (uncertain(done) || done.status === "PREVIEW")) {
+        progress("同步中…");
+        const deadline = Date.now()+120000;
+        for (let attempt=0; Date.now()<deadline; attempt++) {
+          await new Promise(resolve=>window.setTimeout(resolve,Math.min(5000,1000+attempt*500)));
+          if (id !== generation.current) return;
+          try { done = await fetchChannelPlan(account,planId); } catch { continue; }
+          if (id !== generation.current) return;
+          if (!uncertain(done) && done.status !== "PREVIEW") break;
+        }
+      }
+      if (!matches(done)) throw new Error("原请求与当前库存不一致");
       const finished = arr(done.rows)[0]!;
-      if (done.status !== "SUCCEEDED" || !["SUCCEEDED", "UNCHANGED"].includes(String(finished.status)) || targetKey(finished.item_id, finished.variation_id) !== targetKey(target.item_id, target.variation_id) || finished.target_quantity !== quantity) throw new Error("结果待核对，不会重复发送。");
-      setCells(old => ({ ...old, [key]: { ...old[key]!, status: "核对中…" } }));
-      const result = await readChannelInventory(account, [{ item_id: target.item_id, variation_id: target.variation_id }]);
+      if (["FAILED","PARTIAL"].includes(String(done.status)) && ["BLOCKED","FAILED","STALE"].includes(String(finished.status))) {
+        sessionStorage.removeItem(lock); storedLocks.current.delete(lock);
+        confirming = false;
+        delete drafts.current[JSON.stringify([productKey,key])];
+        setCells(old=>({...old,[key]:{...old[key]!,draft:String(cell.quantity),status:undefined,error:String(finished.reason||"保存失败，请刷新后重试")}}));
+        return false;
+      }
+      if (done.status !== "SUCCEEDED" || !["SUCCEEDED","UNCHANGED"].includes(String(finished.status))) throw new Error("尚未确认");
+      // A current confirm includes the exact remote observation. On revisit it may be stale.
+      let live = resume ? undefined : finished.observed as JsonRecord|undefined;
+      if (!live) {
+        const result = await readChannelInventory(account, [{ item_id: target.item_id, variation_id: target.variation_id }]);
+        live = arr(result.rows).find(r => targetKey(r.item_id, r.variation_id) === targetKey(target.item_id, target.variation_id));
+      }
       if (id !== generation.current) return;
-      const live = arr(result.rows).find(r => targetKey(r.item_id, r.variation_id) === targetKey(target.item_id, target.variation_id));
-      if (!live || live.quantity !== quantity || live.stock_identity !== row.stock_identity || live.group_verified !== true || !sameIds(live.affected_item_ids, row.affected_item_ids) || !sameIds(live.closed_item_ids, row.closed_item_ids)) throw new Error("渠道尚未完整回读到目标库存，请核对结果。");
+      if (!live || targetKey(live.item_id,live.variation_id)!==targetKey(target.item_id,target.variation_id) ||
+          (!resume && live.quantity !== quantity) || typeof live.quantity!=="number" || live.stock_identity !== cell.live.stock_identity ||
+          live.group_verified !== true || !sameIds(live.affected_item_ids, cell.live.affected_item_ids) ||
+          !sameIds(live.closed_item_ids, cell.live.closed_item_ids)) throw new Error("未能核实库存");
+      sessionStorage.removeItem(lock); storedLocks.current.delete(lock);
+      forgetInventoryHints();
+      setUnresolved(old=>old.filter(k=>k!==lock));
       delete drafts.current[JSON.stringify([productKey, key])];
-      sessionStorage.removeItem(intentKey(actor, account, "confirm"));
+
       setCells(old => {
         const next = { ...old };
-        for (const [k, item] of Object.entries(next)) if (item.row.channel_account_key === account && item.live.stock_identity === row.stock_identity) next[k] = { ...cellFrom(item.row, live), status: "✓ 已更新" };
+        for (const [k, item] of Object.entries(next)) if (item.row.channel_account_key === account && item.live.stock_identity === cell.live.stock_identity) next[k] = { ...cellFrom(item.row, live!), status: live!.quantity===quantity ? "✓ 已更新" : "库存已变化" };
         return next;
       });
       setUpdatedAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
       return true;
     } catch (e) {
-      // Only a preview was attempted. A persisted confirmation always wins.
-      if (ownPreview && id===generation.current) discardPreview(ownPreview);
-      if (id === generation.current) setCells(old => ({ ...old, [key]: { ...old[key]!, status: undefined, error: e instanceof Error ? e.message : "保存失败" } })); }
-    finally {
-      busy.current.delete(account);
-      if (id === generation.current) { setBusyAccounts([...busy.current]); refreshPending(account); }
+      if (id === generation.current) {
+        if (confirming) setUnresolved(old=>old.includes(lock) ? old : [...old,lock]);
+        setCells(old => ({ ...old, [key]: { ...old[key]!, status: undefined,
+          error: confirming ? "暂未确认" : e instanceof Error ? e.message : "保存失败" } }));
+      }
+    } finally {
+      if (id === generation.current) { try { sessionStorage.removeItem(lock + ":preview"); } catch { /* storage unavailable */ } }
+      busy.current.delete(lock);
+      setBusyAccounts([...busy.current]);
     }
   };
+  const retryCheck = (key:string, cell:Cell) => {
+    try {
+      const intent:Intent = JSON.parse(sessionStorage.getItem(stockKey(cell)) || "null");
+      const target = obj(intent.body.target);
+      if (intent.actor!==actor || intent.accountKey!==cell.row.channel_account_key ||
+          !intent.planId || intent.kind!=="confirm" || typeof target.quantity!=="number") throw new Error();
+      void save(key,target.quantity,intent,true);
+    } catch { setMessage("无法识别原请求，请到渠道库存查看记录。"); }
+  };
+  // Resume only a plan lookup. Never reconstruct or replay a confirmation.
+  useEffect(()=>{
+    for (const [key,cell] of Object.entries(cells)) {
+      if (!cell.canWrite || !writable || !storedLocks.current.has(stockKey(cell)) || catalogs[String(cell.row.channel_account_key)]!==productKey) continue;
+      const lock=stockKey(cell);
+      if (busy.current.has(lock) || unresolved.includes(lock)) continue;
+      try {
+        const raw=sessionStorage.getItem(lock);
+        if (!raw) continue;
+        const intent:Intent=JSON.parse(raw);
+        const t=obj(intent.body.target);
+        if (intent.actor!==actor || intent.accountKey!==cell.row.channel_account_key || !intent.planId || intent.kind!=="confirm" ||
+            typeof t.quantity!=="number") throw new Error();
+        if (targetKey(t.item_id,t.variation_id)===targetKey(cell.row.external_listing_id,cell.row.external_member_id))
+          void save(key,t.quantity,intent);
+      } catch { setUnresolved(old=>[...old,lock]); }
+    }
+  },[cells,catalogs,actor,productKey,unresolved,writable]);
   const checkPending = async (item: Pending) => {
     if ("invalid" in item || !item.planId || busy.current.has(item.accountKey)) return;
     const id = generation.current; busy.current.add(item.accountKey); setBusyAccounts([...busy.current]);
@@ -514,7 +613,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   };
   const chosen=visible.filter(r=>selection.includes(String(r.info.internal_sku)));
   const candidates=chosen.flatMap(r=>[...r.entries.entries()].filter(([a])=>!store||a===store).flatMap(([,entries])=>entries));
-  const jobs=candidates.filter(({cell:c})=>c.canWrite&&!accountErrors[String(c.row.channel_account_key)]&&bySku.has(String(c.row.internal_sku))&&!pending[String(c.row.channel_account_key)]&&c.quantity!==Number(amount)&&c.draft===String(c.quantity));
+  const jobs=candidates.filter(({cell:c})=>c.canWrite&&!accountErrors[String(c.row.channel_account_key)]&&bySku.has(String(c.row.internal_sku))&&!pending[String(c.row.channel_account_key)]&&!storedLocks.current.has(stockKey(c))&&c.quantity!==Number(amount)&&c.draft===String(c.quantity));
   const unique=new Set(jobs.map(({cell:c})=>JSON.stringify([c.row.channel_account_key,c.live.stock_identity])));
   const runBatch=async()=>{
     if(blocked||!jobs.length||jobs.length!==unique.size)return;
@@ -589,12 +688,14 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
           const entries = item.entries.get(account.channel_account_key) || [];
           if (accountErrors[account.channel_account_key]) return <div className="pci-cell-error" key={account.channel_account_key} title={accountErrors[account.channel_account_key]}>读取失败</div>;
           return <div className="pci-cell" key={account.channel_account_key}>{entries.length === 0 ? <span className="pci-empty">{loading ? "读取中…" : "未发布"}</span> : entries.map(({ key, cell }) => {
-            const disabled = !!batch || !writable || !cell.canWrite || !bySku.has(String(cell.row.internal_sku)) || item.info.status !== "active" || obj(item.info.style).status !== "active" || catalogs[account.channel_account_key] !== productKey || busyAccounts.includes(account.channel_account_key) || !!pending[account.channel_account_key];
+            const disabled = !!batch || !writable || !cell.canWrite || !bySku.has(String(cell.row.internal_sku)) || item.info.status !== "active" || obj(item.info.style).status !== "active" || catalogs[account.channel_account_key] !== productKey || busyAccounts.includes(account.channel_account_key) || busyAccounts.includes(stockKey(cell)) || storedLocks.current.has(stockKey(cell)) || unresolved.includes(stockKey(cell)) || !!pending[account.channel_account_key];
             const affected = Array.isArray(cell.live.affected_item_ids) ? cell.live.affected_item_ids : [];
             return <div className="pci-identity" key={key}>{(entries.length > 1 || Number(cell.row.units_per_sale)>1) && <small>{String(cell.row.packaging_name || (Number(cell.row.units_per_sale) > 1 ? `${cell.row.units_per_sale} 件装` : "单件"))} · {String(cell.row.external_listing_id)}</small>}
               {cell.error==="正在刷新"&&cell.quantity!==null&&<span>{cell.quantity} · </span>}
               {cell.quantity===null&&cell.error&&!cell.error.startsWith("正在")&&<button disabled={blocked} aria-label="重试读取刊登" onClick={()=>refresh(account.channel_account_key,[String(cell.row.external_listing_id)])}>↻</button>}
               {cell.canWrite && <div className="pci-input"><input aria-label={`${color} ${String(item.info.size || "")} ${account.display_name} ${String(cell.row.external_listing_id)} 库存`} className={cell.quantity === 0 ? "is-zero" : ""} type="number" min="0" max="2147483647" step="1" value={cell.draft} disabled={disabled} onChange={e => change(key, e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void save(key); } }} />{Number(cell.row.units_per_sale)>1&&<small>套{ /^\d+$/.test(cell.draft)?" · "+Number(cell.draft)*Number(cell.row.units_per_sale)+"件":""}</small>}{cell.draft !== String(cell.quantity ?? "") && <button type="button" disabled={disabled} onClick={() => void save(key)}>保存</button>}</div>}
+              {cell.error?.includes("请先核对原结果") && <Link to={`/channel/inventory?account=${encodeURIComponent(account.channel_account_key)}`}>查看原请求</Link>}
+              {unresolved.includes(stockKey(cell)) && <button type="button" disabled={blocked} onClick={()=>retryCheck(key,cell)}>重新核对</button>}
               {affected.length > 1 && <details className="pci-shared"><summary>{affected.length} 条刊登共用库存</summary><span>{affected.join("、")}</span></details>}
               {(cell.error || cell.status) && <small className={cell.error?.startsWith("正在") ? "pci-progress" : cell.error ? "pci-cell-error" : "pci-success"} role={cell.error && !cell.error.startsWith("正在") ? "alert" : "status"}>{cell.error || cell.status}</small>}
             </div>;

@@ -111,3 +111,35 @@ def test_old_machine_inventory_scope_does_not_register_new_write(api):
     assert not any("direct_stock" in name or "channel_inventory" in name for name in names)
     stock_catalog = next(op for op in app.state.machine_operations if op.name == "channel.stock_catalog")
     assert stock_catalog.allowed_query_fields == ()
+
+
+@pytest.mark.parametrize("resolved,delays", [(True, [2]), (False, [2,5,10,20,40])])
+def test_async_web_confirm_returns_claim_and_only_rechecks_unknown(api, monkeypatch, resolved, delays):
+    from commerce_ops.web.api import channel_inventory as module
+    from types import SimpleNamespace
+    app, service = api
+    waited = []
+
+    async def sleep(delay):
+        waited.append(delay)
+
+    def run(ctx, account, plan_id, row_id):
+        service.calls.append(("execute", account, plan_id, row_id))
+        return {"status":"UNKNOWN"}
+
+    def submit(ctx, account, plan_id, expected_version, *, enqueue):
+        enqueue(run, ctx, account, plan_id, "row")
+        return {"status":"RUNNING"}
+
+    def check(ctx, account, plan_id):
+        service.calls.append(("read", account, plan_id))
+        return {"status":"SUCCEEDED" if resolved else "UNKNOWN"}
+
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(service, "confirm", submit)
+    monkeypatch.setattr(service, "reconcile", check)
+    response = TestClient(app).post(ROOT + "/plans/synthetic/confirm",
+        headers={**headers(app), "Prefer":"respond-async"}, json={"expected_version":1})
+    assert response.json() == {"data":{"status":"RUNNING"}}
+    assert waited == delays
+    assert service.calls == [("execute","account-1","synthetic","row")] + [("read","account-1","synthetic")]*len(delays)

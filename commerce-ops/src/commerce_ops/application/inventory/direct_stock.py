@@ -103,7 +103,7 @@ class DirectChannelStockService:
         self._write_gate.require_write_allowed(ctx, "channel.write")
         return self._store.save_preview(ctx, plan, actor=ctx.actor, idempotency_key=key, fingerprint=request_fingerprint, write_gate=self._write_gate)
 
-    def confirm(self, ctx: ExecutionContext, account_key: str, plan_id: str, expected_version: int) -> dict[str, Any]:
+    def confirm(self, ctx: ExecutionContext, account_key: str, plan_id: str, expected_version: int, *, enqueue=None) -> dict[str, Any]:
         self._authorize(ctx, "execute")
         idempotency_key = ctx.idempotency_key
         if not idempotency_key:
@@ -118,39 +118,59 @@ class DirectChannelStockService:
             replay = plan.pop("_confirm_replay", False)
             if replay:
                 return plan
-            account = self._account(ctx, account_key)
-            for _ in range(len(plan["rows"])):
+            if enqueue is not None and len(plan["rows"]) == 1:
                 claim = self._store.claim_next(ctx, plan_id, write_gate=self._write_gate)
-                if claim is None:
-                    break
-                row = claim["row"]
-                try:
-                    fresh = self._read_one(account, row)
-                    if fresh["quantity"] is None or not fresh["can_write"] or fresh["listing_status"] not in {"active", "paused"} or fresh["fingerprint"] != row["fingerprint"] or fresh["quantity"] != row["before_quantity"] or fresh["stock_identity"] != row["stock_identity"]:
-                        self._finish(ctx, plan_id, row, "STALE", "渠道商品或库存已变化，请重新预览。", fresh, True)
-                        continue
-                except Exception:
-                    self._finish(ctx, plan_id, row, "BLOCKED", "无法确认当前渠道库存。", None, True)
+                if claim is not None:
+                    enqueue(self._run_claim, ctx, account_key, plan_id, claim["row"]["row_id"])
+                return self._plan(ctx, account_key, plan_id)
+            return self._execute(ctx, account_key, plan_id, plan)
+
+    def _run_claim(self, ctx, account_key, plan_id, row_id):
+        # The task may only consume the single claim persisted by this confirmation.
+        self._authorize(ctx, "execute")
+        with self._store.execution_guard(plan_id):
+            plan = self._plan(ctx, account_key, plan_id)
+            row, = plan["rows"]
+            if (plan["status"] != "RUNNING" or row["status"] != "SENDING"
+                    or row["row_id"] != row_id or plan["confirmed_by"] != ctx.actor):
+                return plan
+            return self._execute(ctx, account_key, plan_id, plan, claimed=row)
+
+    def _execute(self, ctx, account_key, plan_id, plan, *, claimed=None):
+        account = self._account(ctx, account_key)
+        for _ in range(len(plan["rows"])):
+            claim = ({"row": claimed} if claimed is not None else
+                     self._store.claim_next(ctx, plan_id, write_gate=self._write_gate))
+            if claim is None:
+                break
+            row = claim["row"]
+            try:
+                fresh = self._read_one(account, row)
+                if fresh["quantity"] is None or not fresh["can_write"] or fresh["listing_status"] not in {"active", "paused"} or fresh["fingerprint"] != row["fingerprint"] or fresh["quantity"] != row["before_quantity"] or fresh["stock_identity"] != row["stock_identity"]:
+                    self._finish(ctx, plan_id, row, "STALE", "渠道商品或库存已变化，请重新预览。", fresh, True)
                     continue
+            except Exception:
+                self._finish(ctx, plan_id, row, "BLOCKED", "无法确认当前渠道库存。", None, True)
+                continue
+            try:
+                self._write_gate.require_write_allowed(ctx, "channel.write")
+                result = self._gateway.write(account, row["item_id"], row["variation_id"], row["target_quantity"], row["fingerprint"])
+            except Exception:
+                self._finish(ctx, plan_id, row, "UNKNOWN", "渠道写入结果未知，需只读对账。", None, False)
+                continue
+            status = result.get("status") if isinstance(result, dict) else None
+            if status == "rejected":
+                self._finish(ctx, plan_id, row, "FAILED", "渠道拒绝了库存修改。", None, True)
+            elif status != "accepted":
+                self._finish(ctx, plan_id, row, "UNKNOWN", "渠道写入结果未知，需只读对账。", None, False)
+            else:
                 try:
-                    self._write_gate.require_write_allowed(ctx, "channel.write")
-                    result = self._gateway.write(account, row["item_id"], row["variation_id"], row["target_quantity"], row["fingerprint"])
+                    observed = self._read_one(account, row)
+                    ok = self._target_verified(row, observed)
+                    self._finish(ctx, plan_id, row, "SUCCEEDED" if ok else "UNKNOWN", None if ok else "回读未确认目标库存。", observed, ok)
                 except Exception:
-                    self._finish(ctx, plan_id, row, "UNKNOWN", "渠道写入结果未知，需只读对账。", None, False)
-                    continue
-                status = result.get("status") if isinstance(result, dict) else None
-                if status == "rejected":
-                    self._finish(ctx, plan_id, row, "FAILED", "渠道拒绝了库存修改。", None, True)
-                elif status != "accepted":
-                    self._finish(ctx, plan_id, row, "UNKNOWN", "渠道写入结果未知，需只读对账。", None, False)
-                else:
-                    try:
-                        observed = self._read_one(account, row)
-                        ok = self._target_verified(row, observed)
-                        self._finish(ctx, plan_id, row, "SUCCEEDED" if ok else "UNKNOWN", None if ok else "回读未确认目标库存。", observed, ok)
-                    except Exception:
-                        self._finish(ctx, plan_id, row, "UNKNOWN", "回读未确认目标库存。", None, False)
-            return self._plan(ctx, account_key, plan_id)
+                    self._finish(ctx, plan_id, row, "UNKNOWN", "回读未确认目标库存。", None, False)
+        return self._plan(ctx, account_key, plan_id)
 
     def get(self, ctx: ExecutionContext, account_key: str, plan_id: str) -> dict[str, Any]:
         self._authorize(ctx, "read")

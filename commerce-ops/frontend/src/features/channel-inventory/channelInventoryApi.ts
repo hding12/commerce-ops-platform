@@ -35,10 +35,11 @@ async function renewCsrf(previous: string): Promise<boolean> {
   })().finally(() => { csrfRefresh = undefined; });
   return csrfRefresh;
 }
-export async function channelInventoryRequest<T extends JsonRecord>(url: string, options: { method?: "GET" | "POST"; body?: unknown; key?: string; signal?: AbortSignal; csrfRetried?: boolean } = {}): Promise<T> {
+export async function channelInventoryRequest<T extends JsonRecord>(url: string, options: { method?: "GET" | "POST"; body?: unknown; key?: string; signal?: AbortSignal; background?: boolean; csrfRetried?: boolean } = {}): Promise<T> {
   const method = options.method || "GET";
   const headers = new Headers();
   if (method === "POST") {
+    if (options.background) headers.set("Prefer", "respond-async");
     headers.set("Content-Type", "application/json");
     headers.set("X-CSRF-Token", csrfToken());
     headers.set("Idempotency-Key", options.key || newChannelInventoryKey());
@@ -106,8 +107,8 @@ export async function fetchChannelPlans(account: string, signal?: AbortSignal): 
 export function fetchChannelPlan(account: string, planId: string, signal?: AbortSignal) {
   return channelInventoryRequest<Plan>(`${accountPath(account)}/plans/${encodeURIComponent(planId)}`, { signal });
 }
-export function confirmChannelPlan(account: string, planId: string, expectedVersion: number, key: string) {
-  return channelInventoryRequest<Plan>(`${accountPath(account)}/plans/${encodeURIComponent(planId)}/confirm`, { method: "POST", body: { expected_version: expectedVersion }, key });
+export function confirmChannelPlan(account: string, planId: string, expectedVersion: number, key: string, background = false) {
+  return channelInventoryRequest<Plan>(`${accountPath(account)}/plans/${encodeURIComponent(planId)}/confirm`, { method: "POST", body: { expected_version: expectedVersion }, key, background });
 }
 export function reconcileChannelPlan(account: string, planId: string, key: string) {
   return channelInventoryRequest<Plan>(`${accountPath(account)}/plans/${encodeURIComponent(planId)}/reconcile`, { method: "POST", body: {}, key });

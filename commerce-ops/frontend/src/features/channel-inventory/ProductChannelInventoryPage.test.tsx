@@ -98,9 +98,50 @@ describe("product channel inventory", () => {
   it("retains UNKNOWN original intent across remount and never confirms twice", async () => {
     api.confirm.mockRejectedValue(new Error('network')); api.get.mockResolvedValue(plan('UNKNOWN'));
     const view=renderPage(); const input=await inputA();fireEvent.change(input,{target:{value:'0'}});fireEvent.keyDown(input,{key:'Enter'});
-    await screen.findByText('Store a：结果待核对'); expect(api.confirm).toHaveBeenCalledTimes(1);
+    await screen.findByText('同步中…'); expect(screen.queryByText('核对结果')).toBeNull(); expect(api.confirm).toHaveBeenCalledTimes(1);
     view.unmount();renderPage(); expect(await inputA()).toBeDisabled();
-    expect(api.confirm).toHaveBeenCalledTimes(1); expect(sessionStorage.getItem('commerce-ops:channel-inventory:tester:a:confirm')).toContain('plan1');
+    expect(api.confirm).toHaveBeenCalledTimes(1); expect(sessionStorage.getItem('stock-save:["tester","p1","a","stock-item-a"]')).toContain('plan1');
+  });
+  it("keeps another identity editable and consumes the verified observation without rereading",async()=>{
+    api.accounts.mockResolvedValue([accounts[0]]);
+    api.catalog.mockResolvedValue({account:{channel_account_key:"a"},rows:[catalogRow("a"),catalogRow("a","other")]});
+    api.confirm.mockResolvedValue(plan("RUNNING"));
+    api.get.mockResolvedValue({...plan("SUCCEEDED"),rows:[{...plan("SUCCEEDED").rows[0],observed:live("item-a",0)}]});
+    renderPage();
+    const input=await inputA();
+    fireEvent.change(input,{target:{value:"0"}});fireEvent.keyDown(input,{key:"Enter"});
+    await screen.findByText("同步中…");
+    expect(input).toBeDisabled();
+    expect(screen.getByRole("spinbutton",{name:/Store a other/})).toBeEnabled();
+    await screen.findByText("✓ 已更新",{}, {timeout:2500});
+    expect(input).toHaveValue(0);
+    expect(api.read).toHaveBeenCalledTimes(1);
+    expect(api.confirm).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.length).toBe(0);
+  });
+  it("clears a definitively rejected save and restores the old value",async()=>{
+    api.confirm.mockResolvedValue(plan("FAILED"));
+    renderPage(); const input=await inputA();
+    fireEvent.change(input,{target:{value:"0"}}); fireEvent.keyDown(input,{key:"Enter"});
+    await screen.findByText(/保存失败/);
+    expect(input).toBeEnabled(); expect(input).toHaveValue(4);
+    expect(sessionStorage.length).toBe(0);
+  });
+  it("rechecks an ambiguous reply in the cell without another confirmation", async()=>{
+    api.confirm.mockRejectedValue(new Error("disconnect"));
+    api.get.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(plan("UNKNOWN"));
+    api.reconcile.mockResolvedValue(plan("SUCCEEDED"));
+    renderPage();const input=await inputA();
+    fireEvent.change(input,{target:{value:"0"}});fireEvent.keyDown(input,{key:"Enter"});
+    await screen.findByText("暂未确认");
+    expect(input).toBeDisabled();
+    api.read.mockResolvedValue({rows:[live("item-a",0)]});
+    fireEvent.click(screen.getByText("重新核对"));
+    await screen.findByText("✓ 已更新");
+    expect(api.confirm).toHaveBeenCalledTimes(1);
+    expect(api.reconcile).toHaveBeenCalledTimes(1);
+    expect(input).toHaveValue(0);
+    expect(input).toBeEnabled();
   });
   it("rejects changed affected scope before confirmation", async () => {
     api.preview.mockResolvedValue({...plan(),rows:[{...plan().rows[0],affected_item_ids:['item-a','unexpected']}]});
@@ -111,7 +152,7 @@ describe("product channel inventory", () => {
     let finish:(v:unknown)=>void=()=>{};api.preview.mockImplementation(()=>new Promise(resolve=>finish=resolve));
     const view=renderPage();const input=await inputA();fireEvent.change(input,{target:{value:'0'}});fireEvent.keyDown(input,{key:'Enter'});
     await waitFor(()=>expect(api.preview).toHaveBeenCalledTimes(1));view.unmount();finish(plan());
-    await Promise.resolve();expect(api.confirm).not.toHaveBeenCalled();expect(sessionStorage.getItem('commerce-ops:channel-inventory:tester:a:preview')).toBeTruthy();
+    await Promise.resolve();expect(api.confirm).not.toHaveBeenCalled();expect(sessionStorage.getItem('stock-save:["tester","p1","a","stock-item-a"]:preview')).toBeTruthy();
   });
   it("does not expose edits for an unverified shared inventory group", async () => {
     api.read.mockImplementation(async (_a, targets) => ({ rows: targets.map((t: {item_id:string}) => ({...live(t.item_id), group_verified:false})) }));

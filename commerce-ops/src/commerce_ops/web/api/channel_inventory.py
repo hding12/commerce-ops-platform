@@ -1,8 +1,10 @@
 """店铺库存窄入口；数量操作不联动本地实物账。"""
 from __future__ import annotations
 
+import asyncio
+from starlette.concurrency import run_in_threadpool
 from typing import Protocol, runtime_checkable
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 from commerce_ops.application.contracts import ExecutionContext, ConfigurationError
 from ..deps import web_execution_context
@@ -51,6 +53,16 @@ class _Confirm(_Body):
     expected_version: int = Field(ge=1)
 
 
+async def _complete_stock(service, execute, ctx, account, plan_id, row_id):
+    plan = await run_in_threadpool(execute, ctx, account, plan_id, row_id)
+    # Only inspect the persisted result. Never retry the channel write.
+    for delay in (2, 5, 10, 20, 40):
+        if plan["status"] != "UNKNOWN":
+            break
+        await asyncio.sleep(delay)
+        plan = await run_in_threadpool(service.reconcile, ctx, account, plan_id)
+
+
 def create_channel_inventory_router(catalog, service):
     if not isinstance(service, ChannelStockProtocol) or not isinstance(catalog, ChannelStockCatalogProtocol):
         raise ConfigurationError("Channel stock services are unavailable", details={"reason": "dependency_invalid"})
@@ -85,7 +97,12 @@ def create_channel_inventory_router(catalog, service):
         return {"data": service.get(ctx, account_key, plan_id)}
 
     @router.post("/accounts/{account_key}/plans/{plan_id}/confirm", name="channel_inventory_confirm")
-    def confirm(account_key: str, plan_id: str, body: _Confirm, ctx: ExecutionContext = Depends(web_execution_context)):
+    def confirm(account_key: str, plan_id: str, body: _Confirm, request: Request, tasks: BackgroundTasks, ctx: ExecutionContext = Depends(web_execution_context)):
+        if (request.headers.get("prefer") == "respond-async"
+                and getattr(request.state, "machine_scopes", None) is None):
+            def enqueue(execute, *args):
+                tasks.add_task(_complete_stock, service, execute, *args)
+            return {"data": service.confirm(ctx, account_key, plan_id, body.expected_version, enqueue=enqueue)}
         return {"data": service.confirm(ctx, account_key, plan_id, body.expected_version)}
 
     @router.post("/accounts/{account_key}/plans/{plan_id}/reconcile", name="channel_inventory_reconcile")

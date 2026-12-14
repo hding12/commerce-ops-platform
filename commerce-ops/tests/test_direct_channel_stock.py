@@ -379,3 +379,29 @@ def test_read_projects_approval_reason_without_enabling_stock_writes(tmp_path):
     assert row["approval_status"] == "rejected" and row["variant_status"] == "LOCKED"
     assert row["rejection_reason"] == "Imagen inválida" and not row["can_write"]
     assert gateway.writes == []
+
+
+@pytest.mark.parametrize("propagates", [True, False])
+def test_background_confirm_only_sends_once_and_checks_delayed_stock(tmp_path, propagates):
+    service, gateway, _ = setup(tmp_path)
+    editor = context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-async")
+    plan = service.preview(editor, "acct-1", [{"item_id":"MLC1", "variation_id":"1",
+        "quantity":3, "expected_quantity":8}], "test")
+    publisher = context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-async")
+    jobs = []
+    def enqueue(fn, *args):
+        jobs.append((fn, args))
+    for _ in range(2):
+        running = service.confirm(publisher, "acct-1", plan["plan_id"], plan["version"], enqueue=enqueue)
+        assert running["status"] == "RUNNING"
+    assert not gateway.writes and len(jobs) == 1
+    gateway.unknown = True
+    fn, args = jobs[0]
+    fn(*args)
+    assert len(gateway.writes) == 1
+    assert service.get(publisher, "acct-1", plan["plan_id"])["status"] == "UNKNOWN"
+    if propagates:
+        gateway.quantities[("MLC1", "1")] = 3
+    result = service.reconcile(publisher, "acct-1", plan["plan_id"])
+    assert result["status"] == ("SUCCEEDED" if propagates else "UNKNOWN")
+    assert len(gateway.writes) == 1
