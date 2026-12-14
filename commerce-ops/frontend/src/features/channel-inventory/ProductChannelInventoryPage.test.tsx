@@ -489,15 +489,22 @@ it("keeps sold-out stock visible and explains the two pause reasons", async()=>{
 
 it.each(["resume","keep_paused"])("binds %s to its preview and confirmation",async action=>{
   api.accounts.mockResolvedValue([accounts[0]]);
-  const paused={...live("item-a",9),listing_status:"paused",pause_reason:"paused_by_seller",can_write:false,can_manage_paused:true};
+  const initial=action==="resume"?9:0;
+  const paused={...live("item-a",initial),listing_status:"paused",pause_reason:"paused_by_seller",can_write:false,can_manage_paused:true};
   api.read.mockResolvedValue({rows:[paused]});
   const quantity=action==="resume"?9:15;
-  const row={...paused,before_quantity:9,target_quantity:quantity,paused_action:action,status:"READY"};
+  const row={...paused,before_quantity:initial,target_quantity:quantity,paused_action:action,status:"READY"};
   api.preview.mockResolvedValue({...plan(),rows:[row]});
   api.confirm.mockResolvedValue({...plan("SUCCEEDED"),rows:[{...row,status:"SUCCEEDED",observed:action==="resume"?live("item-a",9):{...paused,quantity}}]});
   renderPage();
   fireEvent.click(await screen.findByText("手动暂停 · 1 条"));
-  if(action==="keep_paused")fireEvent.change(await inputA(),{target:{value:"15"}});
+  if(action==="keep_paused"){
+    expect(screen.queryByText("恢复销售")).toBeNull();
+    expect(screen.getByText("缺货")).toBeVisible();
+    expect(screen.getByRole("button",{name:"缺货 1"})).toBeVisible();
+    fireEvent.change(await inputA(),{target:{value:"15"}});
+    expect(screen.getByText("补货后仍暂停")).toBeVisible();
+  }
   fireEvent.click(screen.getByText(action==="resume"?"恢复销售":"只改库存"));
   expect(await screen.findByText(action==="resume"?"已恢复销售":"库存已更新，仍暂停")).toBeInTheDocument();
   expect(api.preview.mock.calls[0]![1].paused_action).toBe(action);

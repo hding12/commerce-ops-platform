@@ -561,6 +561,10 @@ def _verified_seller_sku(item: dict[str, Any]) -> str | None:
 
 def _pause_reason(item):
     if item.get("status") == "paused":
+        # Seller pause persists after restocking. Do not accept any other combination.
+        if item.get("sub_status") in (["out_of_stock", "paused_by_seller"],
+                                     ["paused_by_seller", "out_of_stock"]):
+            return "paused_by_seller"
         for reason in ("out_of_stock", "paused_by_seller"):
             if item.get("sub_status") == [reason]:
                 return reason

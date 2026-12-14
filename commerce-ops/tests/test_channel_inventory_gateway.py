@@ -531,3 +531,22 @@ def test_pause_reason_never_derived_from_quantity():
         row = gateway(FakeTransport(item=item)).read(account(), "MLC100")
         assert row["pause_reason"] == (reason if reason != "pending_documentation" else None)
         assert not row.get("can_manage_paused")
+
+
+@pytest.mark.parametrize("flags", [
+    ["out_of_stock", "paused_by_seller"], ["paused_by_seller", "out_of_stock"],
+])
+def test_manual_zero_requires_restock_before_explicit_resume(flags):
+    item = listing(user_product_id="MLCU8", status="paused", sub_status=flags, available_quantity=0)
+    page = {"paging": {"total": 1, "offset": 0, "limit": 50}, "results": ["MLC100"]}
+    stock = {"id": "MLCU8", "user_id": 123, "locations": [{"type": "selling_address", "quantity": 0}]}
+    transport = FakeTransport(item=item, extra=[page, stock, stock, stock])
+    reader = gateway(transport)
+    row = reader.read(account(), "MLC100")
+    assert row["pause_reason"] == "paused_by_seller" and row["can_manage_paused"] and not row["can_write"]
+    for action, expected in (("resume", "rejected"), ("keep_paused", "accepted")):
+        assert reader.write(account(), "MLC100", None, 6, row["fingerprint"],
+                            authorize_snapshot=lambda current: True, paused_action=action)["status"] == expected
+    assert [json.loads(c["body"]) for c in transport.calls if c["method"] == "PUT"] == [{"available_quantity": 6}]
+    item["sub_status"] = flags + ["pending_documentation"]
+    assert not reader.read(account(), "MLC100").get("can_manage_paused")

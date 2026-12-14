@@ -50,6 +50,9 @@ function soldOut(cell: Cell) {
 function sellerPaused(cell: Cell) {
   return cell.live.listing_status === "paused" && cell.live.pause_reason === "paused_by_seller";
 }
+function manualShortage(cell: Cell) {
+  return sellerPaused(cell) && cell.quantity === 0;
+}
 function isPauseNotice(message?: string) {
   return message === "已暂停" || message === "已停用";
 }
@@ -725,7 +728,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   const itemsFor=(r:SkuRow)=>[...r.entries.values()].flat().map(x=>x.cell);
   const match=(r:SkuRow,f:string)=> {
     const list=itemsFor(r);
-    if(f==="缺货")return list.some(c=>soldOut(c)||(!inactive(c)&&c.quantity===0&&c.canWrite));
+    if(f==="缺货")return list.some(c=>soldOut(c)||manualShortage(c)||(!inactive(c)&&c.quantity===0&&c.canWrite));
     if(f==="异常")return Object.keys(accountErrors).length>0||list.some(c=>c.error&&!isPauseNotice(c.error)&&!c.error.startsWith("正在"));
     if(f==="已修改")return list.some(c=>c.canWrite&&c.draft!==String(c.quantity));
     return true;
@@ -835,6 +838,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
           const entries = linked.filter(({cell})=>!["closed","deleted"].includes(String(cell.live.listing_status)) || unresolved.includes(stockKey(cell)));
           if (accountErrors[account.channel_account_key]) return <div className="pci-cell-error" key={account.channel_account_key} title={accountErrors[account.channel_account_key]}>读取失败</div>;
           const foldedEntries = entries.filter(({cell}) => inactive(cell) && !unresolved.includes(stockKey(cell))
+            && !(filter==="缺货" && manualShortage(cell))
             && !(filter==="异常" && cell.error && !isPauseNotice(cell.error))
             && !(filter==="已修改" && cell.canWrite && cell.draft!==String(cell.quantity)));
           const shown = entries.filter(entry => !foldedEntries.includes(entry));
@@ -859,9 +863,10 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
               {cell.error?.includes("请先核对原结果") && <Link to={`/channel/inventory?account=${encodeURIComponent(account.channel_account_key)}`}>查看原请求</Link>}
               {unresolved.includes(stockKey(cell)) && <button type="button" disabled={blocked} onClick={()=>retryCheck(key,cell)}>重新核对</button>}
               {soldOut(cell) && <span className="pci-restock">缺货<PauseInfo paris={cell.row.isParis === true}/></span>}
-              {manualPause && !onlyManual && <PauseInfo manual/>}
+              {manualShortage(cell) && <span className="pci-restock">缺货</span>}
+              {manualPause && !onlyManual && <span className="pci-paused">手动暂停<PauseInfo manual/></span>}
               {cell.canWrite && manualPause && <>
-                <small className="pci-paused">{dirty || !cell.quantity ? "补货后仍暂停" : onlyManual ? "" : "手动暂停"}</small>
+                {dirty && <small className="pci-paused">补货后仍暂停</small>}
                 {!!cell.quantity && !dirty && writable &&
                   <button type="button" disabled={disabled} onClick={()=>void save(key,undefined,undefined,false,true)}>恢复销售</button>}
               </>}
