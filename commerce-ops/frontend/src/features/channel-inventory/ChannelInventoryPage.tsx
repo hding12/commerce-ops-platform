@@ -300,7 +300,7 @@ export function ChannelInventoryPage() {
       setAccounts(rows);
       setStatusMessage(rows.length ? "选择一个账号以读取店铺销售项目。" : "当前没有可查看的渠道账号。");
       setLoadingAccounts(false);
-      const firstAccount = rows[0];
+      const firstAccount = rows.find(a=>a.channel_account_key===new URLSearchParams(window.location.search).get("account")) || rows[0];
       if (firstAccount) queueMicrotask(() => { if (current) void readAccount(firstAccount.channel_account_key); });
     }).catch((cause) => {
       if (!current) return;

@@ -235,3 +235,52 @@ describe("inventory recovery and progressive reads", () => {
     }
   });
 });
+
+describe("daily stock operations",()=>{
+  it("unlocks after a preview disconnect without confirming",async()=>{
+    api.preview.mockRejectedValue(new Error("预览断网"));
+    renderPage();const input=await inputA();
+    fireEvent.change(input,{target:{value:"0"}}); fireEvent.keyDown(input,{key:"Enter"});
+    await screen.findByText("预览断网");
+    expect(input).toBeEnabled(); expect(sessionStorage.length).toBe(0); expect(api.confirm).not.toHaveBeenCalled();
+  });
+  it("lets another verified identity through while protecting an unknown one",async()=>{
+    api.plans.mockResolvedValue([{...plan("UNKNOWN"),rows:[{stock_identity:"elsewhere",status:"UNKNOWN"}]}]);
+    renderPage();const input=await inputA();
+    fireEvent.change(input,{target:{value:"0"}});
+    fireEvent.keyDown(input,{key:"Enter"});
+    await waitFor(()=>expect(api.confirm).toHaveBeenCalledTimes(1));
+  });
+  it("updates just the selected store with normal readback",async()=>{
+    renderPage();await inputA();
+    fireEvent.click(screen.getByLabelText("选择 Blue M"));
+    fireEvent.change(screen.getByLabelText("批量店铺"),{target:{value:"a"}});
+    fireEvent.change(screen.getByLabelText("批量目标库存"),{target:{value:"0"}});
+    api.read.mockResolvedValue({rows:[live("item-a",0)]});
+    fireEvent.click(screen.getByText("批量更新"));
+    await screen.findByText("✓ 已更新");
+    expect(api.confirm).toHaveBeenCalledTimes(1);expect(api.confirm.mock.calls[0]![0]).toBe("a");
+    expect(await inputA()).toHaveValue(0);
+  });
+  it("refreshes one store without changing the other inputs",async()=>{
+    renderPage(); await inputA(); api.read.mockClear();
+    fireEvent.click(screen.getByLabelText("刷新 Store b"));
+    await waitFor(()=>expect(api.read).toHaveBeenCalledTimes(1));
+    expect(api.read.mock.calls[0]![0]).toBe("b");
+    expect(await inputA()).toBeEnabled();
+  });
+});
+
+it("selects M and L together while excluding S and shows pack quantities",async()=>{
+  api.accounts.mockResolvedValue([accounts[0]]);
+  api.workspace.mockResolvedValue({data:{product_key:"p1",revision_id:"r1",styles:[style("s",[variant("S1","M"),variant("S2","L"),variant("S3","S")])]}});
+  api.catalog.mockResolvedValue({account:{channel_account_key:"a"},rows:["S1","S2","S3"].map(s=>({...catalogRow("a",s,s),units_per_sale:3,packaging_name:"三件装"}))});
+  renderPage();await screen.findAllByText("套 · 12件");
+  fireEvent.click(screen.getByText("全部尺码",{selector:"summary"}));
+  fireEvent.click(screen.getByLabelText("筛选 M"));fireEvent.click(screen.getByLabelText("筛选 L"));
+  fireEvent.click(screen.getByLabelText("选择当前筛选结果"));
+  expect(screen.getAllByRole("spinbutton")).toHaveLength(2);
+  expect(screen.queryByLabelText("选择 Blue S")).not.toBeInTheDocument();
+  expect(screen.getByText(/已选 2 个规格/)).toBeInTheDocument();
+  expect(api.confirm).not.toHaveBeenCalled();
+});
