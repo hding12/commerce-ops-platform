@@ -63,15 +63,14 @@
  .pci-grid .pci-input input{height:38px;font-size:16px}
 }
 .pci-cell{container-type:inline-size}
-.pci-grid .pci-identity:has(.pci-listing){display:grid;grid-template-columns:114px minmax(0,1fr);gap:3px 8px}
-.pci-grid .pci-identity+.pci-identity{border-top:1px solid #dce5de;margin-top:4px;padding-top:4px}
+.pci-grid .pci-identity{display:grid;grid-template-columns:114px minmax(0,1fr);gap:3px 8px}
 .pci-grid .pci-identity>.pci-listing{font:12px/1.3 ui-monospace,monospace;color:#405c51}
 .pci-listing span{display:block;font:11px/1.35 system-ui;color:#64766e}
 .pci-result{display:flex;align-items:center;gap:4px 7px;flex-wrap:wrap;min-width:0;overflow-wrap:anywhere}
 .pci-result>.pci-paused{color:#5c6963;font-size:12px}
 .pci-result>button{order:1;padding:3px 6px;font-size:12px;border:1px solid #bfd1c9;border-radius:4px;color:#17684e;background:white}
 .pci-result>.pci-shared{margin:0}
-@container (max-width:205px){.pci-grid .pci-identity:has(.pci-listing){grid-template-columns:minmax(0,1fr)}}
+@container (max-width:219px){.pci-grid .pci-identity{grid-template-columns:minmax(0,1fr)}}
 .pci-label{align-content:center}
 .pci-grid .pci-label:has(+.pci-lines[hidden]){grid-template-columns:30px 36px minmax(0,1fr);padding-block:3px}
 @media(max-width:800px){
@@ -88,8 +87,15 @@
 .pci-result .pci-restock{color:#904b04;font-size:12px}
 .pci-known{min-width:32px;font-variant-numeric:tabular-nums;font-weight:550}
 .pci-input:has(button){flex-wrap:wrap}
-.pci-folded-stock,.pci-restock{display:flex;align-items:baseline}
-.pci-folded-stock .pci-inactive{min-width:0}
+.pci-restock{display:flex;align-items:baseline}
+.pci-folded-stock{position:relative;background:#f3f6f5;border-radius:5px;padding:0 6px}
+.pci-identity+.pci-folded-stock{margin-top:5px}
+.pci-folded-stock>.pci-info{position:absolute;left:min(108px,calc(100% - 27px));top:2px}
+.pci-folded-stock .pci-inactive>summary{width:auto;line-height:18px;padding-right:22px}
+.pci-folded-id{display:block;font:12px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}
+.pci-inactive[open] .pci-folded-id{display:none}
+.pci-identity:has(input:focus){background:#edf7f2}
+.pci-grid .pci-identity+.pci-identity{border-top:1px solid #cbd9d1;margin-top:6px;padding-top:6px}
 .pci-page button.pci-info{display:inline-grid;place-items:center;width:24px;height:24px;padding:0;border:0;background:transparent;cursor:help;color:inherit;font-size:16px;line-height:1;vertical-align:middle}
 .pci-page button.pci-info:hover,.pci-page button.pci-info:focus-visible{background:#e8f2ef;color:#134f3d}
 .pci-tooltip{position:fixed;z-index:11000;pointer-events:none;width:min(268px,calc(100vw - 24px));box-sizing:border-box;padding:10px 13px;background:#183c34;color:white;border-radius:8px;font-size:13px;line-height:1.6;box-shadow:0 3px 12px #173b3326}

@@ -831,11 +831,10 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
             const disabled = !!batch || !writable || !cell.canWrite || !bySku.has(String(cell.row.internal_sku)) || item.info.status !== "active" || obj(item.info.style).status !== "active" || catalogs[account.channel_account_key] !== productKey || busyAccounts.includes(account.channel_account_key) || busyAccounts.includes(stockKey(cell)) || storedLocks.current.has(stockKey(cell)) || unresolved.includes(stockKey(cell)) || !!pending[account.channel_account_key];
             const listing = String(cell.row.external_listing_id);
             const pack = Number(cell.row.units_per_sale);
-            const labelled = entries.length > 1 || pack > 1 || inactive(cell);
             const manualPause = sellerPaused(cell);
             const dirty = cell.draft !== String(cell.quantity ?? "");
-            return <div className="pci-identity" key={key} role={labelled?"group":undefined} aria-label={labelled?"刊登 "+listing:undefined}>
-              {labelled && <small className="pci-listing">{pack>1 && <span>{String(cell.row.packaging_name || (pack+" 件装"))}</span>}{listing}</small>}
+            return <div className="pci-identity" key={key} role="group" aria-label={"刊登 "+listing}>
+              <small className="pci-listing">{pack>1 && <span>{String(cell.row.packaging_name || (pack+" 件装"))}</span>}{listing}</small>
               <div className="pci-result">
               {cell.error==="正在刷新"&&cell.quantity!==null&&<><span>{cell.quantity} · </span>{typeof cell.live.checkedAt==="number" && <time>{new Date(cell.live.checkedAt).toLocaleTimeString("zh-CN",{hour12:false})}</time>}</>}
               {cell.quantity===null&&cell.error&&!cell.error.startsWith("正在")&&<button disabled={blocked} aria-label={"重试读取刊登 "+listing} onClick={()=>refresh(account.channel_account_key,[String(cell.row.external_listing_id)])}>重试</button>}
@@ -863,7 +862,9 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
             {!entries.length && <span className="pci-empty">{loading ? "读取中…" : linked.length ? "无在售刊登" : "未发布"}</span>}
             {shown.map(renderListing)}
             {!!foldedEntries.length && <div className="pci-folded-stock"><details className="pci-inactive">
-              <summary>{onlyManual ? "手动暂停" : onlyPaused ? "已暂停" : "非在售"} · {foldedEntries.length} 条</summary>
+              <summary><span>{onlyManual ? "手动暂停" : onlyPaused ? "已暂停" : "非在售"} · {foldedEntries.length} 条</span>
+                {foldedEntries.length === 1 && <span className="pci-folded-id">{String(foldedEntries[0]!.cell.row.external_listing_id)}</span>}
+              </summary>
               {foldedEntries.map(renderListing)}
             </details>{onlyManual && <PauseInfo manual/>}</div>}
           </div>;

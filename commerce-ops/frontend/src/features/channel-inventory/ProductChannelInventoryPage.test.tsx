@@ -52,6 +52,7 @@ describe("product channel inventory", () => {
   });
   it("aligns distinct external IDs on one SKU row, filtering other products before reads", async () => {
     renderPage(); const input = await inputA();
+    expect(within(screen.getByRole("group",{name:"刊登 item-a"})).getByText("item-a")).toBeVisible();
     expect(within(input.closest('.pci-row') as HTMLElement).getAllByRole('spinbutton')).toHaveLength(3);
     expect(screen.getByText('Blue')).toBeInTheDocument();
     expect(api.read).toHaveBeenCalledTimes(3);
@@ -471,7 +472,8 @@ it("keeps sold-out stock visible and explains the two pause reasons", async()=>{
   fireEvent.focus(screen.getByLabelText("手动暂停说明"));
   expect(screen.getByRole("tooltip")).toHaveTextContent("不会自动开售");
   fireEvent.click(screen.getByText("手动暂停 · 1 条"));
-  expect(screen.getByLabelText("只读库存 9")).toHaveTextContent("9");
+  expect(within(screen.getByRole("group",{name:"刊登 second"})).getByLabelText("只读库存 9")).toHaveTextContent("9");
+  expect(within(screen.getByRole("group",{name:"刊登 item-a"})).getByRole("spinbutton")).toHaveValue(0);
   expect(screen.queryByText("恢复销售")).toBeNull();
 });
 
