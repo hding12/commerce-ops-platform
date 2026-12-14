@@ -1,0 +1,56 @@
+#!/bin/bash
+set -euo pipefail
+dir=/run/commerce-maintenance
+state=$dir/active.json
+lock=/opt/.commerce-ops-release.lock
+ready() {
+    systemctl is-active --quiet commerce-ops-web &&
+    systemctl is-active --quiet commerce-ops-worker &&
+    curl -fsS --max-time 3 http://127.0.0.1:8000/healthz >/dev/null &&
+    /usr/local/sbin/commerce-ops system status --json |
+        python3 -c 'import json,sys; d=json.load(sys.stdin);sys.exit(0 if d["mode"]=="write_enabled" and d["summary"]["errors"]==0 else 1)'
+}
+if [[ ${1:-} == status ]]; then
+    if [[ -f $state ]]; then cat "$state"; else echo inactive; fi
+    exit
+fi
+[[ $EUID == 0 ]]
+if [[ ${1:-} == watch ]]; then
+    for _ in {1..240}; do
+        sleep 5
+        "$0" finish && exit 0
+    done
+    exit 1
+fi
+install -d -m755 "$dir"
+exec 8>"$dir/control.lock"
+flock 8
+case ${1:-} in
+    begin|on)
+        if [[ $1 == begin ]]; then
+            [[ -f $lock ]] || exit 0
+            if flock -n "$lock" true; then exit 0; fi
+        fi
+        if [[ $1 == begin ]]; then
+            systemd-run --quiet --no-block --collect "$0" watch
+        fi
+        if [[ -e $state ]]; then
+            [[ $1 == begin ]] || grep -q '"manual"' "$state" || exit 1
+            exit 0
+        fi
+        mode=manual
+        if [[ $1 == begin ]]; then mode=auto; fi
+        printf '{"start":%s,"mode":"%s"}\n' "$(date +%s)" "$mode" >"$dir/new"
+        chmod 644 "$dir/new"
+        mv "$dir/new" "$state"
+        ;;
+    off|finish)
+        [[ -e $state ]] || exit 0
+        if [[ $1 == finish ]]; then grep -q '"auto"' "$state" || exit 0; fi
+        exec 7<"$lock"
+        flock -n 7 || exit 1
+        ready || exit 1
+        unlink "$state"
+        ;;
+    *) echo 'usage: commerce-maintenance on|off|status' >&2; exit 2;;
+esac

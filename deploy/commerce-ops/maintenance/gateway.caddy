@@ -1,0 +1,34 @@
+@ops_status {
+    method GET HEAD
+    path /_ops/maintenance
+}
+handle @ops_status {
+    header Cache-Control "no-store"
+    route {
+        root * /run/commerce-maintenance
+        @active file /active.json
+        handle @active {
+            rewrite * /active.json
+            file_server
+        }
+        respond 204
+    }
+}
+@ops_page {
+    method GET HEAD
+    header Accept *text/html*
+    not path /api /api/* /machine /machine/* /public/* /healthz /oauth/* /_ops/* /assets/*
+    file {
+        root /run/commerce-maintenance
+        try_files /active.json
+    }
+}
+handle @ops_page {
+    header Cache-Control "no-store"
+    header Retry-After "5"
+    root * /usr/local/share/commerce-maintenance
+    rewrite * /maintenance.html
+    file_server {
+        status 503
+    }
+}
