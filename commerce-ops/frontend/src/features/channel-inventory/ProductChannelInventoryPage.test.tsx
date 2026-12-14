@@ -52,7 +52,12 @@ describe("product channel inventory", () => {
   });
   it("aligns distinct external IDs on one SKU row, filtering other products before reads", async () => {
     renderPage(); const input = await inputA();
-    expect(within(screen.getByRole("group",{name:"刊登 item-a"})).getByText("item-a")).toBeVisible();
+    const group = within(screen.getByRole("group",{name:"刊登 item-a"}));
+    expect(group.queryByText("item-a")).toBeNull();
+    fireEvent.click(screen.getByLabelText("显示刊登编号"));
+    expect(group.getByText("item-a")).toBeVisible();
+    fireEvent.click(screen.getByLabelText("显示刊登编号"));
+    expect(group.queryByText("item-a")).toBeNull();
     expect(within(input.closest('.pci-row') as HTMLElement).getAllByRole('spinbutton')).toHaveLength(3);
     expect(screen.getByText('Blue')).toBeInTheDocument();
     expect(api.read).toHaveBeenCalledTimes(3);
@@ -515,4 +520,15 @@ it("distinguishes Paris zero stock from disabled and unapproved listings", async
   expect(screen.getByText(/渠道已锁定/)).toBeVisible();
   expect(screen.getAllByRole("spinbutton")).toHaveLength(1);
   expect(screen.getByRole("spinbutton")).toHaveValue(0);
+});
+
+it("keeps multiple stocks distinguishable when listing numbers are compact", async () => {
+  const ids=["MLC1111111442","MLC2222222882"];
+  api.accounts.mockResolvedValue([accounts[0]]);
+  api.catalog.mockResolvedValue({account:{channel_account_key:"a"},rows:ids.map(id=>catalogRow("a",id))});
+  api.read.mockResolvedValue({rows:ids.map((id,i)=>live(id,10+i))});
+  renderPage();
+  const number = await screen.findByText("…1442");
+  expect(within(number.closest('[role="group"]') as HTMLElement).getByRole("spinbutton")).toHaveValue(10);
+  expect(screen.getByText("…2882")).toBeVisible();
 });

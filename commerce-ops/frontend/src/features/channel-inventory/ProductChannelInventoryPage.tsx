@@ -169,6 +169,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   const [updatedAt, setUpdatedAt] = useState("");
   const [reload, setReload] = useState(0);
   const [folded, setFolded] = useState(new Set<string>());
+  const [showIds, setShowIds] = useState(false);
   const [query, search] = useState("");
   const [sizes, setSizes] = useState<string[]>([]);
   const stopBatch = useRef(false);
@@ -782,6 +783,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
         {[...new Set(all.map(r=>String(r.info.size||"均码")))].map(v=><label key={v}><input type="checkbox" aria-label={"筛选 "+v} disabled={!!batch} checked={sizes.includes(v)} onChange={()=>setSizes(old=>old.includes(v)?old.filter(x=>x!==v):[...old,v])}/>{v}</label>)}</div>
       </details>
       {["全部","缺货","异常","已修改"].map(f=><button key={f} disabled={!!batch} aria-pressed={filter===f} onClick={()=>view(f)}>{f} {all.filter(r=>match(r,f)).length}</button>)}
+      <label className="pci-id-toggle"><input type="checkbox" checked={showIds} onChange={e=>setShowIds(e.target.checked)}/>显示刊登编号</label>
       <button disabled={loading} onClick={()=>void showHistory()}>修改记录</button>
     </div>
     {records&&<dialog open className="pci-log"><button onClick={()=>history(null)}>关闭</button><h2>各店最近 50 个计划中的本商品记录</h2>{records.length?records.map((s,i)=><p key={i}>{s}</p>):"暂无记录"}</dialog>}
@@ -839,11 +841,15 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
           const renderListing = ({key,cell}:{key:string;cell:Cell}) => {
             const disabled = !!batch || !writable || !cell.canWrite || !bySku.has(String(cell.row.internal_sku)) || item.info.status !== "active" || obj(item.info.style).status !== "active" || catalogs[account.channel_account_key] !== productKey || busyAccounts.includes(account.channel_account_key) || busyAccounts.includes(stockKey(cell)) || storedLocks.current.has(stockKey(cell)) || unresolved.includes(stockKey(cell)) || !!pending[account.channel_account_key];
             const listing = String(cell.row.external_listing_id);
+            const peers = foldedEntries.some(entry=>entry.key===key) ? foldedEntries : shown;
+            const compact = !showIds && peers.length > 1;
+            const uniqueTail = compact && listing.length > 4 &&
+              !peers.some(entry=>entry.key!==key && String(entry.cell.row.external_listing_id).endsWith(listing.slice(-4)));
             const pack = Number(cell.row.units_per_sale);
             const manualPause = sellerPaused(cell);
             const dirty = cell.draft !== String(cell.quantity ?? "");
             return <div className="pci-identity" key={key} role="group" aria-label={"刊登 "+listing}>
-              <small className="pci-listing">{pack>1 && <span>{String(cell.row.packaging_name || (pack+" 件装"))}</span>}{listing}</small>
+              {(showIds || compact || pack>1) && <small className={uniqueTail ? "pci-listing pci-tail" : "pci-listing"} title={listing}>{pack>1 && <span>{String(cell.row.packaging_name || (pack+" 件装"))}</span>}{showIds || compact ? (uniqueTail ? "…"+listing.slice(-4) : listing) : null}</small>}
               <div className="pci-result">
               {cell.error==="正在刷新"&&cell.quantity!==null&&<><span>{cell.quantity} · </span>{typeof cell.live.checkedAt==="number" && <time>{new Date(cell.live.checkedAt).toLocaleTimeString("zh-CN",{hour12:false})}</time>}</>}
               {cell.quantity===null&&cell.error&&!cell.error.startsWith("正在")&&<button disabled={blocked} aria-label={"重试读取刊登 "+listing} onClick={()=>refresh(account.channel_account_key,[String(cell.row.external_listing_id)])}>重试</button>}
@@ -872,7 +878,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
             {shown.map(renderListing)}
             {!!foldedEntries.length && <div className="pci-folded-stock"><details className="pci-inactive">
               <summary><span>{onlyManual ? "手动暂停" : onlyPaused ? (foldedEntries[0]?.cell.row.isParis ? "已停用" : "已暂停") : "非在售"} · {foldedEntries.length} 条</span>
-                {foldedEntries.length === 1 && <span className="pci-folded-id">{String(foldedEntries[0]!.cell.row.external_listing_id)}</span>}
+                {showIds && foldedEntries.length === 1 && <span className="pci-folded-id">{String(foldedEntries[0]!.cell.row.external_listing_id)}</span>}
               </summary>
               {foldedEntries.map(renderListing)}
             </details>{onlyManual && <PauseInfo manual/>}</div>}
