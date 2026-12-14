@@ -20,6 +20,19 @@ def sha256(path):
     return h.hexdigest()
 
 
+def copy_with_digest(source, destination):
+    digest = hashlib.sha256()
+    with open(source, 'rb') as src, os.fdopen(
+        os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb'
+    ) as dst:
+        for chunk in iter(lambda: src.read(1024 * 1024), b''):
+            digest.update(chunk)
+            dst.write(chunk)
+        dst.flush()
+        os.fsync(dst.fileno())
+    return digest.hexdigest()
+
+
 class FinanceSchemaUpgrade:
     """Admin Application 编排；adapter 管理存储，service 决定维护策略。"""
     def __init__(self, adapter): self.adapter = adapter
@@ -121,8 +134,7 @@ class SQLiteUpgradeAdapter:
         self.check(snapshot)
         if snapshot.schema_version() != self.source_version: raise InvalidStateError('backup schema mismatch')
         with open(backup, 'rb') as f: os.fsync(f.fileno())
-        digest = sha256(backup)
-        shutil.copyfile(backup, restored); os.chmod(restored, 0o600)
+        digest = copy_with_digest(backup, restored)
         if sha256(restored) != digest: raise InvalidStateError('isolated restore hash mismatch')
         self.migrate_checked(SQLiteDatabase(restored))
         restored.unlink()  # Only our verified temporary restore; immutable backup retained.

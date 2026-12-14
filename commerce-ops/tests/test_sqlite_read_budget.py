@@ -81,11 +81,33 @@ def test_slow_log_uses_route_name_only(api, monkeypatch, caplog):
     from fastapi.testclient import TestClient
     import importlib
     module = importlib.import_module("commerce_ops.web.app")
-    clock = iter([1.0, 1.25, 2.5])
+    clock = iter([1.0, 1.125, 1.25, 2.5])
     monkeypatch.setattr(module, "monotonic", lambda: next(clock))
     app, _ = api
     r = TestClient(app).get("/api/v1/channel/inventory/accounts/private-shop/catalog?product_key=private-product",
                             headers={"X-Authenticated-User": "dana"})
     assert r.status_code == 200
+    assert "identity_queue_ms=125 identity_work_ms=125" in caplog.text
     assert "route=channel_inventory_catalog status=200 identity_ms=250 elapsed_ms=1500" in caplog.text
     assert all(value not in caplog.text for value in ("private-shop", "private-product", "dana"))
+
+
+def test_identity_rejection_does_not_queue_behind_busy_channel_workers(api):
+    from anyio import to_thread
+    app, _ = api
+
+    async def check():
+        limiter = to_thread.current_default_thread_limiter()
+        previous = limiter.total_tokens
+        try:
+            limiter.total_tokens = 1
+            async with limiter, httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, client=("testclient", 1)),
+                base_url="http://testserver",
+            ) as client:
+                result = await asyncio.wait_for(client.get("/api/v1/channel/inventory/accounts"), 1)
+                assert result.status_code in (401, 403)
+        finally:
+            limiter.total_tokens = previous
+
+    asyncio.run(check())

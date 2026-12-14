@@ -87,10 +87,11 @@ class MercadoDirectStockGateway:
             except Exception as exc:
                 return [(index, self._unavailable(row, exc)) for index, row in entries]
             return [(index, self._read(account, item_id, row.get("variation_id"),
-                    include_item=False, preload=(headers, seller, user, item), once=batch.once)) for index, row in entries]
+                    include_item=False, preload=(headers, seller, user, item), once=batch.once,
+                    overlap=spare if len(groups) < 3 else None)) for index, row in entries]
 
         results: list[dict | None] = [None] * len(targets)
-        with ThreadPoolExecutor(max_workers=min(3, len(groups))) as pool:
+        with ThreadPoolExecutor(max_workers=min(3, len(groups))) as pool, ThreadPoolExecutor(max_workers=1) as spare:
             for rows in pool.map(inspect, groups.items()):
                 for index, row in rows:
                     results[index] = row
@@ -110,7 +111,7 @@ class MercadoDirectStockGateway:
                 "read_stage": "stock_check", "http_status": status}
 
     def _read(self, account: object, item_id: str,
-              variation_id: str | None, *, include_item: bool, preload=None, once=_direct) -> dict[str, Any]:
+              variation_id: str | None, *, include_item: bool, preload=None, once=_direct, overlap=None) -> dict[str, Any]:
         observed_at = _now()
         result: dict[str, Any] = {
             "item_id": item_id if isinstance(item_id, str) else None,
@@ -180,7 +181,7 @@ class MercadoDirectStockGateway:
             result["quantity"] = quantity
             try:
                 stock_model, model_reason = self._stock_model(
-                    account, item, user, seller_id, headers, variation_id, once=once
+                    account, item, user, seller_id, headers, variation_id, once=once, overlap=overlap
                 )
             except _GatewayFailure as exc:
                 status = exc.http_status if type(exc.http_status) is int and 100 <= exc.http_status <= 599 else None
@@ -336,7 +337,7 @@ class MercadoDirectStockGateway:
 
     def _stock_model(self, account: object, item: dict[str, Any], user: dict[str, Any],
                      seller_id: str, headers: dict[str, str],
-                     variation_id: str | None, *, once=_direct) -> tuple[str, str | None]:
+                     variation_id: str | None, *, once=_direct, overlap=None) -> tuple[str, str | None]:
         tags = set(_string_list(user.get("tags")))
         item_tags = set(_string_list(item.get("tags")))
         shipping = item.get("shipping") if isinstance(item.get("shipping"), dict) else {}
@@ -369,12 +370,15 @@ class MercadoDirectStockGateway:
                 return "unknown_user_product", "stock_model_unavailable"
             # Cache both passes as a unit. Never collapse the two membership searches.
             related_ids = once(("membership", user_product_id), self._user_product_item_ids,
-                               seller_id, user_product_id, headers)
+                               seller_id, user_product_id, headers,
+                               prefetch=(item["id"], once, overlap) if overlap else None)
             if related_ids is None or item.get("id") not in related_ids:
                 return "shared_user_product", "shared_user_product_read_only"
             members = []
             sku_values = set()
-            for related_id in related_ids:
+            # Batch workers start with their own member, sharing each fresh GET.
+            order = related_ids if once is _direct else sorted(related_ids, key=lambda rid: rid != item["id"])
+            for related_id in order:
                 member, _ = once(
                     ("member", user_product_id, related_id), self._read_stock_model_endpoint,
                     "related_items", "GET", f"/items/{related_id}", {}, headers
@@ -424,12 +428,23 @@ class MercadoDirectStockGateway:
         return "item", None
 
     def _user_product_item_ids(self, seller_id: str, user_product_id: str,
-                               headers: dict[str, str]) -> list[str] | None:
+                               headers: dict[str, str], *, prefetch=None) -> list[str] | None:
         """Collect the full bounded search result; incomplete pages fail closed."""
         first_pass = self._fetch_user_product_item_ids_once(seller_id, user_product_id, headers)
         if first_pass is None:
             return None
-        second_pass = self._fetch_user_product_item_ids_once(seller_id, user_product_id, headers)
+        # A sole member already verified as owned can be re-read during
+        # the second search. Discard its evidence if the searches disagree.
+        if prefetch and first_pass == [prefetch[0]]:
+            member, once, spare = prefetch
+            pending = spare.submit(once, ("member", user_product_id, member),
+                                   self._read_stock_model_endpoint, "related_items",
+                                   "GET", f"/items/{member}", {}, headers)
+            second_pass = self._fetch_user_product_item_ids_once(seller_id, user_product_id, headers)
+            if second_pass == first_pass:
+                pending.result()
+        else:
+            second_pass = self._fetch_user_product_item_ids_once(seller_id, user_product_id, headers)
         return first_pass if second_pass == first_pass else None
 
     def _fetch_user_product_item_ids_once(self, seller_id: str, user_product_id: str,

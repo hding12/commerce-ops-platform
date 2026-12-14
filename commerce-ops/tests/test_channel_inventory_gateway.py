@@ -480,3 +480,26 @@ def test_batch_reports_rate_limit_without_replay_or_sensitive_data(stage):
     if stage == "stock":
         assert rows[1]["http_status"] == 429
         assert sum(c["url"].endswith("/stock") for c in transport.calls) == 1
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_batch_single_member_overlaps_second_pass_and_rejects_drift(drift):
+    from threading import Barrier
+    barrier = Barrier(2, timeout=3)
+    page = {"paging": {"total": 1, "offset": 0, "limit": 50}, "results": ["MLC100"]}
+    stock = {"id": "MLCU8", "user_id": 123, "locations": [{"type": "selling_address", "quantity": 8}]}
+    transport = FakeTransport(item=listing(user_product_id="MLCU8"), extra=[page, stock])
+    request = transport.request
+
+    def watch(method, url, **kwargs):
+        if any(c["url"] == url for c in transport.calls):
+            barrier.wait()
+            if drift and "/items/search?" in url:
+                return Exchange(200, json.dumps(dict(page, results=["MLC101"])).encode())
+        return request(method, url, **kwargs)
+
+    transport.request = watch
+    row, = gateway(transport).read_many(account(), [{"item_id": "MLC100"}])
+    assert row["can_write"] is (not drift)
+    assert sum(c["url"].endswith("/stock") for c in transport.calls) == int(not drift)
+    assert not barrier.broken

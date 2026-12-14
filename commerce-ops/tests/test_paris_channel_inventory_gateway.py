@@ -302,3 +302,22 @@ def test_batch_timeout_does_not_expose_exception_or_trigger_writes():
     assert len(rows) == 4 and not public.writes
     assert all(r["read_reason"] == "timeout" and r["read_stage"] == "product" for r in rows)
     assert "private detail" not in str(rows)
+
+
+def test_parallel_read_preserves_sku_order_and_bounds_concurrency():
+    from threading import Barrier
+    gateway, account, public = setup()
+    public.product["variants"] = [
+        {"id": str(i), "sku": f"MK-{i}", "skuSeller": f"S-{i}"} for i in range(6)]
+    barrier = Barrier(3, timeout=3)
+
+    def stock(params):
+        barrier.wait()
+        qty = int(params["sku"].split("-")[1])
+        return Result({"pagging": public.pages[0]["pagging"], "skus": [
+            dict(public.pages[0]["skus"][0], sku=params["sku"], quantity=qty, availableStock=qty)]})
+
+    public.get_stock = stock
+    rows = gateway.read_many(account, [{"item_id": "MK-PARENT", "variation_id": str(i)} for i in range(6)])
+    assert [row["quantity"] for row in rows] == list(range(6))
+    assert public.auth_calls == 1 and not public.writes

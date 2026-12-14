@@ -69,3 +69,12 @@ def test_hero_upgrade_rehearses_57_then_applies_58(tmp_path, monkeypatch):
     assert report['applied'] and report['schema_to'] == 58 and adapter.version() == 58
     assert adapter.mode() == 'maintenance_read_only'
     assert SQLiteDatabase(out/'database.sqlite').schema_version() == 57
+
+
+def test_streamed_restore_is_exclusive_and_hash_checked(tmp_path):
+    src, dst = tmp_path / "source", tmp_path / "restore"
+    src.write_bytes(b"a" * (1024 * 1024 + 3))
+    assert mod.copy_with_digest(src, dst) == mod.sha256(src) == mod.sha256(dst)
+    assert dst.stat().st_mode & 0o077 == 0
+    with pytest.raises(FileExistsError):
+        mod.copy_with_digest(src, dst)

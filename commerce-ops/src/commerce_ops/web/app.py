@@ -91,7 +91,7 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from starlette.concurrency import run_in_threadpool
+from anyio import CapacityLimiter, to_thread
 
 from commerce_ops.application.contracts import ErrorCode
 from commerce_ops.application.contracts.errors import ConfigurationError
@@ -494,12 +494,13 @@ def _validate_intake_composition(
 class SecurityMiddleware:
     """把 SecurityGate 的检查结果用于放行/拒绝，并把 GateState 写入 scope state。"""
 
-    __slots__ = ("app", "_gate", "_machine_gate")
+    __slots__ = ("app", "_gate", "_machine_gate", "_identity_slots")
 
     def __init__(self, app: Any, gate: SecurityGate, machine_gate: Any = None) -> None:
         self.app = app
         self._gate = gate
         self._machine_gate = machine_gate
+        self._identity_slots = CapacityLimiter(4)
 
     async def __call__(self, scope: dict[str, Any], receive: Callable, send: Callable) -> None:
         if not self._gate.should_apply(scope):
@@ -559,8 +560,12 @@ class SecurityMiddleware:
             options = {}
         # Both identity resolvers can block on SQLite. Never run them on the event loop.
         started = monotonic()
+        def resolve_identity():
+            running = monotonic()
+            return running, inspect(scope, **options)
+
         try:
-            state, err = await run_in_threadpool(inspect, scope, **options)
+            running, (state, err) = await to_thread.run_sync(resolve_identity, limiter=self._identity_slots)
         except Exception:
             logging.getLogger("commerce_ops.performance").warning(
                 "identity_check_failed elapsed_ms=%d", (monotonic() - started) * 1000)
@@ -593,9 +598,10 @@ class SecurityMiddleware:
                 if elapsed >= 1 or message["status"] >= 500:
                     # Only framework route names, never path parameters or request data.
                     logging.getLogger("commerce_ops.performance").warning(
-                        "response_start route=%s status=%d identity_ms=%d elapsed_ms=%d request_id=%s",
+                        "response_start route=%s status=%d identity_ms=%d elapsed_ms=%d request_id=%s identity_queue_ms=%d identity_work_ms=%d",
                         getattr(scope.get("route"), "name", "unknown"), message["status"],
-                        (checked - started) * 1000, elapsed * 1000, state.request_id)
+                        (checked - started) * 1000, elapsed * 1000, state.request_id,
+                        (running - started) * 1000, (checked - running) * 1000)
             await send(message)
 
         await self.app(scope, receive, timed_send)

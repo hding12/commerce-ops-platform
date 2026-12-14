@@ -1,6 +1,7 @@
 """Narrow Paris Public API gateway for direct channel stock operations."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore, Lock
 import hashlib
 import json
@@ -22,6 +23,8 @@ class ParisDirectStockGateway:
             raise TypeError("resolver must provide paris_credentials_for(...)")
         self._resolver = resolver
         self._session_builder = session_builder
+        self._read_lock = Lock()
+        self._read_limits = {}
 
     def read(self, account, item_id: str, variation_id: str | None = None) -> dict[str, Any]:
         return self._read(account, item_id, variation_id)
@@ -44,8 +47,11 @@ class ParisDirectStockGateway:
             return results
         # One account session, and one product GET per distinct parent, for this call only.
         try:
-            public = self._public(account)
-            auth_data = _read_result(public.authenticate())
+            with self._read_lock:
+                slots = self._read_limits.setdefault(_account_key(account), BoundedSemaphore(3))
+            with slots:
+                public = self._public(account)
+                auth_data = _read_result(public.authenticate())
             jwt = auth_data.get("jwtPayload") if isinstance(auth_data, dict) else None
             seller_id = jwt.get("seller_id") if isinstance(jwt, dict) else None
             if not isinstance(seller_id, str) or not seller_id:
@@ -55,19 +61,27 @@ class ParisDirectStockGateway:
                 parent = row.get("item_id")
                 if parent not in products:
                     try:
-                        products[parent] = _read_result(public.get_product(parent))
+                        with slots:
+                            products[parent] = _read_result(public.get_product(parent))
                     except Exception as exc:
                         products[parent] = _ReadFailure(_status(exc), _reason(exc))
-            for index, row in valid:
+            def inspect(entry):
+                index, row = entry
                 try:
                     product = products[row["item_id"]]
                     if isinstance(product, _ReadFailure):
                         results[index] = self._unavailable(row, stage="product", status=product.status, detail=product.detail)
-                        continue
-                    results[index] = self._read_with(account, row["item_id"], row["variation_id"], public,
+                        return
+                    with slots:
+                        results[index] = self._read_with(account, row["item_id"], row["variation_id"], public,
                                                      products.get(row["item_id"]), seller_id=seller_id)
                 except Exception as exc:
                     results[index] = self._unavailable(row, stage="stock_check", status=_status(exc), detail=_reason(exc))
+            if len(valid) == 1:
+                inspect(valid[0])
+            else:
+                with ThreadPoolExecutor(max_workers=min(3, len(valid))) as pool:
+                    list(pool.map(inspect, valid))
         except Exception as exc:
             for index, row in valid:
                 results[index] = self._unavailable(row, stage="authentication", status=_status(exc), detail=_reason(exc))
