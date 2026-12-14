@@ -4781,7 +4781,7 @@ class SQLiteChannelStore:
         self._binding_clock = binding_clock or (lambda: datetime.now(timezone.utc))
 
     def _resolve_listing_binding(self, account: str, listing: str, member: str,
-                                 *, as_of: datetime | None = None):
+                                 *, as_of: datetime | None = None, _conn=None):
         resolver = self._binding_resolver
         if resolver is None:
             return None
@@ -4789,6 +4789,10 @@ class SQLiteChannelStore:
         if not isinstance(as_of, datetime) or as_of.tzinfo is None or as_of.utcoffset() is None:
             raise _invalid_state("binding_clock_invalid")
         try:
+            if _conn is not None and getattr(resolver, "_database", None) is self._database:
+                resolve = getattr(resolver, "resolve_member_in_transaction", None)
+                if callable(resolve):
+                    return resolve(_conn, account, listing, member, as_of=as_of)
             return resolver.resolve_member(account, listing, member, as_of=as_of)
         except Exception:
             raise _invalid_state("listing_binding_unavailable") from None
@@ -5270,7 +5274,7 @@ class SQLiteChannelStore:
                 "snapshot_seq": _int_column(snapshots[0], "snapshot_seq"),
                 "units_per_sale": member.units_per_sale,
             }
-            binding = self._resolve_listing_binding(account, listing_id, member_id, as_of=as_of)
+            binding = self._resolve_listing_binding(account, listing_id, member_id, as_of=as_of, _conn=_conn)
             if binding is None:
                 return source
             if (getattr(binding, "channel_account_key", None) != account

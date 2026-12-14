@@ -7,7 +7,7 @@ vi.mock("./channelInventoryApi", async (importOriginal) => ({ ...(await importOr
 const heroImages=vi.hoisted(()=>new Map<string,string>());
 vi.mock("./inventoryHeroes",()=>({useInventoryHeroes:()=>heroImages}));
 import { ChannelInventoryError } from "./channelInventoryApi";
-import { ProductChannelInventoryPage } from "./ProductChannelInventoryPage";
+import { ProductChannelInventoryPage, forgetInventoryHints } from "./ProductChannelInventoryPage";
 const accounts = ["a", "b", "c"].map((key, i) => ({ channel_account_key: key, display_name: `Store ${key}`, channel: i === 0 ? "mercado_libre" : "paris" }));
 const variant = (sku = "SKU1", size = "M") => ({ variant_id: sku, variant_key: sku, name: size, dimensions: { color: "Blue", size }, internal_sku: sku, status: "active", detail_media: [] });
 const style = (id = "s1", variants = [variant()]) => ({ style_id: id, style_key: id, name: "Classic", status: "active", variants });
@@ -17,7 +17,7 @@ const plan = (status = "PREVIEW", quantity = 0) => ({ plan_id: "plan1", account_
 function renderPage() { return render(<MemoryRouter><ProductChannelInventoryPage productKey="p1" /></MemoryRouter>); }
 const inputA = () => screen.findByRole("spinbutton", { name: "Blue M Store a item-a 库存" });
 beforeEach(() => {
-  vi.resetAllMocks(); heroImages.clear(); sessionStorage.clear();
+  forgetInventoryHints(); vi.resetAllMocks(); heroImages.clear(); sessionStorage.clear();
   document.head.innerHTML = '<meta name="app-actor" content="tester"><meta name="app-role" content="publisher">';
   api.accounts.mockResolvedValue(accounts);
   api.workspace.mockResolvedValue({ data: { product_key: "p1", revision_id: "r1", styles: [style()] } });
@@ -27,6 +27,29 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 describe("product channel inventory", () => {
+  it("shows recent quantities read-only until the channel returns on revisit", async () => {
+    api.accounts.mockResolvedValue([accounts[0]]);
+    const first = renderPage(); await inputA(); first.unmount();
+    let finish!: () => void;
+    api.read.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({rows:[live("item-a",9)]});
+    }));
+    renderPage();
+    expect(await screen.findByText("4 ·")).toBeInTheDocument();
+    expect(screen.queryByRole("spinbutton")).toBeNull();
+    finish();
+    expect(await inputA()).toHaveValue(9);
+  });
+  it("discards previous quantities when the product revision changes", async () => {
+    api.accounts.mockResolvedValue([accounts[0]]);
+    const first = renderPage(); await inputA(); first.unmount();
+    api.workspace.mockResolvedValue({data:{product_key:"p1",revision_id:"r2",styles:[style()]}});
+    api.read.mockReturnValueOnce(new Promise(() => {}));
+    renderPage();
+    await waitFor(() => expect(api.read).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText("4 ·")).toBeNull();
+    expect(screen.queryByRole("spinbutton")).toBeNull();
+  });
   it("aligns distinct external IDs on one SKU row, filtering other products before reads", async () => {
     renderPage(); const input = await inputA();
     expect(within(input.closest('.pci-row') as HTMLElement).getAllByRole('spinbutton')).toHaveLength(3);

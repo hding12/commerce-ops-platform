@@ -2594,10 +2594,18 @@ def test_packaging_batch_reuses_only_request_local_validated_plan(database, monk
     import commerce_ops.infrastructure.sqlite.channel_repository as module
     _seed_confirmed_plan(database)
     listing = SQLiteChannelListingRepository(database).create(make_listing())
-    store = SQLiteChannelStore(database)
+    from commerce_ops.infrastructure.sqlite.existing_listing_binding import SQLiteExistingListingBindingRepository
+    resolver = SQLiteExistingListingBindingRepository(database)
+    store = SQLiteChannelStore(database, binding_resolver=resolver)
     member_key = listing.members[0].member_key
     expected = store.get_confirmed_member_packaging("acct-1", "L-1", member_key)
     assert expected is not None
+    connect = type(database).connect
+    connections = []
+    def counted(db):
+        connections.append(db)
+        return connect(db)
+    monkeypatch.setattr(type(database), "connect", counted)
     original = module._decode_plan_snapshot
     decoded = []
     def decode(*args):
@@ -2608,6 +2616,7 @@ def test_packaging_batch_reuses_only_request_local_validated_plan(database, monk
     result = store.get_confirmed_member_packaging_many("acct-1", pairs)
     assert result[("L-1", member_key)] == expected
     assert result[("L-1", "missing")] is None
+    assert connections == [database]
     assert len(decoded) == 1
     assert store.get_confirmed_member_packaging_many("acct-1", pairs) == result
     assert len(decoded) == 2  # never reuse a previous request's data

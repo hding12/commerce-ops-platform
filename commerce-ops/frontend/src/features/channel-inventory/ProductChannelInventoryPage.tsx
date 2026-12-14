@@ -60,6 +60,14 @@ function cellFrom(row: CatalogRow, live: JsonRecord, error?: string): Cell {
   return { row, live, quantity: q, draft: q === null ? "" : String(q), canWrite, error: error || (canWrite ? undefined : unavailableReason(live)) };
 }
 
+// Display hints only. Never persist a fingerprint, write capability or draft.
+const recent = new Map<string, { quantity:number; until:number }>();
+let recentEpoch = 0;
+export function forgetInventoryHints() {
+  recentEpoch++;
+  recent.clear();
+}
+
 function thumbnail(product:string, variant:JsonRecord, images?:Map<string,string>) {
   const sha=images?.get(JSON.stringify([variant.internal_sku,variant.variant_id])) ?? images?.get(JSON.stringify([null,variant.variant_id]));
   return typeof sha==="string" && /^[a-f0-9]{64}$/i.test(sha)
@@ -149,9 +157,21 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
     void (async () => {
       try {
         const fallback=new Map<string,number>();
+        const catalogs = new Map<string, Promise<Awaited<ReturnType<typeof fetchChannelCatalog>>>>();
+        const epoch = recentEpoch;
         const [rawAccounts, workspace] = await Promise.all([
           fetchChannelAccounts(controller.signal).then(rows=>{
-            if(!stopped)setAccounts(rows.filter(a=>supportsChannelInventory(a.channel)));
+            if (stopped) return rows;
+            const supported = rows.filter(a=>supportsChannelInventory(a.channel));
+            setAccounts(supported);
+            for (const account of supported) {
+              const key = account.channel_account_key;
+              if (scope && key !== scope.account) continue;
+              const request = fetchChannelCatalog(key, controller.signal, productKey);
+              // Specs may still be loading. Surface errors per account once both are ready.
+              void request.catch(() => undefined);
+              catalogs.set(key, request);
+            }
             return rows;
           }),
           openSpecs(productKey,actor,controller.signal,reload===0).then(result=>{
@@ -202,14 +222,22 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
         await Promise.all(available.filter(a=>!scope || a.channel_account_key===scope.account).map(async account => {
           const key = account.channel_account_key;
           try {
-            const catalog = await fetchChannelCatalog(key, controller.signal, productKey);
+            const catalog = await catalogs.get(key)!;
             if (obj(catalog.account).channel_account_key !== key) throw new Error("店铺目录身份不匹配");
             // Catalog is local. Only this product's exact links may reach channel reads.
             const rows = arr(catalog.rows).filter(r => r.product_key === productKey) as CatalogRow[];
             const allTargets = makeReadTargets(rows);
             const targets = allTargets.filter(t=>!scope?.ids || scope.ids.includes(t.item_id));
             const placeholders: Record<string, Cell> = {};
-            rows.filter(row=>!scope?.ids || scope.ids.includes(String(row.external_listing_id))).forEach(row => { placeholders[cellKey(key, row)] = cellFrom({ ...row, channel_account_key: key }, {}, "正在读取"); });
+            const hintKey = (row:CatalogRow) => JSON.stringify([actor, meta("app-role"), productKey,
+              workspace.data.revision_id, key, cellKey(key,row), row.internal_sku, row.units_per_sale, row.packaging_name]);
+            const allowHints = actor && workspace.data.revision_id && !nextPending[key];
+            rows.filter(row=>!scope?.ids || scope.ids.includes(String(row.external_listing_id))).forEach(row => {
+              const hint = allowHints ? recent.get(hintKey(row)) : undefined;
+              const prior = hint && hint.until > Date.now() ? hint.quantity : null;
+              placeholders[cellKey(key,row)] = cellFrom({ ...row, channel_account_key:key },
+                {quantity:prior}, prior === null ? "正在读取" : "正在刷新");
+            });
             if (stopped) return;
             setCells(old=>{
               const merged={...old};
@@ -274,6 +302,15 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
                       ? cellFrom({ ...row, channel_account_key: key }, live[0]!)
                       : cellFrom({ ...row, channel_account_key: key }, {}, "渠道未返回该库存项；数量未知，可刷新重试");
                   }
+                  if (!stopped && allowHints && epoch === recentEpoch) {
+                    for (const cell of Object.values(next)) {
+                      const identity = hintKey(cell.row);
+                      recent.delete(identity);
+                      if (cell.canWrite && cell.quantity !== null)
+                        recent.set(identity, {quantity:cell.quantity, until:Date.now()+120000});
+                    }
+                    while (recent.size > 600) recent.delete(recent.keys().next().value!);
+                  }
                   publishCells(next);
                 } catch (error) {
                   const blocked = error instanceof ChannelInventoryError && [401, 403].includes(error.status || 0);
@@ -283,7 +320,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
                     if (row) next[cellKey(key, row)] = cellFrom({ ...row, channel_account_key: key }, {}, message);
                   }
                   publishCells(next);
-                  if (blocked) cursor = targets.length;
+                  if (blocked) { forgetInventoryHints(); cursor = targets.length; }
                 }
               }
             };
@@ -379,6 +416,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
       const intent: Intent = { version: 1, actor, accountKey: account, kind: "confirm", key: newChannelInventoryKey(), body: { expected_version: plan.version }, expectedVersion: Number(plan.version), planId: plan.plan_id };
       persist(intent); sessionStorage.removeItem(intentKey(actor, account, "preview"));
       let done: JsonRecord;
+      forgetInventoryHints();
       try { done = await confirmChannelPlan(account, plan.plan_id, Number(plan.version), intent.key); }
       catch { done = await fetchChannelPlan(account, plan.plan_id); }
       if (id !== generation.current) return;

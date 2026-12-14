@@ -1110,26 +1110,30 @@ class SQLiteExistingListingBindingRepository:
         )
 
     def resolve_member(self, channel_account_key: str, listing_key: str, member_key: str, *, as_of: datetime) -> ListingBindingVersion | None:
-        effective = _time(as_of)
         conn = self._database.connect()
         try:
-            batch = conn.execute(
-                """SELECT * FROM existing_listing_binding_batch_versions
-                   WHERE channel_account_key=? AND listing_key=? AND member_key=? AND effective_at<=?
-                   ORDER BY effective_at DESC LIMIT 1""",
-                (channel_account_key, listing_key, member_key, effective),
-            ).fetchone()
-            row = conn.execute(
-                """SELECT * FROM existing_listing_binding_versions
-                   WHERE channel_account_key=? AND listing_key=? AND member_key=? AND effective_at<=?
-                   ORDER BY effective_at DESC LIMIT 1""",
-                (channel_account_key, listing_key, member_key, effective),
-            ).fetchone()
-            if batch is not None and (row is None or str(batch["effective_at"]) >= str(row["effective_at"])):
-                return self._batch_dto(conn, batch)
-            return None if row is None else self._dto(row)
+            return self.resolve_member_in_transaction(conn, channel_account_key, listing_key, member_key, as_of=as_of)
         finally:
             conn.close()
+
+    def resolve_member_in_transaction(self, conn, channel_account_key: str, listing_key: str,
+                                      member_key: str, *, as_of: datetime) -> ListingBindingVersion | None:
+        effective = _time(as_of)
+        batch = conn.execute(
+            """SELECT * FROM existing_listing_binding_batch_versions
+               WHERE channel_account_key=? AND listing_key=? AND member_key=? AND effective_at<=?
+               ORDER BY effective_at DESC LIMIT 1""",
+            (channel_account_key, listing_key, member_key, effective),
+        ).fetchone()
+        row = conn.execute(
+            """SELECT * FROM existing_listing_binding_versions
+               WHERE channel_account_key=? AND listing_key=? AND member_key=? AND effective_at<=?
+               ORDER BY effective_at DESC LIMIT 1""",
+            (channel_account_key, listing_key, member_key, effective),
+        ).fetchone()
+        if batch is not None and (row is None or str(batch["effective_at"]) >= str(row["effective_at"])):
+            return self._batch_dto(conn, batch)
+        return None if row is None else self._dto(row)
 
     def list_for_product(self, product_key: str, *, as_of: datetime) -> tuple[ListingBindingVersion, ...]:
         effective = _time(as_of)
