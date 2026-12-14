@@ -30,7 +30,8 @@ def run_sync(*, once=False, service=None, authorization=None, stop=None, wait_se
                 if time.monotonic() >= next_schedule:
                     service.schedule_due(context)
                     next_schedule = time.monotonic() + 300
-                service.run_once(context)
+                if service.run_once(context) is None and not once and hasattr(service, "collect_product"):
+                    service.collect_product(context)
             except CommerceOpsError as exc:
                 # Only stable error codes; provider payloads/credentials never enter logs.
                 print("ads_sync_error=" + str(exc.code.value), flush=True)

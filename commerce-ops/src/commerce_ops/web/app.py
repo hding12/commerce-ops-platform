@@ -1002,7 +1002,7 @@ def create_app(
         app.include_router(create_sales_workbench_router(sales_workbench))
         if channel_services is not None and media_services is not None:
             from .api.product_performance import performance_router
-            app.include_router(performance_router(sales_workbench, channel_services, media_services, ads_services))
+            app.include_router(performance_router(sales_workbench, channel_services, media_services, ads_services, hero_shop_service, finance_service))
     if finance_service is not None:
         from .api.finance import create_finance_router
         app.include_router(create_finance_router(finance_service))

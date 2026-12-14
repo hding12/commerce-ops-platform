@@ -1,4 +1,4 @@
-"""限定 Admin 发布操作：财务 56→57 或主图投影 57→58，一致数据库快照及隔离恢复；不迁移业务行。"""
+"""限定 Admin 发布操作：财务 56→57 、主图投影 57→58 或商品表现 58→59，一致数据库快照及隔离恢复；不迁移业务行。"""
 from __future__ import annotations
 import argparse
 import hashlib
@@ -167,17 +167,26 @@ class HeroUsageUpgradeAdapter(SQLiteUpgradeAdapter):
     added_tables = {"hero_usage_plans"}
 
 
+class PerformanceUpgradeAdapter(SQLiteUpgradeAdapter):
+    source_version = 58
+    migration_name = 'product-performance-history'
+    audit_reason = '新增商品表现采集表，不改写历史订单和广告'
+    added_tables = {"product_performance_cursor", "product_performance_days"}
+
+
 def main():
     from commerce_ops.config import RuntimeConfig
     from commerce_ops.infrastructure.paths import DataPaths
     from commerce_ops.infrastructure.caddy.lifecycle import SystemOperatorAuthorization
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output',required=True); parser.add_argument('--apply',action='store_true')
-    parser.add_argument('--hero-usage', action='store_true', help='仅执行 57→58 主图投影升级')
+    targets = parser.add_mutually_exclusive_group()
+    targets.add_argument('--performance', action='store_true', help='仅执行 58→59 商品表现升级')
+    targets.add_argument('--hero-usage', action='store_true', help='仅执行 57→58 主图投影升级')
     args = parser.parse_args()
     op = SystemOperatorAuthorization(); op.require_system_operator(); os.umask(0o077)
     ctx = ExecutionContext(op.principal_username(),Source.CLI,frozenset({Capability.READ,Capability.ADMIN}))
-    adapter = HeroUsageUpgradeAdapter if args.hero_usage else SQLiteUpgradeAdapter
+    adapter = PerformanceUpgradeAdapter if args.performance else (HeroUsageUpgradeAdapter if args.hero_usage else SQLiteUpgradeAdapter)
     result = FinanceSchemaUpgrade(adapter(DataPaths(RuntimeConfig.from_env()))).run(ctx,args.output,apply=args.apply)
     print(json.dumps(result,ensure_ascii=False))
 

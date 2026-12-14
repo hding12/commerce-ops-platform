@@ -37,7 +37,7 @@ def build_ads_read_service(runtime, *, credential_resolver=None, transport=None,
     from commerce_ops.infrastructure.sqlite.ads_analytics_repository import SQLiteAdsAnalyticsRepository
     analytics = AdsAnalyticsService(accounts=runtime.channel_store, grants=store,
         store=SQLiteAdsAnalyticsRepository(runtime.database),
-        collector=MercadoAdsAnalyticsReader(collect_visits=True, token_provider=MercadoStringTokenProvider(resolver),
+        collector=MercadoAdsAnalyticsReader(token_provider=MercadoStringTokenProvider(resolver),
             transport=transport if transport is not None else UrllibJsonTransport()),
         write_gate=runtime.maintenance_gate, clock=selected_clock)
     return AdsServices(read, snapshot, analytics)

@@ -162,3 +162,25 @@ def test_expired_task_is_read_as_interrupted_without_a_get_write_or_resend():
     assert service.latest_job(context(), period="2026-11")["status"] == "interrupted"
     assert store.jobs[job["job_id"]]["status"] == "queued"
     assert store.writes == before and gateway.calls == []
+
+
+def test_product_contribution_requires_cash_and_single_product_evidence():
+    service,store,gateway,gate = make_service()
+    movement=dict(DATE="2026-10-03",SOURCE_ID="p",RECORD_TYPE="SETTLEMENT",DESCRIPTION="test",
+                  NET_CREDIT_AMOUNT="900",NET_DEBIT_AMOUNT="0",MP_FEE_AMOUNT="100",SHIPPING_FEE_AMOUNT="0")
+    order=dict(order_id="1",currency="CLP",status="paid",gross_amount="1000",refund_amount="0",
+               items=[dict(item_id="i",quantity=1)],release=dict(status="released"))
+    fact=dict(order_id="1",item_id="i",quantity=1,product_key="p",internal_sku="s",line_cost_amount="400",cost_status="known")
+    payload=dict(orders=[order],complete=True,cost_facts=[fact],cash=dict(complete=True,orders={"1":[movement]}))
+    store.snapshots=[dict(account_key="shop-a",month="2026-10",payload=payload)]
+    def result(ctx):
+        return service.product_contributions(ctx,"shop-a",{"2026-10"},"p",{"1":("s",1)})
+    assert result(context())=={"1":500}
+    with pytest.raises(PermissionDeniedError):
+        result(context(Role.VIEWER))
+    order["release"]["status"]="pending"
+    assert not result(context())
+    order["release"]["status"]="released"
+    order["items"].append(dict(item_id="other",quantity=1))
+    assert not result(context())
+    assert not gateway.calls and not store.writes

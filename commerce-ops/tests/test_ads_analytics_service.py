@@ -823,3 +823,24 @@ def test_ads_worker_restart_reconstructs_previous_days_from_sqlite(tmp_path):
     assert len(reader.calls) == 7
     assert len(store.dataset("ml-test", 7)["coverage"]["segments"]) == 7
     assert len(store.dataset("ml-test", pinned)["coverage"]["segments"]) == 1
+
+
+def test_non_ad_product_snapshots_use_gate_cas_and_keep_previous_visits(tmp_path):
+    db,store,reader,service,viewer,worker = setup(tmp_path)
+    with db.connect() as c:
+        c.execute("""INSERT INTO channel_accounts VALUES('ml-test','mercado_libre','Demo','enabled',
+                   'synthetic','{}','2026-01-01T00:00:00.000000+00:00')""")
+    history = dict(days=[("2026-10-17",7,"2026-10-17T00:00:00Z","2026-10-18T00:00:00Z")],
+                   started="2026-10-01",family="123",price=1200,stock=0)
+    day=date(2026,10,18)
+    now="2026-10-18T09:00:00+00:00"
+    with pytest.raises(RuntimeError):
+        store.save_product(worker,"ml-test","MLC1",None,history,now,str(day),Gate(True))
+    store.save_product(worker,"ml-test","MLC1",None,history,now,str(day),Gate())
+    store.save_product(worker,"ml-test","MLC1",None,dict(history,stock=80),now,str(day),Gate())
+    store.save_product(worker,"ml-test","MLC1",now,{},"2026-10-19T09:00:00+00:00","2026-10-19",Gate())
+    ads,traffic,meta,samples=service.product_metrics(viewer,"ml-test",{"MLC1"},date(2026,10,17),day)
+    assert not ads and traffic[0]["visits"]==7 and samples[0]["stock"]==0 and meta["MLC1"]["family"]=="123"
+    assert store.next_product(["ml-test"],now) is None
+    with pytest.raises(PermissionDeniedError):
+        service.collect_product(viewer)

@@ -58,6 +58,8 @@ def test_hero_upgrade_rehearses_57_then_applies_58(tmp_path, monkeypatch):
     with monkeypatch.context() as scoped:
         old, _, out = setup(tmp_path, scoped)
         old.db.migrate()
+    registry = migrations.get_migrations()
+    monkeypatch.setattr(migrations,'get_migrations',lambda:registry[:58])
     adapter = mod.HeroUsageUpgradeAdapter(old.paths)
     service = mod.FinanceSchemaUpgrade(adapter)
     assert adapter.version() == 57
@@ -78,3 +80,16 @@ def test_streamed_restore_is_exclusive_and_hash_checked(tmp_path):
     assert dst.stat().st_mode & 0o077 == 0
     with pytest.raises(FileExistsError):
         mod.copy_with_digest(src, dst)
+
+
+def test_performance_upgrade_keeps_original_business_inventory(tmp_path, monkeypatch):
+    registry = migrations.get_migrations()
+    with monkeypatch.context() as scoped:
+        old, _, out = setup(tmp_path, scoped)
+        scoped.setattr(migrations,'get_migrations',lambda:registry[:58])
+        old.db.migrate()
+    adapter = mod.PerformanceUpgradeAdapter(old.paths)
+    assert adapter.version()==58
+    report = mod.FinanceSchemaUpgrade(adapter).run(ctx(), out, apply=True)
+    assert report["restore_verified"] and adapter.version()==59
+    assert SQLiteDatabase(out/'database.sqlite').schema_version()==58

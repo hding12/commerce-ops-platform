@@ -38,7 +38,11 @@ def _catalog(ctx, product, channels, media, external, accounts):
             sku = override["target_internal_sku"] if override else member.get("internal_sku")
             if not sku or sku not in variants:
                 continue
-            index[key, item, sku] = dict(**variants[sku], sku=sku, account=key, item=item,
+            recorded = listing.get("created_at")
+            linked = datetime.fromisoformat(recorded).astimezone(ZONE).date().isoformat() if recorded else None
+            index[key, item, sku] = dict(link=listing["listing_key"], linked=linked, started=None,
+                since=(accounts[key].get("coverage",{}).get("coverage_start") or "")[:10] or None,
+                **variants[sku], sku=sku, account=key, item=item,
                 platform="paris" if listing["channel"] == "paris" else "ml",
                 seller=member.get("seller_sku") or member.get("effective_seller_sku") or member.get("internal_sku"),
                 variation=member.get("external_variant_id"), family=None)
@@ -87,6 +91,8 @@ def _sales(orders, listings, start, end, warnings, traffic):
                     if len(matches) > 1 and seller:
                         matches = [l for l in matches if seller in (l["sku"], l["seller"])]
                 if not matches:
+                    if not paris and (account,line.get("item_id")) in by_item:
+                        warnings.add("部分 ML 尺码未能匹配，已排除。")
                     continue
                 if len(matches) != 1:
                     warnings.add("部分订单无法唯一匹配刊登，已排除。")
@@ -111,12 +117,47 @@ def _sales(orders, listings, start, end, warnings, traffic):
                 price = line.get("price_after_discounts") if paris else line.get("unit_price")
                 if not paris and (line.get("currency_id") or order.get("currency_id")) != "CLP":
                     price = None
-                yield dict(**matches[0], day=day.isoformat(), orders=[] if cancelled else [token],
+                yield dict(**matches[0], state=status, _oid=str(order["order_id"]), day=day.isoformat(), orders=[] if cancelled else [token],
                            cancelled=int(cancelled), units=0 if cancelled else quantity,
                            revenue=0 if cancelled else _amount(price, quantity))
 
 
-def report(ctx, product, start: date, end: date, *, sales, channels, media, external, analytics):
+def _insights(ctx, product, listings, rows, hero, finance, warnings, versions):
+    updates = []
+    if hero:
+        by_key = {(l["account"],l["link"]):l["item"] for l in listings}
+        try:
+            records = hero.usage(ctx,product)["records"]
+        except PermissionDeniedError:
+            records = []
+            warnings.add("未取得主图变更历史。")
+        names = {h.hero_version_id:h.version_name for h in versions.list(product,ctx)} if records and versions else {}
+        for record in records:
+            account = record["account_key"]
+            item = by_key.get((account,record["listing_key"]))
+            if not item or not record.get("verified_at"):
+                continue
+            day = datetime.fromisoformat(record["verified_at"]).astimezone(ZONE).date()
+            updates.append(dict(account=account,item=item,day=day.isoformat(),version=names.get(record["hero_version_id"],record["hero_version_id"])))
+    if finance:
+        scope = defaultdict(lambda:defaultdict(list))
+        for r in rows:
+            if r["platform"]=="ml" and r["orders"]:
+                scope[r["account"]][r["_oid"]].append(r)
+        for key,batch in scope.items():
+            wanted = {oid:(lines[0]["sku"],lines[0]["units"]) for oid,lines in batch.items() if len(lines)==1}
+            months = {batch[oid][0]["day"][:7] for oid in wanted}
+            try:
+                contributions = finance.product_contributions(ctx,key,months,product,wanted)
+            except PermissionDeniedError:
+                warnings.add("无权查看财务贡献。")
+                continue
+            for oid,value in contributions.items():
+                batch[oid][0]["contribution"] = value
+    return updates
+
+
+def report(ctx, product, start: date, end: date, *, sales, channels, media, external, analytics, hero=None, finance=None, versions=None):
     if ctx.actor.startswith("machine:"):
         raise PermissionDeniedError("Interactive access required")
     if not 0 <= (end-start).days <= 365 or end > datetime.now(ZONE).date() or start.year < 2000:
@@ -135,24 +176,33 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
         coverage = a["coverage"]
         if coverage["status"] != "complete" or str(coverage.get("coverage_start") or "9999")[:10] > start.isoformat():
             warnings.add(a["display_name"]+" 订单覆盖不完整或同步延迟，显示本地已采集数据。")
-    ads, traffic = [], []
+    ads, traffic, samples = [], [], []
     for account in selected:
         key = account["channel_account_key"]
         items = {l["item"] for l in listings if l["account"] == key and l["platform"] == "ml"}
         if not items or not analytics:
             continue
         try:
-            a, t, families = analytics.product_metrics(ctx, key, items, start, end)
+            a, t, meta, observations = analytics.product_metrics(ctx, key, items, start, end)
         except PermissionDeniedError:
             warnings.add("当前账号无权查看部分店铺的广告数据。")
             continue
         ads.extend(a)
         traffic.extend(t)
+        samples.extend(observations)
         for l in listings:
             if l["account"] == key:
-                l["family"] = families.get(l["item"])
+                l.update(meta.get(l["item"],{}))
     orders = sales.performance_orders(ctx, selected, listings, start-timedelta(days=1), end+timedelta(days=1)) if selected else []
-    if len(ads) < (1+(end-start).days)*len({(l["account"],l["item"]) for l in listings if l["platform"]=="ml"}):
+    expected = {(l["account"],l["item"]):max(start,date.fromisoformat(l["started"]) if l["started"] else start)
+                for l in listings if l["platform"]=="ml"}
+    if len({(a["account"],a["item"],a["day"]) for a in ads}) < sum(max(0,1+(end-d).days) for d in expected.values()):
         warnings.add("广告记录未覆盖全部刊登和日期，广告指标仅汇总已采集记录。")
     rows = list(_sales(orders, listings, start, end, warnings, traffic))
-    return dict(listings=listings, rows=rows, ads=ads, traffic=traffic, warnings=sorted(warnings))
+    updates = _insights(ctx, product, listings, rows, hero, finance, warnings, versions)
+    for collection in (listings,rows):
+        for entry in collection:
+            for field in ("link","_oid","seller","variation"):
+                entry.pop(field,None)
+    return dict(listings=listings,rows=rows,ads=ads,traffic=traffic,samples=samples,
+                updates=updates,warnings=sorted(warnings))

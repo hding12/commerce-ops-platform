@@ -2,14 +2,17 @@ import { z } from "zod";
 
 const listing = z.object({
   platform:z.enum(["ml","paris"]), account:z.string(), family:z.string().nullish(), item:z.string(),
+  linked:z.string().nullish(),started:z.string().nullish(),since:z.string().nullish(),
   sku:z.string(), style:z.string().nullish(), color:z.string().nullish(), size:z.string().nullish(), image:z.string().nullish(),
 });
 const number = z.number().nullable();
 const daily = z.object({day:z.string(),account:z.string(),item:z.string()});
 export const schema = z.object({data:z.object({
   listings:z.array(listing), warnings:z.array(z.string()),
-  rows:z.array(listing.extend({day:z.string(),orders:z.array(z.string()),units:z.number(),revenue:number,cancelled:z.number()})),
+  rows:z.array(listing.extend({day:z.string(),state:z.string().optional(),contribution:number.optional(),orders:z.array(z.string()),units:z.number(),revenue:number,cancelled:z.number()})),
   traffic:z.array(daily.extend({visits:number,orders:z.array(z.string())})).default([]),
+  samples:z.array(daily.extend({price:number,stock:number})).optional(),
+  updates:z.array(daily.extend({version:z.string()})).optional(),
   ads:z.array(daily.extend({impressions:number,clicks:number,spend:number,direct:number,indirect:number,organic:number})).default([]),
 })});
 export type Data = z.infer<typeof schema>["data"];
@@ -36,35 +39,79 @@ function total<T>(rows:T[],get:(v:T)=>number|null){
   for(const row of rows){const v=get(row);if(v===null)return null;sum+=v;}
   return sum;
 }
-// Traffic belongs to a listing, never distribute it over SKU rows.
+export function windowStart(scope: Listing[], common: boolean) {
+  const starts=scope.map(l=>l.started || l.linked);
+  if(!starts.length || starts.some(s=>!s))return null;
+  return (starts as string[]).sort().at(common?-1:0)!;
+}
+
+// Never distribute an item’s traffic across its sizes or add it twice.
 export function summarize(data:Data, scope:Listing[], dates:string[]) {
-  const keys=new Set(scope.map(skuKey)), items=new Set(scope.filter(l=>l.platform==="ml").map(itemKey));
+  const keys=new Set(scope.map(skuKey)), ml=scope.filter(l=>l.platform==="ml");
+  const active=new Map(ml.map(l=>[itemKey(l),l.started||""]));
   const period=new Set(dates);
   const sales=data.rows.filter(r=>period.has(r.day)&&keys.has(skuKey(r)));
-  const orders=(rows:Data["rows"])=>new Set(rows.flatMap(r=>r.orders.map(o=>JSON.stringify([r.account,o])))).size;
-
-  const include=(r:{day:string;item:string;account:string})=>period.has(r.day)&&items.has(itemKey(r));
+  const distinct=(rows:{account:string;orders:string[]}[])=>new Set(rows.flatMap(r=>r.orders.map(o=>JSON.stringify([r.account,o])))).size;
+  const include=(r:{day:string;item:string;account:string})=>period.has(r.day)&&r.day>=(active.get(itemKey(r))??"~");
   const traffic=data.traffic.filter(include), ads=data.ads.filter(include);
-  const fullItems=!data.listings.some(l=>items.has(itemKey(l))&&!keys.has(skuKey(l)));
-  const coverage=new Set(traffic.filter(t=>t.visits!==null).map(t=>JSON.stringify([itemKey(t),t.day]))).size;
-  const complete=coverage>0&&coverage===items.size*dates.length&&traffic.length===coverage&&fullItems;
-  const mlOrders=new Set(traffic.flatMap(t=>t.orders.map(o=>JSON.stringify([t.account,o])))).size;
+  const fullItems=!data.listings.some(l=>active.has(itemKey(l))&&!keys.has(skuKey(l)));
+  const covered=(rows:Data["ads"]|Data["traffic"])=>new Set(rows.map(t=>JSON.stringify([itemKey(t),t.day]))).size;
+  const coverage=covered(traffic), adCoverage=covered(ads);
+  const expected=[...active.values()].reduce((sum,start)=>sum+dates.filter(d=>d>=start).length,0);
+  const missingSales=ml.some(l=>l.since && dates.some(d=>d>=(l.started||"")&&d<l.since!));
+  const complete=coverage>0&&coverage===expected&&traffic.length===coverage&&fullItems;
+  const mlOrders=complete&&!missingSales?distinct(traffic):null;
   const visits=complete?total(traffic,t=>t.visits):null;
   const ad=(key:Exclude<keyof Data["ads"][number],"day"|"item"|"account">)=>ads.length&&fullItems?total(ads,r=>r[key]):null;
-  const clicks=ad("clicks"), impressions=ad("impressions"), spend=ad("spend");
-  const revenue=total(sales,r=>r.revenue);
-  return {revenue,units:total(sales,r=>r.units)!,orders:orders(sales),cancelled:total(sales,r=>r.cancelled),
+  const clicks=ad("clicks"), impressions=ad("impressions"), spend=ad("spend"), direct=ad("direct");
+  const revenue=total(sales,r=>r.revenue),units=total(sales,r=>r.units)!;
+  const settled=sales.filter(r=>r.contribution!=null);
+  const samples=(data.samples??[]).filter(include);
+  const priced=samples.filter(s=>s.price!==null), stocked=samples.filter(s=>s.stock!==null);
+  const missingDay=dates.length===1&&scope.every(l=>(l.started&&l.started>dates[0]!)||(l.since&&l.since>dates[0]!));
+  const paris=(state:string)=>total(sales.filter(r=>r.platform==="paris"&&r.state===state),r=>r.units);
+  return {pending:paris("needs_action"),transit:paris("in_transit"),delivered:paris("completed"),revenue,units,orders:distinct(sales),cancelled:total(sales,r=>r.cancelled),
     visits,mlOrders,conversion:ratio(mlOrders,visits),impressions,clicks,ctr:ratio(clicks,impressions),
-    spend,direct:ad("direct"),indirect:ad("indirect"),organic:ad("organic"),coverage,expected:items.size*dates.length,
-    cpc:clicks&&spend!==null?spend/clicks:null};
+    spend,direct,adConversion:ratio(direct,clicks),indirect:ad("indirect"),organic:ad("organic"),coverage,expected,adCoverage,
+    cpc:clicks&&spend!==null?spend/clicks:null, ticket:units&&revenue!==null?revenue/units:null,
+    contribution:settled.length?total(settled,r=>r.contribution??null):null,settled:settled.length,
+    price:priced.length&&fullItems?total(priced,s=>s.price)!/priced.length:null,
+    empty:stocked.length&&fullItems?stocked.filter(s=>s.stock===0).length:null,stocked:stocked.length,
+    missingDay};
 }
 export type Stats=ReturnType<typeof summarize>;
-export const titles={revenue:"销售额",units:"销量",orders:"成交订单",conversion:"销售转化率",visits:"访问次数",
-  impressions:"广告曝光",clicks:"广告点击",ctr:"广告点击率",spend:"广告费",direct:"直接成交",indirect:"间接成交",organic:"非广告成交",cpc:"单次点击成本",cancelled:"取消"};
+export const titles={pending:"待处理件数",transit:"运输中件数",delivered:"已完成件数",revenue:"销售额",units:"销量",orders:"成交订单",conversion:"销售转化率",visits:"访问次数",mlOrders:"成交订单",
+  impressions:"广告曝光",clicks:"广告点击",ctr:"点击率",spend:"广告费",direct:"直接成交",adConversion:"直接成交率",indirect:"间接成交",organic:"非广告成交",cpc:"单次点击成本",cancelled:"取消行数",
+  price:"刊登均价",empty:"零库存刊登日",ticket:"成交均价",contribution:"已核算订单贡献"};
 export type Metric=keyof typeof titles;
+export const rate=(k:Metric)=>k==="ctr"||k==="conversion"||k==="adConversion";
 const integer=new Intl.NumberFormat("es-CL",{maximumFractionDigits:0});
 export function fmt(metric:Metric,value:number|null){
   if(value===null)return "—";
-  if(metric==="ctr"||metric==="conversion")return value.toFixed(metric==="ctr"?3:2)+"%";
-  return (["revenue","spend","cpc"].includes(metric)?"$":"")+integer.format(value);
+  if(rate(metric))return value.toFixed(2)+"%";
+  return (["revenue","spend","cpc","ticket","price","contribution"].includes(metric)?"$":"")+integer.format(value);
+}
+export function change(k:Metric,current:number|null,previous:number|null){
+  if(current===null||previous===null)return {direction:0,label:"—"};
+  const diff=current-previous;
+  if(!diff||rate(k)&&Math.abs(diff)<.005)return {direction:0,label:"持平"};
+  const pct=100*Math.abs(diff/previous);
+  const magnitude=rate(k)?Math.abs(diff).toFixed(2)+" pp":previous<=0?fmt(k,Math.abs(diff)):pct<.05?"<0.1%":pct.toFixed(1)+"%";
+  return {direction:Math.sign(diff),label:(diff>0?"↑ ":"↓ ")+magnitude};
+}
+
+// Window totals use raw numerators and denominators, never an average of percentages.
+export function dailySeries(data:Data,scope:Listing[],dates:string[],width=1){
+  const buckets = new Map(dates.map(day=>[day,{...data,ads:[],traffic:[],rows:[],samples:[]} as Data]));
+  for(const r of data.ads)buckets.get(r.day)?.ads.push(r);
+  for(const r of data.traffic)buckets.get(r.day)?.traffic.push(r);
+  for(const r of data.rows)buckets.get(r.day)?.rows.push(r);
+  for(const r of data.samples??[])buckets.get(r.day)?.samples?.push(r);
+  return dates.map((day,i)=>{
+    if(i+1<width)return null;
+    const span=dates.slice(i+1-width,i+1);
+    const parts=span.map(d=>buckets.get(d)!);
+    return summarize(width===1?buckets.get(day)!:{...data,rows:parts.flatMap(p=>p.rows),
+      ads:parts.flatMap(p=>p.ads),traffic:parts.flatMap(p=>p.traffic),samples:parts.flatMap(p=>p.samples??[])},scope,span);
+  });
 }

@@ -461,6 +461,72 @@ class SQLiteAdsAnalyticsRepository:
         finally:
             conn.close()
 
+    def next_product(self, keys, cutoff):
+        conn = self._database.connect()
+        try:
+            return conn.execute("""WITH links AS (
+                SELECT channel_account_key AS account_key, external_listing_id AS item
+                FROM channel_listings WHERE channel='mercado_libre' AND lifecycle_status='active'
+                UNION SELECT channel_account_key,external_listing_id FROM external_listing_associations
+            ) SELECT l.account_key,l.item,c.checked_at,c.last_success FROM links l
+              LEFT JOIN product_performance_cursor c USING(account_key,item)
+              WHERE l.account_key IN (SELECT value FROM json_each(?))
+                AND l.item GLOB 'MLC[0-9]*' AND substr(l.item,4) NOT GLOB '*[^0-9]*'
+                AND (c.checked_at IS NULL OR c.checked_at<?)
+              ORDER BY c.checked_at,l.account_key,l.item LIMIT 1""", (_json(keys),cutoff)).fetchone()
+        finally:
+            conn.close()
+
+    def save_product(self, ctx, key, item, previous, history, now, day, gate):
+        from commerce_ops.application.audit import AuditEvent, AuditResult
+        from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                self._gate(gate,ctx,conn)
+                old = conn.execute("SELECT checked_at FROM product_performance_cursor WHERE account_key=? AND item=?",
+                                   (key,item)).fetchone()
+                if (old[0] if old else None) != previous:
+                    return
+                days = history.get("days",[])
+                conn.execute("""INSERT INTO product_performance_cursor(account_key,item,checked_at,last_success,started,family)
+                    VALUES(?,?,?,?,?,?) ON CONFLICT(account_key,item) DO UPDATE SET checked_at=excluded.checked_at,
+                    last_success=coalesce(excluded.last_success,last_success), started=coalesce(excluded.started,started),
+                    family=coalesce(excluded.family,family)""",
+                    (key,item,now,day if days else None,history.get("started"),history.get("family")))
+                conn.executemany("""INSERT INTO product_performance_days(account_key,item,day,visits,window_start,window_end)
+                    VALUES(?,?,?,?,?,?) ON CONFLICT(account_key,item,day) DO UPDATE SET visits=excluded.visits,
+                    window_start=excluded.window_start,window_end=excluded.window_end""",
+                    [(key,item,*r) for r in days])
+                if history.get("price") is not None or history.get("stock") is not None:
+                    conn.execute("""INSERT INTO product_performance_days(account_key,item,day,price,stock,observed_at)
+                        VALUES(?,?,?,?,?,?) ON CONFLICT(account_key,item,day) DO UPDATE SET
+                        price=excluded.price,stock=excluded.stock,observed_at=excluded.observed_at""",
+                        (key,item,day,history.get("price"),history.get("stock"),now))
+                SQLiteAuditEventRepository(self._database).append_locked(conn,AuditEvent(
+                    event_id=uuid4().hex,actor=ctx.actor,source=ctx.source,triggered_by=ctx.triggered_by,
+                    action="ads.analytics.product",object_type="ads.history",object_id=key,result=AuditResult.SUCCESS,
+                    request_id=ctx.request_id,change_summary={"item":item,"days":len(days)},
+                    occurred_at=datetime.fromisoformat(now)))
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def product_history(self, key, items, start, end):
+        conn = self._database.connect()
+        try:
+            ids = _json(sorted(items))
+            meta = {i:dict(started=d,family=f) for i,d,f in conn.execute(
+                "SELECT item,started,family FROM product_performance_cursor WHERE account_key=? AND item IN (SELECT value FROM json_each(?))",
+                (key,ids))}
+            records = conn.execute("""SELECT item,day,visits,window_start,window_end,price,stock
+                FROM product_performance_days WHERE account_key=? AND item IN (SELECT value FROM json_each(?))
+                AND day BETWEEN ? AND ? ORDER BY day""",(key,ids,start.isoformat(),end.isoformat())).fetchall()
+            return meta,records
+        finally:
+            conn.close()
+
     def is_due(self, account_key: str, *, date_from: str, date_to: str, cutoff: str) -> bool:
         conn = self._database.connect()
         try:

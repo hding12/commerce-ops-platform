@@ -205,14 +205,43 @@ class AdsAnalyticsService:
             self._store.fail_run(context, run_id=run["run_id"], claim_token=run["claim_token"], finished_at=_now(self._clock), summary="refresh_validation_failed", write_gate=self._write_gate)
             raise
 
+    def collect_product(self, context):
+        """Only when ads are idle, one local link per tick, rotate failed reads too."""
+        _require_worker(context)
+        now = _now_dt(self._clock).astimezone(timezone.utc)
+        if getattr(self,"_product_resume",now)>now:
+            return
+        keys = [a.channel_account_key for a in self._accounts.list_accounts()
+                if a.channel is Channel.MERCADO_LIBRE and a.status is ChannelAccountStatus.ENABLED]
+        target = self._store.next_product(keys,(now-timedelta(hours=23)).isoformat()) if keys else None
+        if target is None:
+            self._product_resume = now+timedelta(minutes=5)
+            return
+        key,item,previous,last = target
+        account = self._active_account(key)
+        day = now.astimezone(ZoneInfo(_SITE_ZONE)).date()
+        span = min(90,max(7,(day-date.fromisoformat(last)).days+2)) if last else 90
+        try:
+            history = self._collector.product_history(account,item,day,span)
+        except Exception as exc:
+            history = {"throttle":getattr(exc,"http_status",None) not in (400,404)}
+        if history.get("throttle"):
+            self._product_resume = now+timedelta(minutes=5)
+        self._require_same_account_binding(account)
+        self._store.save_product(context,key,item,previous,history,now.isoformat(),day.isoformat(),self._write_gate)
+
     def product_metrics(self, context, key, items, start, end):
         require_ads_access(context, key, grants=self._grants, action="read")
         self._active_account(key)
         version = self._store.latest_version(key)
-        if version is None:
-            return [], [], {}
-        rows = self._store.records(key, version, date_from=start.isoformat(), date_to=end.isoformat(), item_ids=items)
-        ads, visits, families = [], {}, {}
+        rows = self._store.records(key, version, date_from=start.isoformat(), date_to=end.isoformat(), item_ids=items) if version is not None else []
+        meta, history = self._store.product_history(key, items, start, end)
+        ads, visits, samples = [], [], []
+        for item, day, count, lo, hi, price, stock in history:
+            if count is not None:
+                visits.append(dict(account=key,item=item,day=day,visits=count,start=lo,end=hi))
+            if price is not None or stock is not None:
+                samples.append(dict(account=key,item=item,day=day,price=price,stock=stock))
         for row in rows:
             entity = row["entity"]
             item = entity.get("id")
@@ -222,14 +251,9 @@ class AdsAnalyticsService:
             base = dict(day=row["date"], account=key, item=item)
             ads.append(dict(**base, **{k: float(n) if (n := _number(m.get(k))) is not None else None for k in
                         ("impressions","clicks","spend","direct","indirect","organic")}))
-            if m.get("family_id"):
-                families[item] = str(m["family_id"])
-            if type(m.get("visits")) is int and m.get("visit_start") and m.get("visit_end"):
-                v = dict(**base, visits=m["visits"], start=m["visit_start"], end=m["visit_end"])
-                identity = (item, row["date"])
-                if visits.setdefault(identity, v) != v:
-                    visits[identity] = None
-        return ads, [v for v in visits.values() if v], families
+            if m.get("family_id") and not meta.setdefault(item,{}).get("family"):
+                meta[item]["family"] = str(m["family_id"])
+        return ads, visits, meta, samples
 
     def report(self, context: ExecutionContext, account_key: str, date_from: str, date_to: str,
                scope_key: str = "store", version: int | None = None, view: str = "groups") -> dict[str, Any]:

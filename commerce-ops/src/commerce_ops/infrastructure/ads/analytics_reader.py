@@ -59,7 +59,6 @@ class MercadoAdsAnalyticsReader:
         *,
         token_provider: object,
         transport: object,
-        collect_visits: bool = False,
         max_calls: int = _MAX_CALLS,
         max_fetch_seconds: float = _MAX_SECONDS,
         today_provider: object | None = None,
@@ -76,7 +75,6 @@ class MercadoAdsAnalyticsReader:
             raise TypeError("today_provider must be callable")
         self._token_provider = token_provider
         self._transport = transport
-        self._collect_product_visits = collect_visits
         self._max_calls = max_calls
         self._max_fetch_seconds = float(max_fetch_seconds)
         self._thumbnail_cache: dict[tuple[str, str], str | None] = {}
@@ -564,8 +562,6 @@ class MercadoAdsAnalyticsReader:
         if not groups_complete:
             run["warnings"].append("group_coverage_incomplete")
         complete = campaigns_complete and groups_complete and items_complete
-        if complete and self._collect_product_visits and start == end and end < self._today_provider():
-            self._collect_visits(run, entities, daily, start)
         currencies = {entity["currency_id"] for entity in entities
                       if entity["level"] == "campaign" and entity["currency_id"]}
         return {"metadata": {
@@ -578,37 +574,69 @@ class MercadoAdsAnalyticsReader:
                 "entities": entities, "daily": daily, "complete": complete,
                 "warnings": _warnings(run["warnings"])}
 
-    def _collect_visits(self, run, entities, daily, day):
-        """Best effort, within the existing worker's request and time budgets."""
-        ids = {e["key"]: e["id"] for e in entities if e["level"] == "item"}
-        facts = {}
-        for row in daily:
-            if row["entity_key"] in ids:
-                facts.setdefault(ids[row["entity_key"]], []).append(row["metrics"])
-        deadline = min(run["deadline"], monotonic()+60)
-        for item, metrics in facts.items():
-            if monotonic() >= deadline or run["calls"] >= self._max_calls:
-                break
-            try:
-                body = self._get_json(run, f"/items/{item}/visits/time_window",
-                                      {"last": 1, "unit": "day", "ending": (day+timedelta(days=1)).isoformat()})
-                if not isinstance(body, dict) or body.get("item_id") != item:
-                    continue
-                start = datetime.fromisoformat(body["date_from"])
-                end = datetime.fromisoformat(body["date_to"])
-                count = body.get("total_visits")
-                if (start.tzinfo is None or end.tzinfo is None or start.date() != day
-                        or end.date() != day+timedelta(days=1) or start.hour or start.minute
-                        or not 23*3600 <= (end-start).total_seconds() <= 25*3600
-                        or type(count) is not int or count < 0):
-                    continue
-                for m in metrics:
-                    m.update(visits=count, visit_start=start.isoformat(), visit_end=end.isoformat())
-            except (KeyError, ValueError, TypeError):
-                continue
-            except MercadoAdsReaderError as exc:
-                if getattr(exc,"http_status",None) not in (400,404):
-                    break
+    def product_history(self, account, item, until, span):
+        """Read one bound MLC item. No campaign discovery or advertising prerequisite."""
+        self._validate_account(account)
+        if not re.fullmatch(r"MLC[0-9]+", item) or not 1 <= span <= 90:
+            raise MercadoAdsReaderError("invalid_item_window")
+        try:
+            token = self._token_provider.token_for(account.credential_ref)
+        except Exception:
+            raise MercadoAdsReaderError("credential_unavailable") from None
+        if not isinstance(token, str) or not token or any(c.isspace() for c in token):
+            raise MercadoAdsReaderError("credential_unavailable")
+        run = dict(token=token, deadline=monotonic()+min(24,self._max_fetch_seconds), calls=0)
+        info = self._get_json(run, f"/items/{item}")
+        if not isinstance(info, dict) or info.get("id") != item or info.get("site_id") != "MLC":
+            raise MercadoAdsReaderError("item_identity_invalid")
+        result = dict(days=[], family=None, started=None, price=None, stock=None)
+        try:
+            stamp = datetime.fromisoformat(info.get("start_time") or info.get("date_created"))
+            if stamp.tzinfo:
+                result["started"] = stamp.astimezone(ZoneInfo("America/Santiago")).date().isoformat()
+        except (TypeError,ValueError):
+            pass
+        if info.get("currency_id") == "CLP":
+            result["price"] = _number(info.get("price"), integer=True)
+        result["stock"] = _number(info.get("available_quantity"), integer=True)
+        try:
+            body = self._get_json(run, f"/items/{item}/visits/time_window",
+                                  {"last":span,"unit":"day","ending":until.isoformat()})
+            result["days"] = self._visit_days(body,item,until,span)
+            uid = _identity(info.get("user_product_id"))
+            if uid and re.fullmatch(r"MLCU[0-9]+",uid):
+                up = self._get_json(run, "/user-products/"+uid)
+                if (isinstance(up,dict) and up.get("id")==uid and info.get("seller_id") is not None
+                        and str(up.get("user_id"))==str(info["seller_id"])):
+                    result["family"] = _identity(up.get("family_id"))
+        except MercadoAdsReaderError as exc:
+            result["throttle"] = getattr(exc,"http_status",None) in (401,403,429)
+        return result
+
+    @staticmethod
+    def _visit_days(body, item, until, span):
+        if not isinstance(body,dict) or body.get("item_id") != item or body.get("unit") != "day":
+            return []
+        try:
+            start, end = (datetime.fromisoformat(body[k]) for k in ("date_from","date_to"))
+            rows = body["results"]
+            if (not isinstance(rows,list) or len(rows)!=span or start.date()!=until-timedelta(days=span)
+                    or end.date()!=until or type(body["total_visits"]) is not int):
+                return []
+            points = sorted((datetime.fromisoformat(r["date"]),r["total"]) for r in rows)
+            if points[0][0]!=start or sum(n for _,n in points)!=body["total_visits"]:
+                return []
+            days = []
+            for (at,n), (stop,_) in zip(points,points[1:]+[(end,0)]):
+                if (not at.tzinfo or not stop.tzinfo or at.time()!=datetime.min.time()
+                        or stop.time()!=datetime.min.time() or type(n) is not int or n<0
+                        or stop.date()!=at.date()+timedelta(days=1)
+                        or not 23*3600 <= (stop-at).total_seconds() <= 25*3600):
+                    return []
+                days.append((at.date().isoformat(),n,at.isoformat(),stop.isoformat()))
+            return days
+        except (TypeError,ValueError,KeyError,OverflowError):
+            return []
 
     def _validate_account(self, account: object) -> None:
         if getattr(getattr(account, "channel", None), "value", getattr(account, "channel", None)) != "mercado_libre":
@@ -640,7 +668,7 @@ class MercadoAdsAnalyticsReader:
 
     def _get_json(self, run: dict[str, Any], path: str, params: Mapping[str, Any] | None = None,
                   *, api_version: str = "2") -> Any:
-        if not path.startswith("/advertising/") and not path.startswith("/items/"):
+        if not path.startswith("/advertising/") and not path.startswith("/items/") and not re.fullmatch(r"/user-products/MLCU[0-9]+",path):
             raise MercadoAdsReaderError("unsupported_resource")
         remaining = run["deadline"] - monotonic()
         if remaining <= 0:

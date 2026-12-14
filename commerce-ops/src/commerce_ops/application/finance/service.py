@@ -79,6 +79,28 @@ class FinanceService:
         months = self._period(period)
         return self._store.load_months(keys, months), keys, months
 
+    def product_contributions(self, context, account, months, product, orders):
+        """Return settled single-line orders only. Do not allocate shared fees or carts."""
+        self._account_keys(context, account)
+        result = {}
+        for month in sorted(months):
+            snapshots = self._store.load_months([account], [month])
+            if not snapshots or not snapshots[0].get("payload",{}).get("cash"):
+                continue
+            facts = reporting._collect(snapshots, [month], [account])["orders"]
+            for (key, oid), row in facts.items():
+                if (key!=account or oid not in orders or row["contribution"] is None
+                        or len(row["items"])!=1 or row["items"][0]["product_key"]!=product
+                        or (row["raw"].get("release") or {}).get("status")!="released"):
+                    continue
+                cash = reporting._cash_order(snapshots,key,oid)
+                if not cash or not cash["complete"] or (cash["group"] and cash["group"]["order_count"]>1):
+                    continue
+                item = row["items"][0]
+                if orders[oid] == (item["internal_sku"],item["quantity"]):
+                    result[oid] = float(row["contribution"])
+        return result
+
     def overview(self, context: ExecutionContext, *, period: str, account_key: str | None = None) -> dict[str, Any]:
         snapshots, keys, months = self._load(context, period, account_key)
         return reporting.overview(snapshots, period=period, months=months, account_keys=keys)

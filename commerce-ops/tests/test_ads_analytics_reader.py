@@ -704,3 +704,26 @@ def test_no_store_entity_is_emitted_and_page_requests_are_bounded():
 
     assert all(entity["level"] != "store" for entity in result["entities"])
     assert len(transport.calls) == 6
+
+
+def test_product_history_does_not_require_ad_or_advertiser_and_accepts_real_zeroes():
+    instance, transport = reader([
+        response(dict(id="MLC123",site_id="MLC",currency_id="CLP",price=100,available_quantity=0,
+                      start_time="2026-10-12T12:00:00Z",user_product_id="MLCU123",seller_id=7)),
+        response(dict(item_id="MLC123",date_from="2026-10-17T00:00:00Z",date_to="2026-10-18T00:00:00Z",
+                      total_visits=0,unit="day",results=[dict(date="2026-10-17T00:00:00Z",total=0)])),
+        response(dict(id="MLCU123",user_id=7,family_id=123)),
+    ])
+    projection = instance.product_history(account(),"MLC123",date(2026,10,18),1)
+    assert projection["family"]=="123" and projection["started"]=="2026-10-12"
+    assert projection["days"][0][1]==0 and projection["price"]==100 and projection["stock"]==0
+    assert len(transport.calls)==3 and all(c["method"]=="GET" for c in transport.calls)
+
+
+def test_product_history_never_matches_another_account_or_fabricates_failed_days():
+    instance,_ = reader([
+        response(dict(id="MLC123",site_id="MLC",user_product_id="MLCU123",seller_id=7)),
+        response({},429),
+    ])
+    projection = instance.product_history(account(),"MLC123",date(2026,10,18),1)
+    assert projection["throttle"] and projection["days"]==[] and projection["family"] is None

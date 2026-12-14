@@ -42,16 +42,14 @@ def test_machine_denied_before_read():
 
 
 def test_visits_only_for_matching_item_and_complete_window():
-    from time import monotonic
     from commerce_ops.infrastructure.ads.analytics_reader import MercadoAdsAnalyticsReader
-    body = dict(item_id="MLC1", total_visits=0, date_from="2026-01-04T00:00:00-03:00",
-                date_to="2026-01-05T00:00:00-03:00")
-    reader = SimpleNamespace(_max_calls=10, _get_json=lambda *args:body)
-    entities = [dict(level="item",key=k,id=k) for k in ("MLC1","MLC2")]
-    daily = [dict(entity_key=e["key"],metrics={}) for e in entities]
-    MercadoAdsAnalyticsReader._collect_visits(reader,dict(deadline=monotonic()+10,calls=0),entities,daily,DAY)
-    assert daily[0]["metrics"]["visits"] == 0
-    assert daily[1]["metrics"] == {}
+    body = dict(item_id="MLC1",total_visits=0,date_from="2026-01-04T00:00:00-03:00",unit="day",
+                date_to="2026-01-05T00:00:00-03:00",results=[dict(date="2026-01-04T00:00:00-03:00",total=0)])
+    read = MercadoAdsAnalyticsReader._visit_days
+    assert read(body,"MLC1",date(2026,1,5),1)[0][1]==0
+    assert not read(body,"MLC2",date(2026,1,5),1)
+    assert not read(body,"MLC1",date(2026,1,5),2)
+    assert not read(dict(body,total_visits=1),"MLC1",date(2026,1,5),1)
 
 
 def test_local_report_includes_authorized_listing_only():
@@ -69,3 +67,20 @@ def test_local_report_includes_authorized_listing_only():
                     media=media,external=external,analytics=None)
     assert [l["account"] for l in result["listings"]]==["a"]
     assert result["warnings"]
+
+
+def test_hero_and_cash_evidence_only_for_bound_store_and_one_order_line():
+    from commerce_ops.application.sales.product_performance import _insights
+    records=[dict(account_key=k,listing_key="l",hero_version_id="h",verified_at="2026-01-04T03:30:00Z")
+             for k in ("a","b")]
+    hero=SimpleNamespace(usage=lambda *args:dict(records=records))
+    versions=SimpleNamespace(list=lambda *args:[SimpleNamespace(hero_version_id="h",version_name="V2")])
+    def contributions(ctx,key,months,product,orders):
+        assert key=="a" and months=={"2026-01"} and orders=={"1":("s",1)}
+        return {"1":-80}
+    finance=SimpleNamespace(product_contributions=contributions)
+    listings=[dict(account="a",item="i",link="l")]
+    rows=[dict(platform="ml",account="a",sku="s",_oid=i,units=1,orders=["opaque"],day=str(DAY)) for i in ("1","2","2")]
+    out=_insights(None,"p",listings,rows,hero,finance,set(),versions)
+    assert out==[dict(account="a",item="i",day=str(DAY),version="V2")]
+    assert rows[0]["contribution"]==-80 and "contribution" not in rows[1]
