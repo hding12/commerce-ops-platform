@@ -219,6 +219,12 @@ class MercadoDirectStockGateway:
                 "quantity": quantity,
                 "variation_ids": _variation_ids(item.get("variations")),
             }
+            if item["_group_verified"] and item.get("user_product_id"):
+                # A matching quantity alone does not bind the seller SKU or sibling status.
+                fingerprint_data["member_identity"] = [
+                    (member["id"], _verified_seller_sku(member), member["status"])
+                    for member in item["_group_facts"]
+                ]
             result.update(
                 fingerprint=_fingerprint(fingerprint_data),
                 stock_identity=_fingerprint({
@@ -246,7 +252,7 @@ class MercadoDirectStockGateway:
             return result
 
     def write(self, account: object, item_id: str, variation_id: str | None,
-              quantity: int, expected_fingerprint: str) -> dict[str, Any]:
+              quantity: int, expected_fingerprint: str, *, authorize_snapshot=None) -> dict[str, Any]:
         if not _valid_quantity(quantity):
             return {"status": "rejected", "reason": "invalid_quantity"}
         if not isinstance(expected_fingerprint, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_fingerprint):
@@ -255,6 +261,8 @@ class MercadoDirectStockGateway:
         if reason:
             return {"status": "rejected", "reason": reason}
         current = self._read(account, item_id, variation_id, include_item=True)
+        if authorize_snapshot is not None and not authorize_snapshot(current):
+            return {"status": "stale"}
         if current["quantity"] is None or current["fingerprint"] is None:
             return {"status": "rejected", "reason": current["reason"] or "read_failed"}
         if not current["can_write"]:

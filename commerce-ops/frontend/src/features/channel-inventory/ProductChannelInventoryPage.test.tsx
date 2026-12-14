@@ -201,6 +201,30 @@ describe("product channel inventory", () => {
     expect(api.read.mock.calls.map(([,ts]) => ts.map((t:{item_id:string}) => t.item_id)))
       .toEqual([["item0","item1"],["item2","item3","item4"]]);
   });
+  it("parks distant reads, jumps ahead on scroll and drains when refreshing all", async () => {
+    const variants = Array.from({length:48},(_,i)=>variant("sku"+i, String(i)));
+    api.accounts.mockResolvedValue([accounts[0]]);
+    api.workspace.mockResolvedValue({data:{product_key:"p1",revision_id:"r1",styles:[style("s",variants)]}});
+    api.catalog.mockResolvedValue({account:accounts[0],rows:variants.map(v=>catalogRow("a",v.internal_sku,v.internal_sku))});
+    let start = 0;
+    const rect = vi.spyOn(HTMLElement.prototype,"getBoundingClientRect").mockImplementation(function(this:HTMLElement) {
+      const y = this.dataset.sku ? (Number(this.dataset.sku.slice(3))-start)*300 : 0;
+      return {top:y,bottom:y+(this.dataset.sku?250:750),height:250} as DOMRect;
+    });
+    try {
+      renderPage();
+      await waitFor(()=>expect(screen.getByRole("button",{name:"↻ 刷新库存"})).toBeEnabled());
+      const before = api.read.mock.calls.length;
+      expect(before).toBeLessThan(5);
+      start = 40;
+      fireEvent.scroll(window);
+      await waitFor(()=>expect(api.read.mock.calls.slice(before).some(([,ts])=>
+        ts.some((t:{item_id:string})=>t.item_id==="sku40"))).toBe(true));
+      await waitFor(()=>expect(screen.getByRole("button",{name:"↻ 刷新库存"})).toBeEnabled());
+      fireEvent.click(screen.getByRole("button",{name:"↻ 刷新库存"}));
+      await waitFor(()=>expect(screen.getAllByRole("spinbutton")).toHaveLength(48));
+    } finally { rect.mockRestore(); }
+  });
   it("reads small chunks and publishes completed quantities before later chunks finish", async () => {
     api.accounts.mockResolvedValue([accounts[0]]);
     api.catalog.mockResolvedValue({ account: { channel_account_key: "a" }, rows: Array.from({ length: 9 }, (_, i) => catalogRow("a", `item-${i + 1}`)) });

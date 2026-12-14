@@ -1,6 +1,7 @@
 """Narrow Paris Public API gateway for direct channel stock operations."""
 from __future__ import annotations
 
+from threading import BoundedSemaphore, Lock
 import hashlib
 import json
 import re
@@ -69,7 +70,7 @@ class ParisDirectStockGateway:
         return results
 
     def write(self, account, item_id: str, variation_id: str | None, quantity: int,
-              expected_fingerprint: str) -> dict[str, Any]:
+              expected_fingerprint: str, *, authorize_snapshot=None) -> dict[str, Any]:
         invalid_target = _validate_target(item_id, variation_id)
         if invalid_target:
             return {"status": "rejected", "reason": invalid_target}
@@ -78,6 +79,8 @@ class ParisDirectStockGateway:
         if not isinstance(expected_fingerprint, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_fingerprint):
             return {"status": "rejected", "reason": "invalid_fingerprint"}
         current = self._read(account, item_id, variation_id)
+        if authorize_snapshot is not None and not authorize_snapshot(current):
+            return {"status": "stale"}
         if not current.get("can_write") or current.get("fingerprint") != expected_fingerprint:
             return {"status": "rejected", "reason": current.get("reason") or "remote_changed"}
         try:
@@ -232,6 +235,8 @@ class RoutedDirectStockGateway:
 
     def __init__(self, mercado, paris) -> None:
         self._mercado, self._paris = mercado, paris
+        self._limits = {}
+        self._lock = Lock()
 
     def _gateway(self, account):
         channel = getattr(account, "channel", None)
@@ -241,7 +246,18 @@ class RoutedDirectStockGateway:
         raise ValueError("unsupported channel")
 
     def read(self, account, item_id, variation_id=None): return self._gateway(account).read(account, item_id, variation_id)
-    def read_many(self, account, targets): return self._gateway(account).read_many(account, targets)
+    def read_many(self, account, targets):
+        # Bound listing batches across open tabs. Writes and verification use read().
+        gateway = self._gateway(account)
+        with self._lock:
+            limit = self._limits.setdefault(_account_key(account), BoundedSemaphore(2 if gateway is self._mercado else 3))
+        with limit:
+            return gateway.read_many(account, targets)
+
+    def write_checked(self, account, item_id, variation_id, quantity, expected_fingerprint, *, authorize_snapshot):
+        return self._gateway(account).write(account, item_id, variation_id, quantity, expected_fingerprint,
+                                            authorize_snapshot=authorize_snapshot)
+
     def write(self, account, item_id, variation_id, quantity, expected_fingerprint):
         return self._gateway(account).write(account, item_id, variation_id, quantity, expected_fingerprint)
 

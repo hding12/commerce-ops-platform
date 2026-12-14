@@ -144,22 +144,35 @@ class DirectChannelStockService:
             if claim is None:
                 break
             row = claim["row"]
-            try:
-                fresh = self._read_one(account, row)
-                if fresh["quantity"] is None or not fresh["can_write"] or fresh["listing_status"] not in {"active", "paused"} or fresh["fingerprint"] != row["fingerprint"] or fresh["quantity"] != row["before_quantity"] or fresh["stock_identity"] != row["stock_identity"]:
-                    self._finish(ctx, plan_id, row, "STALE", "渠道商品或库存已变化，请重新预览。", fresh, True)
-                    continue
-            except Exception:
-                self._finish(ctx, plan_id, row, "BLOCKED", "无法确认当前渠道库存。", None, True)
-                continue
-            try:
+            # Only trusted adapters supporting the guard may combine the two reads.
+            # The private channel response never enters the plan or the audit log.
+            fresh = None
+            def authorize_snapshot(raw):
+                nonlocal fresh
+                fresh = self._read_one(account, row, raw)
+                if (not fresh["can_write"] or fresh["listing_status"] not in {"active", "paused"}
+                        or fresh["fingerprint"] != row["fingerprint"]
+                        or not self._target_verified({**row, "target_quantity": row["before_quantity"]}, fresh)):
+                    return False
                 self._write_gate.require_write_allowed(ctx, "channel.write")
-                result = self._gateway.write(account, row["item_id"], row["variation_id"], row["target_quantity"], row["fingerprint"])
+                return True
+
+            checked = getattr(self._gateway, "write_checked", None)
+            args = (account, row["item_id"], row["variation_id"], row["target_quantity"], row["fingerprint"])
+            try:
+                if callable(checked):
+                    result = checked(*args, authorize_snapshot=authorize_snapshot)
+                elif authorize_snapshot(_UNSET):
+                    result = self._gateway.write(*args)
+                else:
+                    result = {"status": "stale"}
             except Exception:
                 self._finish(ctx, plan_id, row, "UNKNOWN", "渠道写入结果未知，需只读对账。", None, False)
                 continue
             status = result.get("status") if isinstance(result, dict) else None
-            if status == "rejected":
+            if status == "stale" and fresh is not None:
+                self._finish(ctx, plan_id, row, "STALE", "渠道商品或库存已变化，请重新预览。", fresh, True)
+            elif status == "rejected":
                 self._finish(ctx, plan_id, row, "FAILED", "渠道拒绝了库存修改。", None, True)
             elif status != "accepted":
                 self._finish(ctx, plan_id, row, "UNKNOWN", "渠道写入结果未知，需只读对账。", None, False)

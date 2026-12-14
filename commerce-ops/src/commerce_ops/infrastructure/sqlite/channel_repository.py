@@ -2157,25 +2157,31 @@ class _ListingMembers:
 
 
 
-def _decode_listing_row(conn: sqlite3.Connection, row: sqlite3.Row) -> ChannelListing:
+def _listing_batches(conn, account_key, rows):
+    """Bound parameters, keep the original listing and member order and schema checks."""
+    has_bundles = _has_fixed_bundle_schema(conn)
+    for start in range(0, len(rows), 250):
+        page = rows[start:start + 250]
+        ids = [row["listing_key"] for row in page]
+        suffix = (" WHERE channel_account_key = ? AND listing_key IN ("
+                  + ",".join("?" for _ in ids) + ") ORDER BY listing_key, member_key")
+        grouped = {key: ([], []) for key in ids}
+        for index, query in enumerate((_LISTING_MEMBER_SELECT, _FIXED_BUNDLE_LISTING_MEMBER_SELECT)):
+            if index == 1 and not has_bundles:
+                continue
+            for member in conn.execute(query + suffix, (account_key, *ids)):
+                grouped[member["listing_key"]][index].append(member)
+        for row in page:
+            yield row, grouped[row["listing_key"]]
+
+
+def _decode_listing_row(conn: sqlite3.Connection, row: sqlite3.Row, member_rows=None) -> ChannelListing:
     try:
         account_key = _canonical_token(row, "channel_account_key")
         listing_key = _canonical_token(row, "listing_key")
-        scalar_rows = conn.execute(
-            _LISTING_MEMBER_SELECT
-            + " WHERE channel_account_key = ? AND listing_key = ?"
-            + " ORDER BY member_key",
-            (account_key, listing_key),
-        ).fetchall()
-        bundle_rows = (
-            conn.execute(
-                _FIXED_BUNDLE_LISTING_MEMBER_SELECT
-                + " WHERE channel_account_key = ? AND listing_key = ?"
-                + " ORDER BY member_key",
-                (account_key, listing_key),
-            ).fetchall()
-            if _has_fixed_bundle_schema(conn) else ()
-        )
+        if member_rows is None:
+            _, member_rows = next(_listing_batches(conn, account_key, [row]))
+        scalar_rows, bundle_rows = member_rows
         if scalar_rows and bundle_rows:
             raise _corrupt_record()
         members = (
@@ -2776,6 +2782,7 @@ class SQLiteChannelListingRepository:
         conn = self._database.connect()
         try:
             _require_schema(conn)
+            conn.execute("BEGIN")
             rows = conn.execute(
                 _LISTING_SELECT
                 + " WHERE channel_account_key = ?"
@@ -2783,7 +2790,8 @@ class SQLiteChannelListingRepository:
                 + " ORDER BY created_at, listing_key",
                 (account_key, _clean_key(product_key, field="product_key")) if product_key is not None else (account_key,),
             ).fetchall()
-            return tuple(_decode_listing_row(conn, row) for row in rows)
+            return tuple(_decode_listing_row(conn, row, members)
+                         for row, members in _listing_batches(conn, account_key, rows))
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:
@@ -5210,6 +5218,21 @@ class SQLiteChannelStore:
             conn.execute("BEGIN")
             cache, result = {}, {}
             as_of = self._binding_clock()
+            members = tuple(members)
+            ids = list(dict.fromkeys(key for key, _ in members if isinstance(key, str)))
+            if len(ids) > 1:
+                for start in range(0, len(ids), 250):
+                    page = ids[start:start + 250]
+                    rows = conn.execute(
+                        _LISTING_SELECT + " WHERE channel_account_key = ? AND listing_key IN ("
+                        + ",".join("?" for _ in page) + ")", (channel_account_key, *page)
+                    ).fetchall()
+                    for row, grouped in _listing_batches(conn, channel_account_key, rows):
+                        try:
+                            cache[("listing", row["listing_key"])] = _decode_listing_row(conn, row, grouped)
+                        except CommerceOpsError:
+                            # Retain the individual read's fail-closed handling.
+                            continue
             for listing_key, member_key in members:
                 try:
                     result[(listing_key, member_key)] = self._get_confirmed_member_packaging(

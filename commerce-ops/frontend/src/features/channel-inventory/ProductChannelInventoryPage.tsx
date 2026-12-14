@@ -145,12 +145,37 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   const images=useInventoryHeroes(productKey,reload);
   const [scope, setScope] = useState<{account:string; ids?:string[]} | null>(null);
   const generation = useRef(0);
+  const demand = useRef(new Set<() => void>());
+  const waiting = useRef(new Map<string, Set<string>>());
+  const needAll = useRef(false);
+  useEffect(() => {
+    needAll.current = filter === "缺货" || filter === "异常" || selection.length > 0;
+    let frame = 0;
+    const wake = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => demand.current.forEach(run => run()));
+    };
+    wake();
+    window.addEventListener("scroll",wake,true);
+    window.addEventListener("resize",wake);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("scroll",wake,true);
+      window.removeEventListener("resize",wake);
+    };
+  }, [query,sizes,folded,filter,selection]);
   const refreshPending = useCallback((account: string) => {
     const value = readPending(actor, account);
     setPending(old => { const next = { ...old }; if (value) next[account] = value; else delete next[account]; return next; });
   }, [actor]);
   useEffect(() => {
     const id = ++generation.current;
+    const remaining = scope ? waiting.current : new Map<string, Set<string>>();
+    waiting.current = new Map();
+    const requested = (key:string) => !scope || scope.account===key || !!remaining.get(key)?.size;
+    const include = (key:string,item:string) => !scope ||
+      (scope.account===key && (!scope.ids || scope.ids.includes(item))) || !!remaining.get(key)?.has(item);
+    let inFlight=0, ready=false;
     const controller = new AbortController();
     let stopped = false;
     setLoading(true); setMessage(""); select([]);
@@ -169,7 +194,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
             setAccounts(supported);
             for (const account of supported) {
               const key = account.channel_account_key;
-              if (scope && key !== scope.account) continue;
+              if (!requested(key)) continue;
               const request = fetchChannelCatalog(key, controller.signal, productKey);
               // Specs may still be loading. Surface errors per account once both are ready.
               void request.catch(() => undefined);
@@ -229,7 +254,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
             return merged;
           });
         };
-        await Promise.all(available.filter(a=>!scope || a.channel_account_key===scope.account).map(async account => {
+        await Promise.all(available.filter(a=>requested(a.channel_account_key)).map(async account => {
           const key = account.channel_account_key;
           try {
             const catalog = await catalogs.get(key)!;
@@ -237,16 +262,16 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
             // Catalog is local. Only this product's exact links may reach channel reads.
             const rows = arr(catalog.rows).filter(r => r.product_key === productKey) as CatalogRow[];
             const allTargets = makeReadTargets(rows);
-            const targets = allTargets.filter(t=>!scope?.ids || scope.ids.includes(t.item_id));
+            const targets = allTargets.filter(t=>include(key,t.item_id));
             const placeholders: Record<string, Cell> = {};
             const hintKey = (row:CatalogRow) => JSON.stringify([actor, meta("app-role"), productKey,
               workspace.data.revision_id, key, cellKey(key,row), row.internal_sku, row.units_per_sale, row.packaging_name]);
             const allowHints = actor && workspace.data.revision_id && !nextPending[key];
-            rows.filter(row=>!scope?.ids || scope.ids.includes(String(row.external_listing_id))).forEach(row => {
+            rows.filter(row=>include(key,String(row.external_listing_id))).forEach(row => {
               const hint = allowHints ? recent.get(hintKey(row)) : undefined;
               const prior = hint && hint.until > Date.now() ? hint.quantity : null;
               placeholders[cellKey(key,row)] = cellFrom({ ...row, channel_account_key:key },
-                {quantity:prior}, prior === null ? "正在读取" : "正在刷新");
+                {quantity:prior, checkedAt:prior!==null && hint ? hint.until-120000 : undefined}, prior === null ? "正在读取" : "正在刷新");
             });
             if (stopped) return;
             setCells(old=>{
@@ -278,6 +303,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
             const prioritize=(start:number)=>{
               const rank=displayOrder(grid.current,fallback);
               const score=(t:typeof targets[number])=>{
+                if (scope?.account===key && scope.ids?.includes(t.item_id)) return -1;
                 const sku=skuOf(t)||"";
                 return rank.get(sku)??(1e12+(fallback.get(sku)??fallback.size));
               };
@@ -288,14 +314,25 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
                 waiting.sort((a,b)=>parent.get(a.item_id)!-parent.get(b.item_id)!);
               }
               targets.splice(start,waiting.length,...waiting);
+              // A forced reload, filters that depend on stock, and pending saves need complete coverage.
+              if ((!scope && reload>0) || needAll.current || nextPending[key] || fallback.size<=8) return true;
+              if (scope?.account===key && (!scope.ids || scope.ids.includes(targets[start]!.item_id))) return true;
+              if (rank===fallback || !grid.current?.getBoundingClientRect().height) return true;
+              return score(targets[start]!) <= window.innerHeight*10000+9999;
             };
             // A slow batch should not stall the rest of a large grid.
             const lanes = paris ? (new Set(targets.map(t=>t.item_id)).size >= 5 ? 3 : 2)
               : fallback.size > 8 ? 2 : 1;
-            let cursor = 0;
+            let cursor = 0, running = 0;
+            const deferred = new Set<string>();
+            waiting.current.set(key,deferred);
             const worker = async () => {
               while (cursor < targets.length && !stopped) {
-                prioritize(cursor);
+                if (cursor>0 && !grid.current && fallback.size>8) {
+                  await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+                  if (stopped || cursor>=targets.length) break;
+                }
+                if (!prioritize(cursor)) break;
                 const offset = cursor;
                 // Keep the sizes of a Paris listing together and share its parent read.
                 cursor += offset===0 && fallback.size>3 ? 3 : !paris && lanes===2 ? 6 : 8;
@@ -311,6 +348,8 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
                   if (boundary > offset) cursor = boundary;
                 }
                 const chunk = targets.slice(offset, cursor);
+                inFlight++;
+                if (ready) setLoading(true);
                 const next: Record<string, Cell> = {};
                 try {
                   const response = await readChannelInventory(key, chunk, newChannelInventoryKey(), controller.signal);
@@ -344,19 +383,38 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
                   }
                   publishCells(next);
                   if (blocked) { forgetInventoryHints(); cursor = targets.length; }
+                } finally {
+                  inFlight--;
+                  if (ready && !stopped && inFlight===0) {
+                    setLoading(false);
+                    setUpdatedAt(new Date().toLocaleTimeString("zh-CN", {hour12:false}));
+                  }
                 }
               }
             };
-            await Promise.all(Array.from({length:lanes},worker));
+            const run = async () => {
+              if (stopped || running>=lanes || cursor>=targets.length) return;
+              running++;
+              try { await worker(); }
+              finally {
+                running--;
+                deferred.clear();
+                for (const target of targets.slice(cursor)) deferred.add(target.item_id);
+                if (cursor>=targets.length) demand.current.delete(wake);
+              }
+            };
+            const wake = () => { for(let i=0;i<lanes;i++) void run(); };
+            demand.current.add(wake);
+            await Promise.all(Array.from({length:lanes},run));
           } catch (e) { errors[key] = e instanceof Error ? e.message : "店铺目录读取失败"; }
         }));
         if (stopped || id !== generation.current) return;
         setAccountErrors(old=>({...old,...errors}));
         setUpdatedAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
       } catch (e) { if (!stopped) setMessage(e instanceof Error ? e.message : "库存读取失败，请重试。"); }
-      finally { if (!stopped) setLoading(false); }
+      finally { ready=true; if (!stopped) setLoading(inFlight>0); }
     })();
-    return () => { stopped = true; generation.current++; controller.abort(); };
+    return () => { stopped = true; demand.current.clear(); generation.current++; controller.abort(); };
   }, [actor, productKey, reload, refreshPending, scope]);
 
   // Poll only the existing plan. Never repeat a preview, confirm or channel write.
@@ -599,6 +657,8 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
     setScope(account ? {account,ids} : null); setReload(n=>n+1);
   };
   const blocked = loading || !!batch || busyAccounts.length>0;
+  const unread = Object.values(cells).filter(c=>c.error?.startsWith("正在")).length;
+  const failedReads = Object.values(cells).filter(c=>c.quantity===null && c.error && !c.error.startsWith("正在")).length;
   const showHistory = async () => {
     history(["正在读取…"]);
     const id=generation.current;
@@ -666,7 +726,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   }
   let imageIndex=0;
   return <main id="main" className="pci-page">
-    <header><h1>渠道库存{numbers.size>0 && <small className="pci-total">{numbers.size} 款</small>}</h1><div className="pci-toolbar"><Link to={`/products/${encodeURIComponent(productKey)}/cost`}>采购成本</Link>{updatedAt && <span>读取于 {updatedAt}</span>}<button type="button" disabled={blocked} onClick={() => refresh()}>{loading ? "读取中…" : "↻ 刷新库存"}</button></div></header>
+    <header><h1>渠道库存{numbers.size>0 && <small className="pci-total">{numbers.size} 款</small>}</h1><div className="pci-toolbar"><Link to={`/products/${encodeURIComponent(productKey)}/cost`}>采购成本</Link>{failedReads>0 && <span className="pci-cell-error">{failedReads} 项未读取成功</span>}{unread>0 ? <span>{unread} 项待读取</span> : updatedAt && <span>最近读取 {updatedAt}</span>}<button type="button" disabled={blocked} onClick={() => refresh()}>{loading ? "读取中…" : "↻ 刷新库存"}</button></div></header>
     <div className="pci-tools">
       <input type="search" aria-label="搜索库存" placeholder="颜色、款式、SKU" value={query} disabled={!!batch} onChange={e=>search(e.target.value)} />
       <details className="pci-sizes"><summary>{sizes.length?sizes.join(" / "):"全部尺码"}</summary>
@@ -732,7 +792,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
             return <div className="pci-identity" key={key} role={labelled?"group":undefined} aria-label={labelled?"刊登 "+listing:undefined}>
               {labelled && <small className="pci-listing">{pack>1 && <span>{String(cell.row.packaging_name || (pack+" 件装"))}</span>}{listing}</small>}
               <div className="pci-result">
-              {cell.error==="正在刷新"&&cell.quantity!==null&&<span>{cell.quantity} · </span>}
+              {cell.error==="正在刷新"&&cell.quantity!==null&&<><span>{cell.quantity} · </span>{typeof cell.live.checkedAt==="number" && <time>{new Date(cell.live.checkedAt).toLocaleTimeString("zh-CN",{hour12:false})}</time>}</>}
               {cell.quantity===null&&cell.error&&!cell.error.startsWith("正在")&&<button disabled={blocked} aria-label={"重试读取刊登 "+listing} onClick={()=>refresh(account.channel_account_key,[String(cell.row.external_listing_id)])}>重试</button>}
               {cell.canWrite && <div className="pci-input"><input aria-label={`${color} ${String(item.info.size || "")} ${account.display_name} ${String(cell.row.external_listing_id)} 库存`} className={cell.quantity === 0 ? "is-zero" : ""} type="number" min="0" max="2147483647" step="1" value={cell.draft} disabled={disabled} onChange={e => change(key, e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void save(key); } }} />{Number(cell.row.units_per_sale)>1&&<small>套{ /^\d+$/.test(cell.draft)?" · "+Number(cell.draft)*Number(cell.row.units_per_sale)+"件":""}</small>}{cell.draft !== String(cell.quantity ?? "") && <button type="button" disabled={disabled} onClick={() => void save(key)}>保存</button>}</div>}
               {cell.error?.includes("请先核对原结果") && <Link to={`/channel/inventory?account=${encodeURIComponent(account.channel_account_key)}`}>查看原请求</Link>}

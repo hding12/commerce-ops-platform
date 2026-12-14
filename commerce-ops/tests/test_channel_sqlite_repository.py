@@ -2628,3 +2628,23 @@ def test_packaging_batch_reuses_only_request_local_validated_plan(database, monk
     assert len(loaded) == 2
     assert len(decoded) == 2  # never reuse a previous request's data
     assert store.get_confirmed_member_packaging_many("other", pairs)[("L-1", member_key)] is None
+
+
+def test_inventory_catalog_fetches_member_sets_per_page_not_per_listing(database, monkeypatch):
+    _seed_confirmed_plan(database)
+    repo = SQLiteChannelListingRepository(database)
+    expected = [repo.create(make_listing(f"L-{i}")) for i in range(8)]
+    pairs = [(row.listing_key, row.members[0].member_key) for row in expected]
+    store = SQLiteChannelStore(database)
+    facts = {pair: store.get_confirmed_member_packaging("acct-1", *pair) for pair in pairs}
+    calls = []
+    connect = type(database).connect
+    def trace(db):
+        conn = connect(db)
+        conn.set_trace_callback(calls.append)
+        return conn
+    monkeypatch.setattr(type(database), "connect", trace)
+    assert list(repo.list_by_account("acct-1", product_key="pkey-1")) == expected
+    assert store.get_confirmed_member_packaging_many("acct-1", pairs) == facts
+    assert sum(" FROM channel_listing_members WHERE" in q for q in calls) == 2
+    assert sum(" FROM channel_listings WHERE" in q for q in calls) == 2
