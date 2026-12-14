@@ -440,3 +440,43 @@ def test_invalid_quantity_is_rejected_without_io(quantity):
     result = gateway(transport).write(account(), "MLC100", None, quantity, "a" * 64)
     assert result == {"status": "rejected", "reason": "invalid_quantity"}
     assert not transport.calls
+
+
+@pytest.mark.parametrize("quantity", [8, 7])
+def test_batch_shared_up_reuses_evidence_only_inside_one_call(quantity):
+    stock = {"id": "MLCU8", "user_id": 123,
+             "locations": [{"type": "selling_address", "quantity": 8}]}
+    transport = FakeTransport(item=listing(user_product_id="MLCU8"), extra=[
+        {"paging": {"total": 2, "offset": 0, "limit": 50}, "results": ["MLC100", "MLC101"]},
+        stock, stock, stock, stock,
+    ], items={"MLC101": listing(id="MLC101", user_product_id="MLCU8", available_quantity=quantity)})
+    reader = gateway(transport)
+    targets = [{"item_id": "MLC101"}, {"item_id": "MLC100"}]
+    for _ in range(2):
+        transport.calls.clear()
+        rows = reader.read_many(account(), targets)
+        assert [r["item_id"] for r in rows] == ["MLC101", "MLC100"]
+        assert [r["quantity"] for r in rows] == [quantity, 8]
+        assert all(r["group_verified"] == (quantity == 8) for r in rows)
+        assert all(r["can_write"] == (quantity == 8) for r in rows)
+        assert sum("/items/search?" in c["url"] for c in transport.calls) == 2
+        assert sum("/items/MLC" in c["url"] for c in transport.calls) == 4
+        assert sum(c["url"].endswith("/stock") for c in transport.calls) == int(quantity == 8)
+
+
+@pytest.mark.parametrize("stage", ["seller", "listing", "stock"])
+def test_batch_reports_rate_limit_without_replay_or_sensitive_data(stage):
+    limited = Exchange(429, b"private-response")
+    transport = FakeTransport(
+        user=limited if stage == "seller" else None,
+        item=limited if stage == "listing" else listing(user_product_id="MLCU8"),
+        items={"MLC101": listing(id="MLC101", user_product_id="MLCU8")},
+        extra=[{"paging": {"total": 2, "offset": 0, "limit": 50}, "results": ["MLC100", "MLC101"]}, limited],
+    )
+    rows = gateway(transport).read_many(account(), [{"item_id": "MLC100"}, {"item_id": "MLC101"}])
+    assert rows[0]["http_status"] == 429
+    assert not rows[0]["can_write"]
+    assert "private-response" not in str(rows)
+    if stage == "stock":
+        assert rows[1]["http_status"] == 429
+        assert sum(c["url"].endswith("/stock") for c in transport.calls) == 1

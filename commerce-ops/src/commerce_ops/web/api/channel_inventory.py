@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from time import monotonic
 from starlette.concurrency import run_in_threadpool
 from typing import Protocol, runtime_checkable
 from fastapi import APIRouter, BackgroundTasks, Depends, Request
@@ -81,7 +83,25 @@ def create_channel_inventory_router(catalog, service):
 
     @router.post("/accounts/{account_key}/read", name="channel_inventory_read")
     def read(account_key: str, body: _Read, ctx: ExecutionContext = Depends(web_execution_context)):
-        return {"data": service.read(ctx, account_key, [row.model_dump() for row in body.targets])}
+        start = monotonic()
+        logger = logging.getLogger("commerce_ops.inventory_read")
+        try:
+            data = service.read(ctx, account_key, [row.model_dump() for row in body.targets])
+        except ConfigurationError as exc:
+            storage = (exc.details or {}).get("reason") in {"storage_failure", "storage_unavailable"}
+            logger.warning("inventory_read_failed storage=%s elapsed_ms=%d request_id=%s",
+                           storage, (monotonic() - start) * 1000, ctx.request_id)
+            raise
+        rows = data.get("rows") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            return {"data": data}
+        unknown = sum(row.get("quantity") is None for row in rows)
+        limited = sum(row.get("http_status") == 429 for row in rows)
+        elapsed = monotonic() - start
+        if unknown or limited or elapsed >= 1:
+            logger.warning("inventory_read rows=%d unknown=%d limited=%d elapsed_ms=%d request_id=%s",
+                           len(rows), unknown, limited, elapsed * 1000, ctx.request_id)
+        return {"data": data}
 
     @router.post("/accounts/{account_key}/preview", name="channel_inventory_preview")
     def preview(account_key: str, body: _Preview, ctx: ExecutionContext = Depends(web_execution_context)):

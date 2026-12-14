@@ -143,3 +143,31 @@ def test_async_web_confirm_returns_claim_and_only_rechecks_unknown(api, monkeypa
     assert response.json() == {"data":{"status":"RUNNING"}}
     assert waited == delays
     assert service.calls == [("execute","account-1","synthetic","row")] + [("read","account-1","synthetic")]*len(delays)
+
+
+def test_stock_read_diagnostic_counts_without_row_data(api, caplog):
+    app, service = api
+    service.read = lambda *args: {"rows": [
+        {"item_id": "MLC123", "quantity": None, "http_status": 429},
+        {"item_id": "MLC456", "quantity": 0, "http_status": None},
+    ]}
+    result = TestClient(app).post(ROOT + "/read", headers=headers(app),
+        json={"targets": [{"item_id": "MLC123"}, {"item_id": "MLC456"}]})
+    assert result.status_code == 200
+    logs = [r.getMessage() for r in caplog.records if r.name == "commerce_ops.inventory_read"]
+    assert len(logs) == 1 and "rows=2 unknown=1 limited=1" in logs[0]
+    assert "MLC123" not in logs[0] and "account-1" not in logs[0]
+
+
+def test_stock_storage_failure_remains_an_error_and_is_classified(api, caplog):
+    from commerce_ops.application.contracts import ConfigurationError
+    app, service = api
+
+    def fail(*args):
+        raise ConfigurationError("synthetic failure", details={"reason": "storage_failure"})
+
+    service.read = fail
+    result = TestClient(app).post(ROOT + "/read", headers=headers(app),
+        json={"targets": [{"item_id": "MLC123"}]})
+    assert result.status_code == 500
+    assert "inventory_read_failed storage=True" in caplog.text

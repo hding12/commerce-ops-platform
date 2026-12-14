@@ -11,7 +11,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlencode
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Lock
 
 _ROOT = "https://api.mercadolibre.com"
 _ITEM_ID = re.compile(r"MLC[0-9]{1,24}\Z")
@@ -19,6 +20,33 @@ _VARIATION_ID = re.compile(r"[0-9]{1,24}\Z")
 _UP_ID = re.compile(r"ML[A-Z]U[0-9]{1,24}\Z")
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _MAX_QUANTITY = 2_147_483_647
+
+
+class _BatchReads:
+    """One seller, one read_many call. Workers share GET evidence, never writable rows."""
+    def __init__(self):
+        self._lock = Lock()
+        self._reads = {}
+
+    def once(self, key, load, *args, **kwargs):
+        with self._lock:
+            result = self._reads.get(key)
+            if result is None:
+                result = self._reads[key] = Future()
+                owner = True
+            else:
+                owner = False
+        if owner:
+            try:
+                result.set_result(load(*args, **kwargs))
+            except BaseException as exc:
+                result.set_exception(exc)
+                raise
+        return result.result()
+
+
+def _direct(key, load, *args, **kwargs):
+    return load(*args, **kwargs)
 
 
 class MercadoDirectStockGateway:
@@ -44,20 +72,22 @@ class MercadoDirectStockGateway:
         try:
             headers = self._headers(account)
             seller, user = self._seller_identity(account, headers)
-        except Exception:
-            return [self._unavailable(row) for row in targets]
+        except Exception as exc:
+            return [self._unavailable(row, exc) for row in targets]
         groups: dict[str, list[tuple[int, dict]]] = {}
         for index, row in enumerate(targets):
             groups.setdefault(row["item_id"], []).append((index, row))
+
+        batch = _BatchReads()
 
         def inspect(group):
             item_id, entries = group
             try:
                 item, _ = self._request("GET", f"/items/{item_id}", {}, headers)
-            except Exception:
-                return [(index, self._unavailable(row)) for index, row in entries]
+            except Exception as exc:
+                return [(index, self._unavailable(row, exc)) for index, row in entries]
             return [(index, self._read(account, item_id, row.get("variation_id"),
-                    include_item=False, preload=(headers, seller, user, item))) for index, row in entries]
+                    include_item=False, preload=(headers, seller, user, item), once=batch.once)) for index, row in entries]
 
         results: list[dict | None] = [None] * len(targets)
         with ThreadPoolExecutor(max_workers=min(3, len(groups))) as pool:
@@ -67,17 +97,20 @@ class MercadoDirectStockGateway:
         return results
 
     @staticmethod
-    def _unavailable(row):
+    def _unavailable(row, exc):
+        status = exc.http_status if isinstance(exc, _GatewayFailure) else None
+        if type(status) is not int or not 400 <= status <= 599:
+            status = None
         return {"item_id": row["item_id"], "variation_id": row.get("variation_id"),
                 "quantity": None, "can_write": False, "reason": "read_failed",
                 "observed_at": _now(), "fingerprint": None, "stock_identity": None,
                 "listing_status": None, "title": None, "thumbnail": None, "family_id": None,
                 "family_name": None,
                 "user_product_id": None, "label": None, "read_reason": "read_failed",
-                "read_stage": None, "http_status": None}
+                "read_stage": "stock_check", "http_status": status}
 
     def _read(self, account: object, item_id: str,
-              variation_id: str | None, *, include_item: bool, preload=None) -> dict[str, Any]:
+              variation_id: str | None, *, include_item: bool, preload=None, once=_direct) -> dict[str, Any]:
         observed_at = _now()
         result: dict[str, Any] = {
             "item_id": item_id if isinstance(item_id, str) else None,
@@ -147,7 +180,7 @@ class MercadoDirectStockGateway:
             result["quantity"] = quantity
             try:
                 stock_model, model_reason = self._stock_model(
-                    account, item, user, seller_id, headers, variation_id
+                    account, item, user, seller_id, headers, variation_id, once=once
                 )
             except _GatewayFailure as exc:
                 status = exc.http_status if type(exc.http_status) is int and 100 <= exc.http_status <= 599 else None
@@ -295,7 +328,7 @@ class MercadoDirectStockGateway:
 
     def _stock_model(self, account: object, item: dict[str, Any], user: dict[str, Any],
                      seller_id: str, headers: dict[str, str],
-                     variation_id: str | None) -> tuple[str, str | None]:
+                     variation_id: str | None, *, once=_direct) -> tuple[str, str | None]:
         tags = set(_string_list(user.get("tags")))
         item_tags = set(_string_list(item.get("tags")))
         shipping = item.get("shipping") if isinstance(item.get("shipping"), dict) else {}
@@ -326,13 +359,16 @@ class MercadoDirectStockGateway:
                 return "user_product_variation", "variation_user_product_read_only"
             if not isinstance(user_product_id, str) or not _UP_ID.fullmatch(user_product_id):
                 return "unknown_user_product", "stock_model_unavailable"
-            related_ids = self._user_product_item_ids(seller_id, user_product_id, headers)
+            # Cache both passes as a unit. Never collapse the two membership searches.
+            related_ids = once(("membership", user_product_id), self._user_product_item_ids,
+                               seller_id, user_product_id, headers)
             if related_ids is None or item.get("id") not in related_ids:
                 return "shared_user_product", "shared_user_product_read_only"
             members = []
             sku_values = set()
             for related_id in related_ids:
-                member, _ = self._read_stock_model_endpoint(
+                member, _ = once(
+                    ("member", user_product_id, related_id), self._read_stock_model_endpoint,
                     "related_items", "GET", f"/items/{related_id}", {}, headers
                 )
                 if (not _owned_mlc_item(member, related_id, seller_id)
@@ -351,7 +387,8 @@ class MercadoDirectStockGateway:
             if (not active_members or any(not _valid_quantity(value) for value in quantities)
                     or len(set(quantities)) != 1):
                 return "up_stock_mismatch", "stock_views_differ"
-            stock, _ = self._read_stock_model_endpoint(
+            stock, _ = once(
+                ("stock", user_product_id), self._read_stock_model_endpoint,
                 "up_stock", "GET", f"/user-products/{user_product_id}/stock", {}, headers,
                 with_headers=True,
             )

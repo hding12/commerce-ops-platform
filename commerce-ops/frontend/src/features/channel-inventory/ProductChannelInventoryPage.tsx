@@ -274,10 +274,11 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
             setCatalogs(old => ({ ...old, [key]: productKey }));
             const paris = /^(paris|cencosud)$/i.test(String(account.channel));
             const skuByTarget=new Map(rows.map(row=>[targetKey(row.external_listing_id,row.external_member_id),String(row.internal_sku)]));
+            const skuOf = (t: typeof targets[number]) => skuByTarget.get(targetKey(t.item_id,t.variation_id));
             const prioritize=(start:number)=>{
               const rank=displayOrder(grid.current,fallback);
               const score=(t:typeof targets[number])=>{
-                const sku=skuByTarget.get(targetKey(t.item_id,t.variation_id))||"";
+                const sku=skuOf(t)||"";
                 return rank.get(sku)??(1e12+(fallback.get(sku)??fallback.size));
               };
               const waiting=targets.slice(start).sort((a,b)=>score(a)-score(b));
@@ -301,6 +302,13 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
                 if (paris) {
                   cursor = offset + 1;
                   while (cursor < targets.length && cursor - offset < 8 && targets[cursor]!.item_id === targets[offset]!.item_id) cursor++;
+                } else if (cursor < targets.length) {
+                  // SKU only guides scheduling. The gateway verifies actual shared stock.
+                  const nextSku = skuOf(targets[cursor]!);
+                  let boundary = cursor;
+                  while (nextSku && boundary > offset && skuOf(targets[boundary - 1]!) === nextSku) boundary--;
+                  // An oversized group must still make progress within the batch limit.
+                  if (boundary > offset) cursor = boundary;
                 }
                 const chunk = targets.slice(offset, cursor);
                 const next: Record<string, Cell> = {};

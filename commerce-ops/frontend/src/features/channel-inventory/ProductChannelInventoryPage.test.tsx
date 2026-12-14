@@ -190,6 +190,17 @@ describe("product channel inventory", () => {
     renderPage(); await inputA();
     await waitFor(() => expect(document.querySelector(".pci-thumb img")).toHaveAttribute("src", `/api/v1/products/p1/gallery/${sha}?rendition=thumbnail`));
   });
+  it("keeps same-SKU ML listings together across a batch boundary without merging them", async () => {
+    api.accounts.mockResolvedValue([accounts[0]]);
+    const variants = ["A", "B", "C", "D"].map(s => variant(s, s));
+    api.workspace.mockResolvedValue({data:{product_key:"p1",revision_id:"r1",styles:[style("s",variants)]}});
+    const rows = ["A","B","C","C","D"].map((sku,i) => catalogRow("a", "item"+i, sku));
+    api.catalog.mockResolvedValue({account:accounts[0],rows});
+    renderPage();
+    await waitFor(() => expect(screen.getAllByRole("spinbutton")).toHaveLength(5));
+    expect(api.read.mock.calls.map(([,ts]) => ts.map((t:{item_id:string}) => t.item_id)))
+      .toEqual([["item0","item1"],["item2","item3","item4"]]);
+  });
   it("reads small chunks and publishes completed quantities before later chunks finish", async () => {
     api.accounts.mockResolvedValue([accounts[0]]);
     api.catalog.mockResolvedValue({ account: { channel_account_key: "a" }, rows: Array.from({ length: 9 }, (_, i) => catalogRow("a", `item-${i + 1}`)) });
