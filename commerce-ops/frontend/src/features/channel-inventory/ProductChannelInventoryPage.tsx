@@ -1,3 +1,4 @@
+import { useInventoryHeroes } from "./inventoryHeroes";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Link } from "react-router-dom";
 import { apiRequest } from "../../shared/api/client";
@@ -59,8 +60,8 @@ function cellFrom(row: CatalogRow, live: JsonRecord, error?: string): Cell {
   return { row, live, quantity: q, draft: q === null ? "" : String(q), canWrite, error: error || (canWrite ? undefined : unavailableReason(live)) };
 }
 
-function thumbnail(product:string, variant:JsonRecord) {
-  const sha=arr(variant.detail_media)[0]?.sha256;
+function thumbnail(product:string, variant:JsonRecord, images?:Map<string,string>) {
+  const sha=images?.get(JSON.stringify([variant.internal_sku,variant.variant_id]));
   return typeof sha==="string" && /^[a-f0-9]{64}$/i.test(sha)
     ? `/api/v1/products/${encodeURIComponent(product)}/gallery/${sha}?rendition=thumbnail` : "";
 }
@@ -78,6 +79,29 @@ function displayOrder(grid:HTMLElement|null, fallback:Map<string,number>) {
     rank.set(row.dataset.sku!,distance*10000+index);
   });
   return rank.size?rank:fallback;
+}
+
+function readSpecs(key:string, signal?:AbortSignal) {
+  return apiRequest(`/api/v1/products/${encodeURIComponent(key)}/media-workspace`,{signal,schema:workspaceEnvelopeSchema});
+}
+// Single-use navigation preload. Never reuse a stock response or a different user's data.
+let warm: {key:string;actor:string;request:ReturnType<typeof readSpecs>}|undefined;
+export function prepareInventory(key:string) {
+  const actor=meta("app-actor");
+  if(!actor || (warm?.key===key && warm.actor===actor))return;
+  const request=readSpecs(key);
+  warm={key,actor,request};
+  const clear=()=>{if(warm?.request===request)warm=undefined;};
+  void request.catch(clear);
+  window.setTimeout(clear,3000);
+}
+function openSpecs(key:string,actor:string,signal:AbortSignal,initial:boolean) {
+  if(initial && warm?.key===key && warm.actor===actor){
+    const request=warm.request;
+    warm=undefined;
+    return request;
+  }
+  return readSpecs(key,signal);
 }
 
 export function ProductChannelInventoryPage({ productKey }: { productKey: string }) {
@@ -107,6 +131,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   const [batch, setBatch] = useState("");
   const [photo, zoom] = useState("");
   const [records, history] = useState<string[] | null>(null);
+  const images=useInventoryHeroes(productKey,reload);
   const [scope, setScope] = useState<{account:string; ids?:string[]} | null>(null);
   const generation = useRef(0);
   const refreshPending = useCallback((account: string) => {
@@ -125,10 +150,13 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
       try {
         const fallback=new Map<string,number>();
         const [rawAccounts, workspace] = await Promise.all([
-          fetchChannelAccounts(controller.signal),
-          apiRequest(`/api/v1/products/${encodeURIComponent(productKey)}/media-workspace`, { signal: controller.signal, schema: workspaceEnvelopeSchema }).then(result=>{
+          fetchChannelAccounts(controller.signal).then(rows=>{
+            if(!stopped)setAccounts(rows.filter(a=>supportsChannelInventory(a.channel)));
+            return rows;
+          }),
+          openSpecs(productKey,actor,controller.signal,reload===0).then(result=>{
             if(stopped || result.data.product_key!==productKey)return result;
-            const firstImages=new Set<string>();
+            setStructure(result.data.styles as unknown as JsonRecord[]);
             for(const style of arr(result.data.styles)){
               if(style.status!=="active")continue;
               const colors=new Map<string,JsonRecord[]>();
@@ -140,16 +168,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
               }
               for(const group of colors.values()){
                 for(const v of group)fallback.set(String(v.internal_sku),fallback.size);
-                if(firstImages.size<2){
-                  const url=group.map(v=>thumbnail(productKey,v)).find(Boolean);
-                  if(url)firstImages.add(url);
-                }
               }
-            }
-            if(!reload)for(const url of firstImages){
-              const image=new Image();
-              image.fetchPriority="high";
-              image.src=url;
             }
             return result;
           }),
@@ -511,16 +530,17 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
     {!visible.length&&!loading&&all.length>0&&<p>没有匹配的规格</p>}
     {message && <p role="alert" className="pci-alert">{message}</p>}
     {Object.values(pending).map(item => <aside className="pci-pending" key={item.accountKey}><strong>{accounts.find(a => a.channel_account_key === item.accountKey)?.display_name || item.accountKey}：结果待核对</strong>{!("invalid" in item) && item.planId && <button type="button" disabled={catalogs[item.accountKey] !== productKey || blocked} onClick={() => void checkPending(item)}>核对结果</button>}<Link to={"/channel/inventory?account="+encodeURIComponent(item.accountKey)}>查看原请求</Link>{!("invalid" in item)&&item.kind==="preview"&&item.body.reason==="商品详情库存调整"&&<button disabled={blocked} onClick={()=>discardPreview(item)}>放弃未提交预览</button>}</aside>)}
-    {loading && !structure.length && <p role="status">正在读取商品规格与库存…</p>}
+    {loading && !structure.length && <p role="status">正在读取商品规格…</p>}
+    {loading && !!structure.length && !accounts.length && <p role="status">正在读取店铺…</p>}
     {!loading && accounts.length === 0 && <p>暂无可访问的 ML 或 Paris 店铺。</p>}
-    {accounts.length > 0 && <section ref={grid} className="pci-grid" role="region" aria-label="各店铺库存，可横向滚动" tabIndex={0} style={{ "--pci-columns": `minmax(150px,1.1fr) repeat(${accounts.length},minmax(170px,1fr))`, "--pci-width": `${150 + accounts.length * 180}px` } as CSSProperties}>
+    {(accounts.length > 0 || (loading && structure.length>0)) && <section ref={grid} className="pci-grid" role="region" aria-label="各店铺库存，可横向滚动" tabIndex={0} style={{ "--pci-columns": `minmax(150px,1.1fr) repeat(${accounts.length||1},minmax(170px,1fr))`, "--pci-width": `${150 + accounts.length * 180}px` } as CSSProperties}>
       <div className="pci-head"><span>{writable&&<input type="checkbox" aria-label="选择当前筛选结果" disabled={blocked} checked={visible.length>0&&visible.length===chosen.length} onChange={()=>toggle(visible)}/>}颜色 / 尺码</span>{accounts.map(a => <div key={a.channel_account_key}><b>{a.display_name || a.channel_account_key}</b><button disabled={blocked} aria-label={"刷新 "+a.display_name} onClick={()=>refresh(a.channel_account_key)}>↻</button><small>{a.channel === "mercado_libre" ? "Mercado Libre" : "Paris"}</small></div>)}</div>
       {[...groups].map(([styleId, group]) => <section className="pci-style" key={styleId}><h2>{group.name}</h2>{[...group.colors].map(([color, items]) => {
         const entries = items.flatMap(i => [...i.entries.values()].flatMap(v => v));
         const channelThumb = entries.map(e => safeImageUrl(e.cell.live.thumbnail || e.cell.row.thumbnail)).find(Boolean);
-        const galleryThumb = items.map(item=>thumbnail(productKey,item.info)).find(Boolean);
+        const galleryThumb = items.map(item=>thumbnail(productKey,item.info,images)).find(Boolean);
         const eager = imageIndex++ < 2;
-        const thumb = galleryThumb || channelThumb;
+        const thumb = galleryThumb || (images ? channelThumb : "");
         return <details className="pci-color" key={color} open><summary>{writable&&<input type="checkbox" disabled={blocked} aria-label={"选择 "+color} checked={items.every(i=>chosen.includes(i))} onChange={()=>toggle(items)}/>}<span className="pci-thumb">{thumb ? <img key={thumb} src={thumb} alt="" width={56} height={56} decoding="async" loading={eager?"eager":"lazy"} fetchPriority={eager?"high":"auto"} onClick={e=>{e.preventDefault();zoom(e.currentTarget.src.replace("?rendition=thumbnail",""))}} onError={e => { if(channelThumb&&e.currentTarget.getAttribute("src")!==channelThumb)e.currentTarget.src=channelThumb;else e.currentTarget.style.display = "none"; }} /> : <span aria-hidden="true">◇</span>}</span><strong>{color}</strong><small>{items.length} 个尺码</small><span className="pci-chevron">⌄</span></summary>{items.map((item, index) => <div className="pci-row" data-sku={String(item.info.internal_sku)} key={String(item.info.internal_sku || index)}><strong>{writable&&<input type="checkbox" disabled={blocked||!bySku.has(String(item.info.internal_sku))} aria-label={"选择 "+color+" "+String(item.info.size)} checked={chosen.includes(item)} onChange={()=>toggle([item])}/>}{String(item.info.size || "均码")}</strong>{accounts.map(account => {
           const entries = item.entries.get(account.channel_account_key) || [];
           if (accountErrors[account.channel_account_key]) return <div className="pci-cell-error" key={account.channel_account_key} title={accountErrors[account.channel_account_key]}>读取失败</div>;

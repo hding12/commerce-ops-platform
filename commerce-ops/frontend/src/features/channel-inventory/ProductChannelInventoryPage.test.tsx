@@ -4,6 +4,8 @@ import { MemoryRouter } from "react-router-dom";
 const api = vi.hoisted(() => ({ workspace: vi.fn(), accounts: vi.fn(), catalog: vi.fn(), read: vi.fn(), preview: vi.fn(), confirm: vi.fn(), plans: vi.fn(), get: vi.fn(), reconcile: vi.fn() }));
 vi.mock("../../shared/api/client", () => ({ apiRequest: api.workspace }));
 vi.mock("./channelInventoryApi", async (importOriginal) => ({ ...(await importOriginal<typeof import("./channelInventoryApi")>()), fetchChannelAccounts: api.accounts, fetchChannelCatalog: api.catalog, fetchChannelPlans: api.plans, readChannelInventory: api.read, previewChannelInventory: api.preview, confirmChannelPlan: api.confirm, fetchChannelPlan: api.get, reconcileChannelPlan: api.reconcile, newChannelInventoryKey: () => crypto.randomUUID() }));
+const heroImages=vi.hoisted(()=>new Map<string,string>());
+vi.mock("./inventoryHeroes",()=>({useInventoryHeroes:()=>heroImages}));
 import { ChannelInventoryError } from "./channelInventoryApi";
 import { ProductChannelInventoryPage } from "./ProductChannelInventoryPage";
 const accounts = ["a", "b", "c"].map((key, i) => ({ channel_account_key: key, display_name: `Store ${key}`, channel: i === 0 ? "mercado_libre" : "paris" }));
@@ -15,7 +17,7 @@ const plan = (status = "PREVIEW", quantity = 0) => ({ plan_id: "plan1", account_
 function renderPage() { return render(<MemoryRouter><ProductChannelInventoryPage productKey="p1" /></MemoryRouter>); }
 const inputA = () => screen.findByRole("spinbutton", { name: "Blue M Store a item-a 库存" });
 beforeEach(() => {
-  vi.resetAllMocks(); sessionStorage.clear();
+  vi.resetAllMocks(); heroImages.clear(); sessionStorage.clear();
   document.head.innerHTML = '<meta name="app-actor" content="tester"><meta name="app-role" content="publisher">';
   api.accounts.mockResolvedValue(accounts);
   api.workspace.mockResolvedValue({ data: { product_key: "p1", revision_id: "r1", styles: [style()] } });
@@ -114,10 +116,11 @@ describe("product channel inventory", () => {
     api.read.mockImplementation(async (_a,targets)=>({rows:targets.map((t:{item_id:string})=>live(t.item_id,0))}));
     finish(plan());expect(await screen.findByText('✓ 已更新')).toBeInTheDocument();expect(api.confirm).toHaveBeenCalledTimes(1);
   });
-  it("uses the exact SKU variant gallery image when channel thumbnails are absent", async () => {
+  it("uses the active SKU hero and never the first detail image", async () => {
     const sha = "a".repeat(64);
     api.accounts.mockResolvedValue([accounts[0]]);
-    const mediaVariant = { ...variant(), detail_media: [{ sha256: sha }] } as unknown as ReturnType<typeof variant>;
+    heroImages.set(JSON.stringify(["SKU1","SKU1"]),sha);
+    const mediaVariant = { ...variant(), detail_media: [{ sha256: "b".repeat(64) }] } as unknown as ReturnType<typeof variant>;
     api.workspace.mockResolvedValue({ data: { product_key: "p1", revision_id: "r1", styles: [style("s1", [mediaVariant])] } });
     api.read.mockImplementation(async (_a: string, targets: Array<{ item_id: string }>) => ({ rows: targets.map(t => ({ ...live(t.item_id), thumbnail: null })) }));
     renderPage(); await inputA();
@@ -287,6 +290,7 @@ it("selects M and L together while excluding S and shows pack quantities",async(
 
 it("reads displayed sizes first even when the channel catalog is reversed",async()=>{
   const variants=Array.from({length:12},(_,i)=>({...variant("sku"+i,String(i)),dimensions:{color:"color"+i,size:String(i)},detail_media:[{sha256:String(i).padStart(64,"0")}]}));
+  variants.forEach(v=>heroImages.set(JSON.stringify([v.internal_sku,v.variant_id]),"a".repeat(64)));
   api.workspace.mockResolvedValue({data:{product_key:"p1",revision_id:"r1",styles:[{...style(),variants}]}});
   api.accounts.mockResolvedValue([accounts[0]]);
   api.catalog.mockResolvedValue({account:{channel_account_key:"a"},rows:variants.map((v,i)=>catalogRow("a","item"+i,v.internal_sku)).reverse()});

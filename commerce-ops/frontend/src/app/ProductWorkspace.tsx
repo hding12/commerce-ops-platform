@@ -93,7 +93,7 @@ function ProductWorkspaceContent({ productKey }: { productKey: string }) {
       {detailStatus === "error" && <div className="pw-read-error" role="status">商品概览读取失败<button type="button" onClick={() => void refreshIdentity()}>重试</button></div>}
     </header>
     <div className="pw-body">
-      {!detail?.merged_target && <nav ref={navigation} className="pw-navigation" aria-label="商品功能导航">{sections.map(([path, label]) => <Link key={path} to={path ? `${base}/${path}` : base} aria-current={(path === "hero" ? inImages : currentPath === path) ? "page" : undefined}>{label}</Link>)}</nav>}
+      {!detail?.merged_target && <nav ref={navigation} className="pw-navigation" aria-label="商品功能导航">{sections.map(([path, label]) => <Link key={path} onPointerEnter={path==="inventory"&&currentPath!=="inventory"?()=>void import("../features/channel-inventory/ProductChannelInventoryPage").then(m=>m.prepareInventory(productKey)).catch(()=>{}):undefined} to={path ? `${base}/${path}` : base} aria-current={(path === "hero" ? inImages : currentPath === path) ? "page" : undefined}>{label}</Link>)}</nav>}
       <div className="pw-content">{inImages && <nav ref={imageNavigation} className="pw-image-navigation" aria-label="商品图片导航">{imageSections.map(([path, label]) => <Link key={path} to={`${base}/${path}`} aria-current={currentPath === path ? "page" : undefined}>{label}</Link>)}</nav>}<ContentBoundary key={pathname}><Suspense fallback={<main id="main" tabIndex={-1}><p role="status">正在加载内容…</p></main>}><Outlet /></Suspense></ContentBoundary></div>
     </div>
   </div></ProductIdentityContext></ProductWorkspaceContext>;
