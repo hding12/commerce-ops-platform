@@ -188,7 +188,8 @@ class AdsAnalyticsService:
                 saved = self._store.save_segment(context, run_id=run["run_id"], generation=run["generation"], claim_token=run["claim_token"], segment_key=key, date_from=lo,
                     date_to=hi, payload=normalized, warnings=normalized["warnings"], error=None,
                     observed_at=_now(self._clock), write_gate=self._write_gate)
-                if saved:
+                # The final publish below also covers the last segment.
+                if saved and segment_end < end:
                     self._require_same_account_binding(account)
                     self._validate_manual_grant(run)
                     self._store.publish(context, run_id=run["run_id"], claim_token=run["claim_token"], finished_at=_now(self._clock), final=False, write_gate=self._write_gate)

@@ -778,3 +778,48 @@ def test_derived_ratios_without_raw_ratio_keys_match_report_and_exports():
         incomplete = [fact("c1", **metrics)]
         assert _aggregate_rows(incomplete, day, day)[0]["metrics"]["roas"] is None
         assert _aggregate_daily(incomplete, day, day, "store")[-1]["metrics"]["roas"] is None
+
+
+def test_seven_day_sync_no_redundant_publish_or_per_entity_head_reads(tmp_path, monkeypatch):
+    db, store, reader, service, viewer, worker = setup(tmp_path)
+    statements = []
+    connect = type(db).connect
+
+    def traced(database):
+        conn = connect(database)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(type(db), "connect", traced)
+    import json
+    decoded = []
+    loads = json.loads
+    def watch(text, *args, **kwargs):
+        payload = loads(text, *args, **kwargs)
+        if isinstance(payload, dict) and "daily" in payload and "entities" in payload:
+            decoded.append(payload["date_from"])
+        return payload
+    monkeypatch.setattr(json, "loads", watch)
+    service.schedule_due(worker)
+    assert refresh(service, worker, None)["status"] == "complete"
+    assert len(decoded) == len(set(decoded)) == 7
+    assert len(reader.calls) == 7
+    assert len([s for s in statements if s.startswith("SELECT segment_key,status,payload_json")]) == 7
+    assert not any("SELECT v.version_id,v.metrics_json,v.entity_json FROM ads_daily_heads" in s for s in statements)
+
+
+def test_ads_worker_restart_reconstructs_previous_days_from_sqlite(tmp_path):
+    db, store, reader, service, viewer, worker = setup(tmp_path)
+    service.schedule_due(worker)
+    assert service.run_once(worker)["status"] == "running"
+    pinned = store.latest_version("ml-test")
+    assert pinned == 1
+    service._store = SQLiteAdsAnalyticsRepository(db)
+    reader.amount = 120
+    result = refresh(service, worker, None)
+    assert result["status"] == "complete"
+    assert result["complete_segments"] == 7
+    assert result["version"] == 7
+    assert len(reader.calls) == 7
+    assert len(store.dataset("ml-test", 7)["coverage"]["segments"]) == 7
+    assert len(store.dataset("ml-test", pinned)["coverage"]["segments"]) == 1

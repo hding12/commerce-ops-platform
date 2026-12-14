@@ -1236,17 +1236,57 @@ class SQLiteSalesRepository:
         return order
 
     def _with_shipment_orders(self, conn: sqlite3.Connection, shipment: dict[str, Any]) -> dict[str, Any]:
-        rows = conn.execute("SELECT order_id,account_key,item_rows_json,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,payments_json,shipment_id,pack_id,warnings_json FROM sales_orders WHERE account_key=? AND shipment_id=? ORDER BY date_created,order_id",
-                            (shipment["account_key"], shipment["shipment_id"])).fetchall()
+        self._hydrate_shipments(conn, [shipment])
+        return shipment
+
+    def _hydrate_shipments(self, conn: sqlite3.Connection, shipments: Sequence[dict[str, Any]]) -> None:
+        """Read one bounded page, keeping account and shipment identity together."""
+        if not shipments:
+            return
+        keys = [(s["account_key"], s["shipment_id"]) for s in shipments]
+        params = [value for key in keys for value in key]
+        marks = ",".join("(?,?)" for _ in keys)
+        where = f" WHERE (account_key,shipment_id) IN (VALUES {marks})"
+        rows = conn.execute(
+            "SELECT order_id,account_key,item_rows_json,status,date_created,date_closed,date_last_updated,"
+            "total_amount,paid_amount,currency_id,payments_json,shipment_id,pack_id,warnings_json "
+            "FROM sales_orders" + where + " ORDER BY date_created,order_id", params,
+        ).fetchall()
+        manifests = {
+            (row[0], row[1]): row[2:] for row in conn.execute(
+                "SELECT account_key,shipment_id,manifest_json,observed_at,last_attempt_at,last_outcome "
+                "FROM sales_shipment_contents" + where, params)
+        }
         inventory_available = self._sales_inventory_tables_available(conn)
-        orders = []
+        grouped = defaultdict(list)
+        pictures = defaultdict(list)
         for row in rows:
-            order = self._with_item_pictures(conn, self._decode_order(row))
+            order = self._decode_order(row)
+            account = order["account_key"]
             order["inventory_status"] = (
-                self._sales_inventory_status(conn, order["account_key"], order["order_id"])
+                self._sales_inventory_status(conn, account, order["order_id"])
                 if inventory_available else None
             )
-            orders.append(order)
+            grouped[(account, order["shipment_id"])].append(order)
+            for item in order["item_rows"]:
+                item["picture_url"] = None
+                pictures[(account, str(item["item_id"]), str(item.get("variation_id") or ""))].append(item)
+        identities = list(pictures)
+        for start in range(0, len(identities), 250):
+            batch = identities[start:start + 250]
+            placeholders = ",".join("(?,?,?)" for _ in batch)
+            for picture in conn.execute(
+                "SELECT account_key,item_id,variation_id,picture_url FROM sales_item_picture_cache "
+                f"WHERE (account_key,item_id,variation_id) IN (VALUES {placeholders})",
+                [value for key in batch for value in key],
+            ):
+                for item in pictures[picture[:3]]:
+                    item["picture_url"] = picture[3]
+        for shipment, key in zip(shipments, keys):
+            self._assemble_shipment(shipment, grouped[key], manifests.get(key))
+
+    @staticmethod
+    def _assemble_shipment(shipment, orders, manifest):
         shipment["order_ids"] = [order["order_id"] for order in orders]
         pack_ids = [str(order["pack_id"]) if order.get("pack_id") else None for order in orders]
         consistent_pack = bool(pack_ids and pack_ids[0] and all(pack_id == pack_ids[0] for pack_id in pack_ids))
@@ -1274,14 +1314,11 @@ class SQLiteSalesRepository:
                 item["inventory_item"] = facts_by_identity.get(identity)
                 aggregate.append(item)
         shipment["item_rows"] = aggregate
-        row = conn.execute("SELECT manifest_json,observed_at,last_attempt_at,last_outcome FROM sales_shipment_contents WHERE account_key=? AND shipment_id=?",
-                           (shipment["account_key"], shipment["shipment_id"])).fetchone()
-        if row is not None:
+        if manifest is not None:
             shipment["_contents_observation"] = {
-                "manifest": json.loads(str(row[0])) if row[0] is not None else None,
-                "observed_at": row[1], "last_attempt_at": row[2], "last_outcome": str(row[3]),
+                "manifest": json.loads(str(manifest[0])) if manifest[0] is not None else None,
+                "observed_at": manifest[1], "last_attempt_at": manifest[2], "last_outcome": str(manifest[3]),
             }
-        return shipment
 
     @staticmethod
     def _json(value: object) -> str:

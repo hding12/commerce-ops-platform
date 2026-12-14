@@ -5233,31 +5233,40 @@ class SQLiteChannelStore:
         try:
             if _conn is None:
                 _require_schema(conn)
-            listing = _load_listing(conn, account, listing_id)
+            # This cache belongs to one account, one read transaction only.
+            listing_key_cache = ("listing", listing_id)
+            listing = _cache.get(listing_key_cache) if _cache is not None else None
+            if listing is None:
+                listing = _load_listing(conn, account, listing_id)
+                if listing is not None and _cache is not None:
+                    _cache[listing_key_cache] = listing
             if listing is None:
                 return None
             members = [row for row in listing.members if row.member_key == member_id]
             if len(members) != 1:
                 return None
-            identity = conn.execute(
-                _PLAN_IDENTITY_SELECT + " WHERE plan_id = ?",
-                (listing.created_from_plan_id,),
-            ).fetchone()
-            if identity is None:
-                raise _corrupt_record()
-            snapshots = conn.execute(
-                _PLAN_SNAPSHOT_SELECT
-                + " WHERE plan_id = ? AND status = 'confirmed' ORDER BY snapshot_seq",
-                (listing.created_from_plan_id,),
-            ).fetchall()
-            if len(snapshots) != 1:
-                raise _invalid_state("confirmed_plan_snapshot_ambiguous")
-            cache_key = (listing.created_from_plan_id, _int_column(snapshots[0], "snapshot_seq"))
-            confirmed = _cache.get(cache_key) if _cache is not None else None
-            if confirmed is None:
+            cache_key = ("confirmed", listing.created_from_plan_id)
+            cached = _cache.get(cache_key) if _cache is not None else None
+            if cached is None:
+                identity = conn.execute(
+                    _PLAN_IDENTITY_SELECT + " WHERE plan_id = ?",
+                    (listing.created_from_plan_id,),
+                ).fetchone()
+                if identity is None:
+                    raise _corrupt_record()
+                snapshots = conn.execute(
+                    _PLAN_SNAPSHOT_SELECT
+                    + " WHERE plan_id = ? AND status = 'confirmed' ORDER BY snapshot_seq",
+                    (listing.created_from_plan_id,),
+                ).fetchall()
+                if len(snapshots) != 1:
+                    raise _invalid_state("confirmed_plan_snapshot_ambiguous")
                 confirmed = _decode_plan_snapshot(conn, identity, snapshots[0])
+                snapshot_seq = _int_column(snapshots[0], "snapshot_seq")
                 if _cache is not None:
-                    _cache[cache_key] = confirmed
+                    _cache[cache_key] = (confirmed, snapshot_seq)
+            else:
+                confirmed, snapshot_seq = cached
             plan_members = [row for row in confirmed.members if row.internal_sku == members[0].internal_sku]
             if len(plan_members) != 1 or confirmed.channel_account_key != account:
                 raise _invalid_state("confirmed_member_identity_mismatch")
@@ -5271,7 +5280,7 @@ class SQLiteChannelStore:
                 "packaging_id": confirmed.packaging_id,
                 "packaging_version": confirmed.packaging_version,
                 "plan_id": confirmed.plan_id,
-                "snapshot_seq": _int_column(snapshots[0], "snapshot_seq"),
+                "snapshot_seq": snapshot_seq,
                 "units_per_sale": member.units_per_sale,
             }
             binding = self._resolve_listing_binding(account, listing_id, member_id, as_of=as_of, _conn=_conn)

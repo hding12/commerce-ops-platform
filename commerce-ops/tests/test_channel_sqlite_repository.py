@@ -2612,6 +2612,12 @@ def test_packaging_batch_reuses_only_request_local_validated_plan(database, monk
         decoded.append(1)
         return original(*args)
     monkeypatch.setattr(module, "_decode_plan_snapshot", decode)
+    load = module._load_listing
+    loaded = []
+    def track(*args):
+        loaded.append(1)
+        return load(*args)
+    monkeypatch.setattr(module, "_load_listing", track)
     pairs = [("L-1", member_key), ("L-1", member_key), ("L-1", "missing")]
     result = store.get_confirmed_member_packaging_many("acct-1", pairs)
     assert result[("L-1", member_key)] == expected
@@ -2619,5 +2625,6 @@ def test_packaging_batch_reuses_only_request_local_validated_plan(database, monk
     assert connections == [database]
     assert len(decoded) == 1
     assert store.get_confirmed_member_packaging_many("acct-1", pairs) == result
+    assert len(loaded) == 2
     assert len(decoded) == 2  # never reuse a previous request's data
     assert store.get_confirmed_member_packaging_many("other", pairs)[("L-1", member_key)] is None

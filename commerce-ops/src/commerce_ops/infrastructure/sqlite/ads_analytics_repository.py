@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 import re
 import sqlite3
 from datetime import date, datetime, timedelta
@@ -29,6 +30,8 @@ class SQLiteAdsAnalyticsRepository:
         if not isinstance(database, SQLiteDatabase):
             raise InvalidArgumentError("Ads analytics repository requires SQLiteDatabase", details={"field": "database", "reason": "invalid_type"})
         self._database = database
+        # One worker-local, committed run only. No raw rows or metrics retained.
+        self._published_days = None
 
     @staticmethod
     def _gate(write_gate: Any, context: ExecutionContext, conn: sqlite3.Connection) -> None:
@@ -110,6 +113,9 @@ class SQLiteAdsAnalyticsRepository:
                      observed_at: str, write_gate: Any) -> bool:
         conn = self._database.connect()
         try:
+            # Prepare the large payload before acquiring the writer lock.
+            encoded = None if payload is None else _json(payload)
+            encoded_warnings = _json(warnings)
             with self._database.transaction(conn):
                 self._gate(write_gate, context, conn)
                 run = conn.execute("SELECT status,generation,channel_account_key,claim_token,lease_until FROM ads_analytics_runs WHERE run_id=?", (run_id,)).fetchone()
@@ -123,7 +129,7 @@ class SQLiteAdsAnalyticsRepository:
                     "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(run_id,segment_key) DO UPDATE SET "
                     "status=excluded.status,payload_json=excluded.payload_json,warning_json=excluded.warning_json,error_summary=excluded.error_summary,observed_at=excluded.observed_at",
                     (run_id, segment_key, date_from, date_to, "complete" if payload is not None else "failed",
-                     None if payload is None else _json(payload), _json(warnings), error, observed_at),
+                     encoded, encoded_warnings, error, observed_at),
                 )
                 renewed = (datetime.fromisoformat(observed_at) + timedelta(minutes=20)).isoformat()
                 conn.execute("UPDATE ads_analytics_runs SET lease_until=? WHERE run_id=?", (renewed, run_id))
@@ -170,9 +176,18 @@ class SQLiteAdsAnalyticsRepository:
                 coverage: dict[str, Any] = {"segments": [], "warnings": []}
                 time_zone, currency_id = "America/Santiago", None
                 identity_metadata: dict[str, Any] | None = None
+                # A run expands one day at a time. Only skip an unchanged, already
+                # committed day if the database still has the exact dataset version.
+                prior = self._published_days
+                scope = (account, generation, run_id)
+                known = prior[2] if prior and prior[:2] == (scope, int(latest[0])) else {}
+                summaries = {}
                 for segment in complete:
                     segment_key, payload_text = str(segment[0]), str(segment[2])
-                    payload = json.loads(payload_text)
+                    digest = sha256(payload_text.encode()).digest()
+                    day_key = (segment_key, segment[6], segment[7], digest)
+                    summary = known.get(day_key)
+                    payload = summary if summary is not None else json.loads(payload_text)
                     time_zone = str(payload.get("time_zone") or time_zone)
                     currency_id = payload.get("currency_id", currency_id)
                     payload_metadata = payload.get("metadata")
@@ -184,6 +199,9 @@ class SQLiteAdsAnalyticsRepository:
                         raise ValueError("analytics identity changed between segments")
                     coverage["segments"].append({"key": segment_key, "date_from": payload.get("date_from"), "date_to": payload.get("date_to"), "status": "complete"})
                     coverage["warnings"].extend(json.loads(str(segment[3])))
+                    if summary is not None:
+                        summaries[day_key] = summary
+                        continue
                     entities = {str(item["key"]): item for item in payload.get("entities", [])}
                     segment_daily = payload.get("daily", [])
                     replacement_by_date: dict[str, set[str]] = {}
@@ -191,18 +209,27 @@ class SQLiteAdsAnalyticsRepository:
                         replacement_by_date.setdefault(str(daily["date"]), set()).add(str(daily["entity_key"]))
                     segment_start = date.fromisoformat(str(payload.get("date_from") or segment[6]))
                     segment_end = date.fromisoformat(str(payload.get("date_to") or segment[7]))
+                    if (segment_start == segment_end and segment_key == f"{segment_start}:{segment_end}"
+                            and segment[6] == segment[7] == segment_start.isoformat()):
+                        summaries[day_key] = {k: payload.get(k) for k in
+                                              ("date_from", "date_to", "currency_id", "time_zone", "metadata")}
+                    # The replacement scan already reads each day's current versions.
+                    heads = {}
                     for offset in range((segment_end - segment_start).days + 1):
                         metric_date = (segment_start + timedelta(days=offset)).isoformat()
                         keep_keys = replacement_by_date.get(metric_date, set())
                         old_rows = conn.execute(
-                            "SELECT h.entity_key,v.version_id,v.entity_json FROM ads_daily_heads h "
+                            "SELECT h.entity_key,v.version_id,v.entity_json,v.metrics_json FROM ads_daily_heads h "
                             "JOIN ads_daily_versions v USING(version_id) "
                             "WHERE h.channel_account_key=? AND h.metric_date=?",
                             (account, metric_date),
                         ).fetchall()
                         for old in old_rows:
                             old_key, old_version_id, old_entity_json = str(old[0]), int(old[1]), str(old[2])
-                            if old_key in keep_keys or _is_tombstone(old_entity_json):
+                            if old_key in keep_keys:
+                                heads[(metric_date, old_key)] = (old_version_id, old[3], old_entity_json)
+                                continue
+                            if _is_tombstone(old_entity_json):
                                 continue
                             cur = conn.execute(
                                 "INSERT INTO ads_daily_versions(channel_account_key,entity_key,metric_date,dataset_version,previous_version_id,entity_json,metrics_json,time_zone,currency_id,source_segment,observed_at) "
@@ -224,11 +251,9 @@ class SQLiteAdsAnalyticsRepository:
                             continue
                         metrics_json = _json(daily.get("metrics", {}))
                         entity_json = _json(entity)
-                        head = conn.execute(
-                            "SELECT v.version_id,v.metrics_json,v.entity_json FROM ads_daily_heads h "
-                            "JOIN ads_daily_versions v USING(version_id) WHERE h.channel_account_key=? AND h.entity_key=? AND h.metric_date=?",
-                            (account, entity_key, metric_date),
-                        ).fetchone()
+                        if not segment_start.isoformat() <= metric_date <= segment_end.isoformat():
+                            raise ValueError("daily metric outside segment")
+                        head = heads.get((metric_date, entity_key))
                         if head is not None and str(head[1]) == metrics_json and str(head[2]) == entity_json:
                             continue
                         previous = None if head is None else int(head[0])
@@ -261,8 +286,11 @@ class SQLiteAdsAnalyticsRepository:
                 else:
                     renewed = (datetime.fromisoformat(finished_at) + timedelta(minutes=20)).isoformat()
                     conn.execute("UPDATE ads_analytics_runs SET lease_until=? WHERE run_id=?", (renewed, run_id))
-                return {"status": status, "published": bool(changed), "version": next_version if changed else (int(latest[0]) or None), "changed_records": changed,
-                        "complete_segments": len(complete), "failed_segments": len(failed), "coverage": coverage}
+                version = next_version if changed else int(latest[0])
+            # Commit must succeed before advancing this optional optimization.
+            self._published_days = None if final else (scope, version, summaries)
+            return {"status": status, "published": bool(changed), "version": version or None, "changed_records": changed,
+                    "complete_segments": len(complete), "failed_segments": len(failed), "coverage": coverage}
         except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
             raise _storage_error() from exc
         finally:

@@ -83,6 +83,9 @@ class SQLiteSalesWorkbenchRepository:
             acc = {a["channel_account_key"]: a for a in accounts}
             paris_ids = [k for k, a in acc.items() if a["channel"] == "paris"]
             ids = [k for k, a in acc.items() if a["channel"] == "mercado_libre"]
+            def timestamp(value):
+                try: return datetime.fromisoformat(str(value).replace("Z","+00:00")).timestamp()
+                except (TypeError,ValueError,OverflowError): return float("-inf")
             candidate_limit = (page - 1) * page_size + page_size
             total = 0
             bucket_params = []
@@ -98,8 +101,10 @@ class SQLiteSalesWorkbenchRepository:
             elif view == "shipments":
                 table, datecol = "sales_shipments", "date_created"
                 from .sales_repository import _shipment_stage_sql
+                # Rank both channels before expanding any ML order lines or pictures.
+                conn.create_function("order_time", 1, timestamp)
                 sql = f"SELECT account_key,shipment_id,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json,{_shipment_stage_sql(now or datetime.now(timezone.utc))} FROM {table} WHERE account_key IN ({marks})"
-                order = "(SELECT MAX(julianday(o.date_created)) FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id) DESC,account_key DESC,shipment_id DESC"
+                order = "_order_time DESC,account_key DESC,shipment_id DESC"
                 if bucket and bucket != "all":
                     if bucket == "pending":
                         sql += f" AND {_awaiting_merchant_sql(query_now,'sales_shipments')}"
@@ -145,6 +150,16 @@ class SQLiteSalesWorkbenchRepository:
             if payment_status and view == "orders": sql += " AND payments_json LIKE ?"; params.append(f"%{payment_status}%")
             if ids:
                 total += int(conn.execute(f"SELECT count(*) FROM ({sql})", params).fetchone()[0])
+                if view == "shipments":
+                    # No per-shipment correlated scan of sales_orders. Keep rank
+                    # calculation out of the count and scoped to authorized accounts.
+                    sql = (
+                        f"SELECT filtered.*, ranked._order_time FROM ({sql}) filtered "
+                        "LEFT JOIN (SELECT account_key,shipment_id,MAX(order_time(date_created)) AS _order_time "
+                        f"FROM sales_orders WHERE account_key IN ({marks}) GROUP BY account_key,shipment_id) ranked "
+                        "USING(account_key,shipment_id)"
+                    )
+                    params.extend(ids)
                 rows = conn.execute(sql + " ORDER BY " + order + " LIMIT ?", [*params, candidate_limit]).fetchall()
             else:
                 rows=[]
@@ -156,13 +171,8 @@ class SQLiteSalesWorkbenchRepository:
                     v = v if isinstance(v,dict) else dict(zip(keys,v)); v["item_rows"] = json.loads(v.pop("item_rows_json"))
                     row_id = v["order_id"]
                 elif view == "shipments":
-                    keys=("account_key","shipment_id","status","substatus","logistic_type","mode","tracking_number","tracking_method","date_created","last_updated","expected_dispatch_date","sla_status","history_json","logistics_stage")
+                    keys=("account_key","shipment_id","status","substatus","logistic_type","mode","tracking_number","tracking_method","date_created","last_updated","expected_dispatch_date","sla_status","history_json","logistics_stage","_order_time")
                     v=v if isinstance(v,dict) else dict(zip(keys,v)); v["history"]=json.loads(v.pop("history_json") or "[]"); row_id=v["shipment_id"]
-                    v=self._sales_repository._with_shipment_orders(conn,v)
-                    v["order_items"]=[{**line,"order_id":order["order_id"]}
-                        for oid in v.get("order_ids",())
-                        for order in [self._sales_repository.get_order(v["account_key"],oid)] if order
-                        for line in order.get("item_rows",()) if isinstance(line,dict)]
                 else:
                     keys=("account_key","claim_id","status","date_created","last_updated","needs_attention","projection_json")
                     v=v if isinstance(v,dict) else dict(zip(keys,v)); v.update(json.loads(v.pop("projection_json"))); row_id=v["claim_id"]
@@ -252,18 +262,26 @@ class SQLiteSalesWorkbenchRepository:
                                "order_ids":[origin],"orders":[{"order_id":origin,"date_created":s["date_created"]}]}
                             v.update(channel="paris",account_display_name=a["display_name"],row_key=f"paris:{sk}:{origin}:{s['suborder_number']}")
                             items.append(v)
-            def timestamp(value):
-                try: return datetime.fromisoformat(str(value).replace("Z","+00:00")).timestamp()
-                except (TypeError,ValueError,OverflowError): return float("-inf")
             def sort_key(item):
                 value=item.get("last_updated") if view=="aftersales" else item.get(date_field if view=="orders" else "date_created")
                 if view=="shipments" and item.get("channel")=="mercado_libre":
-                    moments=[timestamp(o.get("date_created")) for o in item.get("orders",[]) if isinstance(o,dict)]
-                    return (max(moments,default=float("-inf")),str(item.get("row_key") or ""))
+                    moment = item["_order_time"]
+                    return (moment if moment is not None else float("-inf"), str(item["row_key"]))
                 return (timestamp(value),str(item.get("row_key") or ""))
             items.sort(key=sort_key,reverse=True)
             offset=(page-1)*page_size
-            return {"items":items[offset:offset+page_size],"total":total}
+            selected = items[offset:offset+page_size]
+            if view == "shipments":
+                ml_page = [item for item in selected if item["channel"] == "mercado_libre"]
+                self._sales_repository._hydrate_shipments(conn, ml_page)
+                for shipment in ml_page:
+                    del shipment["_order_time"]
+                    # Preserve the order_items contract without reopening each order.
+                    shipment["order_items"] = [
+                        {k: value for k, value in line.items() if k != "inventory_item"}
+                        for line in shipment["item_rows"]
+                    ]
+            return {"items":selected,"total":total}
         finally: conn.close()
 
     def summary(self, accounts: Sequence[dict[str, str]], *, now: datetime | None = None) -> dict[str, Any]:

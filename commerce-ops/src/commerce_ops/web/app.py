@@ -84,11 +84,14 @@ Intake / Media / Inventory / Channel 四组相互独立：可分别关闭、只�
 from __future__ import annotations
 
 import json
+import logging
+from time import monotonic
 from collections.abc import Callable, Iterable
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from commerce_ops.application.contracts import ErrorCode
 from commerce_ops.application.contracts.errors import ConfigurationError
@@ -549,14 +552,24 @@ class SecurityMiddleware:
                     return await original_receive()
 
                 receive = replay_body
-            state, err = machine_gate.inspect(scope, body=machine_body)
+            inspect = machine_gate.inspect
+            options = {"body": machine_body}
         else:
-            state, err = self._gate.inspect(scope)
+            inspect = self._gate.inspect
+            options = {}
+        # Both identity resolvers can block on SQLite. Never run them on the event loop.
+        started = monotonic()
+        try:
+            state, err = await run_in_threadpool(inspect, scope, **options)
+        except Exception:
+            logging.getLogger("commerce_ops.performance").warning(
+                "identity_check_failed elapsed_ms=%d", (monotonic() - started) * 1000)
+            raise
+        checked = monotonic()
         if err is not None:
             # Fixed route label and server-generated reason only: never log headers,
             # actor, account, query strings, bodies, or credentials.
             if scope.get("path", "").startswith("/api/v1/channel/inventory/"):
-                import logging
                 logging.getLogger("commerce_ops.inventory_read").warning(
                     "inventory_security_rejected status=%s reason=%s", err.status, err.reason)
             response = JSONResponse(status_code=err.status, content=err.to_envelope())
@@ -573,7 +586,19 @@ class SecurityMiddleware:
             "idempotency_key": state.idempotency_key,
         }
         scope.setdefault("state", {}).update(flattened)
-        await self.app(scope, receive, send)
+        # Time response headers, excluding background work and streamed downloads.
+        async def timed_send(message):
+            if message["type"] == "http.response.start":
+                elapsed = monotonic() - started
+                if elapsed >= 1 or message["status"] >= 500:
+                    # Only framework route names, never path parameters or request data.
+                    logging.getLogger("commerce_ops.performance").warning(
+                        "response_start route=%s status=%d identity_ms=%d elapsed_ms=%d request_id=%s",
+                        getattr(scope.get("route"), "name", "unknown"), message["status"],
+                        (checked - started) * 1000, elapsed * 1000, state.request_id)
+            await send(message)
+
+        await self.app(scope, receive, timed_send)
 
 
 def create_app(
