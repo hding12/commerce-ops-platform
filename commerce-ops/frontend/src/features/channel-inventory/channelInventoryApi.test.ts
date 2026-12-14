@@ -107,6 +107,25 @@ describe("temporary inventory storage failures",()=>{
     await expect(confirmChannelPlan("a","id",1,"confirm")).rejects.toMatchObject({status:500});
     expect(fetch).toHaveBeenCalledTimes(3);
   });
+  it.each([502,503,504,200])("recovers one unavailable read (%i) with the original key",async status=>{
+    vi.useFakeTimers();
+    const failed={item_id:"A",quantity:null,read_reason:"read_failed",http_status:null};
+    const fetch=vi.fn().mockResolvedValueOnce(json({data:{rows:[failed]}},status))
+      .mockResolvedValue(json({data:{rows:[{item_id:"A",quantity:0}]}}));
+    vi.stubGlobal("fetch",fetch);
+    const result=expect(readChannelInventory("a",[{item_id:"A",variation_id:null}],"stable"))
+      .resolves.toMatchObject({rows:[{quantity:0}]});
+    await vi.advanceTimersByTimeAsync(2500);
+    await result;
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[1]![1].headers.get("Idempotency-Key")).toBe("stable");
+  });
+  it.each([401,403,429])("leaves channel HTTP %i alone",async http_status=>{
+    const fetch=vi.fn().mockResolvedValue(json({data:{rows:[{item_id:"A",quantity:null,read_reason:"read_failed",http_status}]}}));
+    vi.stubGlobal("fetch",fetch);
+    await readChannelInventory("a",[{item_id:"A",variation_id:null}]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
   it("does not replay 429",async()=>{
     const fetch=vi.fn().mockResolvedValueOnce(json({error:{}},429));
     vi.stubGlobal("fetch",fetch);

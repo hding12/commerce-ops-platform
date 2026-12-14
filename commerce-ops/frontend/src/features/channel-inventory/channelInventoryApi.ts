@@ -85,28 +85,35 @@ export async function channelInventoryRequest<T extends JsonRecord>(url: string,
   }
   return data as T;
 }
-// Only local storage failures on read-only paths. Never replay a mutation or a 429.
-async function readWithStorageRecovery<T>(read:()=>Promise<T>, signal?:AbortSignal):Promise<T> {
-  try { return await read(); }
-  catch (error) {
-    if (!(error instanceof ChannelInventoryError) || error.status !== 500 ||
-        !["storage_failure","storage_unavailable"].includes(error.reason || "")) throw error;
-    signal?.throwIfAborted();
-    await new Promise(resolve=>setTimeout(resolve,900+Math.random()*900));
-    signal?.throwIfAborted();
-    return read();
+// One shared recovery budget per read. Never replay mutations, 429 or maintenance.
+async function readWithRecovery<T>(read:()=>Promise<T>, signal?:AbortSignal, unavailable?:(result:T)=>boolean):Promise<T> {
+  try {
+    const result = await read();
+    if (!unavailable?.(result)) return result;
+  } catch (error) {
+    if (!(error instanceof ChannelInventoryError)) throw error;
+    const storage = error.status === 500 && ["storage_failure","storage_unavailable"].includes(error.reason || "");
+    const gateway = [502,503,504].includes(error.status ?? 0) && !error.code && !error.reason;
+    if (!storage && !gateway) throw error;
   }
+  signal?.throwIfAborted();
+  await new Promise(resolve=>setTimeout(resolve,900+Math.random()*900));
+  signal?.throwIfAborted();
+  return read();
 }
 export async function fetchChannelAccounts(signal?: AbortSignal): Promise<ChannelAccount[]> {
-  const data = await readWithStorageRecovery(()=>channelInventoryRequest<JsonRecord>(base, { signal }),signal);
+  const data = await readWithRecovery(()=>channelInventoryRequest<JsonRecord>(base, { signal }),signal);
   return Array.isArray(data.accounts) ? data.accounts.filter((value): value is ChannelAccount => !!value && typeof value === "object" && typeof (value as JsonRecord).channel_account_key === "string") : [];
 }
 export function fetchChannelCatalog(account: string, signal?: AbortSignal, productKey?: string) {
   const query = productKey ? `?product_key=${encodeURIComponent(productKey)}` : "";
-  return readWithStorageRecovery(()=>channelInventoryRequest<JsonRecord>(`${accountPath(account)}/catalog${query}`, { signal }),signal);
+  return readWithRecovery(()=>channelInventoryRequest<JsonRecord>(`${accountPath(account)}/catalog${query}`, { signal }),signal);
 }
 export function readChannelInventory(account: string, targets: Array<{ item_id: string; variation_id: string | null }>, key = newChannelInventoryKey(), signal?: AbortSignal) {
-  return readWithStorageRecovery(()=>channelInventoryRequest<JsonRecord>(`${accountPath(account)}/read`, { method: "POST", body: { targets }, key, signal }),signal);
+  return readWithRecovery(()=>channelInventoryRequest<JsonRecord>(`${accountPath(account)}/read`, { method: "POST", body: { targets }, key, signal }),signal,
+    result => Array.isArray(result.rows) && result.rows.length > 0 && result.rows.length === targets.length &&
+      result.rows.every(row => row?.quantity === null && row.read_reason === "read_failed" &&
+        (row.http_status === null || [502,503,504].includes(row.http_status))));
 }
 export function previewChannelInventory(account: string, body: { targets: Array<{ item_id: string; variation_id: string | null; quantity: number; expected_quantity: number }>; reason: string }, key: string) {
   return channelInventoryRequest<JsonRecord>(`${accountPath(account)}/preview`, { method: "POST", body, key });
