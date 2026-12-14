@@ -61,7 +61,7 @@ function cellFrom(row: CatalogRow, live: JsonRecord, error?: string): Cell {
 }
 
 function thumbnail(product:string, variant:JsonRecord, images?:Map<string,string>) {
-  const sha=images?.get(JSON.stringify([variant.internal_sku,variant.variant_id]));
+  const sha=images?.get(JSON.stringify([variant.internal_sku,variant.variant_id])) ?? images?.get(JSON.stringify([null,variant.variant_id]));
   return typeof sha==="string" && /^[a-f0-9]{64}$/i.test(sha)
     ? `/api/v1/products/${encodeURIComponent(product)}/gallery/${sha}?rendition=thumbnail` : "";
 }
@@ -540,8 +540,14 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
         const channelThumb = entries.map(e => safeImageUrl(e.cell.live.thumbnail || e.cell.row.thumbnail)).find(Boolean);
         const galleryThumb = items.map(item=>thumbnail(productKey,item.info,images)).find(Boolean);
         const eager = imageIndex++ < 2;
-        const thumb = galleryThumb || (images ? channelThumb : "");
-        return <details className="pci-color" key={color} open><summary>{writable&&<input type="checkbox" disabled={blocked} aria-label={"选择 "+color} checked={items.every(i=>chosen.includes(i))} onChange={()=>toggle(items)}/>}<span className="pci-thumb">{thumb ? <img key={thumb} src={thumb} alt="" width={56} height={56} decoding="async" loading={eager?"eager":"lazy"} fetchPriority={eager?"high":"auto"} onClick={e=>{e.preventDefault();zoom(e.currentTarget.src.replace("?rendition=thumbnail",""))}} onError={e => { if(channelThumb&&e.currentTarget.getAttribute("src")!==channelThumb)e.currentTarget.src=channelThumb;else e.currentTarget.style.display = "none"; }} /> : <span aria-hidden="true">◇</span>}</span><strong>{color}</strong><small>{items.length} 个尺码</small><span className="pci-chevron">⌄</span></summary>{items.map((item, index) => <div className="pci-row" data-sku={String(item.info.internal_sku)} key={String(item.info.internal_sku || index)}><strong>{writable&&<input type="checkbox" disabled={blocked||!bySku.has(String(item.info.internal_sku))} aria-label={"选择 "+color+" "+String(item.info.size)} checked={chosen.includes(item)} onChange={()=>toggle([item])}/>}{String(item.info.size || "均码")}</strong>{accounts.map(account => {
+        const thumb = galleryThumb || channelThumb;
+        return <details className="pci-color" key={color} open><summary>{writable&&<input type="checkbox" disabled={blocked} aria-label={"选择 "+color} checked={items.every(i=>chosen.includes(i))} onChange={()=>toggle(items)}/>}<span className="pci-thumb">{thumb ? <img key={thumb} src={thumb} alt="" width={56} height={56} decoding="async" loading={eager?"eager":"lazy"} fetchPriority={eager?"high":"auto"} onClick={e=>{e.preventDefault();zoom(e.currentTarget.src.replace("?rendition=thumbnail",""))}} onError={e => {
+            const image=e.currentTarget;
+            const src=image.getAttribute("src");
+            if(galleryThumb && src===galleryThumb)image.src=galleryThumb.split("?")[0]!;
+            else if(channelThumb && src!==channelThumb)image.src=channelThumb;
+            else {image.alt="重试";image.title="点击重新加载";image.onclick=event=>{event.preventDefault();event.stopPropagation();image.onclick=null;image.src=thumb;};}
+          }} /> : <span aria-hidden="true">◇</span>}</span><strong>{color}</strong><small>{items.length} 个尺码</small><span className="pci-chevron">⌄</span></summary>{items.map((item, index) => <div className="pci-row" data-sku={String(item.info.internal_sku)} key={String(item.info.internal_sku || index)}><strong>{writable&&<input type="checkbox" disabled={blocked||!bySku.has(String(item.info.internal_sku))} aria-label={"选择 "+color+" "+String(item.info.size)} checked={chosen.includes(item)} onChange={()=>toggle([item])}/>}{String(item.info.size || "均码")}</strong>{accounts.map(account => {
           const entries = item.entries.get(account.channel_account_key) || [];
           if (accountErrors[account.channel_account_key]) return <div className="pci-cell-error" key={account.channel_account_key} title={accountErrors[account.channel_account_key]}>读取失败</div>;
           return <div className="pci-cell" key={account.channel_account_key}>{entries.length === 0 ? <span className="pci-empty">{loading ? "读取中…" : "未发布"}</span> : entries.map(({ key, cell }) => {

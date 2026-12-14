@@ -24,15 +24,34 @@ export function useInventoryHeroes(productKey:string, reload:number){
   useEffect(()=>{
     const controller=new AbortController();
     const signal=controller.signal, key=encodeURIComponent(productKey);
-    void Promise.all([
-      apiRequest(`/api/v1/products/${key}/hero-versions`,{signal,schema:heroEnvelopeSchema}),
-      apiRequest(`/api/v1/channel/products/${key}/listings`,{signal}),
-      apiRequest(`${heroUpdatePath(productKey)}/usage`,{signal,schema:usageEnvelope}),
-    ]).then(([heroes,payload,usage])=>{
-      const index=parseProductChannelIndex(payload,productKey);
-      if(!index)throw Error("missing listings");
-      if(!signal.aborted)set({key:productKey,images:activeImages({...index,hero_updates:usage.data.records},heroes.data)});
-    }).catch(()=>{if(!signal.aborted)set({key:productKey,images:new Map()});});
+    let versions:HeroVersion[]=[];
+    let listings:ProductChannelIndex|null=null;
+    let updates:ProductChannelIndex["hero_updates"];
+    const publish=()=>{
+      if(signal.aborted)return;
+      const images=listings && updates ? activeImages({...listings,hero_updates:updates},versions) : new Map<string,string>();
+      const latest=new Map<string,NonNullable<typeof updates>[number]>();
+      for(const r of updates??[]){
+        if(r.status!=="SUCCEEDED"||!r.verified_at)continue;
+        const id=JSON.stringify([r.account_key,r.listing_key]);
+        if(Date.parse(r.verified_at)>Date.parse(latest.get(id)?.verified_at??"1970-01-01"))latest.set(id,r);
+      }
+      const used=new Set([...latest.values()].map(r=>r.hero_version_id));
+      const ready=versions.filter(v=>v.product_key===productKey&&v.status==="ready")
+        .sort((a,b)=>Number(used.has(b.hero_version_id))-Number(used.has(a.hero_version_id))||Date.parse(b.updated_at)-Date.parse(a.updated_at));
+      // Exact variant bindings only. Store-specific evidence supersedes the local preview.
+      for(const v of ready)for(const binding of v.bindings){
+        const id=JSON.stringify([null,binding.variant_id]);
+        if(!images.has(id))images.set(id,binding.sha256);
+      }
+      set({key:productKey,images});
+    };
+    void apiRequest(`/api/v1/products/${key}/hero-versions`,{signal,schema:heroEnvelopeSchema})
+      .then(r=>{versions=r.data;publish();}).catch(()=>publish());
+    void apiRequest(`/api/v1/channel/products/${key}/listings`,{signal})
+      .then(r=>{listings=parseProductChannelIndex(r,productKey);publish();}).catch(()=>publish());
+    void apiRequest(`${heroUpdatePath(productKey)}/usage`,{signal,schema:usageEnvelope})
+      .then(r=>{updates=r.data.records;publish();}).catch(()=>publish());
     return ()=>controller.abort();
   },[productKey,reload]);
   return state?.key===productKey ? state.images : undefined;
