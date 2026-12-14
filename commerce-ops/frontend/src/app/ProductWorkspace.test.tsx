@@ -98,3 +98,12 @@ it("clears a parent identity error after the profile successfully refreshes", as
  expect(await screen.findByText("Formal")).toBeVisible();
  await waitFor(()=>expect(screen.queryByText("商品资料暂不可用，请重新读取。")).not.toBeInTheDocument());
 });
+
+it("selects cost independently of inventory on direct entry",async()=>{
+ vi.stubGlobal("fetch",vi.fn(async()=>new Response(JSON.stringify({data:detail}))));
+ const router = createMemoryRouter([{path:"/products/:productKey",element:<ProductWorkspace/>,children:[{path:"cost",element:<main>采购成本</main>}]}],{initialEntries:["/products/p/cost"]});
+ render(<RouterProvider router={router}/>);
+ await screen.findByText("合成商品");
+ expect(screen.getByRole("link",{name:"成本"})).toHaveAttribute("aria-current","page");
+ expect(screen.getByRole("link",{name:"库存"})).not.toHaveAttribute("aria-current");
+});

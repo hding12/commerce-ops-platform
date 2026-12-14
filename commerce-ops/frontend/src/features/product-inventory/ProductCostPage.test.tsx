@@ -10,7 +10,7 @@ const workspace = { product_name: "Product", capabilities: { record_cost: true }
 ] };
 const setIdentity = (role = "editor", actor = "operator") => vi.spyOn(document, "querySelector").mockImplementation((query) => query.includes("app-actor") ? ({ content: actor } as HTMLMetaElement) : query.includes("app-role") ? ({ content: role } as HTMLMetaElement) : null);
 const setup = () => { api.fetchInventoryWorkspace.mockResolvedValue(workspace); api.postInventoryAction.mockResolvedValue({ internal_sku: "SKU-1" }); setIdentity(); };
-const fillCost = async () => { await screen.findByText("Black · M"); fireEvent.change(screen.getByLabelText("SKU-1 采购成本"), { target: { value: "1250" } }); fireEvent.click(screen.getByLabelText("选择 SKU-1")); fireEvent.change(screen.getByLabelText("原因（必填）"), { target: { value: "采购" } }); fireEvent.click(screen.getByText("预览成本保存")); await screen.findByText(/预览已准备/); };
+const fillCost = async () => { await screen.findByText("Black · M"); fireEvent.click(screen.getByLabelText("选择 SKU-1")); fireEvent.change(screen.getByLabelText("SKU-1 采购成本"), { target: { value: "1250" } }); fireEvent.change(screen.getByLabelText("原因（必填）"), { target: { value: "采购" } }); fireEvent.click(screen.getByText("预览成本保存")); await screen.findByText("确认采购成本"); };
 
 describe("ProductCostPage", () => {
   beforeEach(() => { vi.clearAllMocks(); sessionStorage.clear(); setup(); });
@@ -34,14 +34,14 @@ describe("ProductCostPage", () => {
   });
   it("supports sequential batch costs", async () => {
     render(<ProductCostPage productKey="prod-1" />); await screen.findByText("Black · M");
-    for (const sku of ["SKU-1", "SKU-2"]) { fireEvent.change(screen.getByLabelText(`${sku} 采购成本`), { target: { value: "200" } }); fireEvent.click(screen.getByLabelText(`选择 ${sku}`)); }
-    fireEvent.change(screen.getByLabelText("原因（必填）"), { target: { value: "采购单" } }); fireEvent.click(screen.getByText("预览成本保存")); await screen.findByText(/预览已准备/); fireEvent.click(screen.getByText("确认保存批次"));
+    for (const sku of ["SKU-1", "SKU-2"]) { fireEvent.click(screen.getByLabelText(`选择 ${sku}`)); fireEvent.change(screen.getByLabelText(`${sku} 采购成本`), { target: { value: "200" } }); }
+    fireEvent.change(screen.getByLabelText("原因（必填）"), { target: { value: "采购单" } }); fireEvent.click(screen.getByText("预览成本保存")); await screen.findByText("确认采购成本"); fireEvent.click(screen.getByText("确认保存批次"));
     await waitFor(() => expect(api.postInventoryAction).toHaveBeenCalledTimes(2));
     expect(api.postInventoryAction.mock.calls.map((call) => (call[1] as { body: { action: string } }).body.action)).toEqual(["record_cost", "record_cost"]);
   });
   it("blocks viewer writes and fail-closes on legacy inventory drafts", async () => {
     setIdentity("viewer"); render(<ProductCostPage productKey="prod-1" />); await screen.findByText("Black · M");
-    expect(screen.getByLabelText("SKU-1 采购成本")).toBeDisabled(); expect(api.postInventoryAction).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText("选择 SKU-1")).toBeNull(); expect(api.postInventoryAction).not.toHaveBeenCalled();
     expect(api.fetchChannelSnapshot).not.toHaveBeenCalled();
   });
   it("does not mark recovery refreshed when the workspace refresh fails", async () => {
@@ -50,4 +50,22 @@ describe("ProductCostPage", () => {
     api.fetchInventoryWorkspace.mockRejectedValueOnce(new Error("refresh failed")); fireEvent.click(screen.getByText("刷新成本核对"));
     await screen.findAllByText(/refresh failed/); expect(screen.getByText("用原请求恢复未完成项")).toBeDisabled();
   });
+});
+
+it("keeps history and editing out of the initial view, filters missing costs and applies a common price", async () => {
+  sessionStorage.clear(); setup();
+  api.fetchInventoryWorkspace.mockResolvedValue({...workspace,skus:workspace.skus.map(s=>({...s,cost_history:[{amount:90,reason:"初次采购"}]}))});
+  render(<ProductCostPage productKey="prod-1"/>);
+  fireEvent.click(await screen.findByText("Black · M"));
+  expect(screen.getByText("初次采购")).toBeVisible();
+  fireEvent.click(screen.getByText("Black · M"));
+  expect(screen.queryByLabelText("原因（必填）")).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:"未录入 1"}));
+  expect(screen.queryByText("Black · M")).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:"全部 2"}));
+  fireEvent.click(screen.getByLabelText("选择当前全部规格"));
+  fireEvent.change(screen.getByLabelText("统一单价"),{target:{value:"1234"}});
+  fireEvent.click(screen.getByText("应用到所选"));
+  expect(screen.getByLabelText("SKU-2 采购成本")).toHaveValue("1234");
+  expect(api.postInventoryAction).not.toHaveBeenCalled();
 });

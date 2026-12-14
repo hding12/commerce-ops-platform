@@ -778,7 +778,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   }
   let imageIndex=0;
   return <main id="main" className="pci-page">
-    <header><h1>渠道库存{numbers.size>0 && <small className="pci-total">{numbers.size} 款</small>}</h1><div className="pci-toolbar"><Link to={`/products/${encodeURIComponent(productKey)}/cost`}>采购成本</Link>{failedReads>0 && <span className="pci-cell-error">{failedReads} 项未读取成功</span>}{unread>0 ? <span>{unread} 项待读取</span> : updatedAt && <span>最近读取 {updatedAt}</span>}<button type="button" disabled={blocked} onClick={() => refresh()}>{loading ? "读取中…" : "↻ 刷新库存"}</button></div></header>
+    <header><h1>渠道库存{numbers.size>0 && <small className="pci-total">{numbers.size} 款</small>}</h1><div className="pci-toolbar">{failedReads>0 && <span className="pci-cell-error">{failedReads} 项未读取成功</span>}{unread>0 ? <span>{unread} 项待读取</span> : updatedAt && <span>最近读取 {updatedAt}</span>}<button type="button" disabled={blocked} onClick={() => refresh()}>{loading ? "读取中…" : "↻ 刷新库存"}</button></div></header>
     <div className="pci-tools">
       <input type="search" aria-label="搜索库存" placeholder="颜色、款式、SKU" value={query} disabled={!!batch} onChange={e=>search(e.target.value)} />
       <details className="pci-sizes"><summary>{sizes.length?sizes.join(" / "):"全部尺码"}</summary>

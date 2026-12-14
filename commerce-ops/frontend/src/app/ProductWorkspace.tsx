@@ -12,7 +12,7 @@ class ContentBoundary extends Component<{ children: ReactNode }, { failed: boole
     return this.state.failed ? <main id="main" tabIndex={-1}><h1>内容暂时无法加载</h1><p role="alert">请重新加载，或选择其他商品功能。</p><button onClick={() => window.location.reload()}>重新加载</button></main> : this.props.children;
   }
 }
-const sections = [["", "商品概况"], ["styles", "颜色与尺码"], ["hero", "图片"], ["sales-packaging", "销售方式"], ["inventory", "库存"], ["channels", "店铺"]];
+const sections = [["", "商品概况"], ["styles", "颜色与尺码"], ["hero", "图片"], ["sales-packaging", "销售方式"], ["inventory", "库存"], ["cost", "成本"], ["channels", "店铺"]];
 const imageSections = [["hero", "主图版本"], ["detail-media", "详情图"], ["gallery", "素材库"], ["media/diagnostics", "缺图检查"]];
 export function ProductWorkspace() {
   const { productKey = "" } = useParams();
@@ -68,14 +68,25 @@ function ProductWorkspaceContent({ productKey }: { productKey: string }) {
   useLayoutEffect(() => {
     if (window.scrollY > 0) window.scrollTo({ top: 0, behavior: "instant" });
   }, [pathname]);
-  const rawCurrentPath = pathname.slice(base.length).replace(/^\//, "");
-  const currentPath = rawCurrentPath === "cost" ? "inventory" : rawCurrentPath;
+  const currentPath = pathname.slice(base.length).replace(/^\//, "");
   const inImages = imageSections.some(([path]) => path === currentPath);
   useLayoutEffect(() => {
-    for (const ref of [navigation, imageNavigation]) {
-      const nav = ref.current; const active = nav?.querySelector<HTMLElement>('[aria-current="page"]');
-      if (nav && active && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = Math.max(0, active.offsetLeft - nav.offsetLeft - (nav.clientWidth - active.offsetWidth) / 2);
-    }
+    const revealCurrent = () => {
+      for (const ref of [navigation, imageNavigation]) {
+        const nav = ref.current;
+        const active = nav?.querySelector<HTMLElement>('[aria-current="page"]');
+        if (nav && active && nav.scrollWidth > nav.clientWidth) {
+          const left = active.getBoundingClientRect().left - nav.getBoundingClientRect().left;
+          nav.scrollLeft += left - (nav.clientWidth - active.offsetWidth) / 2;
+        }
+      }
+    };
+    revealCurrent();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(revealCurrent);
+    if (navigation.current) observer.observe(navigation.current);
+    if (imageNavigation.current) observer.observe(imageNavigation.current);
+    return () => observer.disconnect();
   }, [pathname]);
   useEffect(() => {
     const title = [...sections, ...imageSections].find(([path]) => path === currentPath)?.[1] ?? "商品";

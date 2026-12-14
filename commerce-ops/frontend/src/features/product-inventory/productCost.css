@@ -1,0 +1,55 @@
+.purchase-cost{color:#203932;font-size:14px;line-height:1.5;font-variant-numeric:tabular-nums;--cost-line:#dce5df;--cost-green:#17684e;container-type:inline-size}
+.purchase-cost :is(header,.cost-bar,.cost-entry>div,.cost-review li,.cost-history>div){display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.purchase-cost header,.cost-bar{justify-content:space-between}
+.purchase-cost h1,.purchase-cost h2{margin:0;font-size:22px}
+.purchase-cost h2{font-size:16px}
+.purchase-cost button,.purchase-cost input:not([type=checkbox]){font:inherit;font-size:13px;color:inherit;border:1px solid #cddad3;border-radius:6px;padding:7px 11px;background:white;min-width:0;box-sizing:border-box}
+.purchase-cost button,.purchase-cost summary,.purchase-cost input[type=checkbox]{cursor:pointer}
+.purchase-cost button:hover{background:#edf5f1}
+.purchase-cost button:disabled{cursor:default;opacity:.55}
+.purchase-cost :focus-visible{outline:3px solid #77bda7;outline-offset:2px}
+.purchase-cost input[type=checkbox]{width:16px;height:16px;margin:0;accent-color:var(--cost-green);flex:none}
+.purchase-cost button.cost-primary,.cost-bar button[aria-pressed=true]{color:white;background:var(--cost-green);border-color:var(--cost-green)}
+.cost-bar{margin:18px 0 12px;color:#54665e;font-size:13px}
+.cost-bar strong{font-size:17px;color:#193e30;margin-inline:4px}
+.cost-bar button+button,.cost-review button+button{margin-left:6px}
+.cost-entry,.cost-review{padding:14px 16px;margin:12px 0;background:#eff6f2;border-radius:8px;border:1px solid #cfdfd6;overflow-wrap:anywhere}
+.cost-entry label,.cost-line>div{display:flex;align-items:center;gap:9px;min-width:0}
+.cost-entry>div+div,.cost-entry details{margin-top:10px}
+.cost-entry summary{width:fit-content;font-size:13px;color:#456557}
+.cost-entry input:not([type=checkbox]){max-width:100%;width:150px}
+.cost-entry label:first-child{flex:1 1 200px}
+.cost-entry label:first-child input{flex:1;width:80px}
+.cost-review ol{padding:0;max-height:38vh;overflow:auto}
+.cost-review li{padding:8px 0;border-bottom:1px solid var(--cost-line);justify-content:space-between}
+.cost-sheet{border:1px solid var(--cost-line);border-radius:9px;background:white}
+.cost-line{display:grid;grid-template-columns:minmax(0,1fr) 135px 108px;align-items:center;text-align:right;padding:8px 16px;gap:18px;min-height:40px}
+.cost-header{background:#f4f7f5;color:#566960;font-size:12px;border-radius:9px 9px 0 0;min-height:24px}
+.cost-sheet article{border-top:1px solid var(--cost-line)}
+.cost-sheet article:hover,.cost-history{background:#f8faf9}
+.cost-sheet article.cost-selected{background:#f0f8f4}
+.cost-line strong{font-size:16px}
+.cost-line>button{justify-self:end;color:var(--cost-green);border-color:transparent;background:transparent}
+.cost-line>input{text-align:right;width:100%}
+.cost-line .cost-spec{display:flex;align-items:center;gap:9px;border:none;background:none;font-size:14px;text-align:left;padding:4px 0;overflow-wrap:anywhere;min-height:34px}
+.cost-spec:before{content:"";width:6px;height:6px;border:solid #607b6f;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);flex:none;margin:0 5px}
+.cost-spec[aria-expanded=true]:before{transform:rotate(45deg)}
+.cost-spec img{width:40px;height:40px;object-fit:contain;border-radius:4px}
+.cost-history{padding:10px 20px 14px 44px;overflow-wrap:anywhere;font-size:13px;color:#52665e}
+.cost-history p{margin:4px 0}
+.cost-history>div{padding:7px 0;border-top:1px solid var(--cost-line)}
+.cost-history b{color:#243c32}
+.cost-missing{color:#995313;font-size:13px}
+.cost-alert{color:#9b3527}
+@container(max-width:580px){
+ .cost-line{grid-template-columns:minmax(0,1fr) 84px 74px;gap:6px;padding:8px}
+ .cost-line .cost-spec,.cost-line>div{gap:4px;font-size:13px}
+ .cost-line .cost-spec img{display:none}
+ .cost-line>input:not([type=checkbox]){padding:6px 4px}
+ .cost-history{padding:10px}
+ .cost-entry label:first-child{flex-basis:100%}
+}
+.cost-feedback{scroll-margin-top:90px}
+.cost-entry{position:sticky;top:8px;z-index:2;max-height:42vh;overflow:auto}
+@media(max-width:720px){.cost-entry{top:66px}}
+@media(max-height:520px){.cost-entry{position:static;max-height:none}}
