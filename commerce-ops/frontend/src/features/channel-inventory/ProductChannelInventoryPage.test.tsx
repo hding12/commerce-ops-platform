@@ -84,7 +84,7 @@ describe("product channel inventory", () => {
   it("folds verified shared UP and shows its affected links", async () => {
     api.catalog.mockImplementation(async (a: string) => ({ account:{channel_account_key:a}, rows:[catalogRow(a), ...(a==='a'?[catalogRow(a,'extra')]:[])] }));
     api.read.mockImplementation(async (a, targets) => ({rows:targets.map((t:{item_id:string})=> a==='a'?{...live(t.item_id),stock_identity:'same-up',affected_item_ids:['item-a','extra']}:live(t.item_id))}));
-    renderPage(); await inputA(); expect(screen.getAllByRole('spinbutton')).toHaveLength(3); expect(screen.getByText('2 条刊登共用库存')).toBeInTheDocument();
+    renderPage(); await inputA(); expect(screen.getAllByRole('spinbutton')).toHaveLength(3); expect(screen.getByText('2 条刊登同步改库存')).toBeInTheDocument();
   });
   it("isolates failed catalogs, distinguishing failure from unpublished", async () => {
     api.catalog.mockImplementation(async(a:string)=>{if(a==='b')throw new Error('offline');return {account:{channel_account_key:a},rows:[catalogRow(a)]};});
@@ -436,7 +436,21 @@ it("keeps active and paused IDs with their own controls in separate listing rows
   renderPage();
   const active=await screen.findByRole("group",{name:"刊登 MLC123"});
   await waitFor(()=>expect(within(active).getByRole("spinbutton")).toHaveValue(59));
+  expect(screen.getByText("已暂停 · 1 条").closest("details")).not.toHaveAttribute("open");
+  fireEvent.click(screen.getByText("已暂停 · 1 条"));
   const paused=screen.getByRole("group",{name:"刊登 MLC456"});
   expect(within(paused).queryByRole("spinbutton")).toBeNull();
   expect(within(paused).getByText("已暂停")).toBeInTheDocument();
+});
+
+it("distinguishes a closed historical link from a second saleable listing", async()=>{
+  api.accounts.mockResolvedValue([accounts[0]]);
+  api.read.mockResolvedValue({rows:[{...live("item-a",0),listing_status:"paused",
+    affected_item_ids:["item-a","old"],closed_item_ids:["old"]}]});
+  renderPage();
+  fireEvent.click(await screen.findByText("已暂停 · 1 条"));
+  expect(await inputA()).toHaveValue(0);
+  expect(screen.queryByText(/同步改库存/)).toBeNull();
+  fireEvent.click(screen.getByText("已关闭的关联刊登"));
+  expect(screen.getByText(/old 已关闭/)).toBeInTheDocument();
 });
