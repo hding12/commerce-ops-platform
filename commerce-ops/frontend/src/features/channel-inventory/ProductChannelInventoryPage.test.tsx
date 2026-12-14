@@ -284,3 +284,16 @@ it("selects M and L together while excluding S and shows pack quantities",async(
   expect(screen.getByText(/已选 2 个规格/)).toBeInTheDocument();
   expect(api.confirm).not.toHaveBeenCalled();
 });
+
+it("reads displayed sizes first even when the channel catalog is reversed",async()=>{
+  const variants=Array.from({length:12},(_,i)=>({...variant("sku"+i,String(i)),dimensions:{color:"color"+i,size:String(i)},detail_media:[{sha256:String(i).padStart(64,"0")}]}));
+  api.workspace.mockResolvedValue({data:{product_key:"p1",revision_id:"r1",styles:[{...style(),variants}]}});
+  api.accounts.mockResolvedValue([accounts[0]]);
+  api.catalog.mockResolvedValue({account:{channel_account_key:"a"},rows:variants.map((v,i)=>catalogRow("a","item"+i,v.internal_sku)).reverse()});
+  renderPage();
+  await waitFor(()=>expect(api.read).toHaveBeenCalledTimes(3));
+  expect(api.read.mock.calls[0]![1].map((t:{item_id:string})=>t.item_id)).toEqual(["item0","item1","item2"]);
+  const images=document.querySelectorAll(".pci-thumb img");
+  expect(images[0]).toHaveAttribute("fetchpriority","high");
+  expect(images[2]).toHaveAttribute("loading","lazy");
+});
