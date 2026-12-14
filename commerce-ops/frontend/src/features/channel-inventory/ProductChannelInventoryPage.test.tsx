@@ -271,7 +271,7 @@ describe("unavailable channel inventory reasons", () => {
     ["rejected", "paused", "Imagen inválida", "审核未通过：Imagen inválida"],
     ["rejected", "paused", null, "审核未通过：平台未提供拒审原因"],
     ["approved", "paused", null, "已暂停"],
-    [null, "closed", null, "刊登已关闭，无法修改库存"],
+    [null, "closed", null, "无在售刊登"],
     [null, "unknown", null, "渠道状态尚未确认，暂不可修改库存"],
   ])("shows %s reason instead of an unavailable quantity", async (approval, status, rejection, message) => {
     api.read.mockImplementation(async (_a, targets) => ({rows: targets.map((t: {item_id: string}) => ({
@@ -453,4 +453,41 @@ it("distinguishes a closed historical link from a second saleable listing", asyn
   expect(screen.queryByText(/同步改库存/)).toBeNull();
   fireEvent.click(screen.getByText("已关闭的关联刊登"));
   expect(screen.getByText(/old 已关闭/)).toBeInTheDocument();
+});
+
+it("keeps sold-out stock visible and explains the two pause reasons", async()=>{
+  api.accounts.mockResolvedValue([accounts[0]]);
+  api.catalog.mockResolvedValue({account:{channel_account_key:"a"},rows:[catalogRow("a"),catalogRow("a","second")]});
+  api.read.mockResolvedValue({rows:[
+    {...live("item-a",0), listing_status:"paused",pause_reason:"out_of_stock"},
+    {...live("second",9), listing_status:"paused",pause_reason:"paused_by_seller",can_write:false}
+  ]});
+  renderPage();
+  expect(await inputA()).toHaveValue(0);
+  fireEvent.mouseEnter(screen.getByLabelText("缺货说明"));
+  expect(screen.getByRole("tooltip")).toHaveTextContent("自动恢复销售");
+  fireEvent.keyDown(document,{key:"Escape"});
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  fireEvent.focus(screen.getByLabelText("手动暂停说明"));
+  expect(screen.getByRole("tooltip")).toHaveTextContent("不会自动开售");
+  fireEvent.click(screen.getByText("手动暂停 · 1 条"));
+  expect(screen.getByLabelText("只读库存 9")).toHaveTextContent("9");
+  expect(screen.queryByText("恢复销售")).toBeNull();
+});
+
+it.each(["resume","keep_paused"])("binds %s to its preview and confirmation",async action=>{
+  api.accounts.mockResolvedValue([accounts[0]]);
+  const paused={...live("item-a",9),listing_status:"paused",pause_reason:"paused_by_seller",can_write:false,can_manage_paused:true};
+  api.read.mockResolvedValue({rows:[paused]});
+  const quantity=action==="resume"?9:15;
+  const row={...paused,before_quantity:9,target_quantity:quantity,paused_action:action,status:"READY"};
+  api.preview.mockResolvedValue({...plan(),rows:[row]});
+  api.confirm.mockResolvedValue({...plan("SUCCEEDED"),rows:[{...row,status:"SUCCEEDED",observed:action==="resume"?live("item-a",9):{...paused,quantity}}]});
+  renderPage();
+  fireEvent.click(await screen.findByText("手动暂停 · 1 条"));
+  if(action==="keep_paused")fireEvent.change(await inputA(),{target:{value:"15"}});
+  fireEvent.click(screen.getByText(action==="resume"?"恢复销售":"只改库存"));
+  expect(await screen.findByText(action==="resume"?"已恢复销售":"库存已更新，仍暂停")).toBeInTheDocument();
+  expect(api.preview.mock.calls[0]![1].paused_action).toBe(action);
+  expect(api.confirm.mock.calls[0]![5]).toBe(action);
 });

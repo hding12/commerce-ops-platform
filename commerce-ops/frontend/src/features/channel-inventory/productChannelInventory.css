@@ -85,3 +85,11 @@
 .pci-inactive>summary{cursor:pointer;padding:5px 0;width:fit-content}
 .pci-inactive[open]>.pci-identity{padding:5px 0;border-top:1px solid #e0e8e4}
 .pci-result>.pci-shared{flex-basis:100%;line-height:1.6}
+.pci-result .pci-restock{color:#904b04;font-size:12px}
+.pci-known{min-width:32px;font-variant-numeric:tabular-nums;font-weight:550}
+.pci-input:has(button){flex-wrap:wrap}
+.pci-folded-stock,.pci-restock{display:flex;align-items:baseline}
+.pci-folded-stock .pci-inactive{min-width:0}
+.pci-page button.pci-info{display:inline-grid;place-items:center;width:24px;height:24px;padding:0;border:0;background:transparent;cursor:help;color:inherit;font-size:16px;line-height:1;vertical-align:middle}
+.pci-page button.pci-info:hover,.pci-page button.pci-info:focus-visible{background:#e8f2ef;color:#134f3d}
+.pci-tooltip{position:fixed;z-index:11000;pointer-events:none;width:min(268px,calc(100vw - 24px));box-sizing:border-box;padding:10px 13px;background:#183c34;color:white;border-radius:8px;font-size:13px;line-height:1.6;box-shadow:0 3px 12px #173b3326}

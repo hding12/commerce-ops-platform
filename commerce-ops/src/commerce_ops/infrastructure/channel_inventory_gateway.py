@@ -154,6 +154,7 @@ class MercadoDirectStockGateway:
             item["_group_verified"] = item.get("user_product_id") is None
             result.update(
                 listing_status=_safe_text(item.get("status"), limit=80),
+                pause_reason=_pause_reason(item),
                 title=_safe_text(item.get("title"), limit=512),
                 family_id=_safe_id(item.get("family_id")),
                 family_name=_safe_text(item.get("family_name"), limit=512),
@@ -238,6 +239,10 @@ class MercadoDirectStockGateway:
                 read_reason=model_reason,
                 can_write=model_reason is None,
             )
+            if result["pause_reason"] == "paused_by_seller":
+                result.update(can_manage_paused=model_reason is None and stock_model == "single_selling_address"
+                              and variation_id is None and result["affected_item_ids"] == [item_id],
+                              can_write=False, reason="listing_not_writable", read_reason="listing_not_writable")
             status = item.get("status")
             if status not in {"active", "paused"}:
                 result.update(can_write=False, reason="listing_not_writable",
@@ -253,7 +258,7 @@ class MercadoDirectStockGateway:
             return result
 
     def write(self, account: object, item_id: str, variation_id: str | None,
-              quantity: int, expected_fingerprint: str, *, authorize_snapshot=None) -> dict[str, Any]:
+              quantity: int, expected_fingerprint: str, *, authorize_snapshot=None, paused_action=None) -> dict[str, Any]:
         if not _valid_quantity(quantity):
             return {"status": "rejected", "reason": "invalid_quantity"}
         if not isinstance(expected_fingerprint, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_fingerprint):
@@ -266,13 +271,20 @@ class MercadoDirectStockGateway:
             return {"status": "stale"}
         if current["quantity"] is None or current["fingerprint"] is None:
             return {"status": "rejected", "reason": current["reason"] or "read_failed"}
-        if not current["can_write"]:
+        if paused_action is not None:
+            if (paused_action not in ("resume", "keep_paused") or not authorize_snapshot
+                    or not current.get("can_manage_paused") or current.get("pause_reason") != "paused_by_seller"
+                    or (paused_action == "resume" and (quantity == 0 or quantity != current["quantity"]))
+                    or (paused_action == "keep_paused" and quantity == 0)):
+                return {"status": "rejected", "reason": "invalid_paused_action"}
+        elif not current["can_write"]:
             return {"status": "rejected", "reason": current["reason"] or "stock_model_read_only"}
         if current["fingerprint"] != expected_fingerprint:
             return {"status": "rejected", "reason": "remote_changed"}
         try:
             headers = self._headers(account)
-            body = self._write_body(account, item_id, variation_id, quantity, current)
+            body = ({"status": "active"} if paused_action == "resume" else
+                    self._write_body(account, item_id, variation_id, quantity, current))
             _, status = self._request("PUT", f"/items/{item_id}", {}, headers,
                                       body=body, allow_error_status=True)
         except _GatewayFailure as exc:
@@ -351,7 +363,8 @@ class MercadoDirectStockGateway:
         if ({"warehouse_management", "multiwarehouse"} & (tags | item_tags)):
             return "warehouse", "warehouse_stock_read_only"
         sub_status = item.get("sub_status")
-        if not isinstance(sub_status, list) or any(status != "out_of_stock" for status in sub_status):
+        manual = _pause_reason(item) == "paused_by_seller"
+        if not manual and (not isinstance(sub_status, list) or any(status != "out_of_stock" for status in sub_status)):
             return "restricted", "listing_not_writable"
         variations = item.get("variations", [])
         variation_ids = _variation_ids(variations)
@@ -374,6 +387,8 @@ class MercadoDirectStockGateway:
                                prefetch=(item["id"], once, overlap) if overlap else None)
             if related_ids is None or item.get("id") not in related_ids:
                 return "shared_user_product", "shared_user_product_read_only"
+            if manual and related_ids != [item["id"]]:
+                return "shared_user_product", "shared_user_product_read_only"
             members = []
             sku_values = set()
             # Batch workers start with their own member, sharing each fresh GET.
@@ -387,7 +402,7 @@ class MercadoDirectStockGateway:
                         or member.get("user_product_id") != user_product_id):
                     return "shared_user_product", "shared_user_product_read_only"
                 sku = _verified_seller_sku(member)
-                if sku is None or not _writable_up_member(member):
+                if sku is None or not _writable_up_member(member, manual=manual):
                     return "shared_user_product", "shared_user_product_read_only"
                 sku_values.add(sku)
                 members.append(member)
@@ -544,10 +559,18 @@ def _verified_seller_sku(item: dict[str, Any]) -> str | None:
     return values[0] if values and len(set(values)) == 1 else None
 
 
-def _writable_up_member(item: dict[str, Any]) -> bool:
+def _pause_reason(item):
+    if item.get("status") == "paused":
+        for reason in ("out_of_stock", "paused_by_seller"):
+            if item.get("sub_status") == [reason]:
+                return reason
+    return None
+
+
+def _writable_up_member(item: dict[str, Any], *, manual=False) -> bool:
     status = item.get("status")
     if status == "closed":
-        return True
+        return not manual
     shipping = item.get("shipping")
     if (status not in {"active", "paused"} or not isinstance(shipping, dict)
             or shipping.get("logistic_type") in {"fulfillment", "self_service_fulfillment"}
@@ -557,8 +580,9 @@ def _writable_up_member(item: dict[str, Any]) -> bool:
         return False
     sub_status = item.get("sub_status")
     variations = item.get("variations", [])
-    return (isinstance(sub_status, list) and all(value == "out_of_stock" for value in sub_status)
-            and variations == [] and _valid_quantity(item.get("available_quantity")))
+    allowed = (_pause_reason(item) == "paused_by_seller" if manual else
+               isinstance(sub_status, list) and all(value == "out_of_stock" for value in sub_status))
+    return (allowed and variations == [] and _valid_quantity(item.get("available_quantity")))
 
 
 def _up_member_facts(item: dict[str, Any]) -> dict[str, Any]:

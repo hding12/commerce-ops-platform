@@ -274,7 +274,12 @@ class RoutedDirectStockGateway:
         with limit:
             return gateway.read_many(account, targets)
 
-    def write_checked(self, account, item_id, variation_id, quantity, expected_fingerprint, *, authorize_snapshot):
+    def write_checked(self, account, item_id, variation_id, quantity, expected_fingerprint, *, authorize_snapshot, paused_action=None):
+        if paused_action is not None:
+            if self._gateway(account) is not self._mercado:
+                return {"status": "rejected", "reason": "invalid_paused_action"}
+            return self._mercado.write(account, item_id, variation_id, quantity, expected_fingerprint,
+                                       authorize_snapshot=authorize_snapshot, paused_action=paused_action)
         return self._gateway(account).write(account, item_id, variation_id, quantity, expected_fingerprint,
                                             authorize_snapshot=authorize_snapshot)
 

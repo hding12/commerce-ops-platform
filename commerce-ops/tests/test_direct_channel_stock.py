@@ -405,3 +405,32 @@ def test_background_confirm_only_sends_once_and_checks_delayed_stock(tmp_path, p
     result = service.reconcile(publisher, "acct-1", plan["plan_id"])
     assert result["status"] == ("SUCCEEDED" if propagates else "UNKNOWN")
     assert len(gateway.writes) == 1
+
+
+@pytest.mark.parametrize("action,target", [("resume",2),("keep_paused",7)])
+def test_paused_action_requires_matching_confirm_and_exact_readback(tmp_path, action, target):
+    service, gateway, _ = setup(tmp_path)
+    original = gateway.read
+    paused = True
+    def read(*args):
+        return dict(original(*args), listing_status="paused" if paused else "active",
+                    pause_reason="paused_by_seller" if paused else None, can_manage_paused=paused,
+                    can_write=not paused, user_product_id="MLCU1", group_verified=True, affected_item_ids=["MLC2"])
+    def checked(*args, authorize_snapshot, paused_action):
+        assert paused_action == action and authorize_snapshot(read(*args[:3]))
+        gateway.writes.append(action)
+        return {"status":"accepted"}
+    gateway.read = read
+    gateway.write_checked = checked
+    editor = context("edit", {Capability.READ,Capability.PRODUCT_WRITE}, "paused-preview")
+    publisher = context("publish", {Capability.READ,Capability.CHANNEL_PUBLISH}, "paused-confirm")
+    plan = service.preview(editor,"acct-1",[dict(item_id="MLC2",quantity=target,expected_quantity=2)],"seller",paused_action=action)
+    assert plan["rows"][0]["status"]=="READY"
+    with pytest.raises(InvalidArgumentError):
+        service.confirm(publisher,"acct-1",plan["plan_id"],1)
+    result = service.confirm(publisher,"acct-1",plan["plan_id"],1,paused_action=action)
+    assert result["status"]=="UNKNOWN"
+    gateway.quantities[("MLC2",None)] = target
+    paused = action=="keep_paused"
+    assert service.reconcile(publisher,"acct-1",plan["plan_id"])["status"]=="SUCCEEDED"
+    assert gateway.writes==[action]

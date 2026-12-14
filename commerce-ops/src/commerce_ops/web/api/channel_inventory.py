@@ -5,7 +5,7 @@ import asyncio
 import logging
 from time import monotonic
 from starlette.concurrency import run_in_threadpool
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 from commerce_ops.application.contracts import ExecutionContext, ConfigurationError
@@ -15,8 +15,8 @@ from ..deps import web_execution_context
 @runtime_checkable
 class ChannelStockProtocol(Protocol):
     def read(self, ctx, account_key, targets): ...
-    def preview(self, ctx, account_key, targets, reason): ...
-    def confirm(self, ctx, account_key, plan_id, expected_version): ...
+    def preview(self, ctx, account_key, targets, reason, *, paused_action=None): ...
+    def confirm(self, ctx, account_key, plan_id, expected_version, *, paused_action=None): ...
     def get(self, ctx, account_key, plan_id): ...
     def list(self, ctx, account_key, limit=50): ...
     def reconcile(self, ctx, account_key, plan_id): ...
@@ -47,11 +47,13 @@ class _Quantity(_Target):
 
 
 class _Preview(_Body):
+    paused_action: Literal["resume", "keep_paused"] | None = None
     targets: list[_Quantity] = Field(min_length=1, max_length=100)
     reason: str = Field(min_length=1, max_length=500)
 
 
 class _Confirm(_Body):
+    paused_action: Literal["resume", "keep_paused"] | None = None
     expected_version: int = Field(ge=1)
 
 
@@ -106,7 +108,7 @@ def create_channel_inventory_router(catalog, service):
 
     @router.post("/accounts/{account_key}/preview", name="channel_inventory_preview")
     def preview(account_key: str, body: _Preview, ctx: ExecutionContext = Depends(web_execution_context)):
-        return {"data": service.preview(ctx, account_key, [row.model_dump() for row in body.targets], body.reason)}
+        return {"data": service.preview(ctx, account_key, [row.model_dump() for row in body.targets], body.reason, **({"paused_action": body.paused_action} if body.paused_action else {}))}
 
     @router.get("/accounts/{account_key}/plans", name="channel_inventory_history")
     def history(account_key: str, ctx: ExecutionContext = Depends(web_execution_context)):
@@ -119,12 +121,13 @@ def create_channel_inventory_router(catalog, service):
 
     @router.post("/accounts/{account_key}/plans/{plan_id}/confirm", name="channel_inventory_confirm")
     def confirm(account_key: str, plan_id: str, body: _Confirm, request: Request, tasks: BackgroundTasks, ctx: ExecutionContext = Depends(web_execution_context)):
+        options = {"paused_action": body.paused_action} if body.paused_action else {}
         if (request.headers.get("prefer") == "respond-async"
                 and getattr(request.state, "machine_scopes", None) is None):
             def enqueue(execute, *args):
                 tasks.add_task(_complete_stock, service, execute, *args)
-            return {"data": service.confirm(ctx, account_key, plan_id, body.expected_version, enqueue=enqueue)}
-        return {"data": service.confirm(ctx, account_key, plan_id, body.expected_version)}
+            return {"data": service.confirm(ctx, account_key, plan_id, body.expected_version, enqueue=enqueue, **options)}
+        return {"data": service.confirm(ctx, account_key, plan_id, body.expected_version, **options)}
 
     @router.post("/accounts/{account_key}/plans/{plan_id}/reconcile", name="channel_inventory_reconcile")
     def reconcile(account_key: str, plan_id: str, body: _Body, ctx: ExecutionContext = Depends(web_execution_context)):

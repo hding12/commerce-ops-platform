@@ -503,3 +503,31 @@ def test_batch_single_member_overlaps_second_pass_and_rejects_drift(drift):
     assert row["can_write"] is (not drift)
     assert sum(c["url"].endswith("/stock") for c in transport.calls) == int(not drift)
     assert not barrier.broken
+
+
+@pytest.mark.parametrize("action,quantity,payload", [
+    ("resume", 8, {"status": "active"}), ("keep_paused", 12, {"available_quantity": 12}),
+])
+def test_seller_paused_is_explicit_and_single_member_only(action, quantity, payload):
+    item = listing(user_product_id="MLCU8", status="paused", sub_status=["paused_by_seller"])
+    page = {"paging": {"total": 1, "offset": 0, "limit": 50}, "results": ["MLC100"]}
+    stock = {"id": "MLCU8", "user_id": 123, "locations": [{"type": "selling_address", "quantity": 8}]}
+    transport = FakeTransport(item=item, extra=[page, stock, stock, stock])
+    reader = gateway(transport)
+    row = reader.read(account(), "MLC100")
+    assert row["pause_reason"] == "paused_by_seller" and row["can_manage_paused"] and not row["can_write"]
+    assert reader.write(account(), "MLC100", None, quantity, row["fingerprint"])["status"] == "rejected"
+    assert reader.write(account(), "MLC100", None, quantity, row["fingerprint"],
+                        authorize_snapshot=lambda current: True, paused_action=action)["status"] == "accepted"
+    assert [json.loads(c["body"]) for c in transport.calls if c["method"] == "PUT"] == [payload]
+    page["paging"]["total"] = 2
+    page["results"].append("MLC101")
+    assert not reader.read(account(), "MLC100").get("can_manage_paused")
+
+
+def test_pause_reason_never_derived_from_quantity():
+    for reason in ("out_of_stock", "paused_by_seller", "pending_documentation"):
+        item = listing(status="paused", sub_status=[reason], available_quantity=0)
+        row = gateway(FakeTransport(item=item)).read(account(), "MLC100")
+        assert row["pause_reason"] == (reason if reason != "pending_documentation" else None)
+        assert not row.get("can_manage_paused")

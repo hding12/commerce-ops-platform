@@ -1,9 +1,10 @@
+import { PauseInfo } from "./PauseInfo";
 import { useInventoryHeroes } from "./inventoryHeroes";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Link } from "react-router-dom";
 import { apiRequest } from "../../shared/api/client";
 import {
-  fetchChannelAccounts, fetchChannelCatalog, fetchChannelPlans, readChannelInventory,
+  type PausedAction, fetchChannelAccounts, fetchChannelCatalog, fetchChannelPlans, readChannelInventory,
   previewChannelInventory, confirmChannelPlan, fetchChannelPlan, reconcileChannelPlan,
   newChannelInventoryKey, ChannelInventoryError,
 } from "./channelInventoryApi";
@@ -42,7 +43,14 @@ function readPending(actor: string, account: string): Pending | null {
     return null;
   } catch { return { invalid: true, accountKey: account }; }
 }
+function soldOut(cell: Cell) {
+  return cell.live.listing_status === "paused" && cell.live.pause_reason === "out_of_stock";
+}
+function sellerPaused(cell: Cell) {
+  return cell.live.listing_status === "paused" && cell.live.pause_reason === "paused_by_seller";
+}
 function inactive(cell: Cell) {
+  if (soldOut(cell)) return false;
   return ["paused", "closed", "deleted", "inactive", "disabled"].includes(String(cell.live.listing_status).toLowerCase());
 }
 
@@ -65,6 +73,8 @@ function unavailableReason(live: JsonRecord): string {
   const status = String(live.listing_status || "").toLowerCase();
   if (["closed", "deleted"].includes(status)) return "刊登已关闭，无法修改库存";
   if (live.http_status === 429) return "渠道限流，请稍后重试";
+  if (live.pause_reason === "paused_by_seller") return "手动暂停 · 只读";
+  if (live.pause_reason === "out_of_stock") return "暂不可补货";
   if (status === "paused") return "已暂停";
   if (["disabled", "inactive"].includes(status)) return "刊登已停用，当前不支持修改库存";
   if (String(live.variant_status || "").toUpperCase() === "LOCKED") return "渠道已锁定此变体，暂不可修改库存";
@@ -74,7 +84,9 @@ function unavailableReason(live: JsonRecord): string {
 }
 function cellFrom(row: CatalogRow, live: JsonRecord, error?: string): Cell {
   const q = typeof live.quantity === "number" && Number.isSafeInteger(live.quantity) && live.quantity >= 0 ? live.quantity : null;
-  const canWrite = q !== null && live.can_write === true && typeof live.stock_identity === "string" && !!live.stock_identity && typeof live.fingerprint === "string" && !!live.fingerprint && ["active", "paused"].includes(String(live.listing_status)) && live.group_verified === true;
+  const canWrite = q !== null && (live.pause_reason === "paused_by_seller"
+    ? live.can_manage_paused === true && live.listing_status === "paused"
+    : live.can_write === true) && typeof live.stock_identity === "string" && !!live.stock_identity && typeof live.fingerprint === "string" && !!live.fingerprint && ["active", "paused"].includes(String(live.listing_status)) && live.group_verified === true;
   return { row, live, quantity: q, draft: q === null ? "" : String(q), canWrite, error: error || (canWrite ? undefined : unavailableReason(live)) };
 }
 
@@ -481,13 +493,20 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   const stockKey = (c:Cell) => "stock-save:" + JSON.stringify([actor,productKey,c.row.channel_account_key,c.live.stock_identity]);
   const storedLocks = useRef(new Set<string>());
   const [unresolved, setUnresolved] = useState<string[]>([]);
-  const save = async (key: string, requested?:number, resume?:Intent, manual=false) => {
+  const save = async (key: string, requested?:number, resume?:Intent, manual=false, activate=false) => {
     const cell = cells[key]; const account = String(cell?.row.channel_account_key || "");
     const info = bySku.get(String(cell?.row.internal_sku));
     if (!cell || !writable || !cell.canWrite || cell.quantity === null || !info || info.status !== "active" || obj(info.style).status !== "active" || accountErrors[account] || pending[account] || busy.current.has(stockKey(cell)) || busy.current.has(account) || catalogs[account] !== productKey) return;
     const quantity = requested ?? (/^\d+$/.test(cell.draft) ? Number(cell.draft) : NaN);
     if (!Number.isSafeInteger(quantity) || quantity < 0 || quantity > 2147483647) { setCells(old => ({ ...old, [key]: { ...old[key]!, error: "请输入有效的非负整数" } })); return; }
-    if (!resume && quantity === cell.quantity) return;
+    const action: PausedAction | undefined = resume ? resume.body.paused_action as PausedAction | undefined
+      : activate ? "resume" : sellerPaused(cell) ? "keep_paused" : undefined;
+    if (!resume && activate && (!sellerPaused(cell) || quantity !== cell.quantity || quantity < 1)) return;
+    if (!resume && action === "keep_paused" && quantity === 0) {
+      setCells(old=>({...old,[key]:{...cell,error:"请填写正数，避免改变手动暂停状态"}}));
+      return;
+    }
+    if (!resume && !activate && quantity === cell.quantity) return;
     const id = generation.current;
     const lock = stockKey(cell);
     if (!resume && storedLocks.current.has(lock)) return;
@@ -509,7 +528,8 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
         const history = await fetchChannelPlans(account);
         if (id !== generation.current) return;
         if (history.some(plan => uncertain(plan) && (!Array.isArray(plan.rows) || !plan.rows.length || plan.rows.some(r=>!r?.stock_identity || r.stock_identity === cell.live.stock_identity)))) throw new Error("此店铺有库存请求待核对，请先核对原结果。");
-        const body = { targets: [target], reason: "商品详情库存调整" };
+        const body = { targets: [target], ...(action ? {paused_action:action} : {}),
+          reason: activate ? "恢复销售，不改库存" : action ? "只改库存，保持手动暂停" : "商品详情库存调整" };
         const previewIntent: Intent = { version: 1, actor, accountKey: account, kind: "preview", key: newChannelInventoryKey(), body };
         sessionStorage.setItem(lock + ":preview", JSON.stringify(previewIntent));
         const plan = await previewChannelInventory(account, body, previewIntent.key);
@@ -520,16 +540,16 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
         planId = plan.plan_id;
         const row = arr(plan.rows)[0]!;
         if (targetKey(row.item_id, row.variation_id) !== targetKey(target.item_id, target.variation_id) || row.target_quantity !== quantity || row.stock_identity !== cell.live.stock_identity || !sameIds(row.affected_item_ids, cell.live.affected_item_ids) || !sameIds(row.closed_item_ids, cell.live.closed_item_ids)) throw new Error("渠道关联范围已变化，未提交修改，请刷新核对。");
-        if (row.status !== "READY" || row.before_quantity !== cell.quantity) {
+        if (row.paused_action !== action || row.status !== "READY" || row.before_quantity !== cell.quantity) {
           throw new Error("渠道库存已变化，请刷新后重新保存。");
         }
         const intent: Intent = { version: 1, actor, accountKey: account, kind: "confirm", key: newChannelInventoryKey(), body: { expected_version: plan.version }, expectedVersion: Number(plan.version), planId: plan.plan_id };
-        intent.body = { ...intent.body, target };
+        intent.body = { ...intent.body, target, paused_action: action };
         sessionStorage.setItem(lock, JSON.stringify(intent));
         storedLocks.current.add(lock);
         confirming = true;
         forgetInventoryHints();
-        try { done = await confirmChannelPlan(account, planId, Number(plan.version), intent.key, true); }
+        try { done = await confirmChannelPlan(account, planId, Number(plan.version), intent.key, true, action); }
         catch (error) {
           if (error instanceof ChannelInventoryError && [401,403].includes(error.status || 0)) {
             sessionStorage.removeItem(lock);
@@ -545,7 +565,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
         const rows = arr(result.rows), row = rows[0];
         return result.account_key === account && result.plan_id === planId && rows.length === 1 && row &&
           targetKey(row.item_id,row.variation_id) === targetKey(target.item_id,target.variation_id) &&
-          row.target_quantity === quantity && row.stock_identity === cell.live.stock_identity &&
+          row.paused_action === action && row.target_quantity === quantity && row.stock_identity === cell.live.stock_identity &&
           sameIds(row.affected_item_ids,cell.live.affected_item_ids) && sameIds(row.closed_item_ids,cell.live.closed_item_ids);
       };
       if (manual && matches(done) && uncertain(done)) {
@@ -591,7 +611,9 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
 
       setCells(old => {
         const next = { ...old };
-        for (const [k, item] of Object.entries(next)) if (item.row.channel_account_key === account && item.live.stock_identity === cell.live.stock_identity) next[k] = { ...cellFrom(item.row, live!), status: live!.quantity===quantity ? "✓ 已更新" : "库存已变化" };
+        for (const [k, item] of Object.entries(next)) if (item.row.channel_account_key === account && item.live.stock_identity === cell.live.stock_identity) next[k] = { ...cellFrom(item.row, live!), status: live!.quantity!==quantity ? "库存已变化" :
+          action==="resume" && live!.listing_status==="active" ? "已恢复销售" :
+          action==="keep_paused" && live!.pause_reason==="paused_by_seller" ? "库存已更新，仍暂停" : "✓ 已更新" };
         return next;
       });
       setUpdatedAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
@@ -684,7 +706,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
       try {
         const list=await fetchChannelPlans(key);
         return list.flatMap(plan=>arr(plan.rows).filter(r=>currentScope(key,r)).map(r=>
-          [a.display_name, String(plan.confirmed_at||plan.created_at||"").replace("T"," ").slice(0,19),plan.confirmed_by || plan.created_by,r.item_id,r.variation_id, String(r.before_quantity??"—")+" → "+String(r.target_quantity??"—"),
+          [a.display_name, String(plan.confirmed_at||plan.created_at||"").replace("T"," ").slice(0,19),plan.confirmed_by || plan.created_by,r.item_id,r.variation_id,r.paused_action==="resume"?"恢复销售":r.paused_action==="keep_paused"?"只改库存":"", String(r.before_quantity??"—")+" → "+String(r.target_quantity??"—"),
             ({SUCCEEDED:"已更新",UNKNOWN:"待核对",READY:"未执行",BLOCKED:"已阻止",STALE:"库存变化",FAILED:"失败",UNCHANGED:"未变化",SENDING:"执行中"} as Record<string,string>)[String(r.status)] || r.status].filter(Boolean).join(" · ")));
       } catch { return [a.display_name+" 记录读取失败"]; }
     }));
@@ -693,7 +715,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   const itemsFor=(r:SkuRow)=>[...r.entries.values()].flat().map(x=>x.cell);
   const match=(r:SkuRow,f:string)=> {
     const list=itemsFor(r);
-    if(f==="缺货")return list.some(c=>c.quantity===0&&c.canWrite);
+    if(f==="缺货")return list.some(c=>soldOut(c)||(!inactive(c)&&c.quantity===0&&c.canWrite));
     if(f==="异常")return Object.keys(accountErrors).length>0||list.some(c=>c.error&&c.error!=="已暂停"&&!c.error.startsWith("正在"));
     if(f==="已修改")return list.some(c=>c.canWrite&&c.draft!==String(c.quantity));
     return true;
@@ -706,7 +728,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   };
   const chosen=visible.filter(r=>selection.includes(String(r.info.internal_sku)));
   const candidates=chosen.flatMap(r=>[...r.entries.entries()].filter(([a])=>!store||a===store).flatMap(([,entries])=>entries));
-  const jobs=candidates.filter(({cell:c})=>!inactive(c)&&c.canWrite&&!accountErrors[String(c.row.channel_account_key)]&&bySku.has(String(c.row.internal_sku))&&!pending[String(c.row.channel_account_key)]&&!storedLocks.current.has(stockKey(c))&&c.quantity!==Number(amount)&&c.draft===String(c.quantity));
+  const jobs=candidates.filter(({cell:c})=>c.live.listing_status==="active"&&c.canWrite&&!accountErrors[String(c.row.channel_account_key)]&&bySku.has(String(c.row.internal_sku))&&!pending[String(c.row.channel_account_key)]&&!storedLocks.current.has(stockKey(c))&&c.quantity!==Number(amount)&&c.draft===String(c.quantity));
   const unique=new Set(jobs.map(({cell:c})=>JSON.stringify([c.row.channel_account_key,c.live.stock_identity])));
   const runBatch=async()=>{
     if(blocked||!jobs.length||jobs.length!==unique.size)return;
@@ -798,10 +820,10 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
             })}><strong>{color}</strong><span aria-hidden="true">{expanded?"⌄":"›"}</span></button>
           </div>
           <div className="pci-lines" hidden={!expanded}>{items.map((item, index) => <div className="pci-row" data-sku={String(item.info.internal_sku)} key={String(item.info.internal_sku || index)}><strong>{writable&&<input type="checkbox" disabled={blocked||!bySku.has(String(item.info.internal_sku))} aria-label={"选择 "+color+" "+String(item.info.size)} checked={chosen.includes(item)} onChange={()=>toggle([item])}/>}{String(item.info.size || "均码")}</strong>{accounts.map(account => {
-          const entries = item.entries.get(account.channel_account_key) || [];
+          const linked = item.entries.get(account.channel_account_key) || [];
+          const entries = linked.filter(({cell})=>!["closed","deleted"].includes(String(cell.live.listing_status)) || unresolved.includes(stockKey(cell)));
           if (accountErrors[account.channel_account_key]) return <div className="pci-cell-error" key={account.channel_account_key} title={accountErrors[account.channel_account_key]}>读取失败</div>;
           const foldedEntries = entries.filter(({cell}) => inactive(cell) && !unresolved.includes(stockKey(cell))
-            && !(filter==="缺货" && cell.quantity===0 && cell.canWrite)
             && !(filter==="异常" && cell.error && cell.error!=="已暂停")
             && !(filter==="已修改" && cell.canWrite && cell.draft!==String(cell.quantity)));
           const shown = entries.filter(entry => !foldedEntries.includes(entry));
@@ -810,28 +832,40 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
             const listing = String(cell.row.external_listing_id);
             const pack = Number(cell.row.units_per_sale);
             const labelled = entries.length > 1 || pack > 1 || inactive(cell);
+            const manualPause = sellerPaused(cell);
+            const dirty = cell.draft !== String(cell.quantity ?? "");
             return <div className="pci-identity" key={key} role={labelled?"group":undefined} aria-label={labelled?"刊登 "+listing:undefined}>
               {labelled && <small className="pci-listing">{pack>1 && <span>{String(cell.row.packaging_name || (pack+" 件装"))}</span>}{listing}</small>}
               <div className="pci-result">
               {cell.error==="正在刷新"&&cell.quantity!==null&&<><span>{cell.quantity} · </span>{typeof cell.live.checkedAt==="number" && <time>{new Date(cell.live.checkedAt).toLocaleTimeString("zh-CN",{hour12:false})}</time>}</>}
               {cell.quantity===null&&cell.error&&!cell.error.startsWith("正在")&&<button disabled={blocked} aria-label={"重试读取刊登 "+listing} onClick={()=>refresh(account.channel_account_key,[String(cell.row.external_listing_id)])}>重试</button>}
-              {cell.canWrite && <div className="pci-input"><input aria-label={`${color} ${String(item.info.size || "")} ${account.display_name} ${String(cell.row.external_listing_id)} 库存`} className={cell.quantity === 0 ? "is-zero" : ""} type="number" min="0" max="2147483647" step="1" value={cell.draft} disabled={disabled} onChange={e => change(key, e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void save(key); } }} />{Number(cell.row.units_per_sale)>1&&<small>套{ /^\d+$/.test(cell.draft)?" · "+Number(cell.draft)*Number(cell.row.units_per_sale)+"件":""}</small>}{cell.draft !== String(cell.quantity ?? "") && <button type="button" disabled={disabled} onClick={() => void save(key)}>保存</button>}</div>}
+              {!cell.canWrite && cell.quantity !== null && !cell.error?.startsWith("正在") &&
+                <b className="pci-known" aria-label={"只读库存 "+cell.quantity}>{cell.quantity}</b>}
+              {cell.canWrite && <div className="pci-input"><input aria-label={`${color} ${String(item.info.size || "")} ${account.display_name} ${String(cell.row.external_listing_id)} 库存`} className={cell.quantity === 0 ? "is-zero" : ""} type="number" min="0" max="2147483647" step="1" value={cell.draft} disabled={disabled} onChange={e => change(key, e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void save(key); } }} />{Number(cell.row.units_per_sale)>1&&<small>套{ /^\d+$/.test(cell.draft)?" · "+Number(cell.draft)*Number(cell.row.units_per_sale)+"件":""}</small>}{cell.draft !== String(cell.quantity ?? "") && <button type="button" disabled={disabled} onClick={() => void save(key)}>{manualPause?"只改库存":"保存"}</button>}</div>}
               {cell.error?.includes("请先核对原结果") && <Link to={`/channel/inventory?account=${encodeURIComponent(account.channel_account_key)}`}>查看原请求</Link>}
               {unresolved.includes(stockKey(cell)) && <button type="button" disabled={blocked} onClick={()=>retryCheck(key,cell)}>重新核对</button>}
-              {cell.canWrite && cell.live.listing_status === "paused" && <small className="pci-paused">已暂停</small>}
+              {soldOut(cell) && <span className="pci-restock">缺货<PauseInfo/></span>}
+              {manualPause && !onlyManual && <PauseInfo manual/>}
+              {cell.canWrite && manualPause && <>
+                <small className="pci-paused">{dirty || !cell.quantity ? "补货后仍暂停" : onlyManual ? "" : "手动暂停"}</small>
+                {!!cell.quantity && !dirty && writable &&
+                  <button type="button" disabled={disabled} onClick={()=>void save(key,undefined,undefined,false,true)}>恢复销售</button>}
+              </>}
+              {cell.canWrite && inactive(cell) && !manualPause && <small className="pci-paused">已暂停</small>}
               <StockLinks cell={cell}/>
               {(cell.error || cell.status) && <small className={cell.error==="已暂停" ? "pci-paused" : cell.error?.startsWith("正在") ? "pci-progress" : cell.error ? "pci-cell-error" : "pci-success"} role={cell.error && cell.error!=="已暂停" && !cell.error.startsWith("正在") ? "alert" : "status"}>{cell.error || cell.status}</small>}
               </div>
             </div>;
           };
+          const onlyManual = foldedEntries.length > 0 && foldedEntries.every(({cell})=>sellerPaused(cell));
           const onlyPaused = foldedEntries.every(({cell})=>cell.live.listing_status==="paused" && !["rejected","pending"].includes(String(cell.live.approval_status)));
           return <div className="pci-cell" key={account.channel_account_key}>
-            {!entries.length && <span className="pci-empty">{loading ? "读取中…" : "未发布"}</span>}
+            {!entries.length && <span className="pci-empty">{loading ? "读取中…" : linked.length ? "无在售刊登" : "未发布"}</span>}
             {shown.map(renderListing)}
-            {!!foldedEntries.length && <details className="pci-inactive">
-              <summary>{onlyPaused ? "已暂停" : "非在售"} · {foldedEntries.length} 条</summary>
+            {!!foldedEntries.length && <div className="pci-folded-stock"><details className="pci-inactive">
+              <summary>{onlyManual ? "手动暂停" : onlyPaused ? "已暂停" : "非在售"} · {foldedEntries.length} 条</summary>
               {foldedEntries.map(renderListing)}
-            </details>}
+            </details>{onlyManual && <PauseInfo manual/>}</div>}
           </div>;
         })}</div>)}</div></section>;
       })}</section>)}

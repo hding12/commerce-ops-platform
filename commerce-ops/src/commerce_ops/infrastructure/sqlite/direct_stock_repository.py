@@ -66,6 +66,7 @@ class SQLiteDirectChannelStockRepository:
                 self._audit(conn, context, plan, "preview", None, plan["status"], {"row_count": len(plan["rows"])})
                 for row in plan["rows"]:
                     self._audit(conn, context, plan, "preview_row", row, row["status"], {
+                        **({"paused_action": row["paused_action"]} if row.get("paused_action") else {}),
                         "item_id": row["item_id"], "variation_id": row["variation_id"],
                         "before_quantity": row["before_quantity"], "target_quantity": row["target_quantity"],
                         "stock_identity": row["stock_identity"], "observed_at": row.get("observed_at"),

@@ -115,7 +115,8 @@ export function readChannelInventory(account: string, targets: Array<{ item_id: 
       result.rows.every(row => row?.quantity === null && row.read_reason === "read_failed" &&
         (row.http_status === null || [502,503,504].includes(row.http_status))));
 }
-export function previewChannelInventory(account: string, body: { targets: Array<{ item_id: string; variation_id: string | null; quantity: number; expected_quantity: number }>; reason: string }, key: string) {
+export type PausedAction = "resume" | "keep_paused";
+export function previewChannelInventory(account: string, body: { paused_action?: PausedAction; targets: Array<{ item_id: string; variation_id: string | null; quantity: number; expected_quantity: number }>; reason: string }, key: string) {
   return channelInventoryRequest<JsonRecord>(`${accountPath(account)}/preview`, { method: "POST", body, key });
 }
 export async function fetchChannelPlans(account: string, signal?: AbortSignal): Promise<Plan[]> {
@@ -126,8 +127,8 @@ export async function fetchChannelPlans(account: string, signal?: AbortSignal): 
 export function fetchChannelPlan(account: string, planId: string, signal?: AbortSignal) {
   return channelInventoryRequest<Plan>(`${accountPath(account)}/plans/${encodeURIComponent(planId)}`, { signal });
 }
-export function confirmChannelPlan(account: string, planId: string, expectedVersion: number, key: string, background = false) {
-  return channelInventoryRequest<Plan>(`${accountPath(account)}/plans/${encodeURIComponent(planId)}/confirm`, { method: "POST", body: { expected_version: expectedVersion }, key, background });
+export function confirmChannelPlan(account: string, planId: string, expectedVersion: number, key: string, background = false, action?: PausedAction) {
+  return channelInventoryRequest<Plan>(`${accountPath(account)}/plans/${encodeURIComponent(planId)}/confirm`, { method: "POST", body: { expected_version: expectedVersion, ...(action ? {paused_action:action} : {}) }, key, background });
 }
 export function reconcileChannelPlan(account: string, planId: string, key: string) {
   return channelInventoryRequest<Plan>(`${accountPath(account)}/plans/${encodeURIComponent(planId)}/reconcile`, { method: "POST", body: {}, key });

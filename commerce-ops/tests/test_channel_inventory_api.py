@@ -171,3 +171,23 @@ def test_stock_storage_failure_remains_an_error_and_is_classified(api, caplog):
         json={"targets": [{"item_id": "MLC123"}]})
     assert result.status_code == 500
     assert "inventory_read_failed storage=True" in caplog.text
+
+
+@pytest.mark.parametrize("action", ["keep_paused", "resume"])
+def test_explicit_pause_action_web_contract(api, action):
+    app, service = api
+    client = TestClient(app)
+    def capture(*args, paused_action):
+        service.calls.append(paused_action)
+        return {"status": "synthetic"}
+    service.preview = service.confirm = capture
+    body = {"reason": "测试", "paused_action": action, "targets": [
+        {"item_id": "MLC123", "quantity": 10, "expected_quantity": 10}]}
+    assert client.post(ROOT + "/preview", headers=headers(app), json=body).status_code == 200
+    url = ROOT + "/plans/synthetic/confirm"
+    confirm = {"expected_version": 1, "paused_action": action}
+    assert client.post(url, headers=headers(app), json=confirm).status_code == 200
+    assert client.post(url, headers=headers(app), json={**confirm, "paused_action": "other"}).status_code in (400, 422)
+    assert client.post(url, headers={k:v for k,v in headers(app).items() if k != "X-CSRF-Token"},
+                       json=confirm).status_code == 403
+    assert service.calls == [action, action]
