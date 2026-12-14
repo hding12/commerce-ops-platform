@@ -363,5 +363,33 @@ it("reads displayed sizes first even when the channel catalog is reversed",async
   expect(api.read.mock.calls[0]![1].map((t:{item_id:string})=>t.item_id)).toEqual(["item0","item1","item2"]);
   const images=document.querySelectorAll(".pci-thumb img");
   expect(images[0]).toHaveAttribute("fetchpriority","high");
-  expect(images[2]).toHaveAttribute("loading","lazy");
+  expect(images[2]).toHaveAttribute("loading","eager");
+});
+
+it("numbers each style/color once and keeps the original number through search and folding", async()=>{
+  const red={...variant("R"),dimensions:{color:"Red",size:"S"}};
+  api.workspace.mockResolvedValue({data:{product_key:"p1",revision_id:"r1",styles:[style("s",[variant(),variant("B","L"),red])]}});
+  renderPage(); await inputA();
+  expect(screen.getByText("2 款")).toBeInTheDocument();
+  expect(screen.getByText("01")).toBeInTheDocument();
+  fireEvent.change(screen.getByRole("searchbox"),{target:{value:"Red"}});
+  expect(screen.queryByText("01")).toBeNull();
+  expect(screen.getByText("02")).toBeInTheDocument();
+  const fold=screen.getByRole("button",{name:"Red"});
+  fireEvent.click(fold);expect(fold).toHaveAttribute("aria-expanded","false");
+  fireEvent.click(fold);expect(fold).toHaveAttribute("aria-expanded","true");
+});
+
+it.each([["a",2],["b",3]] as const)("keeps large %s inventories moving when the first batch stalls",async(account,lanes)=>{
+  const variants=Array.from({length:16},(_,i)=>variant("sku"+i,String(i)));
+  api.accounts.mockResolvedValue(accounts.filter(a=>a.channel_account_key===account));
+  api.workspace.mockResolvedValue({data:{product_key:"p1",revision_id:"r1",styles:[style("s",variants)]}});
+  api.catalog.mockResolvedValue({account:{channel_account_key:account},rows:variants.map((v,i)=>catalogRow(account,"item"+i,v.internal_sku))});
+  let release!:()=>void;
+  const waiting=new Promise<void>(resolve=>{release=resolve;});
+  api.read.mockImplementation(async(_,targets)=>{await waiting;return {rows:targets.map((t:{item_id:string})=>live(t.item_id))};});
+  renderPage();await waitFor(()=>expect(api.read).toHaveBeenCalledTimes(lanes));
+  release();
+  await waitFor(()=>expect(screen.getAllByRole("spinbutton")).toHaveLength(16));
+  expect(api.read.mock.calls.flatMap(call=>call[1])).toHaveLength(16);
 });

@@ -80,8 +80,8 @@ function displayOrder(grid:HTMLElement|null, fallback:Map<string,number>) {
   const rank=new Map<string,number>();
   if(!grid)return fallback;
   const box=grid.getBoundingClientRect();
-  const top=Math.max(0,box.top+70), bottom=Math.min(window.innerHeight,box.bottom);
-  grid.querySelectorAll<HTMLElement>(".pci-color[open] .pci-row[data-sku]").forEach((row,index)=>{
+  const top=Math.max(0,box.top+54), bottom=Math.min(window.innerHeight,box.bottom);
+  grid.querySelectorAll<HTMLElement>(".pci-lines:not([hidden]) .pci-row[data-sku]").forEach((row,index)=>{
     const rect=row.getBoundingClientRect();
     const distance=Math.max(0,top-rect.bottom,rect.top-bottom);
     rank.set(row.dataset.sku!,distance*10000+index);
@@ -129,6 +129,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   const [message, setMessage] = useState("");
   const [updatedAt, setUpdatedAt] = useState("");
   const [reload, setReload] = useState(0);
+  const [folded, setFolded] = useState(new Set<string>());
   const [query, search] = useState("");
   const [sizes, setSizes] = useState<string[]>([]);
   const stopBatch = useRef(false);
@@ -285,13 +286,16 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
               }
               targets.splice(start,waiting.length,...waiting);
             };
+            // A slow batch should not stall the rest of a large grid.
+            const lanes = paris ? (new Set(targets.map(t=>t.item_id)).size >= 5 ? 3 : 2)
+              : fallback.size > 8 ? 2 : 1;
             let cursor = 0;
             const worker = async () => {
               while (cursor < targets.length && !stopped) {
                 prioritize(cursor);
                 const offset = cursor;
                 // Keep the sizes of a Paris listing together and share its parent read.
-                cursor += offset===0 && fallback.size>3 ? 3 : 8;
+                cursor += offset===0 && fallback.size>3 ? 3 : !paris && lanes===2 ? 6 : 8;
                 if (paris) {
                   cursor = offset + 1;
                   while (cursor < targets.length && cursor - offset < 8 && targets[cursor]!.item_id === targets[offset]!.item_id) cursor++;
@@ -331,7 +335,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
                 }
               }
             };
-            await Promise.all(paris ? [worker(), worker()] : [worker()]);
+            await Promise.all(Array.from({length:lanes},worker));
           } catch (e) { errors[key] = e instanceof Error ? e.message : "店铺目录读取失败"; }
         }));
         if (stopped || id !== generation.current) return;
@@ -635,6 +639,12 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
     setMessage("已更新 "+ok+" 项，未完成 "+(jobs.length-ok)+" 项。");
     setBatch(""); select([]); setAmount("");
   };
+  const numbers = new Map<string,string>();
+  const groupKey = (style:string,color:string) => JSON.stringify([productKey,style,color]);
+  for (const entry of all) {
+    const key = groupKey(String(obj(entry.info.style).style_id),String(entry.info.color || "默认颜色"));
+    if (!numbers.has(key)) numbers.set(key,String(numbers.size+1).padStart(2,"0"));
+  }
   const groups = new Map<string, { name: string; colors: Map<string, SkuRow[]> }>();
   for (const entry of visible) {
     const style = obj(entry.info.style), key = String(style.style_id);
@@ -644,7 +654,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   }
   let imageIndex=0;
   return <main id="main" className="pci-page">
-    <header><h1>渠道库存</h1><div className="pci-toolbar"><Link to={`/products/${encodeURIComponent(productKey)}/cost`}>采购成本</Link>{updatedAt && <span>读取于 {updatedAt}</span>}<button type="button" disabled={blocked} onClick={() => refresh()}>{loading ? "读取中…" : "↻ 刷新库存"}</button></div></header>
+    <header><h1>渠道库存{numbers.size>0 && <small className="pci-total">{numbers.size} 款</small>}</h1><div className="pci-toolbar"><Link to={`/products/${encodeURIComponent(productKey)}/cost`}>采购成本</Link>{updatedAt && <span>读取于 {updatedAt}</span>}<button type="button" disabled={blocked} onClick={() => refresh()}>{loading ? "读取中…" : "↻ 刷新库存"}</button></div></header>
     <div className="pci-tools">
       <input type="search" aria-label="搜索库存" placeholder="颜色、款式、SKU" value={query} disabled={!!batch} onChange={e=>search(e.target.value)} />
       <details className="pci-sizes"><summary>{sizes.length?sizes.join(" / "):"全部尺码"}</summary>
@@ -670,27 +680,41 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
     {loading && !structure.length && <p role="status">正在读取商品规格…</p>}
     {loading && !!structure.length && !accounts.length && <p role="status">正在读取店铺…</p>}
     {!loading && accounts.length === 0 && <p>暂无可访问的 ML 或 Paris 店铺。</p>}
-    {(accounts.length > 0 || (loading && structure.length>0)) && <section ref={grid} className="pci-grid" role="region" aria-label="各店铺库存，可横向滚动" tabIndex={0} style={{ "--pci-columns": `minmax(150px,1.1fr) repeat(${accounts.length||1},minmax(170px,1fr))`, "--pci-width": `${150 + accounts.length * 180}px` } as CSSProperties}>
-      <div className="pci-head"><span>{writable&&<input type="checkbox" aria-label="选择当前筛选结果" disabled={blocked} checked={visible.length>0&&visible.length===chosen.length} onChange={()=>toggle(visible)}/>}颜色 / 尺码</span>{accounts.map(a => <div key={a.channel_account_key}><b>{a.display_name || a.channel_account_key}</b><button disabled={blocked} aria-label={"刷新 "+a.display_name} onClick={()=>refresh(a.channel_account_key)}>↻</button><small>{a.channel === "mercado_libre" ? "Mercado Libre" : "Paris"}</small></div>)}</div>
+    {(accounts.length > 0 || (loading && structure.length>0)) && <section ref={grid} className="pci-grid" role="region" aria-label="各店铺库存，可横向滚动" tabIndex={0} style={{ "--pci-columns": `86px repeat(${accounts.length||1},minmax(156px,1fr))`, "--pci-width": `calc(var(--pci-side) + ${102 + (accounts.length||1) * 168}px)` } as CSSProperties}>
+      <div className="pci-head"><span>{writable&&<input type="checkbox" aria-label="选择当前筛选结果" disabled={blocked} checked={visible.length>0&&visible.length===chosen.length} onChange={()=>toggle(visible)}/>}款式</span><span>尺码</span>{accounts.map(a => <div key={a.channel_account_key}><b>{a.display_name || a.channel_account_key}</b><button disabled={blocked} aria-label={"刷新 "+a.display_name} onClick={()=>refresh(a.channel_account_key)}>↻</button><small>{a.channel === "mercado_libre" ? "Mercado Libre" : "Paris"}</small></div>)}</div>
       {[...groups].map(([styleId, group]) => <section className="pci-style" key={styleId}><h2>{group.name}</h2>{[...group.colors].map(([color, items]) => {
         const entries = items.flatMap(i => [...i.entries.values()].flatMap(v => v));
         const channelThumb = entries.map(e => safeImageUrl(e.cell.live.thumbnail || e.cell.row.thumbnail)).find(Boolean);
         const galleryThumb = items.map(item=>thumbnail(productKey,item.info,images)).find(Boolean);
-        const eager = imageIndex++ < 2;
+        const position = imageIndex++;
+        const identity = groupKey(styleId,color);
+        const expanded = !folded.has(identity);
+        const number = numbers.get(identity);
         const thumb = galleryThumb || channelThumb;
-        return <details className="pci-color" key={color} open><summary>{writable&&<input type="checkbox" disabled={blocked} aria-label={"选择 "+color} checked={items.every(i=>chosen.includes(i))} onChange={()=>toggle(items)}/>}<span className="pci-thumb">{thumb ? <img key={thumb} src={thumb} alt="" width={56} height={56} decoding="async" loading={eager?"eager":"lazy"} fetchPriority={eager?"high":"auto"} onClick={e=>{e.preventDefault();zoom(e.currentTarget.src.replace("?rendition=thumbnail",""))}} onError={e => {
+        return <section className="pci-color" key={color}>
+          <div className="pci-label">
+            <div className="pci-index"><b>{number}</b>{writable&&<input type="checkbox" disabled={blocked} aria-label={"选择 "+color} checked={items.every(i=>chosen.includes(i))} onChange={()=>toggle(items)}/>}</div>
+            <button type="button" className="pci-thumb" aria-label={"放大 "+color+" 主图"} disabled={!thumb}
+              onClick={e=>{const img=e.currentTarget.querySelector("img"); if(img && img.naturalWidth)zoom(img.src.replace("?rendition=thumbnail",""));else if(img && thumb)img.src=thumb;}}>{thumb ? <img key={thumb} src={thumb} alt="" width={80} height={80} decoding="async" loading={position<6?"eager":"lazy"} fetchPriority={position<3?"high":"auto"} onError={e => {
             const image=e.currentTarget;
             const src=image.getAttribute("src");
             if(galleryThumb && src===galleryThumb)image.src=galleryThumb.split("?")[0]!;
             else if(channelThumb && src!==channelThumb)image.src=channelThumb;
             else {image.alt="重试";image.title="点击重新加载";image.onclick=event=>{event.preventDefault();event.stopPropagation();image.onclick=null;image.src=thumb;};}
-          }} /> : <span aria-hidden="true">◇</span>}</span><strong>{color}</strong><small>{items.length} 个尺码</small><span className="pci-chevron">⌄</span></summary>{items.map((item, index) => <div className="pci-row" data-sku={String(item.info.internal_sku)} key={String(item.info.internal_sku || index)}><strong>{writable&&<input type="checkbox" disabled={blocked||!bySku.has(String(item.info.internal_sku))} aria-label={"选择 "+color+" "+String(item.info.size)} checked={chosen.includes(item)} onChange={()=>toggle([item])}/>}{String(item.info.size || "均码")}</strong>{accounts.map(account => {
+          }} /> : <span aria-hidden="true">◇</span>}</button>
+            <button type="button" className="pci-fold" aria-expanded={expanded} onClick={()=>setFolded(previous=>{
+              const next=new Set(previous);
+              if(expanded) next.add(identity); else next.delete(identity);
+              return next;
+            })}><strong>{color}</strong><span aria-hidden="true">{expanded?"⌄":"›"}</span></button>
+          </div>
+          <div className="pci-lines" hidden={!expanded}>{items.map((item, index) => <div className="pci-row" data-sku={String(item.info.internal_sku)} key={String(item.info.internal_sku || index)}><strong>{writable&&<input type="checkbox" disabled={blocked||!bySku.has(String(item.info.internal_sku))} aria-label={"选择 "+color+" "+String(item.info.size)} checked={chosen.includes(item)} onChange={()=>toggle([item])}/>}{String(item.info.size || "均码")}</strong>{accounts.map(account => {
           const entries = item.entries.get(account.channel_account_key) || [];
           if (accountErrors[account.channel_account_key]) return <div className="pci-cell-error" key={account.channel_account_key} title={accountErrors[account.channel_account_key]}>读取失败</div>;
           return <div className="pci-cell" key={account.channel_account_key}>{entries.length === 0 ? <span className="pci-empty">{loading ? "读取中…" : "未发布"}</span> : entries.map(({ key, cell }) => {
             const disabled = !!batch || !writable || !cell.canWrite || !bySku.has(String(cell.row.internal_sku)) || item.info.status !== "active" || obj(item.info.style).status !== "active" || catalogs[account.channel_account_key] !== productKey || busyAccounts.includes(account.channel_account_key) || busyAccounts.includes(stockKey(cell)) || storedLocks.current.has(stockKey(cell)) || unresolved.includes(stockKey(cell)) || !!pending[account.channel_account_key];
             const affected = Array.isArray(cell.live.affected_item_ids) ? cell.live.affected_item_ids : [];
-            return <div className="pci-identity" key={key}>{(entries.length > 1 || Number(cell.row.units_per_sale)>1) && <small>{String(cell.row.packaging_name || (Number(cell.row.units_per_sale) > 1 ? `${cell.row.units_per_sale} 件装` : "单件"))} · {String(cell.row.external_listing_id)}</small>}
+            return <div className="pci-identity" key={key}>{(entries.length > 1 || Number(cell.row.units_per_sale)>1) && <small className="pci-listing">{String(cell.row.packaging_name || (Number(cell.row.units_per_sale) > 1 ? `${cell.row.units_per_sale} 件装` : "单件"))} · {String(cell.row.external_listing_id)}</small>}
               {cell.error==="正在刷新"&&cell.quantity!==null&&<span>{cell.quantity} · </span>}
               {cell.quantity===null&&cell.error&&!cell.error.startsWith("正在")&&<button disabled={blocked} aria-label="重试读取刊登" onClick={()=>refresh(account.channel_account_key,[String(cell.row.external_listing_id)])}>↻</button>}
               {cell.canWrite && <div className="pci-input"><input aria-label={`${color} ${String(item.info.size || "")} ${account.display_name} ${String(cell.row.external_listing_id)} 库存`} className={cell.quantity === 0 ? "is-zero" : ""} type="number" min="0" max="2147483647" step="1" value={cell.draft} disabled={disabled} onChange={e => change(key, e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void save(key); } }} />{Number(cell.row.units_per_sale)>1&&<small>套{ /^\d+$/.test(cell.draft)?" · "+Number(cell.draft)*Number(cell.row.units_per_sale)+"件":""}</small>}{cell.draft !== String(cell.quantity ?? "") && <button type="button" disabled={disabled} onClick={() => void save(key)}>保存</button>}</div>}
@@ -700,7 +724,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
               {(cell.error || cell.status) && <small className={cell.error?.startsWith("正在") ? "pci-progress" : cell.error ? "pci-cell-error" : "pci-success"} role={cell.error && !cell.error.startsWith("正在") ? "alert" : "status"}>{cell.error || cell.status}</small>}
             </div>;
           })}</div>;
-        })}</div>)}</details>;
+        })}</div>)}</div></section>;
       })}</section>)}
     </section>}
     <footer><span>{writable ? "修改后按 Enter 或保存" : "当前身份只读"}</span><span>库存按刊登销售单位填写</span></footer>
