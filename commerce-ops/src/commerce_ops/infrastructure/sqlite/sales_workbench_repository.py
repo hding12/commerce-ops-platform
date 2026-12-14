@@ -351,3 +351,45 @@ class SQLiteSalesWorkbenchRepository:
             pictures=[{"item_id":i.get("item_id"),"variation_id":i.get("variation_id"),"url":i.get("picture_url")} for i in order["item_rows"] if i.get("picture_url")]
             return {"order":order,"shipment":shipment,"pictures":pictures}
         finally: conn.close()
+
+    def performance_orders(self, accounts, listings, start, end):
+        """Read just the matching order lines in a single local snapshot."""
+        conn = self._database.connect()
+        try:
+            conn.create_function("paris_order_datetime", 1, paris_order_datetime, deterministic=True)
+            conn.execute("BEGIN")
+            result = []
+            for account in accounts:
+                key = account["channel_account_key"]
+                paris = account["channel"] == "paris"
+                fields = ("sku", "seller") if paris else ("item",)
+                ids = {l[f] for l in listings if l["account"] == key for f in fields if l[f]}
+                if not ids:
+                    continue
+                params = (key, _santiago_boundary(start.isoformat(), end=False),
+                          _santiago_boundary(end.isoformat(), end=True), json.dumps(sorted(ids)))
+                if paris:
+                    status = self._paris_category_sql(self._columns(conn, "paris_sales_suborders"))
+                    sql = f"""SELECT origin_order_number,{status},paris_order_datetime(created_at),items_json
+                         FROM paris_sales_suborders WHERE account_key=?
+                         AND julianday(paris_order_datetime(created_at))>=julianday(?)
+                         AND julianday(paris_order_datetime(created_at))<julianday(?)
+                         AND EXISTS (SELECT 1 FROM json_each(items_json) j WHERE
+                         coalesce(json_extract(j.value,'$.seller_sku'),json_extract(j.value,'$.sku'))
+                         IN (SELECT value FROM json_each(?)))"""
+                    for oid, state, moment, lines in conn.execute(sql, params):
+                        part = dict(status=state, date_created=moment, item_rows=self._paris_items(lines))
+                        result.append(dict(account_key=key, channel="paris", order_id=oid, suborders=[part]))
+                else:
+                    sql = """SELECT order_id,status,date_created,currency_id,item_rows_json
+                         FROM sales_orders WHERE account_key=? AND julianday(date_created)>=julianday(?)
+                         AND julianday(date_created)<julianday(?) AND EXISTS (
+                         SELECT 1 FROM json_each(item_rows_json) j WHERE json_extract(j.value,'$.item_id')
+                         IN (SELECT value FROM json_each(?)))"""
+                    for oid, state, moment, currency, lines in conn.execute(sql, params):
+                        result.append(dict(account_key=key, channel="mercado_libre", order_id=oid,
+                                           status=state, date_created=moment, currency_id=currency,
+                                           item_rows=json.loads(lines)))
+            return result
+        finally:
+            conn.close()

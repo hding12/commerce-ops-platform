@@ -143,6 +143,8 @@ def test_product_cost_deep_link_and_preview_alias_in_real_app(monkeypatch, tmp_p
     with _client() as client:
         headers = {X_AUTHENTICATED_USER: "viewer"}
         assert client.get("/products/test-product/cost", headers=headers).status_code == 200
+        assert client.get("/products/test-product/performance", headers=headers).status_code == 200
+        assert client.get("/products/test-product/performance").status_code in {401, 403}
         alias = client.get("/preview/react/products/test-product/cost", headers=headers, follow_redirects=False)
         assert alias.status_code == 307
         assert alias.headers["location"] == "/products/test-product/cost"

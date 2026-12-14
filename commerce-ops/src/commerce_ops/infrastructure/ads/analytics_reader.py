@@ -59,6 +59,7 @@ class MercadoAdsAnalyticsReader:
         *,
         token_provider: object,
         transport: object,
+        collect_visits: bool = False,
         max_calls: int = _MAX_CALLS,
         max_fetch_seconds: float = _MAX_SECONDS,
         today_provider: object | None = None,
@@ -75,6 +76,7 @@ class MercadoAdsAnalyticsReader:
             raise TypeError("today_provider must be callable")
         self._token_provider = token_provider
         self._transport = transport
+        self._collect_product_visits = collect_visits
         self._max_calls = max_calls
         self._max_fetch_seconds = float(max_fetch_seconds)
         self._thumbnail_cache: dict[tuple[str, str], str | None] = {}
@@ -423,6 +425,8 @@ class MercadoAdsAnalyticsReader:
                         items_complete = False
                         continue
                     seen_item_keys.add(key)
+                    if _identity(member.get("family_id")):
+                        run.setdefault("families", {})[item_id] = _identity(member["family_id"])
                     thumbnail = _image(member.get("thumbnail"))
                     if thumbnail is None:
                         thumbnail = self._thumbnail(run, item_id)
@@ -491,6 +495,12 @@ class MercadoAdsAnalyticsReader:
                         fact_metrics = fact.get("metrics") if isinstance(fact.get("metrics"), dict) else fact
                         warning_count = len(run["warnings"])
                         normalized = _metrics(fact_metrics, shares=False, warnings=run["warnings"])
+                        for field, source in (("direct","direct_items_quantity"), ("indirect","indirect_items_quantity"), ("organic","organic_items_quantity")):
+                            if source in fact_metrics:
+                                normalized[field] = _number(fact_metrics[source], integer=True)
+                        family = _identity(fact.get("family_id")) or run.get("families", {}).get(_identity(fact.get("item_id") or fact.get("id")))
+                        if family:
+                            normalized["family_id"] = family
                         if is_split_group and group_metrics_by_campaign_day.get(
                             (group_id, str(campaign_id), day.isoformat())
                         ) is None:
@@ -554,6 +564,8 @@ class MercadoAdsAnalyticsReader:
         if not groups_complete:
             run["warnings"].append("group_coverage_incomplete")
         complete = campaigns_complete and groups_complete and items_complete
+        if complete and self._collect_product_visits and start == end and end < self._today_provider():
+            self._collect_visits(run, entities, daily, start)
         currencies = {entity["currency_id"] for entity in entities
                       if entity["level"] == "campaign" and entity["currency_id"]}
         return {"metadata": {
@@ -565,6 +577,38 @@ class MercadoAdsAnalyticsReader:
                 },
                 "entities": entities, "daily": daily, "complete": complete,
                 "warnings": _warnings(run["warnings"])}
+
+    def _collect_visits(self, run, entities, daily, day):
+        """Best effort, within the existing worker's request and time budgets."""
+        ids = {e["key"]: e["id"] for e in entities if e["level"] == "item"}
+        facts = {}
+        for row in daily:
+            if row["entity_key"] in ids:
+                facts.setdefault(ids[row["entity_key"]], []).append(row["metrics"])
+        deadline = min(run["deadline"], monotonic()+60)
+        for item, metrics in facts.items():
+            if monotonic() >= deadline or run["calls"] >= self._max_calls:
+                break
+            try:
+                body = self._get_json(run, f"/items/{item}/visits/time_window",
+                                      {"last": 1, "unit": "day", "ending": (day+timedelta(days=1)).isoformat()})
+                if not isinstance(body, dict) or body.get("item_id") != item:
+                    continue
+                start = datetime.fromisoformat(body["date_from"])
+                end = datetime.fromisoformat(body["date_to"])
+                count = body.get("total_visits")
+                if (start.tzinfo is None or end.tzinfo is None or start.date() != day
+                        or end.date() != day+timedelta(days=1) or start.hour or start.minute
+                        or not 23*3600 <= (end-start).total_seconds() <= 25*3600
+                        or type(count) is not int or count < 0):
+                    continue
+                for m in metrics:
+                    m.update(visits=count, visit_start=start.isoformat(), visit_end=end.isoformat())
+            except (KeyError, ValueError, TypeError):
+                continue
+            except MercadoAdsReaderError as exc:
+                if getattr(exc,"http_status",None) not in (400,404):
+                    break
 
     def _validate_account(self, account: object) -> None:
         if getattr(getattr(account, "channel", None), "value", getattr(account, "channel", None)) != "mercado_libre":
@@ -692,6 +736,8 @@ class MercadoAdsAnalyticsReader:
             run["warnings"].append("thumbnail_identity_invalid")
             self._thumbnail_cache[cache_key] = None
             return None
+        if _identity(body.get("family_id")):
+            run.setdefault("families", {})[item_id] = _identity(body["family_id"])
         thumbnail = _image(body.get("secure_thumbnail")) or _image(body.get("thumbnail"))
         self._thumbnail_cache[cache_key] = thumbnail
         return thumbnail

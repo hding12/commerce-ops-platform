@@ -22,6 +22,7 @@ const ProductMediaPage = lazy(() => import("../features/product-media/ProductMed
 
 const ProductChannelInventoryPage = lazy(() => import("../features/channel-inventory/ProductChannelInventoryPage").then((module) => ({ default: module.ProductChannelInventoryPage })));
 const ProductCostPage = lazy(() => import("../features/product-inventory/ProductCostPage").then((module) => ({ default: module.ProductCostPage })));
+const ProductPerformancePage = lazy(() => import("../features/product-performance/ProductPerformancePage"));
 
 const ChannelCostingPage = lazy(() => import("../features/channel-costing/ChannelCostingPage").then((module) => ({ default: module.ChannelCostingPage })));
 const ChannelInventoryPage = lazy(() => import("../features/channel-inventory/ChannelInventoryPage").then((module) => ({ default: module.ChannelInventoryPage })));
@@ -169,6 +170,7 @@ export function App() {
               <Route path="detail-media" element={<ProductMediaRoute view="detail" />} />
               <Route path="inventory" element={<ProductInventoryRoute />} />
               <Route path="cost" element={<ProductCostRoute />} />
+              <Route path="performance" element={<ProductPerformancePage />} />
               <Route path="channels" element={<ProductChannelsRoute />} />
             </Route>
             <Route path="/channel" element={<ChannelOverviewPage />} />

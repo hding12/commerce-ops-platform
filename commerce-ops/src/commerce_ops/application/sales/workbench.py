@@ -89,6 +89,14 @@ class SalesWorkbenchService:
             result.append({**a,"coverage":self._coverage(a["channel_account_key"])})
         return result
 
+    def performance_orders(self, context, selected, listings, start, end):
+        # Read one local projection without per-order detail queries or remote calls.
+        keys = {a["channel_account_key"] for a in selected}
+        allowed = [a for a in self._accounts_for(context) if a["channel_account_key"] in keys]
+        if len(allowed) != len(keys):
+            raise PermissionDeniedError("Sales account access changed")
+        return self._repo.performance_orders(allowed, listings, start, end)
+
     def _coverage(self, key: str) -> dict[str, Any]:
         account=next((a for a in self._accounts.list_accounts() if a.channel_account_key==key),None)
         is_paris=account is not None and account.channel is Channel.PARIS

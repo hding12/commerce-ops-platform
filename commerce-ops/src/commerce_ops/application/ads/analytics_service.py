@@ -205,6 +205,32 @@ class AdsAnalyticsService:
             self._store.fail_run(context, run_id=run["run_id"], claim_token=run["claim_token"], finished_at=_now(self._clock), summary="refresh_validation_failed", write_gate=self._write_gate)
             raise
 
+    def product_metrics(self, context, key, items, start, end):
+        require_ads_access(context, key, grants=self._grants, action="read")
+        self._active_account(key)
+        version = self._store.latest_version(key)
+        if version is None:
+            return [], [], {}
+        rows = self._store.records(key, version, date_from=start.isoformat(), date_to=end.isoformat(), item_ids=items)
+        ads, visits, families = [], {}, {}
+        for row in rows:
+            entity = row["entity"]
+            item = entity.get("id")
+            if entity.get("level") != "item" or item not in items:
+                continue
+            m = row["metrics"]
+            base = dict(day=row["date"], account=key, item=item)
+            ads.append(dict(**base, **{k: float(n) if (n := _number(m.get(k))) is not None else None for k in
+                        ("impressions","clicks","spend","direct","indirect","organic")}))
+            if m.get("family_id"):
+                families[item] = str(m["family_id"])
+            if type(m.get("visits")) is int and m.get("visit_start") and m.get("visit_end"):
+                v = dict(**base, visits=m["visits"], start=m["visit_start"], end=m["visit_end"])
+                identity = (item, row["date"])
+                if visits.setdefault(identity, v) != v:
+                    visits[identity] = None
+        return ads, [v for v in visits.values() if v], families
+
     def report(self, context: ExecutionContext, account_key: str, date_from: str, date_to: str,
                scope_key: str = "store", version: int | None = None, view: str = "groups") -> dict[str, Any]:
         start, end = _date_range(date_from, date_to)

@@ -373,7 +373,7 @@ class SQLiteAdsAnalyticsRepository:
         finally:
             conn.close()
 
-    def records(self, account_key: str, version: int, *, date_from: str | None = None, date_to: str | None = None) -> list[dict[str, Any]]:
+    def records(self, account_key: str, version: int, *, date_from: str | None = None, date_to: str | None = None, item_ids: set[str] | None = None) -> list[dict[str, Any]]:
         conn = self._database.connect()
         try:
             clauses = ["channel_account_key=?", "dataset_version<=?"]
@@ -385,12 +385,17 @@ class SQLiteAdsAnalyticsRepository:
                 clauses.append("metric_date<=?")
                 params.append(date_to)
             where = " AND ".join(clauses)
+            params.append(account_key)
+            selected = ""
+            if item_ids is not None:
+                selected = " AND json_extract(v.entity_json,'$.id') IN (SELECT value FROM json_each(?))"
+                params.append(json.dumps(sorted(item_ids)))
             rows = conn.execute(
                 "SELECT v.entity_key,v.metric_date,v.entity_json,v.metrics_json,v.observed_at FROM ads_daily_versions v "
                 "JOIN (SELECT entity_key,metric_date,MAX(dataset_version) AS dataset_version FROM ads_daily_versions "
                 f"WHERE {where} GROUP BY entity_key,metric_date) latest "
                 "ON v.entity_key=latest.entity_key AND v.metric_date=latest.metric_date AND v.dataset_version=latest.dataset_version "
-                "WHERE v.channel_account_key=? ORDER BY v.metric_date,v.entity_key", (*params, account_key),
+                f"WHERE v.channel_account_key=?{selected} ORDER BY v.metric_date,v.entity_key", params,
             ).fetchall()
             records = []
             for row in rows:

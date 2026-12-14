@@ -1000,6 +1000,9 @@ def create_app(
     if sales_workbench is not None:
         from .api.sales_workbench import create_sales_workbench_router
         app.include_router(create_sales_workbench_router(sales_workbench))
+        if channel_services is not None and media_services is not None:
+            from .api.product_performance import performance_router
+            app.include_router(performance_router(sales_workbench, channel_services, media_services, ads_services))
     if finance_service is not None:
         from .api.finance import create_finance_router
         app.include_router(create_finance_router(finance_service))
@@ -1053,7 +1056,7 @@ _REACT_RELEASE_PATHS = (
     "/products/{productKey}/sales-packaging", "/products/{productKey}/gallery",
     "/products/{productKey}/hero", "/products/{productKey}/detail-media",
     "/products/{productKey}/media/diagnostics",
-    "/products/{productKey}/inventory", "/products/{productKey}/cost", "/products/{productKey}/channels",
+    "/products/{productKey}/inventory", "/products/{productKey}/cost", "/products/{productKey}/performance", "/products/{productKey}/channels",
     "/products/{productKey}", "/channel", "/channel/accounts/{channelAccountKey}",
     "/channel/listings/{channelAccountKey}/{listingKey}", "/channel/size-grids",
     "/channel/size-grids/new", "/channel/content", "/channel/costing",
