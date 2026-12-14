@@ -594,3 +594,77 @@ def test_incomplete_closed_peer_propagation_keeps_unknown_and_reconcile_only_rea
     e.ml.items['MLC3']['pictures']=deepcopy(e.ml.items['MLC1']['pictures'])
     assert e.service.reconcile(ctx('r2'),'product',p['plan_id'])['status']=='SUCCEEDED'
     assert len([c for c in e.ml.calls if c[0]=='PUT'])==1 and e.uploader.calls==1
+
+
+def test_usage_projection_cold_upgrade_and_write_equivalence(tmp_path, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+
+    e = setup(tmp_path)
+    p = preview(e)
+    assert e.service.usage(ctx(), 'product') == {'records': []}
+    confirm(e, p)
+    expected = e.service.usage(ctx(), 'product')
+    assert len(expected['records']) == 2
+    with closing(e.db.connect()) as c:
+        saved = c.execute('SELECT * FROM hero_usage_plans').fetchall()
+        assert len(saved) == 1
+        # Recreate the pre-upgrade schema with existing evidence and an unconfirmed plan.
+        c.execute('DROP TABLE hero_usage_plans')
+        c.execute('DELETE FROM schema_migrations WHERE version=58')
+        source = c.execute('SELECT plan_json FROM published_content_plans').fetchone()[0]
+        untouched = json.loads(source)
+        untouched.update(plan_id='unused', status='PREVIEW')
+        c.execute("INSERT INTO published_content_plans VALUES('unused','acct','PREVIEW',1,'now',?)", (json.dumps(untouched),))
+    assert e.db.migrate() == (58,)
+    assert e.db.migrate() == ()
+    with closing(e.db.connect()) as c:
+        assert c.execute('SELECT plan_json FROM published_content_plans WHERE plan_id=?',(p['plan_id'],)).fetchone()[0] == source
+        assert c.execute('SELECT * FROM hero_usage_plans').fetchall() == saved
+    connect = SQLiteDatabase.connect
+    def protected(db):
+        conn = connect(db)
+        conn.set_authorizer(lambda op, table, column, *_: sqlite3.SQLITE_DENY
+                            if op == sqlite3.SQLITE_READ and table == 'published_content_plans'
+                            else sqlite3.SQLITE_OK)
+        return conn
+    monkeypatch.setattr(SQLiteDatabase, 'connect', protected)
+    assert e.service.usage(ctx(), 'product') == expected
+    assert e.repo.hero_plans('other') == []
+    e.rows[0].external_listing_id = 'MLC99'
+    assert len(e.service.usage(ctx(), 'product')['records']) == 1
+
+
+def test_projection_failure_rolls_back_confirmation_before_channel_write(tmp_path):
+    from contextlib import closing
+    from commerce_ops.application.contracts.errors import ConfigurationError
+    e = setup(tmp_path)
+    p = preview(e)
+    with closing(e.db.connect()) as c:
+        c.execute("""CREATE TRIGGER reject_projection BEFORE INSERT ON hero_usage_plans
+                     BEGIN SELECT RAISE(ABORT, 'synthetic fault'); END""")
+    with pytest.raises(ConfigurationError):
+        confirm(e, p)
+    assert e.repo.get_plan(p['plan_id'])['status'] == 'PREVIEW'
+    assert not e.repo.hero_plans('product')
+    assert not any(call[0] == 'PUT' for call in e.ml.calls)
+    with closing(e.db.connect()) as c:
+        c.execute('DROP TRIGGER reject_projection')
+    assert confirm(e, p)['status'] == 'SUCCEEDED'
+
+
+def test_bad_legacy_plan_aborts_projection_upgrade_atomically(tmp_path):
+    from contextlib import closing
+    from commerce_ops.application.contracts.errors import ConfigurationError
+    e = setup(tmp_path)
+    with closing(e.db.connect()) as c:
+        c.execute('DROP TABLE hero_usage_plans')
+        c.execute('DELETE FROM schema_migrations WHERE version=58')
+        malformed = json.dumps({'schema':'channel.hero_update.v1','rows':[]})
+        c.execute("INSERT INTO published_content_plans VALUES('bad','acct','RUNNING',1,'now',?)", (malformed,))
+    with pytest.raises(ConfigurationError):
+        e.db.migrate()
+    assert e.db.schema_version() == 57
+    with closing(e.db.connect()) as c:
+        assert not c.execute("SELECT 1 FROM sqlite_master WHERE name='hero_usage_plans'").fetchone()
+        assert c.execute("SELECT plan_json FROM published_content_plans WHERE plan_id='bad'").fetchone()[0] == malformed

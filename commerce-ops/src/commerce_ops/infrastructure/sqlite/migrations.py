@@ -4023,6 +4023,7 @@ from .fixed_bundle_binding_batch_migration import FIXED_BUNDLE_BINDING_BATCH_MIG
 
 from .paris_sales_migration import PARIS_SALES_MIGRATION
 from .finance_migration import FINANCE_MIGRATION
+from .hero_usage_migration import HERO_USAGE_MIGRATION
 
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
@@ -4551,6 +4552,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
     )) ,
     SchemaMigration(version=56, name="create-paris-sales-projections", statements=PARIS_SALES_MIGRATION),
     SchemaMigration(version=57, name="create-manual-finance-snapshots", statements=FINANCE_MIGRATION),
+    SchemaMigration(version=58, name="project-hero-usage", statements=HERO_USAGE_MIGRATION),
 )
 
 

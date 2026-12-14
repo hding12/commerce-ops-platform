@@ -15,6 +15,8 @@ def setup(tmp_path,monkeypatch):
     db=SQLiteDatabase(data/'test.sqlite');all_m=migrations.get_migrations()
     with monkeypatch.context() as m:
         m.setattr(migrations,'get_migrations',lambda:all_m[:56]);db.migrate()
+    # Rehearse the historical finance release with its own frozen registry.
+    monkeypatch.setattr(migrations, 'get_migrations', lambda: all_m[:57])
     a=mod.SQLiteUpgradeAdapter(SimpleNamespace(db_path=str(data/'test.sqlite'),real_data_root=str(data),real_secrets_root=str(secrets)))
     return a,mod.FinanceSchemaUpgrade(a),root/'backup'
 
@@ -50,3 +52,20 @@ def test_rehearsal_failure_preserves_source_and_backup(tmp_path,monkeypatch):
     monkeypatch.setattr(a,'migrate_checked',lambda _:(_ for _ in ()).throw(InvalidStateError('synthetic failure')))
     with pytest.raises(InvalidStateError):s.run(ctx(),out,apply=True)
     assert a.version()==56 and (out/'database.sqlite').is_file()
+
+
+def test_hero_upgrade_rehearses_57_then_applies_58(tmp_path, monkeypatch):
+    with monkeypatch.context() as scoped:
+        old, _, out = setup(tmp_path, scoped)
+        old.db.migrate()
+    adapter = mod.HeroUsageUpgradeAdapter(old.paths)
+    service = mod.FinanceSchemaUpgrade(adapter)
+    assert adapter.version() == 57
+    with pytest.raises(InvalidStateError):
+        mod.FinanceSchemaUpgrade(old).run(ctx(), out)
+    report = service.run(ctx(), out)
+    assert report['restore_verified'] and adapter.version() == 57
+    report = service.run(ctx(), out.with_name('final'), apply=True)
+    assert report['applied'] and report['schema_to'] == 58 and adapter.version() == 58
+    assert adapter.mode() == 'maintenance_read_only'
+    assert SQLiteDatabase(out/'database.sqlite').schema_version() == 57
