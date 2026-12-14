@@ -62,12 +62,16 @@
  .pci-page .pci-label .pci-fold{grid-column:1/-1;min-height:30px}
  .pci-grid .pci-input input{height:38px;font-size:16px}
 }
-.pci-grid .pci-cell:has(>.pci-identity:nth-child(2)){
-  display:grid;grid-template-columns:repeat(auto-fit,minmax(min(112px,100%),1fr));gap:6px
-}
-.pci-grid .pci-identity+.pci-identity{margin:0;padding:0;border:0}
-.pci-grid .pci-cell:has(>.pci-identity:nth-child(2)) .pci-identity{align-content:center;row-gap:1px}
-.pci-grid .pci-identity>.pci-listing{flex-basis:100%;line-height:1.2;color:#51695f}
+.pci-cell{container-type:inline-size}
+.pci-grid .pci-identity:has(.pci-listing){display:grid;grid-template-columns:114px minmax(0,1fr);gap:3px 8px}
+.pci-grid .pci-identity+.pci-identity{border-top:1px solid #dce5de;margin-top:4px;padding-top:4px}
+.pci-grid .pci-identity>.pci-listing{font:12px/1.3 ui-monospace,monospace;color:#405c51}
+.pci-listing span{display:block;font:11px/1.35 system-ui;color:#64766e}
+.pci-result{display:flex;align-items:center;gap:4px 7px;flex-wrap:wrap;min-width:0;overflow-wrap:anywhere}
+.pci-result>.pci-paused{color:#5c6963;font-size:12px}
+.pci-result>button{order:1;padding:3px 6px;font-size:12px;border:1px solid #bfd1c9;border-radius:4px;color:#17684e;background:white}
+.pci-result>.pci-shared{margin:0}
+@container (max-width:205px){.pci-grid .pci-identity:has(.pci-listing){grid-template-columns:minmax(0,1fr)}}
 .pci-label{align-content:center}
 .pci-grid .pci-label:has(+.pci-lines[hidden]){grid-template-columns:30px 36px minmax(0,1fr);padding-block:3px}
 @media(max-width:800px){

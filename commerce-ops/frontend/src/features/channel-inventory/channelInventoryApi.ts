@@ -80,21 +80,33 @@ export async function channelInventoryRequest<T extends JsonRecord>(url: string,
       MAINTENANCE_READ_ONLY: "系统处于只读维护模式。", VALIDATION_ERROR: "请求数据未通过校验。",
       conflict: "渠道计划或当前库存已变化；请重新读取后核对。",
     };
-    const message = reasons[reason || ""] || messages[code || ""] || (response.status >= 500 ? (/\/(preview|confirm|reconcile)$/.test(url) ? "服务未能确认本次结果，请只读查询计划状态。" : "服务暂时无法读取库存，请重试读取。") : "请求失败，请读取当前渠道计划后再继续。");
+    const message = response.status === 429 && url.endsWith("/read") ? "读取请求过多，请稍后重试" : reasons[reason || ""] || messages[code || ""] || (response.status >= 500 ? (/\/(preview|confirm|reconcile)$/.test(url) ? "服务未能确认本次结果，请只读查询计划状态。" : "服务暂时无法读取库存，请重试读取。") : "请求失败，请读取当前渠道计划后再继续。");
     throw new ChannelInventoryError(message, { status: response.status, code, reason, unknown: /\/(preview|confirm|reconcile)$/.test(url) && (response.status >= 500 || response.ok) });
   }
   return data as T;
 }
+// Only local storage failures on read-only paths. Never replay a mutation or a 429.
+async function readWithStorageRecovery<T>(read:()=>Promise<T>, signal?:AbortSignal):Promise<T> {
+  try { return await read(); }
+  catch (error) {
+    if (!(error instanceof ChannelInventoryError) || error.status !== 500 ||
+        !["storage_failure","storage_unavailable"].includes(error.reason || "")) throw error;
+    signal?.throwIfAborted();
+    await new Promise(resolve=>setTimeout(resolve,900+Math.random()*900));
+    signal?.throwIfAborted();
+    return read();
+  }
+}
 export async function fetchChannelAccounts(signal?: AbortSignal): Promise<ChannelAccount[]> {
-  const data = await channelInventoryRequest<JsonRecord>(base, { signal });
+  const data = await readWithStorageRecovery(()=>channelInventoryRequest<JsonRecord>(base, { signal }),signal);
   return Array.isArray(data.accounts) ? data.accounts.filter((value): value is ChannelAccount => !!value && typeof value === "object" && typeof (value as JsonRecord).channel_account_key === "string") : [];
 }
 export function fetchChannelCatalog(account: string, signal?: AbortSignal, productKey?: string) {
   const query = productKey ? `?product_key=${encodeURIComponent(productKey)}` : "";
-  return channelInventoryRequest<JsonRecord>(`${accountPath(account)}/catalog${query}`, { signal });
+  return readWithStorageRecovery(()=>channelInventoryRequest<JsonRecord>(`${accountPath(account)}/catalog${query}`, { signal }),signal);
 }
 export function readChannelInventory(account: string, targets: Array<{ item_id: string; variation_id: string | null }>, key = newChannelInventoryKey(), signal?: AbortSignal) {
-  return channelInventoryRequest<JsonRecord>(`${accountPath(account)}/read`, { method: "POST", body: { targets }, key, signal });
+  return readWithStorageRecovery(()=>channelInventoryRequest<JsonRecord>(`${accountPath(account)}/read`, { method: "POST", body: { targets }, key, signal }),signal);
 }
 export function previewChannelInventory(account: string, body: { targets: Array<{ item_id: string; variation_id: string | null; quantity: number; expected_quantity: number }>; reason: string }, key: string) {
   return channelInventoryRequest<JsonRecord>(`${accountPath(account)}/preview`, { method: "POST", body, key });

@@ -235,7 +235,7 @@ describe("unavailable channel inventory reasons", () => {
     ["pending", "paused", null, "待审核，暂不可修改库存"],
     ["rejected", "paused", "Imagen inválida", "审核未通过：Imagen inválida"],
     ["rejected", "paused", null, "审核未通过：平台未提供拒审原因"],
-    ["approved", "paused", null, "刊登已停用，当前不支持修改库存"],
+    ["approved", "paused", null, "已暂停"],
     [null, "closed", null, "刊登已关闭，无法修改库存"],
     [null, "unknown", null, "渠道状态尚未确认，暂不可修改库存"],
   ])("shows %s reason instead of an unavailable quantity", async (approval, status, rejection, message) => {
@@ -392,4 +392,16 @@ it.each([["a",2],["b",3]] as const)("keeps large %s inventories moving when the 
   release();
   await waitFor(()=>expect(screen.getAllByRole("spinbutton")).toHaveLength(16));
   expect(api.read.mock.calls.flatMap(call=>call[1])).toHaveLength(16);
+});
+
+it("keeps active and paused IDs with their own controls in separate listing rows",async()=>{
+  api.accounts.mockResolvedValue([accounts[0]]);
+  api.catalog.mockResolvedValue({account:{channel_account_key:"a"},rows:[catalogRow("a","MLC123"),catalogRow("a","MLC456")]});
+  api.read.mockResolvedValue({rows:[live("MLC123",59),{...live("MLC456",10),can_write:false,listing_status:"paused"}]});
+  renderPage();
+  const active=await screen.findByRole("group",{name:"刊登 MLC123"});
+  await waitFor(()=>expect(within(active).getByRole("spinbutton")).toHaveValue(59));
+  const paused=screen.getByRole("group",{name:"刊登 MLC456"});
+  expect(within(paused).queryByRole("spinbutton")).toBeNull();
+  expect(within(paused).getByText("已暂停")).toBeInTheDocument();
 });

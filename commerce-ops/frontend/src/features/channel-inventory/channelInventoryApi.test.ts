@@ -92,3 +92,25 @@ describe("inventory read security recovery", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("temporary inventory storage failures",()=>{
+  afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();vi.useRealTimers();});
+  it("retries one read with the same key, never a confirmation",async()=>{
+    vi.useFakeTimers();
+    const busy=()=>json({error:{code:"configuration_error",details:{reason:"storage_failure"}}},500);
+    const fetch=vi.fn().mockResolvedValueOnce(busy()).mockResolvedValueOnce(json({data:{rows:[]}})).mockResolvedValueOnce(busy());
+    vi.stubGlobal("fetch",fetch);
+    const response=readChannelInventory("a",[{item_id:"MLC123",variation_id:null}],"original");
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(await response).toEqual({rows:[]});
+    expect(fetch.mock.calls[1]![1].headers.get("Idempotency-Key")).toBe("original");
+    await expect(confirmChannelPlan("a","id",1,"confirm")).rejects.toMatchObject({status:500});
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+  it("does not replay 429",async()=>{
+    const fetch=vi.fn().mockResolvedValueOnce(json({error:{}},429));
+    vi.stubGlobal("fetch",fetch);
+    await expect(readChannelInventory("a",[],"read")).rejects.toMatchObject({status:429});
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});

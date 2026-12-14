@@ -48,7 +48,9 @@ function unavailableReason(live: JsonRecord): string {
   if (approval === "pending") return "待审核，暂不可修改库存";
   const status = String(live.listing_status || "").toLowerCase();
   if (["closed", "deleted"].includes(status)) return "刊登已关闭，无法修改库存";
-  if (["paused", "disabled", "inactive"].includes(status)) return "刊登已停用，当前不支持修改库存";
+  if (live.http_status === 429) return "渠道限流，请稍后重试";
+  if (status === "paused") return "已暂停";
+  if (["disabled", "inactive"].includes(status)) return "刊登已停用，当前不支持修改库存";
   if (String(live.variant_status || "").toUpperCase() === "LOCKED") return "渠道已锁定此变体，暂不可修改库存";
   if (live.quantity === null || live.quantity === undefined) return "库存读取失败，请刷新重试";
   if (live.group_verified === false) return "渠道关联尚未核实，暂不可修改库存";
@@ -325,7 +327,9 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
                   publishCells(next);
                 } catch (error) {
                   const blocked = error instanceof ChannelInventoryError && [401, 403].includes(error.status || 0);
-                  const message = error instanceof Error ? error.message : "渠道库存读取失败；数量未知，可刷新重试";
+                  const message = error instanceof ChannelInventoryError && error.status === 500
+                    ? (["storage_failure","storage_unavailable"].includes(error.reason || "") ? "库存存储暂不可用" : "服务读取失败")
+                    : error instanceof Error ? error.message : "渠道库存读取失败";
                   for (const target of blocked ? [...chunk, ...targets.slice(cursor)] : chunk) {
                     const row = rows.find(r => targetKey(r.external_listing_id, r.external_member_id) === targetKey(target.item_id, target.variation_id));
                     if (row) next[cellKey(key, row)] = cellFrom({ ...row, channel_account_key: key }, {}, message);
@@ -714,14 +718,20 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
           return <div className="pci-cell" key={account.channel_account_key}>{entries.length === 0 ? <span className="pci-empty">{loading ? "读取中…" : "未发布"}</span> : entries.map(({ key, cell }) => {
             const disabled = !!batch || !writable || !cell.canWrite || !bySku.has(String(cell.row.internal_sku)) || item.info.status !== "active" || obj(item.info.style).status !== "active" || catalogs[account.channel_account_key] !== productKey || busyAccounts.includes(account.channel_account_key) || busyAccounts.includes(stockKey(cell)) || storedLocks.current.has(stockKey(cell)) || unresolved.includes(stockKey(cell)) || !!pending[account.channel_account_key];
             const affected = Array.isArray(cell.live.affected_item_ids) ? cell.live.affected_item_ids : [];
-            return <div className="pci-identity" key={key}>{(entries.length > 1 || Number(cell.row.units_per_sale)>1) && <small className="pci-listing">{String(cell.row.packaging_name || (Number(cell.row.units_per_sale) > 1 ? `${cell.row.units_per_sale} 件装` : "单件"))} · {String(cell.row.external_listing_id)}</small>}
+            const listing = String(cell.row.external_listing_id);
+            const pack = Number(cell.row.units_per_sale);
+            const labelled = entries.length > 1 || pack > 1;
+            return <div className="pci-identity" key={key} role={labelled?"group":undefined} aria-label={labelled?"刊登 "+listing:undefined}>
+              {labelled && <small className="pci-listing">{pack>1 && <span>{String(cell.row.packaging_name || (pack+" 件装"))}</span>}{listing}</small>}
+              <div className="pci-result">
               {cell.error==="正在刷新"&&cell.quantity!==null&&<span>{cell.quantity} · </span>}
-              {cell.quantity===null&&cell.error&&!cell.error.startsWith("正在")&&<button disabled={blocked} aria-label="重试读取刊登" onClick={()=>refresh(account.channel_account_key,[String(cell.row.external_listing_id)])}>↻</button>}
+              {cell.quantity===null&&cell.error&&!cell.error.startsWith("正在")&&<button disabled={blocked} aria-label={"重试读取刊登 "+listing} onClick={()=>refresh(account.channel_account_key,[String(cell.row.external_listing_id)])}>重试</button>}
               {cell.canWrite && <div className="pci-input"><input aria-label={`${color} ${String(item.info.size || "")} ${account.display_name} ${String(cell.row.external_listing_id)} 库存`} className={cell.quantity === 0 ? "is-zero" : ""} type="number" min="0" max="2147483647" step="1" value={cell.draft} disabled={disabled} onChange={e => change(key, e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void save(key); } }} />{Number(cell.row.units_per_sale)>1&&<small>套{ /^\d+$/.test(cell.draft)?" · "+Number(cell.draft)*Number(cell.row.units_per_sale)+"件":""}</small>}{cell.draft !== String(cell.quantity ?? "") && <button type="button" disabled={disabled} onClick={() => void save(key)}>保存</button>}</div>}
               {cell.error?.includes("请先核对原结果") && <Link to={`/channel/inventory?account=${encodeURIComponent(account.channel_account_key)}`}>查看原请求</Link>}
               {unresolved.includes(stockKey(cell)) && <button type="button" disabled={blocked} onClick={()=>retryCheck(key,cell)}>重新核对</button>}
               {affected.length > 1 && <details className="pci-shared"><summary>{affected.length} 条刊登共用库存</summary><span>{affected.join("、")}</span></details>}
-              {(cell.error || cell.status) && <small className={cell.error?.startsWith("正在") ? "pci-progress" : cell.error ? "pci-cell-error" : "pci-success"} role={cell.error && !cell.error.startsWith("正在") ? "alert" : "status"}>{cell.error || cell.status}</small>}
+              {(cell.error || cell.status) && <small className={cell.error==="已暂停" ? "pci-paused" : cell.error?.startsWith("正在") ? "pci-progress" : cell.error ? "pci-cell-error" : "pci-success"} role={cell.error && cell.error!=="已暂停" && !cell.error.startsWith("正在") ? "alert" : "status"}>{cell.error || cell.status}</small>}
+              </div>
             </div>;
           })}</div>;
         })}</div>)}</div></section>;
