@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-export function PauseInfo({manual = false}: {manual?: boolean}) {
+export function PauseInfo({manual = false, paris = false}: {manual?: boolean; paris?: boolean}) {
   const id = useId();
   const button = useRef<HTMLButtonElement>(null);
   const [point, setPoint] = useState<{left: number; top: number} | null>(null);
@@ -35,7 +35,8 @@ export function PauseInfo({manual = false}: {manual?: boolean}) {
       onFocus={show} onBlur={hide} onClick={show}>ⓘ</button>
     {point && createPortal(<div id={id} role="tooltip" className="pci-tooltip"
       style={point.top + 120 > window.innerHeight ? {left:point.left,bottom:window.innerHeight-point.top+36} : point}>
-      {manual ? "卖家已暂停销售。即使还有库存或补了货，也不会自动开售。有库存后，点「恢复销售」才能重新开售。"
+      {paris ? "Paris 已启用这条刊登。当前规格库存为 0，需要补货。其他规格的库存独立计算。"
+        : manual ? "卖家已暂停销售。即使还有库存或补了货，也不会自动开售。有库存后，点「恢复销售」才能重新开售。"
         : "库存为 0，美客多已自动暂停销售。把库存改为大于 0 的数量并保存，就会自动恢复销售。"}
     </div>, document.body)}
   </>;

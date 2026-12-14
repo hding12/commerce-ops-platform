@@ -280,7 +280,12 @@ describe("unavailable channel inventory reasons", () => {
       listing_status: status, rejection_reason: rejection,
     }))}));
     renderPage();
-    await waitFor(() => expect(screen.getAllByText(message)).toHaveLength(3));
+    if (message === "已暂停") {
+      await waitFor(() => expect(screen.getAllByText("已停用")).toHaveLength(2));
+      expect(screen.getAllByText("已暂停")).toHaveLength(1);
+    } else {
+      await waitFor(() => expect(screen.getAllByText(message)).toHaveLength(3));
+    }
     expect(screen.queryByRole("spinbutton")).not.toBeInTheDocument();
     expect(api.preview).not.toHaveBeenCalled();
   });
@@ -492,4 +497,22 @@ it.each(["resume","keep_paused"])("binds %s to its preview and confirmation",asy
   expect(await screen.findByText(action==="resume"?"已恢复销售":"库存已更新，仍暂停")).toBeInTheDocument();
   expect(api.preview.mock.calls[0]![1].paused_action).toBe(action);
   expect(api.confirm.mock.calls[0]![5]).toBe(action);
+});
+
+it("distinguishes Paris zero stock from disabled and unapproved listings", async () => {
+  api.accounts.mockResolvedValue([accounts[1]]);
+  const ids = ["empty","disabled","review","locked"];
+  api.catalog.mockResolvedValue({account:{channel_account_key:"b"},rows:ids.map(id=>catalogRow("b",id))});
+  api.read.mockResolvedValue({rows:ids.map(id=>({...live(id,0),
+    listing_status:id==="disabled"?"paused":"active",can_write:id!=="disabled",
+    approval_status:id==="review"?"pending":"approved",variant_status:id==="locked"?"LOCKED":"ENABLED"}))});
+  renderPage();
+  fireEvent.mouseEnter(await screen.findByLabelText("缺货说明"));
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Paris");
+  expect(screen.getByRole("tooltip")).not.toHaveTextContent("自动恢复");
+  fireEvent.click(screen.getByText("已停用 · 1 条"));
+  expect(screen.getByText("待审核，暂不可修改库存")).toBeVisible();
+  expect(screen.getByText(/渠道已锁定/)).toBeVisible();
+  expect(screen.getAllByRole("spinbutton")).toHaveLength(1);
+  expect(screen.getByRole("spinbutton")).toHaveValue(0);
 });

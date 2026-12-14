@@ -44,10 +44,14 @@ function readPending(actor: string, account: string): Pending | null {
   } catch { return { invalid: true, accountKey: account }; }
 }
 function soldOut(cell: Cell) {
+  if (cell.row.isParis) return cell.live.listing_status === "active" && cell.quantity === 0 && cell.canWrite;
   return cell.live.listing_status === "paused" && cell.live.pause_reason === "out_of_stock";
 }
 function sellerPaused(cell: Cell) {
   return cell.live.listing_status === "paused" && cell.live.pause_reason === "paused_by_seller";
+}
+function isPauseNotice(message?: string) {
+  return message === "已暂停" || message === "已停用";
 }
 function inactive(cell: Cell) {
   if (soldOut(cell)) return false;
@@ -66,7 +70,7 @@ function StockLinks({cell}:{cell:Cell}) {
   </details>;
 }
 
-function unavailableReason(live: JsonRecord): string {
+function unavailableReason(live: JsonRecord, paris: boolean): string {
   const approval = String(live.approval_status || "");
   if (approval === "rejected") return `审核未通过：${String(live.rejection_reason || "平台未提供拒审原因")}`;
   if (approval === "pending") return "待审核，暂不可修改库存";
@@ -75,7 +79,8 @@ function unavailableReason(live: JsonRecord): string {
   if (live.http_status === 429) return "渠道限流，请稍后重试";
   if (live.pause_reason === "paused_by_seller") return "手动暂停 · 只读";
   if (live.pause_reason === "out_of_stock") return "暂不可补货";
-  if (status === "paused") return "已暂停";
+  if (status === "paused") return paris ? "已停用" : "已暂停";
+  if (paris && live.variant_status === "DISABLED") return "变体已停用";
   if (["disabled", "inactive"].includes(status)) return "刊登已停用，当前不支持修改库存";
   if (String(live.variant_status || "").toUpperCase() === "LOCKED") return "渠道已锁定此变体，暂不可修改库存";
   if (live.quantity === null || live.quantity === undefined) return "库存读取失败，请刷新重试";
@@ -84,10 +89,14 @@ function unavailableReason(live: JsonRecord): string {
 }
 function cellFrom(row: CatalogRow, live: JsonRecord, error?: string): Cell {
   const q = typeof live.quantity === "number" && Number.isSafeInteger(live.quantity) && live.quantity >= 0 ? live.quantity : null;
-  const canWrite = q !== null && (live.pause_reason === "paused_by_seller"
+  const paris = row.isParis === true;
+  const restricted = paris && (live.listing_status !== "active" ||
+    ["pending", "rejected"].includes(String(live.approval_status)) ||
+    ["LOCKED", "DISABLED"].includes(String(live.variant_status).toUpperCase()));
+  const canWrite = !restricted && q !== null && (live.pause_reason === "paused_by_seller"
     ? live.can_manage_paused === true && live.listing_status === "paused"
     : live.can_write === true) && typeof live.stock_identity === "string" && !!live.stock_identity && typeof live.fingerprint === "string" && !!live.fingerprint && ["active", "paused"].includes(String(live.listing_status)) && live.group_verified === true;
-  return { row, live, quantity: q, draft: q === null ? "" : String(q), canWrite, error: error || (canWrite ? undefined : unavailableReason(live)) };
+  return { row, live, quantity: q, draft: q === null ? "" : String(q), canWrite, error: error || (canWrite ? undefined : unavailableReason(live, paris)) };
 }
 
 // Display hints only. Never persist a fingerprint, write capability or draft.
@@ -387,7 +396,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
                     if (matching.length !== 1) continue;
                     const row = matching[0]!;
                     next[cellKey(key, row)] = live.length === 1
-                      ? cellFrom({ ...row, channel_account_key: key }, live[0]!)
+                      ? cellFrom({ ...row, channel_account_key: key, isParis: paris }, live[0]!)
                       : cellFrom({ ...row, channel_account_key: key }, {}, "渠道未返回该库存项；数量未知，可刷新重试");
                   }
                   if (!stopped && allowHints && epoch === recentEpoch) {
@@ -716,7 +725,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
   const match=(r:SkuRow,f:string)=> {
     const list=itemsFor(r);
     if(f==="缺货")return list.some(c=>soldOut(c)||(!inactive(c)&&c.quantity===0&&c.canWrite));
-    if(f==="异常")return Object.keys(accountErrors).length>0||list.some(c=>c.error&&c.error!=="已暂停"&&!c.error.startsWith("正在"));
+    if(f==="异常")return Object.keys(accountErrors).length>0||list.some(c=>c.error&&!isPauseNotice(c.error)&&!c.error.startsWith("正在"));
     if(f==="已修改")return list.some(c=>c.canWrite&&c.draft!==String(c.quantity));
     return true;
   };
@@ -824,7 +833,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
           const entries = linked.filter(({cell})=>!["closed","deleted"].includes(String(cell.live.listing_status)) || unresolved.includes(stockKey(cell)));
           if (accountErrors[account.channel_account_key]) return <div className="pci-cell-error" key={account.channel_account_key} title={accountErrors[account.channel_account_key]}>读取失败</div>;
           const foldedEntries = entries.filter(({cell}) => inactive(cell) && !unresolved.includes(stockKey(cell))
-            && !(filter==="异常" && cell.error && cell.error!=="已暂停")
+            && !(filter==="异常" && cell.error && !isPauseNotice(cell.error))
             && !(filter==="已修改" && cell.canWrite && cell.draft!==String(cell.quantity)));
           const shown = entries.filter(entry => !foldedEntries.includes(entry));
           const renderListing = ({key,cell}:{key:string;cell:Cell}) => {
@@ -843,7 +852,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
               {cell.canWrite && <div className="pci-input"><input aria-label={`${color} ${String(item.info.size || "")} ${account.display_name} ${String(cell.row.external_listing_id)} 库存`} className={cell.quantity === 0 ? "is-zero" : ""} type="number" min="0" max="2147483647" step="1" value={cell.draft} disabled={disabled} onChange={e => change(key, e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void save(key); } }} />{Number(cell.row.units_per_sale)>1&&<small>套{ /^\d+$/.test(cell.draft)?" · "+Number(cell.draft)*Number(cell.row.units_per_sale)+"件":""}</small>}{cell.draft !== String(cell.quantity ?? "") && <button type="button" disabled={disabled} onClick={() => void save(key)}>{manualPause?"只改库存":"保存"}</button>}</div>}
               {cell.error?.includes("请先核对原结果") && <Link to={`/channel/inventory?account=${encodeURIComponent(account.channel_account_key)}`}>查看原请求</Link>}
               {unresolved.includes(stockKey(cell)) && <button type="button" disabled={blocked} onClick={()=>retryCheck(key,cell)}>重新核对</button>}
-              {soldOut(cell) && <span className="pci-restock">缺货<PauseInfo/></span>}
+              {soldOut(cell) && <span className="pci-restock">缺货<PauseInfo paris={cell.row.isParis === true}/></span>}
               {manualPause && !onlyManual && <PauseInfo manual/>}
               {cell.canWrite && manualPause && <>
                 <small className="pci-paused">{dirty || !cell.quantity ? "补货后仍暂停" : onlyManual ? "" : "手动暂停"}</small>
@@ -852,7 +861,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
               </>}
               {cell.canWrite && inactive(cell) && !manualPause && <small className="pci-paused">已暂停</small>}
               <StockLinks cell={cell}/>
-              {(cell.error || cell.status) && <small className={cell.error==="已暂停" ? "pci-paused" : cell.error?.startsWith("正在") ? "pci-progress" : cell.error ? "pci-cell-error" : "pci-success"} role={cell.error && cell.error!=="已暂停" && !cell.error.startsWith("正在") ? "alert" : "status"}>{cell.error || cell.status}</small>}
+              {(cell.error || cell.status) && <small className={isPauseNotice(cell.error) ? "pci-paused" : cell.error?.startsWith("正在") ? "pci-progress" : cell.error ? "pci-cell-error" : "pci-success"} role={cell.error && !isPauseNotice(cell.error) && !cell.error.startsWith("正在") ? "alert" : "status"}>{cell.error || cell.status}</small>}
               </div>
             </div>;
           };
@@ -862,7 +871,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
             {!entries.length && <span className="pci-empty">{loading ? "读取中…" : linked.length ? "无在售刊登" : "未发布"}</span>}
             {shown.map(renderListing)}
             {!!foldedEntries.length && <div className="pci-folded-stock"><details className="pci-inactive">
-              <summary><span>{onlyManual ? "手动暂停" : onlyPaused ? "已暂停" : "非在售"} · {foldedEntries.length} 条</span>
+              <summary><span>{onlyManual ? "手动暂停" : onlyPaused ? (foldedEntries[0]?.cell.row.isParis ? "已停用" : "已暂停") : "非在售"} · {foldedEntries.length} 条</span>
                 {foldedEntries.length === 1 && <span className="pci-folded-id">{String(foldedEntries[0]!.cell.row.external_listing_id)}</span>}
               </summary>
               {foldedEntries.map(renderListing)}
