@@ -40,7 +40,7 @@ export function usedHashes(workspace: Workspace, versions: HeroVersion[]): Set<s
 export function chooseHero(versions: HeroVersion[]): string | null {
   const compare = (a: HeroVersion, b: HeroVersion) => Date.parse(b.updated_at || b.created_at) - Date.parse(a.updated_at || a.created_at);
   return versions.filter((item) => item.status === "ready").sort(compare)[0]?.hero_version_id
-    ?? versions.slice().sort(compare)[0]?.hero_version_id ?? null;
+    ?? versions.filter(item=>item.status !== "archived").sort(compare)[0]?.hero_version_id ?? null;
 }
 export function validateHeroName(value: string): string | null {
   return /^[\p{L}\p{Nd}_-]{1,60}$/u.test(value) ? null : "名称须为 1–60 个字母、数字、短横线或下划线，不能包含空格。";

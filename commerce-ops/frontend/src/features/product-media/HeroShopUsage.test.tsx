@@ -47,3 +47,17 @@ it("shows a derivative replacement separately without claiming verified live ima
  expect(index.listings[0]?.frozen_hero_version_refs).toEqual(["h1"]);
  expect(parseProductChannelIndex({data:{...payload.data,listings:[{...changed,media_replacements:[{hero_version_id:42}]}]}},"p")).toBeNull();
 });
+
+it("distinguishes a frozen publication from a verified shop and a later unresolved switch",()=>{
+ const index=parseProductChannelIndex({data:{...payload.data,listings:[payload.data.listings[0]]}},"p")!;
+ const record={account_key:"a",listing_key:"1",hero_version_id:"h1",status:"SUCCEEDED" as const,verified_at:"2026-12-01T12:00:00Z",confirmed_at:"2026-12-01T11:00:00Z",plan_id:"p1"};
+ const view=()=> <MemoryRouter><HeroShopUsage heroId="h1" usage={{productKey:"p",index,retry:vi.fn()}}/></MemoryRouter>;
+ const {rerender}=render(view());
+ expect(screen.getByText(/仅有发布记录/)).toBeVisible();
+ index.hero_updates=[record];rerender(view());
+ expect(screen.getByText(/已核验使用/)).toBeVisible();
+ index.hero_updates.push({...record,plan_id:"p2",hero_version_id:"h2",status:"UNKNOWN",verified_at:null,confirmed_at:"2026-12-02T12:00:00Z"});
+ rerender(view());
+ expect(screen.queryByText(/已核验使用/)).toBeNull();
+ expect(screen.getByText("待核对的关联 · 1")).toBeVisible();
+});

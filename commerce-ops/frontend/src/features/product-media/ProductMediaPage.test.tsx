@@ -665,3 +665,59 @@ describe("hero browsing continuity", () => {
     expect(screen.getByText("rojo · S")).toBeInTheDocument();
   });
 });
+
+it("keeps archived versions out of daily work even after viewing history", async () => {
+  identity();
+  const archived = {...heroReady, hero_version_id:"old", status:"archived", version_name:"去年主图"};
+  vi.stubGlobal("fetch", fixtureFetch({heroes:()=>[archived,heroDraft]}));
+  const first=renderMediaPage("hero");
+  expect(await screen.findByRole("button",{name:/Draft primavera/})).toHaveAttribute("aria-pressed","true");
+  expect(screen.queryByText("去年主图")).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:/已归档.*1/}));
+  expect(screen.getByText("已归档（只读）")).toBeVisible();
+  expect(screen.queryByText("定稿主图")).toBeNull();
+  first.unmount();
+  renderMediaPage("hero");
+  expect(await screen.findByRole("button",{name:/Draft primavera/})).toHaveAttribute("aria-pressed","true");
+  expect(screen.queryByText("去年主图")).toBeNull();
+});
+it("shows each colour once across cumulative editions, separates new and reused photos and opens the correct draft", async () => {
+  identity();
+  const next = { ...heroReady, hero_version_id: "expanded", version_name: "Ampliada", updated_at: "2026-11-20T00:00:00Z",
+    bindings: [...heroReady.bindings, {variant_id:"v2",sha256:b}] };
+  let cloned = false;
+  const fetchMock = fixtureFetch({
+    heroes: () => [next, {...heroReady,status:"archived",hero_version_id:"past",version_name:"Oculta"}, heroReady,
+      ...(cloned ? [{...next,status:"draft",hero_version_id:"copy",version_name:"Copia"}] : [])],
+    hero: (init) => {
+      const body = JSON.parse(String(init.body));
+      expect(body).toMatchObject({action:"clone_draft",source_version_id:"expanded"});
+      cloned = true;
+      return response({product_key:"p-media",action:"clone_draft",status:"applied",hero_version_id:"copy",mutation_id:"done",replayed:false});
+    },
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const {router} = renderMediaPage("hero");
+  const sheet = await screen.findByRole("region",{name:"款式主图"});
+  expect(within(sheet).getAllByRole("button",{name:/查看主图/})).toHaveLength(2);
+  expect(screen.queryByText("Oculta")).toBeNull();
+  fireEvent.click(within(sheet).getByRole("button",{name:/第 2 批/}));
+  expect(within(sheet).getAllByRole("button",{name:/查看主图/})).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button",{name:/版本管理/}));
+  expect(screen.getByText("新增 1 · 沿用 1")).toBeVisible();
+  fireEvent.click(screen.getByRole("button",{name:/款式总览/}));
+  fireEvent.change(screen.getByRole("searchbox"),{target:{value:"sku-2"}});
+  fireEvent.click(screen.getByRole("button",{name:/查看主图.*rojo/}));
+  const detail = screen.getByRole("dialog");
+  expect(detail).toHaveTextContent("SKU-2");
+  expect(fetchMock.mock.calls.every(([,init])=>init?.method!=="POST")).toBe(true);
+  fireEvent.click(within(detail).getByRole("button",{name:"复制为草稿并改图"}));
+  await waitFor(()=>expect(router.state.location.search).toContain("hero_version_id=copy"));
+  expect(router.state.location.search).toContain("variant_id=v2");
+  await screen.findByText("显示全部款式");
+  expect(document.querySelectorAll(".pm-binding-row")).toHaveLength(1);
+  expect(screen.getByText("显示全部款式")).toBeVisible();
+  fireEvent.click(screen.getByText("显示全部款式"));
+  expect(document.querySelectorAll(".pm-binding-row")).toHaveLength(2);
+  expect(fetchMock.mock.calls.filter(([,init])=>init?.method==="POST")).toHaveLength(1);
+});
