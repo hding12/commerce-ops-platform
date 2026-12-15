@@ -297,3 +297,35 @@ def test_catalog_deduplicates_exact_external_identity_and_rejects_mapping_confli
     with pytest.raises(InvalidArgumentError) as error:
         service.catalog(ExecutionContext("editor", Source.WEB), "a")
     assert error.value.details["reason"] == "listing_mapping_conflict"
+
+
+def test_merged_catalog_reads_only_current_account_and_effective_members():
+    for channel, version_field in (("mercado_libre", "batch_binding_version_id"),
+                                   ("paris", "binding_version_id")):
+        old = _listing("old", "a", _member())
+        old.members += (_member("sibling", sku="other"),)
+        native = _listing("new", "a", _member("native"), external="new-id")
+        native.product_key = "merged"
+        service, _ = _service(listings={"a": [old, native]})
+        query = service._query
+        query.accounts_by_key["a"].channel.value = channel
+        query.effective_listing_bindings = lambda ctx, product: [
+            dict(channel_account_key=account, origin_product_key=origin, target_product_key="merged",
+                 listing_key="old", member_key="m1", binding_version_id="v1", target_internal_sku="merged-sku")
+            for account, origin in (("a", "p1"), ("b", "foreign"))
+        ] if product == "merged" else []
+        calls = []
+
+        def scoped(ctx, account, product):
+            calls.append((account, product))
+            return [row for row in query.listings[account] if row.product_key == product]
+
+        query.list_listings_for_account_product = scoped
+        service._packaging = SimpleNamespace(get_confirmed_member_packaging=lambda account, listing, member:
+            dict(product_key="merged", internal_sku="merged-sku", units_per_sale=1,
+                 **{version_field: "v1"}) if member == "m1" else None)
+        ctx = ExecutionContext("editor", Source.WEB)
+        rows = service.catalog(ctx, "a", product_key="merged")["rows"]
+        assert sorted(row["internal_sku"] for row in rows) == ["merged-sku", "sku1"]
+        assert sorted(calls) == [("a", "merged"), ("a", "p1")]
+        assert [row["member_key"] for row in service.catalog(ctx, "a", product_key="p1")["rows"]] == ["sibling"]
