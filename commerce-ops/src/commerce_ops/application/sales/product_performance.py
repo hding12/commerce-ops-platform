@@ -128,7 +128,7 @@ def _sales(orders, listings, start, end, warnings, traffic):
                 if not paris and (line.get("currency_id") or order.get("currency_id")) != "CLP":
                     price = None
                 identity = {k:v for k,v in matches[0].items() if not k.startswith("visit_")}
-                yield dict(**identity, state=status, _oid=str(order["order_id"]), day=day.isoformat(), orders=[] if cancelled else [token],
+                yield dict(**identity, _sub=part.get("sub"), _line=line.get("item_id"), _sku=line.get("product_sku"), state=status, _oid=str(order["order_id"]), day=day.isoformat(), orders=[] if cancelled else [token],
                            cancelled=int(cancelled), units=0 if cancelled else quantity,
                            revenue=0 if cancelled else _amount(price, quantity))
 
@@ -302,6 +302,13 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
             warnings.add(f"ML 广告 {span} {reason}，未按零值计算。")
     rows = list(_sales(orders, listings, start, end, warnings, traffic))
     for account in selected:
+        if account["channel"] == "paris" and hasattr(sales,"feedback_snapshots"):
+            key = account["channel_account_key"]
+            snap = sales.feedback_snapshots(ctx,key,["returns"]).get("returns")
+            if snap and not snap["failed"] and snap["observed"] and now - datetime.fromisoformat(snap["observed"]) < timedelta(hours=2):
+                attach_paris_returns(rows,key,snap["data"])
+            elif any(r["account"]==key and r["units"] for r in rows):
+                warnings.add(f"{key} 退货数据未同步或已过期，未按零值计算。")
         if account["channel"] == "mercado_libre" and hasattr(sales, "performance_returns"):
             key = account["channel_account_key"]
             cases, complete = sales.performance_returns(ctx, key, {r["_oid"] for r in rows if r["account"] == key})
@@ -309,20 +316,61 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
     updates = _insights(ctx, product, listings, rows, hero, finance, warnings, versions)
     for collection in (listings,rows):
         for entry in collection:
-            for field in ("link","_oid","seller","variation","official_sku"):
+            for field in ("link","_oid","_sub","_line","_sku","seller","variation","official_sku"):
                 entry.pop(field,None)
     return dict(listings=listings,rows=rows,ads=ads,traffic=traffic,samples=samples,
                 updates=updates,warnings=sorted(warnings))
 
 
-def product_reviews(ctx, product, *, sales, channels, media, external, account=None, item=None, offset=0):
+def attach_paris_returns(rows,key,items):
+    groups = defaultdict(list)
+    for row in rows:
+        if row["account"] == key and row["platform"] == "paris" and row["units"]:
+            row["returned"] = 0 if row["_sub"] and row["_line"] else None
+            groups[row["_sub"]].append(row)
+    for item in items:
+        if not item["arrival"]:
+            continue
+        group = groups.get(item["sub"], [])
+        exact = [r for r in group if r["_line"] == item["item"]]
+        candidates = [r for r in group if (item["sku"] and item["sku"] == r["_sku"])
+                      or (item["seller_sku"] and item["seller_sku"] in (r["sku"],r["seller"]))]
+        if len(exact) != 1:
+            for row in candidates or group:
+                row["returned"] = None
+            continue
+        row = exact[0]
+        if ((row["_sku"] and item["sku"] and row["_sku"] != item["sku"]) or
+            (row["seller"] and item["seller_sku"] and row["seller"] != item["seller_sku"])):
+            row["returned"] = None
+        elif row["returned"] is not None:
+            row["returned"] = 1
+
+
+def product_reviews(ctx, product, *, sales, channels, media, external):
     if ctx.actor.startswith("machine:") or ctx.source != Source.WEB:
         raise PermissionDeniedError("Interactive access required")
     accounts = {a["channel_account_key"]: a for a in sales.accounts(ctx) if a["channel"] == "mercado_libre"}
     listings = _catalog(ctx, product, channels, media, external, accounts)
-    targets = sorted({(l["account"], l["item"]) for l in listings if l["platform"] == "ml"})
-    if account is None and item is None:
-        return {"targets": [dict(account=k, item=i) for k,i in targets]}
-    if (account, item) not in targets:
-        raise PermissionDeniedError("Listing outside product")
-    return sales.review_page(ctx, account, item, offset)
+    groups = defaultdict(set)
+    for listing in listings:
+        if listing["platform"]=="ml" and listing["account"] in accounts:
+            groups[listing["account"]].add(listing["item"])
+    reviews, dates = {}, []
+    missing = partial = total = 0
+    for key,items in groups.items():
+        total += len(items)
+        snapshots = sales.feedback_snapshots(ctx,key,items)
+        for item in sorted(items):
+            snap = snapshots.get(item)
+            if not snap or not snap["observed"]:
+                missing += 1
+                continue
+            dates.append(snap["observed"])
+            data = snap["data"]
+            partial += int(snap["failed"] or data["incomplete"])
+            for row in data["reviews"]:
+                if row["id"] not in reviews or reviews[row["id"]][0] < snap["observed"]:
+                    reviews[row["id"]] = (snap["observed"],row)
+    return dict(total=total, missing=missing, partial=partial, oldest=min(dates,default=None),
+                reviews=[r for _,r in reviews.values()])

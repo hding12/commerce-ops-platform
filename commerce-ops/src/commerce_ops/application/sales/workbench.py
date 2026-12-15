@@ -13,8 +13,9 @@ from commerce_ops.application.contracts.errors import InvalidArgumentError, Inva
 
 class SalesWorkbenchService:
     def __init__(self, *, accounts: object, sales_service: object, repository: object,
-                 paris_label_reader: object | None = None, clock: Callable[[], datetime] = utc_now) -> None:
+                 paris_label_reader: object | None = None, feedback=None, clock: Callable[[], datetime] = utc_now) -> None:
         self._accounts, self._sales, self._repo, self._clock = accounts, sales_service, repository, clock
+        self.feedback = feedback
         self._paris_label_reader = paris_label_reader
 
     def paris_labels(self, context: ExecutionContext, account_key: str, suborder_numbers: list[str]) -> bytes:
@@ -101,16 +102,12 @@ class SalesWorkbenchService:
         cases, complete = self._repo.performance_returns(key, order_ids)
         return cases, complete and state.get("status") == "complete"
 
-    def review_page(self, context, key, item, offset):
-        if context.source.value != "web" or context.actor.startswith("machine:"):
+    def feedback_snapshots(self, context, key, resources):
+        if context.source.value not in ("web","cli") or context.actor.startswith("machine:"):
             raise PermissionDeniedError("Interactive access required")
-        account = self._sales._require_account(context, key, "read")
-        try:
-            return self._sales._gateway.fetch_reviews(account, item, offset)
-        except (PermissionDeniedError, InvalidArgumentError):
-            raise
-        except Exception:
-            raise InvalidStateError("无法读取此刊登的评价") from None
+        if not self._accounts_for(context, account_key=key):
+            raise PermissionDeniedError("Sales account access changed")
+        return self.feedback.read(key,resources) if self.feedback else {}
 
     def performance_orders(self, context, selected, listings, start, end):
         # Read one local projection without per-order detail queries or remote calls.

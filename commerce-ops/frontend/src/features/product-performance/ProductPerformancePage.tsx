@@ -94,8 +94,8 @@ function Report({data,dates,productKey,page,setPage}:{data:Data;dates:string[];p
     {!active.length?<p role="status">所选日期不含共同在售时间，请调整范围。</p>:<>
     <div className="pp-numbers">{main.map(k=><div key={k}><span>{k==="ctr"?"ML 广告点击率":k==="conversion"?(stats.trafficCount<stats.mlCount?"ML 样本销售转化率":"ML 销售转化率"):titles[k]}</span>
       <b>{fmt(k,stats[k])}</b></div>)}</div>
-    <div className="pp-tip">{ml?<><b>ML 已退回率 {stats.mlSold&&stats.returned!=null?(100*stats.returned/stats.mlSold).toFixed(2)+"%":"—"}</b>
-      {" · "}{stats.returned==null?"售后记录不完整":(stats.returned+" 件已退回")} / {stats.mlSold} 件售出 · 按下单日统计，仅计已签收退货</>:"Paris 暂无退货数据"}</div>
+    <div className="pp-tip"><b>已退回率 {stats.units&&stats.returned!=null?(100*stats.returned/stats.units).toFixed(2)+"%":"—"}</b>
+      {" · "}{stats.returned==null?"售后记录不完整":(stats.returned+" 件已退回")} / {stats.units} 件售出 · 按下单日统计，ML 计签收，Paris 计到仓</div>
     {ml&&page!==2&&<p className="pp-tip">ML 访问覆盖 {stats.trafficCount} / {stats.mlCount} 条刊登{stats.visits!==null&&stats.visits>0&&stats.mlOrders!==null?` · ${stats.mlOrders} 单 ÷ ${fmt("visits",stats.visits)} 次访问 = ${fmt("conversion",stats.conversion)}`:stats.visits===0?" · 无访问，无法计算转化率":stats.visits===null?" · 暂无完整访问记录或无法按规格拆分":" · 订单覆盖不完整"}{stats.trafficCount<stats.mlCount&&"。仅统计访问记录完整的刊登，销售总计保留全部成交。"}</p>}
     {rows.some(l=>l.platform==="paris")&&page!==2&&<p className="pp-tip">Paris 尚未接入访问量，仅展示成交和履约数据。</p>}
     {exclude&&<p className="pp-tip">已剔除 {leader?.name} · 销量 {all.units} → {stats.units} 件{ml&&" · ML 销售转化率 "+fmt("conversion",all.conversion)+" → "+fmt("conversion",stats.conversion)}</p>}

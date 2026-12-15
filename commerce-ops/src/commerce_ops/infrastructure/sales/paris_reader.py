@@ -144,6 +144,46 @@ class ParisSalesReader:
             raise ParisSalesReaderError("invalid_label_response") from None
         return archive
 
+    def fetch_returns(self, account, deadline):
+        """Paris OpenAPI 1.0.11 ReturnItemDto.arrivalDate = arrival at warehouse."""
+        from time import monotonic
+        from datetime import datetime
+        seller = self._seller(account)
+        if not isinstance(seller,str) or not _SELLER.fullmatch(seller):
+            raise ParisSalesReaderError("invalid_seller")
+        seen, rows, total = set(), [], None
+        for _ in range(100):
+            if monotonic() >= deadline:
+                raise ParisSalesReaderError("sync_budget_exhausted")
+            params = {"sellerId":seller, "limit":50, "offset":len(seen), "orderByCreationDate":"ASC"}
+            page = self._request_json(account, _ROOT+"/v2/returns?"+urlencode(params))
+            count, batch = page["count"], page["data"]
+            if type(count) is not int or count < 0 or not isinstance(batch,list) or total not in (None,count):
+                raise ParisSalesReaderError("invalid_returns")
+            total = count
+            for record in batch:
+                rid = _id(record.get("returnNumber"))
+                sub = _id(record.get("subOrderNumber"))
+                if not rid or rid in seen or not sub or not record.get("items"):
+                    raise ParisSalesReaderError("invalid_returns")
+                seen.add(rid)
+                for item in record["items"]:
+                    if item.get("sellerId") != seller or _id(item.get("subOrderNumber")) != sub:
+                        raise ParisSalesReaderError("seller_or_suborder_mismatch")
+                    item_id = _id(item.get("id"))
+                    arrival = item.get("arrivalDate")
+                    if not item_id or "arrivalDate" not in item:
+                        raise ParisSalesReaderError("missing_return_evidence")
+                    if arrival is not None:
+                        datetime.fromisoformat(arrival)
+                    rows.append(dict(sub=sub, item=item_id, sku=_id(item.get("sku")),
+                                     seller_sku=_id(item.get("skuSeller")), arrival=arrival))
+            if len(seen)==total:
+                return rows
+            if not batch or len(seen)>total:
+                break
+        raise ParisSalesReaderError("incomplete_returns")
+
     def fetch_suborders(self, account: object, *, offset: int = 0, limit: int = 50,
                         updated_since: str | None = None, updated_until: str | None = None) -> dict[str, Any]:
         account_key = getattr(account, "channel_account_key", None)

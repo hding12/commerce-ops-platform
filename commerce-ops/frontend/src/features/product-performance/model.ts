@@ -93,8 +93,8 @@ export function summarize(data:Data, scope:Listing[], dates:string[], cohort?:Se
   const missingDay=dates.length===1&&scope.every(l=>(l.started&&l.started>dates[0]!)||(l.since&&l.since>dates[0]!));
   const paris=(state:string)=>total(sales.filter(r=>r.platform==="paris"&&r.state===state),r=>r.units);
   return {trafficCount:eligible.size,mlCount:active.size,
-    mlSold:total(sales.filter(r=>r.platform==="ml"),r=>r.units)!,
-    returned:total(sales.filter(r=>r.platform==="ml"&&r.units>0),r=>r.returned??null),
+
+    returned:total(sales.filter(r=>r.units>0),r=>r.returned??null),
     parisUnits:total(parisSales,r=>r.units),parisOrders:distinct(parisSales),parisRevenue:total(parisSales,r=>r.revenue),
     pending:paris("needs_action"),transit:paris("in_transit"),delivered:paris("completed"),revenue,units,orders:distinct(sales),cancelled:total(sales,r=>r.cancelled),
     visits,mlOrders,conversion:ratio(mlOrders,visits),impressions,clicks,ctr:ratio(clicks,impressions),

@@ -223,15 +223,15 @@ def test_product_visits_route_derives_scope_and_requires_web_admin(monkeypatch):
     app = create_app(resolve_user_role=FixedUserAccessResolver({"admin":Role.ADMIN,"editor":Role.EDITOR}),
         csrf_secret= _SECRET,trusted_proxy_hosts=set(_TRUSTED),allowed_hosts=set(_ALLOWED),
         channel_services=_valid_bundle(_Composer()),media_services=media,
-        sales_workbench=SimpleNamespace(accounts=lambda ctx:[],query=noop,order_detail=noop,review_page=lambda *args: {"reviews":[]}),
+        sales_workbench=SimpleNamespace(accounts=lambda ctx:[dict(channel_account_key="demo",channel="mercado_libre",coverage={"last_success_at":"2026-11-01"})],query=noop,order_detail=noop,feedback_snapshots=lambda *args:{}),
         ads_services=SimpleNamespace(accounts=noop,report=noop,export_csv=noop,
                                      analytics=SimpleNamespace(enqueue_products=enqueue)))
     url="/api/v1/products/test-product/performance/visits"
     with _client(app,"editor") as client:
         reviews="/api/v1/products/test-product/reviews"
-        assert client.get(reviews).json()["data"]["targets"]==[{"account":"demo","item":"MLC1"}]
-        assert client.get(reviews+"?account=demo&item=MLC1").status_code==200
-        assert client.get(reviews+"?account=other&item=MLC1").status_code==403
+        assert client.get(reviews).json()["data"]["missing"]==1
+        assert client.get(reviews+"?account=demo&item=MLC1").status_code==400
+        assert client.get(reviews+"?account=other&item=MLC1").status_code==400
         r=client.post(url,headers=write_headers(app,"editor"),json={})
         assert r.status_code==403,r.text
     with _client(app,"admin") as client:

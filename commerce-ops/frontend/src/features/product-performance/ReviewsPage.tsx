@@ -3,9 +3,9 @@ import {useParams} from "react-router-dom";
 import {apiRequest} from "../../shared/api/client";
 import "./reviews.css";
 
-type Target={account:string;item:string};
+
 type Review={id:string;stars:number;date:string;title:string;content:string;catalog:boolean};
-type Page={reviews:Review[];next_offset:number|null;incomplete:boolean;catalog:boolean};
+type Snapshot={reviews:Review[];total:number;missing:number;partial:number;oldest:string|null};
 const colors=["#12665b","#53a495","#e3b656","#dc8142","#bb4845"];
 const dateFormat=new Intl.DateTimeFormat("sv-SE",{timeZone:"America/Santiago"});
 export default function ReviewsPage(){
@@ -22,37 +22,18 @@ function Reviews({product}:{product:string}){
   useEffect(()=>{
     const controller=new AbortController(),signal=controller.signal;
     const url="/api/v1/products/"+encodeURIComponent(product)+"/reviews";
-    const found=new Map<string,Review>();
     async function collect(){
-      setBusy(true);show([]);report("正在读取刊登…");
-      const {data:{targets}}=await apiRequest<{data:{targets:Target[]}}>(url,{signal});
-      let done=0,partial=0;
-      const queue=[...targets];
-      async function worker(){
-        while(queue.length&&!signal.aborted){
-          const target=queue.shift()!;
-          let offset:number|null=0,missing=false;
-          try{
-            while(offset!==null&&!signal.aborted){
-              const params=new URLSearchParams({...target,offset:String(offset)});
-              const page:Page=(await apiRequest<{data:Page}>(url+"?"+params,{signal})).data;
-              if(signal.aborted)return;
-              for(const r of page.reviews)found.set(r.id,{...r,catalog:page.catalog});
-              missing ||= page.incomplete;
-              if(page.next_offset!==null&&page.next_offset<=offset)throw Error();
-              offset=page.next_offset;
-              show([...found.values()].sort((a,b)=>Date.parse(b.date)-Date.parse(a.date)));
-            }
-          }catch{missing=true;}
-          if(signal.aborted)return;
-          if(missing)partial++;
-          report("已核对 "+(++done)+" / "+targets.length+" 条刊登");
-        }
-      }
-      await Promise.all([worker(),worker()]);
-      if(!signal.aborted)report(!targets.length?"未关联 ML 刊登":partial?partial+" 条刊登未能完整读取，仅统计已获取的公开评价":"已核对 "+done+" 条刊登");
+      setBusy(true);report("正在读取本地评价…");
+      const {data}=await apiRequest<{data:Snapshot}>(url,{signal});
+      if(signal.aborted)return;
+      show(data.reviews.sort((a,b)=>Date.parse(b.date)-Date.parse(a.date)));
+      report(!data.total?"未关联 ML 刊登":[
+        "已同步 "+(data.total-data.missing)+" / "+data.total+" 条刊登",
+        data.partial?data.partial+" 条数据不完整或更新失败":"",
+        data.oldest?"最早快照 "+dateFormat.format(new Date(data.oldest)):"等待后台同步"
+      ].filter(Boolean).join(" · "));
     }
-    void collect().catch(()=>{if(!signal.aborted)report("读取失败，请重新采集");})
+    void collect().catch(()=>{if(!signal.aborted)report("读取失败，请刷新");})
       .finally(()=>{if(!signal.aborted)setBusy(false);});
     return ()=>controller.abort();
   },[product,reload]);
@@ -66,7 +47,7 @@ function Reviews({product}:{product:string}){
   });
   const shown=list.filter(r=>!filter||r.stars===filter);
   return <section className="reviews">
-    <header><h2>商品评价</h2><button disabled={busy} onClick={()=>refresh(reload+1)}>重新采集</button></header>
+    <header><h2>商品评价</h2><button disabled={busy} onClick={()=>refresh(reload+1)}>刷新</button></header>
     <p role="status">Mercado Libre · {status}　 Paris 暂未接入</p>
     <div className="rv-summary">
       <div className="rv-ring" style={{background:n?"conic-gradient("+levels.map(l=>l.segment).join(",")+")":"#edf1f1"}}>

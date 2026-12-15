@@ -488,12 +488,12 @@ class MercadoSalesReader:
             result.append({"item_id": item_id, "variation_id": variation_id, "quantity": quantity})
         return result
 
-    def fetch_reviews(self, account, item, offset):
+    def fetch_reviews(self, account, item, offset, *, deadline=None):
         from datetime import datetime
         self._validate_account(account)
         if not re.fullmatch(r"MLC[0-9]+", item) or type(offset) is not int or offset < 0:
             raise MercadoSalesReaderError("invalid_item_response")
-        run = self._run(account)
+        run = self._run(account, deadline=deadline)
         seller = self._seller(run)
         raw = self._get_json(run, f"/items/{item}")
         if raw.get("id") != item or _scalar_id(raw.get("seller_id")) != seller:

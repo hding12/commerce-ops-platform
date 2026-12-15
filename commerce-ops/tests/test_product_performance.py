@@ -15,11 +15,11 @@ def test_matching_and_scope(tmp_path):
     try:
         conn.executescript("""
         CREATE TABLE sales_orders(account_key,order_id,status,date_created,currency_id,item_rows_json);
-        CREATE TABLE paris_sales_suborders(account_key,origin_order_number,status_category,created_at,items_json);
+        CREATE TABLE paris_sales_suborders(account_key,origin_order_number,status_category,created_at,items_json,suborder_number);
         INSERT INTO sales_orders VALUES('a','1','paid','2026-01-04T13:00:00Z','CLP','[{"item_id":"i","quantity":2,"unit_price":110}]');
         INSERT INTO sales_orders VALUES('a','2','paid','2026-01-04T13:00:00Z','CLP','[{"item_id":"j"}]');
         INSERT INTO sales_orders VALUES('other','1','paid','2026-01-04T13:00:00Z','CLP','[{"item_id":"i"}]');
-        INSERT INTO paris_sales_suborders VALUES('b','1','completed','2026-01-04T14:00:00Z','[{"sku":"s","quantity":1,"price_after_discounts":99}]');
+        INSERT INTO paris_sales_suborders VALUES('b','1','completed','2026-01-04T14:00:00Z','[{"sku":"s","quantity":1,"price_after_discounts":99}]','sub1');
         """)
     finally:
         conn.close()
@@ -177,7 +177,7 @@ def test_reviews_minimal_projection_and_owner():
             return raw
         assert path=="/reviews/item/MLC1" and params["catalog_product_id"]=="MLC2"
         return dict(paging=dict(total=3,total_pageable=2,offset=0),reviews=[review])
-    fake = SimpleNamespace(_validate_account=lambda a:None,_run=lambda a:{},_seller=lambda r:"1",_get_json=get)
+    fake = SimpleNamespace(_validate_account=lambda a:None,_run=lambda a,**kw:{},_seller=lambda r:"1",_get_json=get)
     page = MercadoSalesReader.fetch_reviews(fake,None,"MLC1",0)
     assert page["incomplete"] and page["next_offset"]==1 and "order_id" not in page["reviews"][0]
     raw["seller_id"]=2

@@ -4025,6 +4025,8 @@ from .paris_sales_migration import PARIS_SALES_MIGRATION
 from .finance_migration import FINANCE_MIGRATION
 from .hero_usage_migration import HERO_USAGE_MIGRATION
 
+from .feedback import FEEDBACK_SQL
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version=1,
@@ -4575,6 +4577,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
           retry_at TEXT, PRIMARY KEY(account_key,item)
         ) STRICT""",
     )),
+    SchemaMigration(version=61, name="sales-feedback", statements=FEEDBACK_SQL),
 )
 
 

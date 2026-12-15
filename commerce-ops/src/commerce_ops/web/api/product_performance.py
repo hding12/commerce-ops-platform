@@ -1,5 +1,5 @@
 from datetime import date
-from fastapi import APIRouter, Query, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 from fastapi.responses import JSONResponse
 from commerce_ops.application.sales.product_performance import report, request_visits, product_reviews
@@ -36,14 +36,14 @@ def performance_router(sales, channels, media, ads, hero=None, finance=None):
         return {"data":result}
 
     @router.get("/api/v1/products/{product_key}/reviews")
-    def reviews(request: Request, product_key: str, account: str | None = None, item: str | None = None,
-                offset: int = Query(0, ge=0, le=100000), context=Depends(sales_execution_context)):
+    def reviews(request: Request, product_key: str, context=Depends(sales_execution_context)):
         if getattr(request.state, "machine_scopes", None) is not None:
             raise HTTPException(status_code=403)
+        if request.query_params:
+            raise HTTPException(status_code=400)
         data = product_reviews(context, _require_product_key(product_key), sales=sales,
                                 channels=channels.query, media=media.workspace_query,
-                                external=channels.external_listing_associations,
-                                account=account, item=item, offset=offset)
+                                external=channels.external_listing_associations)
         return JSONResponse({"data": data}, headers={"Cache-Control":"private, no-store"})
 
     return router

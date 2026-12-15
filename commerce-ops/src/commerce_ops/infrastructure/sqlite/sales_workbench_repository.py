@@ -408,7 +408,7 @@ class SQLiteSalesWorkbenchRepository:
                     official = {l["official_sku"] for l in listings if l["account"] == key and l.get("official_sku")}
                     params += (json.dumps(sorted(official)),)
                     status = self._paris_category_sql(self._columns(conn, "paris_sales_suborders"))
-                    sql = f"""SELECT origin_order_number,{status},paris_order_datetime(created_at),items_json
+                    sql = f"""SELECT origin_order_number,{status},paris_order_datetime(created_at),items_json,suborder_number
                          FROM paris_sales_suborders WHERE account_key=?
                          AND julianday(paris_order_datetime(created_at))>=julianday(?)
                          AND julianday(paris_order_datetime(created_at))<julianday(?)
@@ -416,8 +416,8 @@ class SQLiteSalesWorkbenchRepository:
                          coalesce(json_extract(j.value,'$.seller_sku'),json_extract(j.value,'$.sku'))
                          IN (SELECT value FROM json_each(?))
                          OR json_extract(j.value,'$.product_sku') IN (SELECT value FROM json_each(?)))"""
-                    for oid, state, moment, lines in conn.execute(sql, params):
-                        part = dict(status=state, date_created=moment, item_rows=self._paris_items(lines))
+                    for oid, state, moment, lines, sub in conn.execute(sql, params):
+                        part = dict(sub=sub,status=state, date_created=moment, item_rows=self._paris_items(lines))
                         result.append(dict(account_key=key, channel="paris", order_id=oid, suborders=[part]))
                 else:
                     sql = """SELECT order_id,status,date_created,currency_id,item_rows_json
