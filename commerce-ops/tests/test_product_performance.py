@@ -84,3 +84,48 @@ def test_hero_and_cash_evidence_only_for_bound_store_and_one_order_line():
     out=_insights(None,"p",listings,rows,hero,finance,set(),versions)
     assert out==[dict(account="a",item="i",day=str(DAY),version="V2")]
     assert rows[0]["contribution"]==-80 and "contribution" not in rows[1]
+
+
+def test_paris_shared_seller_sku_resolves_by_shop_and_official_variant():
+    links = [dict(account=k, item=i, sku="s", seller="s", official_sku=v)
+             for k,i,v in [("a","MK1","MK1-2"),("a","MK2","MK2-1"),("b","MK3","MK1-2")]]
+    def sales(sku, candidates=links, seller="s"):
+        line=dict(sku=seller, product_sku=sku, quantity=1, price_after_discounts="7990.00")
+        part=dict(status="completed",date_created="2026-01-04T13:00:00Z",item_rows=[line])
+        order=dict(account_key="a",channel="paris",order_id="one",suborders=[part])
+        return list(_sales([order],candidates,DAY,DAY,set(),[]))
+    assert [(x["item"], x["revenue"]) for x in sales("MK1-2")]==[("MK1",7990)]
+    assert sales("MK2-1")[0]["item"]=="MK2"
+    assert sales("MK1-2",seller=None)[0]["item"]=="MK1"
+    assert not sales("MK1-2",seller="wrong")
+    assert not sales("MK1-2",links+[dict(links[0],item="MK4")])
+    assert not sales("MK1-1")
+    assert not sales("MK1-1",links[:1])
+    assert not sales(None)
+    assert sales(None,links[:1])[0]["item"]=="MK1"
+    assert sales("MK1-1",[dict(links[0],official_sku=None)])[0]["item"]=="MK1"
+
+
+def test_paris_snapshot_identity_is_bound_to_parent_variant_and_store(monkeypatch, tmp_path):
+    from commerce_ops.infrastructure.sqlite.channel_repository import SQLiteObservedSnapshotRepository
+    from commerce_ops.application.sales.workbench import SalesWorkbenchService
+    values = {"paris.product.external_id": "MK1", "paris.variant.count": 2}
+    for i in range(2):
+        for field, value in [("external_id", f"id{i}"), ("seller_sku", f"s{i}"), ("official_sku", f"MK1-{i+1}")]:
+            values[f"paris.variant.{i}.{field}"] = value
+    snapshot = SimpleNamespace(channel=SimpleNamespace(value="paris"),channel_account_key="a",
+                               external_listing_id="MK1",values=values)
+    monkeypatch.setattr(SQLiteObservedSnapshotRepository, "get_many",
+                        lambda self, account, keys: {"link":snapshot, "missing":None})
+    repo = SQLiteSalesWorkbenchRepository(SQLiteDatabase(tmp_path/"test.db"))
+    service = SimpleNamespace(_repo=repo,_accounts_for=lambda ctx:[dict(channel_account_key="a",channel="paris")])
+    def load(account="a"):
+        return SalesWorkbenchService.paris_performance_skus(service,None,account,{"link","missing"})
+    assert load()=={("link","MK1","id0","s0"):"MK1-1",("link","MK1","id1","s1"):"MK1-2"}
+    with pytest.raises(PermissionDeniedError):
+        load("b")
+    snapshot.external_listing_id="other"
+    assert load()=={}
+    snapshot.external_listing_id="MK1"
+    snapshot.channel_account_key="b"
+    assert load()=={}

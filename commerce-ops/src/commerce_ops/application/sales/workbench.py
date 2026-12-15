@@ -89,6 +89,12 @@ class SalesWorkbenchService:
             result.append({**a,"coverage":self._coverage(a["channel_account_key"])})
         return result
 
+    def paris_performance_skus(self, context, account_key, listing_keys):
+        if not any(a["channel_account_key"] == account_key and a["channel"] == "paris"
+                   for a in self._accounts_for(context)):
+            raise PermissionDeniedError("Sales account access changed")
+        return self._repo.paris_performance_skus(account_key, listing_keys)
+
     def performance_orders(self, context, selected, listings, start, end):
         # Read one local projection without per-order detail queries or remote calls.
         keys = {a["channel_account_key"] for a in selected}

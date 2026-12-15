@@ -65,9 +65,11 @@ def _sales(orders, listings, start, end, warnings, traffic):
         t["orders"] = []
         windows[t["account"], t["item"], date.fromisoformat(t["day"])] = (
             datetime.fromisoformat(t["start"]), datetime.fromisoformat(t["end"]), t["orders"])
-    by_item, by_seller = defaultdict(list), defaultdict(list)
+    by_item, by_seller, by_official = defaultdict(list), defaultdict(list), defaultdict(list)
     for listing in listings:
         by_item[listing["account"], listing["item"]].append(listing)
+        if listing.get("official_sku"):
+            by_official[listing["account"], listing["official_sku"]].append(listing)
         for code in {listing["sku"], listing["seller"]} - {None}:
             by_seller[listing["account"], code].append(listing)
     for order in orders:
@@ -80,9 +82,17 @@ def _sales(orders, listings, start, end, warnings, traffic):
             for line in part["item_rows"]:
                 seller = line.get("seller_sku") or line.get("sku")
                 if paris:
-                    matches = by_seller.get((account, seller), [])
-                    exact = [l for l in matches if l["item"] == line.get("product_sku")]
-                    matches = exact or matches
+                    official = line.get("product_sku")
+                    matches = by_official.get((account, official), [])
+                    if matches:
+                        if seller and len(matches) == 1 and seller not in (matches[0]["seller"], matches[0]["sku"]):
+                            warnings.add("Paris 订单变体与卖家 SKU 不一致，已排除。")
+                            continue
+                    else:
+                        matches = by_seller.get((account, seller), [])
+                        if len(matches) == 1 and official and matches[0].get("official_sku"):
+                            warnings.add("Paris 订单变体与刊登不一致，已排除。")
+                            continue
                 else:
                     matches = by_item.get((account, line.get("item_id")), [])
                     variation = line.get("variation_id")
@@ -193,6 +203,14 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
         for l in listings:
             if l["account"] == key:
                 l.update(meta.get(l["item"],{}))
+    for account in selected:
+        if account["channel"] == "paris":
+            key = account["channel_account_key"]
+            scoped = [l for l in listings if l["account"] == key]
+            identities = sales.paris_performance_skus(ctx, key, {l["link"] for l in scoped})
+            for listing in scoped:
+                identity = (listing["link"], listing["item"], listing["variation"], listing["seller"])
+                listing["official_sku"] = identities.get(identity)
     orders = sales.performance_orders(ctx, selected, listings, start-timedelta(days=1), end+timedelta(days=1)) if selected else []
     expected = {(l["account"],l["item"]):max(start,date.fromisoformat(l["started"]) if l["started"] else start)
                 for l in listings if l["platform"]=="ml"}
@@ -202,7 +220,7 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
     updates = _insights(ctx, product, listings, rows, hero, finance, warnings, versions)
     for collection in (listings,rows):
         for entry in collection:
-            for field in ("link","_oid","seller","variation"):
+            for field in ("link","_oid","seller","variation","official_sku"):
                 entry.pop(field,None)
     return dict(listings=listings,rows=rows,ads=ads,traffic=traffic,samples=samples,
                 updates=updates,warnings=sorted(warnings))

@@ -352,6 +352,29 @@ class SQLiteSalesWorkbenchRepository:
             return {"order":order,"shipment":shipment,"pictures":pictures}
         finally: conn.close()
 
+    def paris_performance_skus(self, account_key, listing_keys):
+        from .channel_repository import SQLiteObservedSnapshotRepository
+        snapshots = SQLiteObservedSnapshotRepository(self._database).get_many(account_key, sorted(listing_keys))
+        result = {}
+        for link, snapshot in snapshots.items():
+            if not snapshot or snapshot.channel.value != "paris" or snapshot.channel_account_key != account_key:
+                continue
+            values = snapshot.values or {}
+            parent = snapshot.external_listing_id
+            if not parent or values.get("paris.product.external_id") != parent:
+                continue
+            count = values.get("paris.variant.count")
+            if type(count) is not int or not 1 <= count <= 100:
+                continue
+            for index in range(count):
+                prefix = f"paris.variant.{index}."
+                variant, seller, official = (values.get(prefix + field) for field in
+                                             ("external_id", "seller_sku", "official_sku"))
+                if all(isinstance(x, str) and x.strip() for x in (variant, seller, official)):
+                    identity = (link, parent, variant, seller)
+                    result[identity] = None if identity in result else official
+        return result
+
     def performance_orders(self, accounts, listings, start, end):
         """Read just the matching order lines in a single local snapshot."""
         conn = self._database.connect()
@@ -369,6 +392,8 @@ class SQLiteSalesWorkbenchRepository:
                 params = (key, _santiago_boundary(start.isoformat(), end=False),
                           _santiago_boundary(end.isoformat(), end=True), json.dumps(sorted(ids)))
                 if paris:
+                    official = {l["official_sku"] for l in listings if l["account"] == key and l.get("official_sku")}
+                    params += (json.dumps(sorted(official)),)
                     status = self._paris_category_sql(self._columns(conn, "paris_sales_suborders"))
                     sql = f"""SELECT origin_order_number,{status},paris_order_datetime(created_at),items_json
                          FROM paris_sales_suborders WHERE account_key=?
@@ -376,7 +401,8 @@ class SQLiteSalesWorkbenchRepository:
                          AND julianday(paris_order_datetime(created_at))<julianday(?)
                          AND EXISTS (SELECT 1 FROM json_each(items_json) j WHERE
                          coalesce(json_extract(j.value,'$.seller_sku'),json_extract(j.value,'$.sku'))
-                         IN (SELECT value FROM json_each(?)))"""
+                         IN (SELECT value FROM json_each(?))
+                         OR json_extract(j.value,'$.product_sku') IN (SELECT value FROM json_each(?)))"""
                     for oid, state, moment, lines in conn.execute(sql, params):
                         part = dict(status=state, date_created=moment, item_rows=self._paris_items(lines))
                         result.append(dict(account_key=key, channel="paris", order_id=oid, suborders=[part]))
