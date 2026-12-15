@@ -110,11 +110,13 @@ class SQLiteAdsAnalyticsRepository:
 
     def save_segment(self, context: ExecutionContext, *, run_id: str, generation: int, claim_token: str, segment_key: str, date_from: str,
                      date_to: str, payload: Mapping[str, Any] | None, warnings: list[str], error: str | None,
-                     observed_at: str, write_gate: Any) -> bool:
+                     observed_at: str, write_gate: Any, verified_items=None) -> bool:
         conn = self._database.connect()
         try:
             # Prepare the large payload before acquiring the writer lock.
             encoded = None if payload is None else _json(payload)
+            if payload is None and verified_items:
+                encoded = _json({"verified_items": verified_items})
             encoded_warnings = _json(warnings)
             with self._database.transaction(conn):
                 self._gate(write_gate, context, conn)
@@ -405,6 +407,30 @@ class SQLiteAdsAnalyticsRepository:
                                 "metrics": json.loads(str(row[3])), "observed_at": str(row[4])})
             return records
         except (sqlite3.Error, ValueError) as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def verified_items(self, key, items, start, end):
+        """Only supplement failed days newer than the last successful publication."""
+        conn = self._database.connect()
+        try:
+            rows = conn.execute(
+                """SELECT s.date_from,s.payload_json FROM ads_analytics_segments s
+                   JOIN ads_analytics_runs r USING(run_id)
+                   WHERE r.channel_account_key=? AND s.date_from BETWEEN ? AND ?
+                     AND s.date_from=s.date_to AND s.status='failed' AND s.payload_json IS NOT NULL
+                     AND ((r.status='failed' AND r.error_summary='all_segments_failed')
+                          OR (r.status='partial' AND r.error_summary='some_segments_failed'))
+                     AND NOT EXISTS (
+                       SELECT 1 FROM ads_analytics_segments n JOIN ads_analytics_runs a USING(run_id)
+                       WHERE a.channel_account_key=r.channel_account_key AND n.date_from=s.date_from
+                         AND n.date_to=s.date_to AND n.rowid>s.rowid AND n.payload_json IS NOT NULL
+                         AND (n.status='complete' OR a.error_summary IN ('all_segments_failed','some_segments_failed')))""",
+                (key, start.isoformat(), end.isoformat()))
+            return [row for day, payload in rows for row in json.loads(payload).get("verified_items", [])
+                    if row["date"] == day and row["entity"]["id"] in items]
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
             raise _storage_error() from exc
         finally:
             conn.close()

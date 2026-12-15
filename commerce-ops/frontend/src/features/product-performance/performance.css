@@ -212,3 +212,6 @@ body:has(.pp){background:#f3f6fa}
 .pp-sale span[data-sale="审核未通过"],.pp-sale span[data-sale="读取失败"]{background:#fce9e8;color:#9b3529}
 .pp-item details .pp-sale{display:inline-flex;margin:4px}
 @container(max-width:600px){.pp-after-total div{padding:10px 6px}.pp-after-total{margin-inline:6px}.pp .pp-after-link{gap:6px}.pp-after-link b{margin-left:0}}
+
+.pp-after-style{display:flex;align-items:center;gap:10px}
+.pp-after-style img{width:44px;height:44px;flex:none;object-fit:contain;border-radius:6px}

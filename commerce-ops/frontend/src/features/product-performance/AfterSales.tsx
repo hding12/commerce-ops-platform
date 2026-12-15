@@ -1,7 +1,8 @@
+import type {ReactNode} from "react";
 import {colorName,partition,skuKey,styleKey,type Data,type Listing} from "./model";
 
 import {returnStats} from "./returnStats";
-export function AfterSales({data,scope,days,expanded,open}:{data:Data;scope:Listing[];days:string[];expanded:boolean;open:()=>void}){
+export function AfterSales({data,scope,days,expanded,open,renderHero}:{renderHero:(list:Listing[])=>ReactNode;data:Data;scope:Listing[];days:string[];expanded:boolean;open:()=>void}){
   const keys=new Set(scope.map(skuKey)), dates=new Set(days);
   const sales=data.rows.filter(r=>keys.has(skuKey(r))&&dates.has(r.day)&&r.units>0);
   const all=returnStats(sales);
@@ -10,8 +11,9 @@ export function AfterSales({data,scope,days,expanded,open}:{data:Data;scope:List
       '退回 '+all.returned+' 件 · 退货率 '+all.rate:
       '已核实 '+all.known+' / '+all.sold+' 件，暂无法计算整体退货率'}</span><b>查看各店退货 ›</b></button>;
   const shops=partition(scope,l=>l.account);
+  const groups=new Map(partition(scope,styleKey));
   const styles=partition(sales,styleKey).sort((a,b)=>returnStats(b[1]).returned-returnStats(a[1]).returned);
-  function line(key:string,label:string,rows:Data["rows"]){
+  function line(key:string,label:ReactNode,rows:Data["rows"]){
     const s=returnStats(rows);
     return <tr key={key}><td>{label}</td><td>{s.sold}</td><td>{s.quantity}</td>
       <td>{s.sold===s.known?s.rate:"暂不可算"}</td>
@@ -31,7 +33,7 @@ export function AfterSales({data,scope,days,expanded,open}:{data:Data;scope:List
     </tbody></table></div>
     <p>按下单日统计。退货率 = 已退回件数 ÷ 售出件数。ML 以卖家签收为准，Paris 以商品到仓为准。仅退款不计退货。</p>
     {!!styles.length&&<><h2>按款式查看</h2><div className="pp-scroll"><table>{head("款式 / 颜色")}<tbody>
-      {styles.map(([key,ls])=>line(key,colorName(ls[0]!),ls))}
+      {styles.map(([key,ls])=>line(key,<span className="pp-after-style">{renderHero(groups.get(key)??[])}{colorName(ls[0]!)}</span>,ls))}
     </tbody></table></div></>}
   </section>;
 }

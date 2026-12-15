@@ -67,6 +67,12 @@ function Report({data,dates,productKey,page,setPage}:{data:Data;dates:string[];p
   const rows=root.filter(l=>page===1||!focus||focus===itemKey(l)||focus===styleKey(l)||focus==="selection"&&selected.includes(styleKey(l)));
   const all=summarize(data,pool,active);
   const images=useInventoryHeroes(productKey,0);
+  function renderHero(list:Listing[]){
+    const hash=list.map(l=>images?.get(JSON.stringify([l.account,l.item,l.variant_id]))).find(Boolean)
+      ??list.map(l=>images?.get(JSON.stringify([l.sku,l.variant_id]))).find(Boolean)
+      ??list.map(l=>images?.get(JSON.stringify([null,l.variant_id]))).find(Boolean);
+    return hash&&<img loading="lazy" alt="" src={"/api/v1/products/"+encodeURIComponent(productKey)+"/gallery/"+encodeURIComponent(hash)+"?rendition=thumbnail"}/>;
+  }
   const stats=summarize(data,rows,active);
   const baseUnits=exclude?all.units-(leader?.summary.units??0):all.units;
   const ml=rows.some(l=>l.platform==="ml"),hasML=pool.some(l=>l.platform==="ml");
@@ -97,10 +103,10 @@ function Report({data,dates,productKey,page,setPage}:{data:Data;dates:string[];p
     {common&&pool.some(l=>!l.started)&&<p className="pp-warning">部分刊登没有渠道上架日期，共同起点采用本地关联日估算。</p>}
     {!!data.warnings.length&&<details className="pp-warning"><summary>部分数据不完整 · 查看范围</summary>{data.warnings.map(w=><div key={w}>{w}</div>)}</details>}
     {!active.length?<p role="status">所选日期不含共同在售时间，请调整范围。</p>:<>
-    {page===3?<AfterSales data={data} scope={rows} days={active} expanded open={()=>setPage(3)}/>:<>
+    {page===3?<AfterSales renderHero={renderHero} data={data} scope={rows} days={active} expanded open={()=>setPage(3)}/>:<>
     <div className="pp-numbers">{main.map(k=><div key={k}><span>{k==="ctr"?"ML 广告点击率":k==="conversion"?(stats.trafficCount<stats.mlCount?"ML 样本销售转化率":"ML 销售转化率"):titles[k]}</span>
       <b>{fmt(k,stats[k])}</b></div>)}</div>
-    <AfterSales data={data} scope={rows} days={active} expanded={false} open={()=>{if(page===1)drill("");setPage(3);window.scrollTo({top:0,behavior:"instant"});}}/>
+    <AfterSales renderHero={renderHero} data={data} scope={rows} days={active} expanded={false} open={()=>{if(page===1)drill("");setPage(3);window.scrollTo({top:0,behavior:"instant"});}}/>
     {ml&&page!==2&&<p className="pp-tip">ML 访问覆盖 {stats.trafficCount} / {stats.mlCount} 条刊登{stats.visits!==null&&stats.visits>0&&stats.mlOrders!==null?` · ${stats.mlOrders} 单 ÷ ${fmt("visits",stats.visits)} 次访问 = ${fmt("conversion",stats.conversion)}`:stats.visits===0?" · 无访问，无法计算转化率":stats.visits===null?" · 暂无完整访问记录或无法按规格拆分":" · 订单覆盖不完整"}{stats.trafficCount<stats.mlCount&&"。仅统计访问记录完整的刊登，销售总计保留全部成交。"}</p>}
     {rows.some(l=>l.platform==="paris")&&page!==2&&<p className="pp-tip">Paris 尚未接入访问量，仅展示成交和履约数据。</p>}
     {exclude&&<p className="pp-tip">已剔除 {leader?.name} · 销量 {all.units} → {stats.units} 件{ml&&" · ML 销售转化率 "+fmt("conversion",all.conversion)+" → "+fmt("conversion",stats.conversion)}</p>}
@@ -124,12 +130,9 @@ function Report({data,dates,productKey,page,setPage}:{data:Data;dates:string[];p
     <div className="pp-scroll"><table><thead><tr><th>款式 / 颜色</th><th className="pp-sale-title">当前状态</th><th>销量占比</th>{cols.map(k=><th key={k} aria-sort={sort===k?asc?"ascending":"descending":"none"}>
       <button onClick={()=>{setAsc(sort===k&&!asc);setSort(k);}}>{["visits","conversion","ctr"].includes(k)?"ML ":""}{titles[k]}{sort===k?asc?" ↑":" ↓":""}</button></th>)}<th>趋势</th></tr></thead>
       {filtered.filter(g=>!exclude||g.key!==leader?.key).map(({key,list,name,summary})=>{
-        const hash=list.map(l=>images?.get(JSON.stringify([l.account,l.item,l.variant_id]))).find(Boolean)
-          ??list.map(l=>images?.get(JSON.stringify([l.sku,l.variant_id]))).find(Boolean)
-          ??list.map(l=>images?.get(JSON.stringify([null,l.variant_id]))).find(Boolean);
         return <tbody key={key}><tr><td><div className="pp-name">
           <input type="checkbox" aria-label={"对比 "+name} checked={selected.includes(key)} onChange={e=>{select(e.target.checked?[...selected,key]:selected.filter(x=>x!==key));drill("");}}/>
-          <button aria-expanded={opened===key} onClick={()=>expand(opened===key?"":key)}>{hash&&<img loading="lazy" alt="" src={"/api/v1/products/"+encodeURIComponent(productKey)+"/gallery/"+encodeURIComponent(hash)+"?rendition=thumbnail"}/>}{name}<span>{opened===key?"−":"＋"}</span></button></div></td>
+          <button aria-expanded={opened===key} onClick={()=>expand(opened===key?"":key)}>{renderHero(list)}{name}<span>{opened===key?"−":"＋"}</span></button></div></td>
           <td><Status live={live} list={list} expand={()=>expand(opened===key?"":key)}/></td>
           <td><div className="pp-share">{share(summary.units,baseUnits)}<i style={{width:share(summary.units,baseUnits)}}/></div></td>{cols.map(k=><td key={k}>{fmt(k,summary[k])}</td>)}<td><button className="pp-link" onClick={()=>view(key)}>查看 ↗</button></td></tr>
           {opened===key&&partition(list,itemKey).map(([id,members])=>{

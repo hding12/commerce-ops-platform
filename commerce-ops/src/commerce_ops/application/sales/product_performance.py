@@ -308,7 +308,12 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
             if snap and not snap["failed"] and snap["observed"] and now - datetime.fromisoformat(snap["observed"]) < timedelta(hours=2):
                 attach_paris_returns(rows,key,snap["data"])
             elif any(r["account"]==key and r["units"] for r in rows):
-                warnings.add(f"{key} 退货数据未同步或已过期，未按零值计算。")
+                reason = "退货数据尚未同步"
+                if snap and snap["failed"]:
+                    reason = "最近一次退货同步失败"
+                elif snap and snap["observed"]:
+                    reason = "退货数据已过期"
+                warnings.add(f"{key} {reason}，未按零值计算。")
         if account["channel"] == "mercado_libre" and hasattr(sales, "performance_returns"):
             key = account["channel_account_key"]
             cases, complete = sales.performance_returns(ctx, key, {r["_oid"] for r in rows if r["account"] == key})

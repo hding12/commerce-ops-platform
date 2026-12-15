@@ -751,3 +751,28 @@ def test_mlc_sparse_daily_labels_follow_window_offset_and_reconcile_total():
         assert not read(dict(window, **change), "MLC123", end, 3)
     del window["last"]
     assert not read(window, "MLC123", end, 3)
+
+
+def test_only_items_whose_every_group_reconciles_can_supplement_product_report():
+    responses = one_day_responses()
+    def unpack(i):
+        return json.loads(responses[i][2])
+    groups = unpack(3)
+    groups["paging"]["total"] = 2
+    groups["results"].append(dict(groups["results"][0], id=22))
+    summary = unpack(4)
+    discrepancy = dict(summary["results"][0]["metrics"], prints=0, units_quantity=0, total_amount=0)
+    summary["results"].append(dict(ad_group_id=22, metrics=discrepancy))
+    responses[3:5] = [response(groups), response(summary)]
+    good = unpack(5)
+    original = good["results"][0]
+    good["results"].append(dict(original, item_id="MLC67890", metrics=discrepancy))
+    good["paging"]["total"] = 2
+    responses[5] = response(good)
+    responses.append(response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+        dict(original, ad_group_id=22, metrics=dict(discrepancy, prints=1))]}))
+    instance, _ = reader(responses)
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+    assert not result["complete"]
+    assert "group_item_metrics_mismatch" in result["warnings"]
+    assert result["verified_item_keys"] == ["item:21:MLC67890"]

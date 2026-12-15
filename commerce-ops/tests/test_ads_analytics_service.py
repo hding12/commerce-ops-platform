@@ -891,3 +891,31 @@ def test_visit_schedule_priority_backoff_and_replay(tmp_path):
     meta,_=store.product_history("ml-test",groups["ml-test"],day,day)
     assert meta["MLC1"]["visit_success"] and not meta["MLC1"]["visit_failure"]
     assert not meta["MLC1"]["visit_queued"]
+
+
+def test_verified_products_do_not_publish_failed_store_or_duplicate_prior_day(tmp_path):
+    _, store, reader, service, viewer, worker = setup(tmp_path)
+    admin = ExecutionContext("admin", Source.CLI, capabilities_for_role(Role.ADMIN))
+    day = date(2026, 10, 11)
+    def sync():
+        service.enqueue_backfill_days(admin, "ml-test", [day.isoformat()])
+        refresh(service, worker, day)
+    def ads():
+        return service.product_metrics(viewer, "ml-test", {"i1"}, day, day)[0]
+    sync()
+    version = store.latest_version("ml-test")
+    assert ads()[0]["direct"] is None
+    fetch = reader.fetch_segment
+    def partial(*args, **kwargs):
+        raw = fetch(*args, **kwargs)
+        raw.update(complete=False, verified_item_keys=["item:i1"], warnings=["group_item_metrics_mismatch"])
+        raw["daily"][-1]["metrics"]["direct"] = 2
+        return raw
+    reader.fetch_segment = partial
+    sync()
+    assert store.latest_version("ml-test") == version
+    assert [a["direct"] for a in ads()] == [2]
+    assert not store.verified_items("other", {"i1"}, day, day)
+    reader.fetch_segment = fetch
+    sync()
+    assert [a["direct"] for a in ads()] == [None]

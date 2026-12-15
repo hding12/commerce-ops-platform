@@ -541,6 +541,8 @@ class MercadoAdsAnalyticsReader:
                 run["warnings"].append("campaign_group_metrics_mismatch")
                 campaigns_complete = False
 
+        eligible = campaigns_complete and groups_complete and items_complete and start == end
+        matched = set()
         for (group_key, day_text), expected in list(daily_by_key.items()):
             if not group_key.startswith("group:"):
                 continue
@@ -556,7 +558,13 @@ class MercadoAdsAnalyticsReader:
             if not _normalized_metric_sums_match(expected, parts):
                 run["warnings"].append("group_item_metrics_mismatch")
                 groups_complete = False
+            else:
+                matched.update(k for k in item_keys if (k, day_text) in daily_by_key)
 
+        # Never infer the missing group's contribution for an item spanning groups.
+        items = [e for e in entities if e["level"] == "item"]
+        excluded = {e["id"] for e in items if e["key"] not in matched}
+        verified = [e["key"] for e in items if e["id"] not in excluded] if eligible and not groups_complete else []
         if not campaigns_complete:
             run["warnings"].append("campaign_coverage_incomplete")
         if not groups_complete:
@@ -571,6 +579,7 @@ class MercadoAdsAnalyticsReader:
                     "time_zone": _TIME_ZONE,
                     "currency_id": next(iter(currencies)) if len(currencies) == 1 else None,
                 },
+                **({"verified_item_keys": verified} if verified else {}),
                 "entities": entities, "daily": daily, "complete": complete,
                 "warnings": _warnings(run["warnings"])}
 
