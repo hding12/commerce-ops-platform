@@ -603,6 +603,8 @@ class MercadoAdsAnalyticsReader:
             body = self._get_json(run, f"/items/{item}/visits/time_window",
                                   {"last":span,"unit":"day","ending":until.isoformat()})
             result["days"] = self._visit_days(body,item,until,span)
+            if not result["days"]:
+                result["invalid_window"] = True
             uid = _identity(info.get("user_product_id"))
             if uid and re.fullmatch(r"MLCU[0-9]+",uid):
                 up = self._get_json(run, "/user-products/"+uid)
@@ -610,6 +612,7 @@ class MercadoAdsAnalyticsReader:
                         and str(up.get("user_id"))==str(info["seller_id"])):
                     result["family"] = _identity(up.get("family_id"))
         except MercadoAdsReaderError as exc:
+            result["http_status"] = exc.http_status
             result["throttle"] = getattr(exc,"http_status",None) in (401,403,429)
         return result
 

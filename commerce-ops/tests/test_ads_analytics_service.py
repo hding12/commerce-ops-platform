@@ -841,6 +841,53 @@ def test_non_ad_product_snapshots_use_gate_cas_and_keep_previous_visits(tmp_path
     store.save_product(worker,"ml-test","MLC1",now,{},"2026-10-19T09:00:00+00:00","2026-10-19",Gate())
     ads,traffic,meta,samples=service.product_metrics(viewer,"ml-test",{"MLC1"},date(2026,10,17),day)
     assert not ads and traffic[0]["visits"]==7 and samples[0]["stock"]==0 and meta["MLC1"]["family"]=="123"
-    assert store.next_product(["ml-test"],now) is None
+    assert store.next_product(["ml-test"],today=str(day),now=now) is None
     with pytest.raises(PermissionDeniedError):
         service.collect_product(viewer)
+
+
+def test_visit_schedule_priority_backoff_and_replay(tmp_path):
+    from datetime import timedelta
+    db,store,reader,service,viewer,worker = setup(tmp_path)
+    admin = ExecutionContext("admin",Source.WEB,capabilities_for_role(Role.ADMIN))
+    store._visit_links = """SELECT 'ml-test' AS account_key,'MLC1' AS item
+                            UNION SELECT 'ml-test','MLC2'"""
+    with db.connect() as c:
+        c.execute("""INSERT INTO channel_accounts VALUES('ml-test','mercado_libre','Demo','enabled',
+                   'synthetic','{}','2026-01-01T00:00:00.000000+00:00')""")
+        c.execute("""INSERT INTO sales_orders(account_key,order_id,status,date_created,currency_id,item_rows_json,payments_json,fetched_at)
+            VALUES('ml-test','1','paid','2026-10-17','CLP','[{"item_id":"MLC2"}]','[]','2026-10-17')""")
+    now=service._clock()
+    groups={"ml-test":{"MLC1","MLC9"}}
+    assert store.next_product(["ml-test"],today="2026-10-18",now=now.isoformat())[1]=="MLC2"
+    with pytest.raises(PermissionDeniedError):
+        service.enqueue_products(viewer,groups)
+    with pytest.raises(RuntimeError):
+        store.enqueue_products(admin,groups,now.isoformat(),"2026-10-18",Gate(True))
+    assert service.enqueue_products(admin,groups)==1
+    assert service.enqueue_products(admin,groups)==0
+    calls=[]
+    def collect(account,item,day,span):
+        calls.append(item)
+        if len(calls)==1:
+            return {"http_status":429}
+        return {"days":[("2026-10-17",7,"lo","hi")]}
+    reader.product_history=collect
+    assert service.collect_product(worker)
+    assert calls==["MLC1"]
+    assert service.enqueue_products(admin,groups)==0
+    assert not service.collect_product(worker)
+    day=now.date()
+    meta,_=store.product_history("ml-test",groups["ml-test"],day,day)
+    assert meta["MLC1"]["visit_failure"]=="rate_limit"
+    assert not meta["MLC1"]["visit_success"]
+    service._clock=lambda:now+timedelta(minutes=5)
+    assert service.collect_product(worker)
+    assert calls[-1]=="MLC1"
+    assert service.enqueue_products(admin,groups)==0
+    assert service.collect_product(worker)
+    assert calls[-1]=="MLC2"
+    assert not service.collect_product(worker)
+    meta,_=store.product_history("ml-test",groups["ml-test"],day,day)
+    assert meta["MLC1"]["visit_success"] and not meta["MLC1"]["visit_failure"]
+    assert not meta["MLC1"]["visit_queued"]

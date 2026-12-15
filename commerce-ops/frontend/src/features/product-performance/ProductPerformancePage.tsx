@@ -2,6 +2,7 @@ import {useEffect,useState} from "react";
 import {useParams} from "react-router-dom";
 import {apiRequest} from "../../shared/api/client";
 import {colorName,days,fmt,itemKey,partition,ratio,schema,shift,shop,styleKey,summarize,titles,windowStart,type Data,type Listing,type Metric} from "./model";
+import {VisitProgress} from "./VisitProgress";
 import {Timeline} from "./Trend";
 import {Insights} from "./Insights";
 import "./performance.css";
@@ -116,6 +117,10 @@ function Report({data,dates,productKey,page,setPage}:{data:Data;dates:string[];p
   </>;
 }
 
+// Queue status may change while a multi-year report is loading.
+function listingSnapshot(list:Listing[]){
+  return JSON.stringify(list,(key,value)=>key.startsWith("visit_")?undefined:value);
+}
 async function load(product:string,from:string,to:string,insights:boolean,signal:AbortSignal){
   let result:Data|undefined;
   for(let start=from;start<=to;start=shift(start,366)){
@@ -124,7 +129,7 @@ async function load(product:string,from:string,to:string,insights:boolean,signal
     const {data}=await apiRequest(url,{schema,signal});
     if(!result)result=data;
     else{
-      if(JSON.stringify(result.listings)!==JSON.stringify(data.listings))throw Error("刊登范围发生变化，请刷新核对。");
+      if(listingSnapshot(result.listings)!==listingSnapshot(data.listings))throw Error("刊登范围发生变化，请刷新核对。");
       for(const r of data.rows)result.rows.push(r);
       for(const r of data.traffic)result.traffic.push(r);
       for(const r of data.ads)result.ads.push(r);
@@ -166,6 +171,7 @@ export default function ProductPerformancePage(){
     </div>
     {custom&&<div className="pp-dates"><input type="date" aria-label="开始日期" value={from} max={to} onChange={e=>setRange([e.target.value,to])}/> 至 <input type="date" aria-label="结束日期" value={to} max={today} onChange={e=>setRange([from,e.target.value])}/></div>}
     {lifetime&&current?.data?.listings.some(l=>!l.started)&&<p className="pp-warning">缺少渠道上架时间的刊登采用本地关联日期，早期记录可能不全。</p>}
+    {valid&&result?.data&&<VisitProgress key={productKey} productKey={productKey} today={today} listings={result.data.listings} onRefresh={()=>setRetry(n=>n+1)}/>}
     {result?.data&&<div hidden={!valid||!current||page===2&&!result.insights}><Report key={productKey} data={result.data} dates={days(...result.range)} productKey={productKey} page={page} setPage={setPage}/></div>}
     {!valid?<p role="alert">请选择不超过 366 天的有效日期范围。</p>:!current?<p role="status">正在读取商品表现…</p>:current.error?<p role="alert">{current.error} <button onClick={()=>setRetry(retry+1)}>重试</button></p>:null}
     {page===2&&current&&!current.insights&&<p role="status">正在核对已结算订单与变更记录…</p>}

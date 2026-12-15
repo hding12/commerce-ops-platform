@@ -199,3 +199,41 @@ def test_channel_api_services_export_and_router_factory_not_root_exported() -> N
     assert "create_channel_router" not in _API_ALL
     assert "PlanPayloadComposer" not in _API_ALL
     assert create_channel_router is not None
+
+
+def test_product_visits_route_derives_scope_and_requires_web_admin(monkeypatch):
+    from types import SimpleNamespace
+    from commerce_ops.application.sales import product_performance
+    calls=[]
+    def catalog(ctx,product,*args):
+        assert product=="test-product"
+        return [dict(platform="ml",account="demo",item="MLC1")]*2 + [
+            dict(platform="paris",account="other",item="MK1")]
+    monkeypatch.setattr(product_performance,"_catalog",catalog)
+    noop=lambda *a,**k: None
+    def enqueue(ctx,groups):
+        calls.append(dict(groups))
+        return 1
+    from unittest.mock import Mock
+    from commerce_ops.web.api.media import MediaApiServices
+    from commerce_ops.web.app import _MEDIA_FIELD_PROTOCOLS
+    media=MediaApiServices(**{field:Mock(spec=protocol) for field,protocol in _MEDIA_FIELD_PROTOCOLS})
+    def write_headers(app,actor):
+        return {"Idempotency-Key":"visit-repair-demo","Origin":"http://testserver","X-CSRF-Token":app.state.csrf.issue(actor=actor,host="testserver")}
+    app = create_app(resolve_user_role=FixedUserAccessResolver({"admin":Role.ADMIN,"editor":Role.EDITOR}),
+        csrf_secret= _SECRET,trusted_proxy_hosts=set(_TRUSTED),allowed_hosts=set(_ALLOWED),
+        channel_services=_valid_bundle(_Composer()),media_services=media,
+        sales_workbench=SimpleNamespace(accounts=lambda ctx:[],query=noop,order_detail=noop),
+        ads_services=SimpleNamespace(accounts=noop,report=noop,export_csv=noop,
+                                     analytics=SimpleNamespace(enqueue_products=enqueue)))
+    url="/api/v1/products/test-product/performance/visits"
+    with _client(app,"editor") as client:
+        r=client.post(url,headers=write_headers(app,"editor"),json={})
+        assert r.status_code==403,r.text
+    with _client(app,"admin") as client:
+        assert client.post(url).status_code==403
+        assert client.post(url,headers=write_headers(app,"admin"),json={"item":"MLC1"}).status_code in (400,422)
+        response=client.post(url,headers=write_headers(app,"admin"),json={})
+        assert response.status_code==202,response.text
+        assert response.json()=={"data":{"queued":1}}
+    assert calls==[{"demo":{"MLC1"}}]

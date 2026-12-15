@@ -611,6 +611,7 @@ def test_usage_projection_cold_upgrade_and_write_equivalence(tmp_path, monkeypat
         assert len(saved) == 1
         # Recreate the pre-upgrade schema with existing evidence and an unconfirmed plan.
         c.execute('DROP TABLE hero_usage_plans')
+        c.execute('DROP TABLE product_visit_schedule')
         c.execute('DROP TABLE product_performance_days')
         c.execute('DROP TABLE product_performance_cursor')
         c.execute('DELETE FROM schema_migrations WHERE version>=58')
@@ -618,7 +619,7 @@ def test_usage_projection_cold_upgrade_and_write_equivalence(tmp_path, monkeypat
         untouched = json.loads(source)
         untouched.update(plan_id='unused', status='PREVIEW')
         c.execute("INSERT INTO published_content_plans VALUES('unused','acct','PREVIEW',1,'now',?)", (json.dumps(untouched),))
-    assert e.db.migrate() == (58,59)
+    assert e.db.migrate() == (58,59,60)
     assert e.db.migrate() == ()
     with closing(e.db.connect()) as c:
         assert c.execute('SELECT plan_json FROM published_content_plans WHERE plan_id=?',(p['plan_id'],)).fetchone()[0] == source
@@ -661,6 +662,7 @@ def test_bad_legacy_plan_aborts_projection_upgrade_atomically(tmp_path):
     e = setup(tmp_path)
     with closing(e.db.connect()) as c:
         c.execute('DROP TABLE hero_usage_plans')
+        c.execute('DROP TABLE product_visit_schedule')
         c.execute('DROP TABLE product_performance_days')
         c.execute('DROP TABLE product_performance_cursor')
         c.execute('DELETE FROM schema_migrations WHERE version>=58')

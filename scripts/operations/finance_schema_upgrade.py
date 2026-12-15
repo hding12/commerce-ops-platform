@@ -1,4 +1,4 @@
-"""限定 Admin 发布操作：财务 56→57 、主图投影 57→58 或商品表现 58→59，一致数据库快照及隔离恢复；不迁移业务行。"""
+"""限定 Admin 发布操作：财务 56→57 、主图投影 57→58 或商品表现 58→59、访问调度 59→60，一致数据库快照及隔离恢复；不迁移业务行。"""
 from __future__ import annotations
 import argparse
 import hashlib
@@ -174,6 +174,13 @@ class PerformanceUpgradeAdapter(SQLiteUpgradeAdapter):
     added_tables = {"product_performance_cursor", "product_performance_days"}
 
 
+class VisitScheduleUpgradeAdapter(SQLiteUpgradeAdapter):
+    source_version = 59
+    migration_name = 'product-visit-schedule'
+    audit_reason = '新增访问补采调度表，保留既有采集记录'
+    added_tables = {"product_visit_schedule"}
+
+
 def main():
     from commerce_ops.config import RuntimeConfig
     from commerce_ops.infrastructure.paths import DataPaths
@@ -183,10 +190,13 @@ def main():
     targets = parser.add_mutually_exclusive_group()
     targets.add_argument('--performance', action='store_true', help='仅执行 58→59 商品表现升级')
     targets.add_argument('--hero-usage', action='store_true', help='仅执行 57→58 主图投影升级')
+    targets.add_argument('--visit-schedule', action='store_true', help='仅执行 59→60 访问调度升级')
     args = parser.parse_args()
     op = SystemOperatorAuthorization(); op.require_system_operator(); os.umask(0o077)
     ctx = ExecutionContext(op.principal_username(),Source.CLI,frozenset({Capability.READ,Capability.ADMIN}))
     adapter = PerformanceUpgradeAdapter if args.performance else (HeroUsageUpgradeAdapter if args.hero_usage else SQLiteUpgradeAdapter)
+    if args.visit_schedule:
+        adapter = VisitScheduleUpgradeAdapter
     result = FinanceSchemaUpgrade(adapter(DataPaths(RuntimeConfig.from_env()))).run(ctx,args.output,apply=args.apply)
     print(json.dumps(result,ensure_ascii=False))
 

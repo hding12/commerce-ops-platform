@@ -461,19 +461,64 @@ class SQLiteAdsAnalyticsRepository:
         finally:
             conn.close()
 
-    def next_product(self, keys, cutoff):
+    _visit_links = """SELECT channel_account_key AS account_key, external_listing_id AS item
+        FROM channel_listings WHERE channel='mercado_libre' AND lifecycle_status='active'
+        UNION SELECT channel_account_key,external_listing_id FROM external_listing_associations"""
+
+    def next_product(self, keys, *, today, now):
         conn = self._database.connect()
         try:
-            return conn.execute("""WITH links AS (
-                SELECT channel_account_key AS account_key, external_listing_id AS item
-                FROM channel_listings WHERE channel='mercado_libre' AND lifecycle_status='active'
-                UNION SELECT channel_account_key,external_listing_id FROM external_listing_associations
+            # Materialize recent sales once, not a correlated order scan per listing.
+            return conn.execute(f"""WITH links AS ({self._visit_links}), recent AS MATERIALIZED (
+                SELECT DISTINCT o.account_key, json_extract(j.value,'$.item_id') AS item
+                FROM sales_orders o, json_each(o.item_rows_json) j
+                WHERE o.status='paid' AND o.date_created>=date(:now,'-14 days')
+                  AND o.account_key IN (SELECT value FROM json_each(:keys))
             ) SELECT l.account_key,l.item,c.checked_at,c.last_success FROM links l
               LEFT JOIN product_performance_cursor c USING(account_key,item)
-              WHERE l.account_key IN (SELECT value FROM json_each(?))
+              LEFT JOIN product_visit_schedule q USING(account_key,item)
+              LEFT JOIN recent r USING(account_key,item)
+              WHERE l.account_key IN (SELECT value FROM json_each(:keys))
                 AND l.item GLOB 'MLC[0-9]*' AND substr(l.item,4) NOT GLOB '*[^0-9]*'
-                AND (c.checked_at IS NULL OR c.checked_at<?)
-              ORDER BY c.checked_at,l.account_key,l.item LIMIT 1""", (_json(keys),cutoff)).fetchone()
+                AND (q.retry_at IS NULL OR q.retry_at<=:now)
+                AND (c.checked_at IS NULL OR c.last_success IS NULL OR c.last_success<:today)
+              ORDER BY q.requested_at IS NULL,q.requested_at,
+                CASE WHEN c.last_success IS NULL AND r.item IS NOT NULL THEN 0
+                     WHEN c.last_success IS NULL THEN 1 ELSE 2 END,
+                c.checked_at,l.account_key,l.item LIMIT 1""",
+                dict(keys=_json(keys),today=today,now=now)).fetchone()
+        finally:
+            conn.close()
+
+    def enqueue_products(self, ctx, groups, now, today, gate):
+        from commerce_ops.application.audit import AuditEvent, AuditResult
+        from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
+        conn = self._database.connect()
+        count = 0
+        try:
+            with self._database.transaction(conn):
+                self._gate(gate,ctx,conn)
+                for key, items in groups.items():
+                    before = conn.total_changes
+                    conn.execute(f"""WITH links AS ({self._visit_links})
+                        INSERT INTO product_visit_schedule(account_key,item,requested_at)
+                        SELECT l.account_key,l.item,? FROM links l
+                        LEFT JOIN product_performance_cursor c USING(account_key,item)
+                        WHERE l.account_key=? AND l.item IN (SELECT value FROM json_each(?))
+                          AND (c.last_success IS NULL OR c.last_success<?)
+                        ON CONFLICT(account_key,item) DO UPDATE SET requested_at=excluded.requested_at
+                        WHERE requested_at IS NULL""",(now,key,_json(sorted(items)),today))
+                    added = conn.total_changes-before
+                    if added:
+                        count += added
+                        SQLiteAuditEventRepository(self._database).append_locked(conn,AuditEvent(
+                            event_id=uuid4().hex,actor=ctx.actor,source=ctx.source,triggered_by=ctx.triggered_by,
+                            action="ads.analytics.product.enqueue",object_type="ads.history",object_id=key,
+                            result=AuditResult.SUCCESS,request_id=ctx.request_id,change_summary={"queued":added},
+                            occurred_at=datetime.fromisoformat(now)))
+            return count
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
         finally:
             conn.close()
 
@@ -489,6 +534,19 @@ class SQLiteAdsAnalyticsRepository:
                 if (old[0] if old else None) != previous:
                     return
                 days = history.get("days",[])
+                failure = None if days else history.get("failure") or "unverified"
+                prior = conn.execute("SELECT attempts FROM product_visit_schedule WHERE account_key=? AND item=?",
+                                     (key,item)).fetchone()
+                attempts = 0 if days else (prior[0] if prior else 0)+1
+                delay = 360 if failure=="not_found" else min(360,5*2**min(7,max(0,attempts-1)))
+                retry = None if days else (datetime.fromisoformat(now)+timedelta(minutes=delay)).isoformat()
+                conn.execute("""INSERT INTO product_visit_schedule
+                    (account_key,item,succeeded_at,failure,attempts,retry_at) VALUES(?,?,?,?,?,?)
+                    ON CONFLICT(account_key,item) DO UPDATE SET
+                    requested_at=CASE WHEN excluded.failure IS NULL THEN NULL ELSE requested_at END,
+                    succeeded_at=coalesce(excluded.succeeded_at,succeeded_at),
+                    failure=excluded.failure,attempts=excluded.attempts,retry_at=excluded.retry_at""",
+                    (key,item,now if days else None,failure,attempts,retry))
                 conn.execute("""INSERT INTO product_performance_cursor(account_key,item,checked_at,last_success,started,family)
                     VALUES(?,?,?,?,?,?) ON CONFLICT(account_key,item) DO UPDATE SET checked_at=excluded.checked_at,
                     last_success=coalesce(excluded.last_success,last_success), started=coalesce(excluded.started,started),
@@ -506,7 +564,7 @@ class SQLiteAdsAnalyticsRepository:
                 SQLiteAuditEventRepository(self._database).append_locked(conn,AuditEvent(
                     event_id=uuid4().hex,actor=ctx.actor,source=ctx.source,triggered_by=ctx.triggered_by,
                     action="ads.analytics.product",object_type="ads.history",object_id=key,result=AuditResult.SUCCESS,
-                    request_id=ctx.request_id,change_summary={"item":item,"days":len(days)},
+                    request_id=ctx.request_id,change_summary={"item":item,"days":len(days),"failure":failure},
                     occurred_at=datetime.fromisoformat(now)))
         except sqlite3.Error as exc:
             raise _storage_error() from exc
@@ -517,9 +575,14 @@ class SQLiteAdsAnalyticsRepository:
         conn = self._database.connect()
         try:
             ids = _json(sorted(items))
-            meta = {i:dict(started=d,family=f) for i,d,f in conn.execute(
-                "SELECT item,started,family FROM product_performance_cursor WHERE account_key=? AND item IN (SELECT value FROM json_each(?))",
-                (key,ids))}
+            meta = {i:dict(started=d,family=f,visit_success=ok,visit_failure=error,
+                           visit_queued=bool(queued),visit_retry=retry,visit_until=until)
+                    for i,d,f,ok,error,queued,retry,until in conn.execute("""
+                SELECT ids.value,c.started,c.family,q.succeeded_at,q.failure,q.requested_at,q.retry_at,c.last_success
+                FROM json_each(?) ids
+                LEFT JOIN product_performance_cursor c ON c.account_key=? AND c.item=ids.value
+                LEFT JOIN product_visit_schedule q ON q.account_key=? AND q.item=ids.value
+                WHERE c.item IS NOT NULL OR q.item IS NOT NULL""",(ids,key,key))}
             records = conn.execute("""SELECT item,day,visits,window_start,window_end,price,stock
                 FROM product_performance_days WHERE account_key=? AND item IN (SELECT value FROM json_each(?))
                 AND day BETWEEN ? AND ? ORDER BY day""",(key,ids,start.isoformat(),end.isoformat())).fetchall()

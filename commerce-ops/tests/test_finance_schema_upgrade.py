@@ -88,8 +88,22 @@ def test_performance_upgrade_keeps_original_business_inventory(tmp_path, monkeyp
         old, _, out = setup(tmp_path, scoped)
         scoped.setattr(migrations,'get_migrations',lambda:registry[:58])
         old.db.migrate()
+    monkeypatch.setattr(migrations,'get_migrations',lambda:registry[:59])
     adapter = mod.PerformanceUpgradeAdapter(old.paths)
     assert adapter.version()==58
     report = mod.FinanceSchemaUpgrade(adapter).run(ctx(), out, apply=True)
     assert report["restore_verified"] and adapter.version()==59
     assert SQLiteDatabase(out/'database.sqlite').schema_version()==58
+
+
+def test_visit_schedule_upgrade(tmp_path, monkeypatch):
+    registry = migrations.get_migrations()
+    with monkeypatch.context() as scoped:
+        old, _, out = setup(tmp_path, scoped)
+        scoped.setattr(migrations,'get_migrations',lambda:registry[:59])
+        old.db.migrate()
+    adapter = mod.VisitScheduleUpgradeAdapter(old.paths)
+    assert adapter.version()==59
+    report = mod.FinanceSchemaUpgrade(adapter).run(ctx(), out, apply=True)
+    assert report["restore_verified"] and adapter.version()==60
+    assert SQLiteDatabase(out/'database.sqlite').schema_version()==59

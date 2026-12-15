@@ -4567,6 +4567,14 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
           FOREIGN KEY(account_key,item) REFERENCES product_performance_cursor(account_key,item)
         ) STRICT""",
     )),
+    SchemaMigration(version=60, name="product-visit-schedule", statements=(
+        """CREATE TABLE product_visit_schedule (
+          account_key TEXT NOT NULL REFERENCES channel_accounts(channel_account_key),
+          item TEXT NOT NULL, requested_at TEXT, succeeded_at TEXT,
+          failure TEXT, attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts>=0),
+          retry_at TEXT, PRIMARY KEY(account_key,item)
+        ) STRICT""",
+    )),
 )
 
 

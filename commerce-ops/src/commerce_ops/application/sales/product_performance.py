@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from zoneinfo import ZoneInfo
 
+from commerce_ops.application.contracts import Capability, Source
 from commerce_ops.application.contracts.errors import InvalidArgumentError, PermissionDeniedError, InvalidStateError
 
 ZONE = ZoneInfo("America/Santiago")
@@ -127,7 +128,8 @@ def _sales(orders, listings, start, end, warnings, traffic):
                 price = line.get("price_after_discounts") if paris else line.get("unit_price")
                 if not paris and (line.get("currency_id") or order.get("currency_id")) != "CLP":
                     price = None
-                yield dict(**matches[0], state=status, _oid=str(order["order_id"]), day=day.isoformat(), orders=[] if cancelled else [token],
+                identity = {k:v for k,v in matches[0].items() if not k.startswith("visit_")}
+                yield dict(**identity, state=status, _oid=str(order["order_id"]), day=day.isoformat(), orders=[] if cancelled else [token],
                            cancelled=int(cancelled), units=0 if cancelled else quantity,
                            revenue=0 if cancelled else _amount(price, quantity))
 
@@ -165,6 +167,20 @@ def _insights(ctx, product, listings, rows, hero, finance, warnings, versions):
             for oid,value in contributions.items():
                 batch[oid][0]["contribution"] = value
     return updates
+
+
+def request_visits(ctx, product, *, sales, channels, media, external, analytics):
+    if ctx.source is not Source.WEB or ctx.actor.startswith("machine:") or not ctx.has_capability(Capability.ADMIN):
+        raise PermissionDeniedError("Interactive admin required")
+    accounts = {a["channel_account_key"]:a for a in sales.accounts(ctx)
+                if a["coverage"]["last_success_at"]}
+    groups = defaultdict(set)
+    for row in _catalog(ctx,product,channels,media,external,accounts):
+        if row["platform"]=="ml":
+            groups[row["account"]].add(row["item"])
+    if not groups or analytics is None:
+        raise InvalidStateError("No eligible ML listings")
+    return {"queued":analytics.enqueue_products(ctx,groups)}
 
 
 def report(ctx, product, start: date, end: date, *, sales, channels, media, external, analytics, hero=None, finance=None, versions=None):

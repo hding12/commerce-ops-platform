@@ -2,6 +2,8 @@ import { z } from "zod";
 
 const listing = z.object({
   platform:z.enum(["ml","paris"]), account:z.string(), family:z.string().nullish(), item:z.string(),
+  visit_success:z.string().nullish(),visit_failure:z.string().nullish(),visit_queued:z.boolean().optional(),
+  visit_retry:z.string().nullish(),visit_until:z.string().nullish(),
   linked:z.string().nullish(),started:z.string().nullish(),since:z.string().nullish(),
   sku:z.string(), style:z.string().nullish(), color:z.string().nullish(), size:z.string().nullish(), image:z.string().nullish(),
 });

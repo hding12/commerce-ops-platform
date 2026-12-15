@@ -176,3 +176,9 @@ body:has(.pp){background:#f3f6fa}
   .pp .pp-readout select{font-size:12px;max-width:86px}
   .pp-track{min-height:57px}
 }
+.pp-visit-progress{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;font-size:13px;color:var(--sub);padding:8px 0}
+.pp-visit-progress strong{color:var(--navy);font-weight:600}
+.pp-visit-progress progress{width:104px;height:8px;accent-color:var(--accent)}
+.pp-visit-progress summary{cursor:pointer;color:#894405}
+.pp-visit-progress details[open]{flex-basis:100%;line-height:1.9;overflow-wrap:anywhere}
+.pp-visit-progress [role=status]:empty{display:none}
