@@ -1,4 +1,6 @@
 import { secureMutationKey as randomKey } from "../../shared/api/secureMutationKey";
+import { HeroTransfer, LocalThumb, type HeroJob, type Transfer } from "./HeroTransfer";
+import { prepareHero, uploadBody, verifyOriginal } from "./heroUpload";
 import { HeroShopUpdateControl } from "./HeroShopUpdateControl";
 import { versionEvidence } from "./heroShopUpdates";
 import { HeroImageGroups, AssetUsage } from "./ProductImageGroups";
@@ -13,7 +15,7 @@ import { ProductBackLink } from "../../shared/components/ProductBackLink";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import {
   activeVariants, colorMediaGroups, apiPath, canWriteRole, chooseHero, detailResultEnvelope, galleryEnvelope,
-  heroEnvelope, heroResultEnvelope, mediaDiagnostics, pendingUploadSchema, pendingWriteSchema,
+  heroEnvelope, heroResultEnvelope, singleHeroEnvelope, mediaDiagnostics, pendingUploadSchema, pendingWriteSchema,
   storageKey, uploadEnvelope, usedHashes, workspaceEnvelope,
 } from "./productMediaDomain";
 import type { GalleryAsset, HeroVersion, PendingUpload, PendingWrite, Workspace } from "./productMediaDomain";
@@ -105,7 +107,13 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
   const [data, setData] = useState<Data | null>(null);
   const [lastObservedAt, setLastObservedAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [saving, setBusy] = useState(false);
+  const [optimize, setOptimize] = useState(true);
+  const [transfers, setTransfers] = useState<Record<string, Transfer>>({});
+  const queue = useRef<HeroJob[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const busy = saving || uploading;
+  const outstanding = Object.values(transfers).filter(item => !item.error && !item.sha).length;
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [filter, setFilter] = useState<"all" | "used" | "unused">("all");
@@ -120,7 +128,7 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
   const [renaming, setRenaming] = useState(false);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const shouldBlockLeave = busy || Boolean(pending.write || pending.upload);
-  const blocker = useBlocker(({ currentLocation, nextLocation }) => shouldBlockLeave && currentLocation.pathname !== nextLocation.pathname);
+  const blocker = useBlocker(({ currentLocation, nextLocation }) => shouldBlockLeave && (currentLocation.pathname !== nextLocation.pathname || (uploading && currentLocation.search !== nextLocation.search)));
   const leaveDialogRef = useRef<HTMLElement>(null);
   const leaveStayRef = useRef<HTMLButtonElement>(null);
   const leaveFocusRef = useRef<HTMLElement | null>(null);
@@ -129,6 +137,7 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
   const mountedRef = useRef(false);
   const disabledRef = useRef(false);
   const busyRef = useRef(false);
+  const restoringUpload = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const previewCloseRef = useRef<HTMLButtonElement>(null);
   const confirmationRef = useRef<HTMLElement>(null);
@@ -156,6 +165,7 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
       const heroes = heroResult.data.filter((item) => item.product_key === productKey);
       if (heroes.length !== heroResult.data.length) throw new Error("主图版本响应包含其他商品数据，已停止显示。");
       const next = { workspace: workspaceResult.data, gallery: galleryResult.data, heroes };
+      setTransfers({});
       latestDataRef.current = next;
       setData(next);
       setLastObservedAt(new Date().toLocaleString("zh-CN"));
@@ -174,7 +184,7 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
   useEffect(() => {
     // Register before any request starts; the ref changes synchronously at send time.
     const warnBeforeLeaving = (event: BeforeUnloadEvent) => {
-      if (!busyRef.current) return;
+      if (!busyRef.current && !queue.current.length) return;
       event.preventDefault();
       event.returnValue = "";
     };
@@ -252,14 +262,21 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
   };
   const executeWrite = async (intent: PendingWrite, kind: "detail" | "hero", focusId?: string) => {
     if (!actor || disabledRef.current || busyRef.current || intent.actor !== actor || intent.productKey !== productKey) return false;
-    busyRef.current = true; setBusy(true); setPending((current) => ({ ...current, write: intent })); setError(""); setNotice(`${intent.action} 正在保存…`);
+    const bindingUpload = intent.action === "set_group_binding" && queue.current.length > 0;
+    busyRef.current = true; setBusy(true); setPending((current) => ({ ...current, write: intent })); setError(""); setNotice(bindingUpload ? "" : `${intent.action} 正在保存…`);
     try {
       const result = kind === "detail"
         ? await apiRequest(intent.endpoint, { method: "POST", body: intent.body, idempotencyKey: intent.key, schema: detailResultEnvelope })
         : await apiRequest(intent.endpoint, { method: "POST", body: intent.body, idempotencyKey: intent.key, schema: heroResultEnvelope });
       if (result.data.product_key !== productKey || result.data.action !== intent.action) throw new Error("服务器返回的商品或动作身份不匹配，请核对原请求。");
+      if (intent.action === "set_group_binding" && (!("hero_version_id" in result.data)
+          || result.data.hero_version_id !== intent.body.hero_version_id
+          || !["applied","no_change"].includes(result.data.status))) {
+        throw new Error("未确认目标草稿的主图绑定。");
+      }
       sessionStorage.removeItem(storageKey(actor, productKey, "write")); setPending((current) => ({ ...current, write: null }));
       if (!mountedRef.current) return false;
+      if (bindingUpload) return true;
       if (kind === "detail" && result.data.revision_id) setNotice(`详情图已保存至 Revision ${result.data.revision_id}，正在刷新媒体状态…`);
       else setNotice("媒体更改已保存，正在刷新…");
       await load();
@@ -286,16 +303,32 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
   };
   const retryWrite = () => { const intent = pending.write; if (!intent) return; void executeWrite(intent, intent.endpoint === api.detail ? "detail" : "hero"); };
 
-  const uploadFile = async (file: File): Promise<string> => {
+  const uploadFile = async (source: File, update?: (step: Partial<Transfer>) => void, optimizeHero = false): Promise<string> => {
+    let file = source;
     if (!actor || disabledRef.current || busyRef.current || pending.invalid || pending.write) throw new Error("当前媒体操作不可用。");
     if (!/^(image\/(jpeg|png|webp))$/.test(file.type)) throw new Error("只支持 JPEG、PNG、WebP 文件。");
     if (!file.size || file.size > 20 * 1024 * 1024) throw new Error(file.size ? "文件超过 20 MiB 限制。" : "文件内容为空。");
-    const hash = await fileSha256(file);
     let intent = pending.upload;
+    let original = intent?.original;
+    if (original) verifyOriginal(source, await fileSha256(source), original);
+    if (original || (!intent && optimizeHero)) {
+      const prepared = await prepareHero(source, original?.quality);
+      file = prepared.file;
+      if (prepared.quality && !original) original = {
+        fileName: source.name, byteSize: source.size, sha256: await fileSha256(source), quality: prepared.quality,
+      };
+    }
+    const hash = await fileSha256(file);
+    if (!mountedRef.current) throw new Error("已离开页面，未发送。");
+    // Hashing/encoding can yield while another file is being selected.
+    const recorded = readPending(actor, productKey);
+    if (busyRef.current || recorded.invalid || recorded.write || recorded.upload?.key !== intent?.key) {
+      throw new Error("上传状态已变化，请先核对当前请求。");
+    }
     if (intent) {
       if (intent.sha256 !== hash || intent.byteSize !== file.size || intent.fileName !== file.name) throw new Error("存在未知上传；请重新选择文件名、大小和内容完全相同的原文件以恢复。");
     } else {
-      intent = { actor, productKey, fileName: file.name, byteSize: file.size, sha256: hash, key: randomKey() };
+      intent = { actor, productKey, fileName: file.name, byteSize: file.size, sha256: hash, key: randomKey(), original };
       try {
         const key = storageKey(actor, productKey, "upload");
         const serialized = JSON.stringify(intent);
@@ -304,10 +337,16 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
       }
       catch { throw new Error("无法安全保存上传请求，文件未发送。"); }
     }
-    busyRef.current = true; setBusy(true); setPending((current) => ({ ...current, upload: intent })); setError(""); setNotice(`正在上传 ${file.name}…`);
+    busyRef.current = true; setBusy(true); setPending((current) => ({ ...current, upload: intent })); setError(""); setNotice(update ? "" : `正在上传 ${file.name}…`);
     try {
       const form = new FormData(); form.append("file", file, file.name);
-      const response = await fetch(api.gallery, { method: "POST", body: form, credentials: "same-origin", redirect: "error", headers: { Accept: "application/json", "X-CSRF-Token": document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content ?? "", "Idempotency-Key": intent.key } });
+      update?.({stage: "上传中", preview: file});
+      const options = await uploadBody(api.gallery, form, update && (percent => update({percent})));
+      const headers = new Headers(options.headers);
+      headers.set("Accept", "application/json");
+      headers.set("X-CSRF-Token", document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content ?? "");
+      headers.set("Idempotency-Key", intent.key);
+      const response = await fetch(api.gallery, { ...options, method: "POST", credentials: "same-origin", redirect: "error", headers });
       const payload: unknown = await response.json();
       if (response.url && new URL(response.url).origin !== window.location.origin) throw new Error("上传响应跳转到了其他站点，已停止处理。");
       if (!response.ok) {
@@ -316,10 +355,19 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
         throw uploadError;
       }
       const parsed = uploadEnvelope.safeParse(payload);
-      if (!parsed.success || parsed.data.data.product_key !== productKey || parsed.data.data.sha256 !== intent.sha256) throw new Error("上传响应身份或图片哈希无法核验，请核对原请求状态。");
-      sessionStorage.removeItem(storageKey(actor, productKey, "upload")); setPending((current) => ({ ...current, upload: null })); setNotice(`已上传 ${file.name}，素材库正在刷新…`);
+      if (!parsed.success || parsed.data.data.product_key !== productKey || parsed.data.data.sha256 !== intent.sha256 || parsed.data.data.byte_size !== intent.byteSize) throw new Error("上传响应身份或图片哈希无法核验，请核对原请求状态。");
+      sessionStorage.removeItem(storageKey(actor, productKey, "upload")); setPending((current) => ({ ...current, upload: null })); setNotice(update ? "" : `已上传 ${file.name}，素材库正在刷新…`);
       if (!mountedRef.current) return parsed.data.data.sha256;
-      await load(); return parsed.data.data.sha256;
+      if (update && latestDataRef.current) {
+        const asset = parsed.data.data;
+        const current = latestDataRef.current;
+        if (!current.gallery.some(item => item.sha256 === asset.sha256)) {
+          const next = {...current, gallery: [...current.gallery, asset]};
+          latestDataRef.current = next;
+          setData(next);
+        }
+      } else await load();
+      return parsed.data.data.sha256;
     } catch (cause) {
       if (!mountedRef.current) throw cause;
       setNotice("");
@@ -330,7 +378,13 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
   };
   const retryUpload = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]; event.target.value = ""; if (!file) return;
-    try { await uploadFile(file); setNotice(`已恢复上传 ${file.name}。`); } catch (cause) { setError(errorMessage(cause)); }
+    if (restoringUpload.current) return;
+    restoringUpload.current = true;
+    try {
+      await uploadFile(file);
+      setNotice(`已恢复上传 ${file.name}。` + (activeView === "hero" ? "请在对应款色从素材库选择这张图片完成绑定。" : ""));
+    } catch (cause) { setError(errorMessage(cause)); }
+    finally { restoringUpload.current = false; }
   };
   const uploadMany = async (files: FileList | File[] | null, afterUpload?: (sha: string, file: File) => Promise<void>) => {
     if (!files) return;
@@ -341,6 +395,61 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
       setUploadResults([...results]);
     }
     setUploadResults(results);
+  };
+  // A single in-flight operation preserves the existing per-product recovery slots.
+  // Each job captures its draft and colour before the operator selects another file.
+  const enqueueHero = async (job: HeroJob) => {
+    const jobs = queue.current;
+    if ((!canWrite && !jobs.length) || loading || jobs.some(j => j.group === job.group || j.heroId !== job.heroId)) return;
+    jobs.push(job);
+    setTransfers(current => ({...current, [job.group]: {heroId: job.heroId, stage: "排队中", preview: job.file, size: job.file.size}}));
+    if (jobs.length > 1) return;
+    setUploading(true);
+    setNotice(""); setError("");
+    while (jobs.length && mountedRef.current) {
+      const current = jobs[0]!;
+      const update = (step: Partial<Transfer>) => setTransfers(all => ({
+        ...all, [current.group]: {...all[current.group]!, ...step},
+      }));
+      try {
+        update({stage:"准备中"});
+        const sha = await uploadFile(current.file, update, current.optimize);
+        if (!mountedRef.current) break;
+        update({stage:"正在绑定"});
+        const ok = await runWrite(api.hero, "set_group_binding", {
+          action:"set_group_binding", hero_version_id:current.heroId, media_group_id:current.group, sha256:sha,
+        }, "hero");
+        if (!ok) throw new Error("图片已入库，绑定未确认，请先核对当前草稿。");
+        update({stage:"核对中"});
+        const {data: version} = await apiRequest(api.heroes + "/" + encodeURIComponent(current.heroId), {
+          schema:singleHeroEnvelope,
+        }).catch(() => { throw new Error("绑定已提交，未能读取结果。请刷新核对，无需重传。"); });
+        const latest = latestDataRef.current;
+        if (!latest || version.product_key !== productKey || version.hero_version_id !== current.heroId
+            || version.status !== "draft" || !current.variants.every(id =>
+              version.bindings.some(b => b.variant_id === id && b.sha256 === sha))) {
+          throw new Error("主图与当前草稿不一致，请刷新核对。");
+        }
+        const next = {...latest, heroes: latest.heroes.map(h => h.hero_version_id === current.heroId ? version : h)};
+        latestDataRef.current = next;
+        setData(next);
+        update({stage:"已上传并绑定。", sha});
+        jobs.shift();
+      } catch (cause) {
+        update({stage:"失败", preview:undefined, error:errorMessage(cause)});
+        const rest = jobs.splice(1);
+        if (rest.length) {
+          setTransfers(all => {
+            const next = {...all};
+            for (const item of rest) next[item.group] = {heroId: item.heroId, stage:"失败", size:0, error:"队列已停止，请重新选图。"};
+            return next;
+          });
+          setNotice(`已停止排队，后续 ${rest.length} 张未发送。`);
+        }
+        jobs.shift();
+      }
+    }
+    setUploading(false);
   };
   const imageUrl = (sha: string) => `${api.gallery}/${encodeURIComponent(sha)}`;
   const openPreview = (sha: string, title: string, alt = title) => {
@@ -402,6 +511,8 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
     if (list && card && list.scrollWidth > list.clientWidth) list.scrollLeft = Math.max(0, card.offsetLeft - list.offsetLeft - (list.clientWidth - card.offsetWidth) / 2);
   }, [activeView, selectedVersion, actor, productKey, showAlbum]);
   const selectHero = (id: string | null, focusId: string | null = requestedVariantId) => {
+    if (uploading) return;
+    setTransfers({});
     setSelectedHeroId(id);
     setCreating(false);
     const next = new URLSearchParams(searchParams);
@@ -575,7 +686,7 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
             </article>;
           })}
         </div>
-        <div className="pm-hero-editor" key={selectedHeroId}>{!selectedVersion ? <p className="pm-empty">{!working.length&&!requestedHeroId?(archive.length?"工作区没有版本，可从已归档中复制主图。":"尚无主图版本。"):"请选择主图版本；此前选择的版本可能已不存在。"}</p> : <><div className="pm-editor-title"><strong>{selectedVersion.version_name}</strong><span className={`pm-status pm-status-${selectedVersion.status}`}>{selectedVersion.status === "ready" ? "已定稿" : selectedVersion.status === "draft" ? "编辑中" : selectedVersion.status === "archived" ? "已归档（只读）" : selectedVersion.status}</span></div><div className="pm-hero-tools">{canWrite && (<div className="pm-actions">{selectedVersion.status === "draft" && <><button type="button" onClick={() => { setSelectedHeroId(selectedVersion.hero_version_id); setRenaming(true); setHeroName(selectedVersion.version_name); }}>重命名</button><button type="button" className="pm-primary" disabled={busy || selectedVersion.bindings.filter(binding => actives.some(row => row.variant.variant_id === binding.variant_id)).length < actives.length} title={selectedVersion.bindings.filter(binding => actives.some(row => row.variant.variant_id === binding.variant_id)).length < actives.length ? "为所有启用规格配置图片后可定稿" : ""} onClick={() => askConfirmation({ title: "定稿当前主图？", description: "定稿后保留此版本；后续修改会创建副本。本操作不会更新店铺图片。", confirmLabel: "定稿主图", tone: "primary" }, () => heroAction("promote", { hero_version_id: selectedVersion.hero_version_id }))}>定稿主图</button><details className="pm-more"><summary>更多操作</summary><button type="button" onClick={() => askConfirmation({ title: `删除草稿「${selectedVersion.version_name}」？`, description: "此草稿将被删除且不能恢复；素材文件、其他主图版本和变体绑定不会一并删除。", confirmLabel: "删除草稿", tone: "danger" }, () => heroAction("delete_draft", { hero_version_id: selectedVersion.hero_version_id }))}>删除草稿</button></details></>}{selectedVersion.status === "ready" && <><button type="button" className="pm-primary" onClick={() => cloneEdition(selectedVersion)}>修改主图</button><details className="pm-more"><summary>更多操作</summary><button type="button" onClick={() => askConfirmation({ title: `归档版本「${selectedVersion.version_name}」？`, description: "归档会保留历史记录和素材，不会撤下或更换店铺图片。"+(shopCount(selectedVersion.hero_version_id)?"最近核验仍有 "+shopCount(selectedVersion.hero_version_id)+" 家店铺使用此版本。":""), confirmLabel: "归档版本", tone: "danger" }, () => heroAction("archive", { hero_version_id: selectedVersion.hero_version_id }))}>归档版本</button></details></>}{selectedVersion.status === "archived" && <button type="button" className="pm-primary" onClick={() => cloneEdition(selectedVersion)}>创建修改副本</button>}</div>)}{selectedVersion.status === "ready" && ["publisher", "admin"].includes((roleMeta() ?? "").toLowerCase()) && <HeroShopUpdateControl key={selectedVersion.hero_version_id} productKey={productKey} heroId={selectedVersion.hero_version_id} versionName={selectedVersion.version_name} records={heroUsage.index?.hero_updates} onUpdated={heroUsage.retry} />}</div>{requestedVariantId && (selectedVersion.status!=="draft" || !selectedVariantRecord) && <p className="pm-target-context">{selectedVariantRecord ? `当前规格：${selectedVariantRecord.style.name} · ${selectedVariantRecord.variant.name || selectedVariantRecord.variant.variant_key}` : "原规格已停用或不存在，请核对当前商品。"}</p>}
+        <div className="pm-hero-editor" key={selectedHeroId}>{!selectedVersion ? <p className="pm-empty">{!working.length&&!requestedHeroId?(archive.length?"工作区没有版本，可从已归档中复制主图。":"尚无主图版本。"):"请选择主图版本；此前选择的版本可能已不存在。"}</p> : <><div className="pm-editor-title"><strong>{selectedVersion.version_name}</strong><span className={`pm-status pm-status-${selectedVersion.status}`}>{selectedVersion.status === "ready" ? "已定稿" : selectedVersion.status === "draft" ? "编辑中" : selectedVersion.status === "archived" ? "已归档（只读）" : selectedVersion.status}</span></div><div className="pm-hero-tools">{uploading && <span className="pm-queue-status" role="status">正在处理 {outstanding} 张主图，可继续为其他款色选图</span>}{canWrite && (<div className="pm-actions">{selectedVersion.status === "draft" && <><button type="button" onClick={() => { setSelectedHeroId(selectedVersion.hero_version_id); setRenaming(true); setHeroName(selectedVersion.version_name); }}>重命名</button><button type="button" className="pm-primary" disabled={busy || selectedVersion.bindings.filter(binding => actives.some(row => row.variant.variant_id === binding.variant_id)).length < actives.length} title={selectedVersion.bindings.filter(binding => actives.some(row => row.variant.variant_id === binding.variant_id)).length < actives.length ? "为所有启用规格配置图片后可定稿" : ""} onClick={() => askConfirmation({ title: "定稿当前主图？", description: "定稿后保留此版本；后续修改会创建副本。本操作不会更新店铺图片。", confirmLabel: "定稿主图", tone: "primary" }, () => heroAction("promote", { hero_version_id: selectedVersion.hero_version_id }))}>定稿主图</button><details className="pm-more"><summary>更多操作</summary><button type="button" onClick={() => askConfirmation({ title: `删除草稿「${selectedVersion.version_name}」？`, description: "此草稿将被删除且不能恢复；素材文件、其他主图版本和变体绑定不会一并删除。", confirmLabel: "删除草稿", tone: "danger" }, () => heroAction("delete_draft", { hero_version_id: selectedVersion.hero_version_id }))}>删除草稿</button></details></>}{selectedVersion.status === "ready" && <><button type="button" className="pm-primary" onClick={() => cloneEdition(selectedVersion)}>修改主图</button><details className="pm-more"><summary>更多操作</summary><button type="button" onClick={() => askConfirmation({ title: `归档版本「${selectedVersion.version_name}」？`, description: "归档会保留历史记录和素材，不会撤下或更换店铺图片。"+(shopCount(selectedVersion.hero_version_id)?"最近核验仍有 "+shopCount(selectedVersion.hero_version_id)+" 家店铺使用此版本。":""), confirmLabel: "归档版本", tone: "danger" }, () => heroAction("archive", { hero_version_id: selectedVersion.hero_version_id }))}>归档版本</button></details></>}{selectedVersion.status === "archived" && <button type="button" className="pm-primary" onClick={() => cloneEdition(selectedVersion)}>创建修改副本</button>}</div>)}{selectedVersion.status === "ready" && ["publisher", "admin"].includes((roleMeta() ?? "").toLowerCase()) && <HeroShopUpdateControl key={selectedVersion.hero_version_id} productKey={productKey} heroId={selectedVersion.hero_version_id} versionName={selectedVersion.version_name} records={heroUsage.index?.hero_updates} onUpdated={heroUsage.retry} />}</div>{requestedVariantId && (selectedVersion.status!=="draft" || !selectedVariantRecord) && <p className="pm-target-context">{selectedVariantRecord ? `当前规格：${selectedVariantRecord.style.name} · ${selectedVariantRecord.variant.name || selectedVariantRecord.variant.variant_key}` : "原规格已停用或不存在，请核对当前商品。"}</p>}
           {selectedVersion.status!=="draft" && (hasAlbum && !viewingArchive
             ? <details className="ha-disclosure">
               <summary>店铺使用记录
@@ -586,24 +697,51 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
             : <HeroShopUsage archived={viewingArchive} heroId={selectedVersion.hero_version_id} usage={heroUsage} />)}
           {hasAlbum && selectedVersion.status==="ready" ? <HeroAlbum {...albumProps} version={selectedVersion}/>
             : selectedVersion.status !== "draft" ? <HeroImageGroups version={selectedVersion} actives={actives} imageUrl={imageUrl} onPreview={openPreview} />
-            : <DraftStyles album={album} version={selectedVersion} target={requestedVariantId} clearTarget={()=>selectHero(selectedHeroId,null)}>
+            : <>{actor && !viewerRole && <label className="pm-optimize" title="适用的大图会压缩为 JPEG，取消勾选可上传原图"><input type="checkbox" checked={optimize} onChange={event => setOptimize(event.target.checked)} />压缩大图上传（保留尺寸）</label>}
+            <DraftStyles album={album} version={selectedVersion} target={requestedVariantId} clearTarget={()=>selectHero(selectedHeroId,null)}>
             {({ number, title, variant, members }) => {
+              const group = variant.media_group_id;
+              const tracked = group ? transfers[group] : undefined;
               const bound = selectedVersion.bindings.find(item => item.variant_id === variant.variant_id);
               const asset = bound ? assetsBySha.get(bound.sha256) : undefined;
               const previousImages = [...new Set(members.map(row => selectedVersion.bindings.find(item => item.variant_id === row.variant.variant_id)?.sha256 ?? ""))];
+              const transfer = tracked?.heroId === selectedVersion.hero_version_id
+                && (!tracked.sha || (tracked.sha === asset?.sha256 && previousImages.length === 1)) ? tracked : undefined;
+              const inFlight = transfer && !transfer.error && !transfer.sha;
               const sizes = members.map(row => row.variant.dimensions.size).filter(size=>size && size!=="one_size");
               return <article className={`pm-binding-row${requestedVariantId === variant.variant_id ? " is-target" : ""}`} key={variant.variant_id}>
                 <div>
                   <strong>{number} · {title}</strong>
                   <span>{sizes.join(" / ") || variant.internal_sku || variant.variant_key}</span>
-                  {previousImages.length > 1 && <div role="status"><strong>旧尺码主图不同，请选择共用主图</strong><div className="pm-choice-grid">{previousImages.filter(Boolean).map(sha => <button key={sha} type="button" disabled={!canWrite} onClick={() => askConfirmation({ title: "使用这张共用主图？", description: "该颜色所有尺码将使用这张主图。旧版本仍保留。", confirmLabel: "使用这张图片", tone: "primary" }, () => heroAction("set_group_binding", { hero_version_id: selectedVersion.hero_version_id, media_group_id: variant.media_group_id, sha256: sha }))}><img src={`${imageUrl(sha)}?rendition=thumbnail`} alt="旧尺码主图" /></button>)}</div></div>}{asset && previousImages.length === 1 ? <button className="pm-thumb pm-binding-thumb" type="button" onClick={() => openPreview(asset.sha256, `${selectedVersion.version_name} · ${variant.variant_key}`)}><img src={`${imageUrl(asset.sha256)}?rendition=thumbnail`} alt={`${variant.variant_key} 主图绑定`} /></button> : <span className="pm-unbound">尚未配图 · 配置后可定稿</span>}</div>
-                {canWrite && <div className="pm-bind-tools">
-                  <DraftPicker>{()=>data.gallery.map((item) => <button key={item.sha256} className={`pm-choice${bound?.sha256 === item.sha256 ? " is-selected" : ""}`} type="button" aria-label={`绑定：${item.basename}`} onClick={() => heroAction("set_group_binding", { hero_version_id: selectedVersion.hero_version_id, media_group_id: variant.media_group_id, sha256: item.sha256 })}><img src={`${imageUrl(item.sha256)}?rendition=thumbnail`} alt="" /><span>{item.basename}</span></button>)}</DraftPicker>
-                  <label className="pm-button">上传并绑定<input className="pm-visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" disabled={!canWrite || busy} onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; if (!file) return; void uploadMany([file], async (sha) => { if (!await runWrite(api.hero, "set_group_binding", { action: "set_group_binding", hero_version_id: selectedVersion.hero_version_id, media_group_id: variant.media_group_id, sha256: sha }, "hero")) throw new Error("图片已上传，但绑定未确认，请核对页面状态。"); }); }} /></label>
-                  {bound && <button type="button" onClick={() => heroAction("remove_group_binding", { hero_version_id: selectedVersion.hero_version_id, media_group_id: variant.media_group_id })}>移除绑定</button>}
-                </div>}
+                  {previousImages.length > 1 && <div role="status"><strong>旧尺码主图不同，请选择共用主图</strong><div className="pm-choice-grid">{previousImages.filter(Boolean).map(sha => <button key={sha} type="button" disabled={!canWrite} onClick={() => askConfirmation({ title: "使用这张共用主图？", description: "该颜色所有尺码将使用这张主图。旧版本仍保留。", confirmLabel: "使用这张图片", tone: "primary" }, () => heroAction("set_group_binding", { hero_version_id: selectedVersion.hero_version_id, media_group_id: variant.media_group_id, sha256: sha }))}><img src={`${imageUrl(sha)}?rendition=thumbnail`} alt="旧尺码主图" /></button>)}</div></div>}
+                  {inFlight && transfer.preview
+                    ? <div className="pm-thumb pm-binding-thumb pm-local"><LocalThumb file={transfer.preview} alt="所选主图预览" /></div>
+                    : asset && previousImages.length === 1
+                      ? <button className="pm-thumb pm-binding-thumb" type="button" onClick={() => openPreview(asset.sha256, `${selectedVersion.version_name} · ${variant.variant_key}`)}>
+                        {transfer?.sha && transfer.preview
+                          ? <LocalThumb file={transfer.preview} alt={`${variant.variant_key} 主图绑定`} />
+                          : <img src={`${imageUrl(asset.sha256)}?rendition=thumbnail`} alt={`${variant.variant_key} 主图绑定`} />}
+                      </button>
+                      : <span className="pm-unbound">尚未配图 · 配置后可定稿</span>}
+                </div>
+                <div className="pm-bind-tools">
+                  {transfer && <HeroTransfer transfer={transfer} cancel={() => {
+                    const index = queue.current.findIndex(j => j.group === group);
+                    if (!group || index < 1) return;
+                    queue.current.splice(index,1);
+                    setTransfers(all => { const next = {...all}; delete next[group]; return next; });
+                  }}/>}
+                  {canWrite && <DraftPicker>{()=>data.gallery.map((item) => <button key={item.sha256} className={`pm-choice${bound?.sha256 === item.sha256 ? " is-selected" : ""}`} type="button" aria-label={`绑定：${item.basename}`} onClick={() => heroAction("set_group_binding", { hero_version_id: selectedVersion.hero_version_id, media_group_id: variant.media_group_id, sha256: item.sha256 })}><img src={`${imageUrl(item.sha256)}?rendition=thumbnail`} alt="" /><span>{item.basename}</span></button>)}</DraftPicker>}
+                  {group && !inFlight && (canWrite || uploading) && <label className="pm-button pm-upload">上传并绑定<input className="pm-visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" disabled={loading} onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = "";
+                    if (file) void enqueueHero({file, heroId:selectedVersion.hero_version_id, group,
+                      variants:members.map(m => m.variant.variant_id), optimize});
+                  }}/></label>}
+                  {bound && canWrite && <button type="button" onClick={() => heroAction("remove_group_binding", { hero_version_id: selectedVersion.hero_version_id, media_group_id: variant.media_group_id })}>移除绑定</button>}
+                </div>
               </article>;
-            }}</DraftStyles>}
+            }}</DraftStyles></>}
         </>}</div>
       </div>}
     </section>}
@@ -616,7 +754,7 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
       {detailEditable && selectedVariantRecord && <details className="pm-gallery-picker"><summary>从素材库添加已有图片</summary><div className="pm-choice-grid">{data.gallery.map((asset) => <button key={asset.sha256} type="button" disabled={detailList.some((item) => item.sha256 === asset.sha256)} onClick={() => addExistingDetail(asset.sha256)}><img src={`${imageUrl(asset.sha256)}?rendition=thumbnail`} alt="" /><span>{asset.basename}</span><small>{detailList.some((item) => item.sha256 === asset.sha256) ? "已在当前列表" : "添加到末尾"}</small></button>)}</div></details>}
     </section>}
     {data && (!embedded || activeView === "diagnostics") && <section id="diagnostics" className="pm-diagnostics" aria-labelledby="pm-diagnostics-title"><header><div><p className="pm-eyebrow">只读检查</p><h2 id="pm-diagnostics-title">媒体诊断</h2></div><button type="button" onClick={() => void load()} disabled={loading || busy}>重新检查</button></header><p>{issues.length ? `发现 ${issues.length} 项媒体就绪问题 · 检查时间 ${new Date().toLocaleString("zh-CN")}` : `图片齐全：${actives.length} 个启用规格均有已定稿主图和详情图。`}</p>{issues.map((issue) => <article key={issue.key} className={`pm-issue severity-${issue.severity}`}><span>{issue.severity}优先</span><strong>{issue.impact}</strong><p>{issue.fact}</p><p>建议：{issue.suggestion}</p><Link to={`/products/${encodeURIComponent(productKey)}/${issue.view === "detail" ? "detail-media" : issue.view}?variant_id=${encodeURIComponent(issue.variantId)}`}>前往{issue.view === "hero" ? "主图版本" : issue.view === "detail" ? "详情图" : "素材库"}</Link></article>)}</section>}
-    {blocker.state === "blocked" && <div className="pm-confirm-backdrop" role="presentation"><section ref={leaveDialogRef} className="pm-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="pm-leave-title" aria-describedby="pm-leave-description"><p className="pm-eyebrow">操作仍在进行</p><h2 id="pm-leave-title">确定离开媒体工作区？</h2><p id="pm-leave-description">当前上传或写入尚未确认完成。继续留在此页可等待结果；离开后，原请求会保留，可返回此商品核对或恢复，不会自动重发。</p><footer><button ref={leaveStayRef} type="button" onClick={() => blocker.reset()}>继续留在页面</button><button type="button" className="pm-primary" onClick={() => blocker.proceed()}>离开媒体工作区</button></footer></section></div>}
+    {blocker.state === "blocked" && <div className="pm-confirm-backdrop" role="presentation"><section ref={leaveDialogRef} className="pm-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="pm-leave-title" aria-describedby="pm-leave-description"><p className="pm-eyebrow">操作仍在进行</p><h2 id="pm-leave-title">确定离开媒体工作区？</h2><p id="pm-leave-description">{uploading && "离开会取消还未发送的图片。"}当前上传或写入尚未确认完成。继续留在此页可等待结果；离开后，原请求会保留，可返回此商品核对或恢复，不会自动重发。</p><footer><button ref={leaveStayRef} type="button" onClick={() => blocker.reset()}>继续留在页面</button><button type="button" className="pm-primary" onClick={() => blocker.proceed()}>离开媒体工作区</button></footer></section></div>}
     {confirmation && <div className="pm-confirm-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setConfirmation(null); }}><section ref={confirmationRef} className="pm-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="pm-confirm-title" aria-describedby="pm-confirm-description"><p className="pm-eyebrow">请核对操作影响</p><h2 id="pm-confirm-title">{confirmation.title}</h2><p id="pm-confirm-description">{confirmation.description}</p><footer><button ref={confirmationCancelRef} type="button" onClick={() => setConfirmation(null)}>取消</button><button type="button" className={confirmation.tone === "danger" ? "pm-danger" : "pm-primary"} onClick={acceptConfirmation}>{confirmation.confirmLabel}</button></footer></section></div>}
     {preview && <div className="pm-preview-backdrop" role="presentation" onClick={(event) => { if (event.target === event.currentTarget) setPreview(null); }}><section className="pm-preview" role="dialog" aria-modal="true" aria-label="素材大图预览"><header><strong>{preview.title}</strong><button ref={previewCloseRef} type="button" onClick={() => setPreview(null)} aria-label="关闭大图预览">关闭</button></header><img src={imageUrl(preview.sha)} alt={preview.alt} /><p>{preview.sha}</p></section></div>}
   </main>;

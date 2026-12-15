@@ -47,13 +47,14 @@ function renderMediaPage(view: "gallery" | "hero" | "detail" | "diagnostics", pr
   testRouters.push(router);
   return { ...render(<RouterProvider router={router} />), router };
 }
-function fixtureFetch(overrides: { upload?: (init: RequestInit) => Response | Promise<Response>; detail?: (init: RequestInit) => Response | Promise<Response>; hero?: (init: RequestInit) => Response | Promise<Response>; gallery?: () => unknown; heroes?: () => unknown; currentWorkspace?: () => unknown } = {}) {
+function fixtureFetch(overrides: { upload?: (init: RequestInit) => Response | Promise<Response>; detail?: (init: RequestInit) => Response | Promise<Response>; hero?: (init: RequestInit) => Response | Promise<Response>; gallery?: () => unknown; heroes?: () => unknown; draft?: () => unknown; currentWorkspace?: () => unknown } = {}) {
   return vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const path = readPath(String(input));
     if (path.endsWith("/media-workspace")) return response(overrides.currentWorkspace?.() ?? workspace);
     if (path.endsWith("/gallery") && init.method === "POST") return overrides.upload ? overrides.upload(init) : response({ mutation_id: "upload-1", product_key: "p-media", sha256: c, basename: "added.webp", image_format: "webp", width: 100, height: 100, byte_size: 3, created_at: "2026-10-20T00:00:00Z", replayed: false });
     if (path.endsWith("/gallery")) { const result = overrides.gallery?.(); return result instanceof Response ? result : response(result ?? [assetA, assetB]); }
     if (path.endsWith("/hero-versions/actions")) return overrides.hero ? overrides.hero(init) : response({ product_key: "p-media", action: "set_group_binding", status: "applied", hero_version_id: "hero-draft", mutation_id: "mutation-1", replayed: false });
+    if (path.endsWith("/hero-versions/hero-draft")) return response(overrides.draft?.() ?? { ...heroDraft, bindings: [{ variant_id:"v1", sha256:uploadHash1 }] });
     if (path.endsWith("/hero-versions")) return response(overrides.heroes?.() ?? initialHeroes);
     if (path.endsWith("/detail-media/actions")) return overrides.detail ? overrides.detail(init) : response({ product_key: "p-media", action: "set_shared_ordered", status: "applied", source_revision_id: "rev-7", source_revision_number: 7, revision_id: "rev-8", mutation_id: "detail-mutation-1", replayed: false });
     throw new Error("Unexpected request " + (init.method ?? "GET") + " " + path);
@@ -186,6 +187,73 @@ describe("ProductMediaPage", () => {
     const writes = fetchMock.mock.calls.filter(([url, init]) => readPath(String(url)).endsWith("/hero-versions/actions") && init?.method === "POST");
     expect(writes).toHaveLength(mismatch ? 0 : 1);
     if (!mismatch) expect(JSON.parse(String(writes[0]?.[1]?.body))).toMatchObject({ action: "set_group_binding", hero_version_id: "hero-draft", sha256: uploadHash1 });
+  });
+
+  it.each(["complete", "cancel", "uncertain"])("queues distinct colours and rechecks only the draft after each binding (%s)", async (outcome) => {
+    identity();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let count = 0;
+    const bindings: typeof heroDraft.bindings = [];
+    const fetchMock = fixtureFetch({
+      upload: async () => {
+        if (++count === 1) await held;
+        return response({ ...assetA, byte_size: 3, product_key: "p-media", sha256: uploadHash1, mutation_id: "u", replayed: false });
+      },
+      hero: init => {
+        if (outcome === "uncertain") return response({ product_key: "p-media", action: "set_group_binding", status: "needs_review", hero_version_id: "hero-draft", mutation_id: "m", replayed: false });
+        const { media_group_id, sha256 } = JSON.parse(String(init.body));
+        bindings.push({ variant_id: media_group_id === "mg-" + a ? "v1" : "v2", sha256 });
+        return response({ product_key: "p-media", action: "set_group_binding", status: "applied", hero_version_id: "hero-draft", mutation_id: "m", replayed: false });
+      },
+      draft: () => ({ ...heroDraft, bindings }),
+    });
+    vi.stubGlobal("fetch", fetchMock); renderMediaPage("hero");
+    fireEvent.click(await screen.findByRole("button", { name: /Draft primavera/ }));
+    const submit = (index: number, name: string) => fireEvent.change(screen.getAllByLabelText("上传并绑定")[index]!, {
+      target: { files: [new File([new Uint8Array([1, 2, 3])], name, { type: "image/png" })] },
+    });
+    submit(0, "a.png");
+    await waitFor(() => expect(count).toBe(1));
+    submit(0, "b.png"); // The first row is now showing its preview.
+    expect(await screen.findByText("排队中")).toBeInTheDocument();
+    expect(count).toBe(1);
+    if (outcome === "cancel") fireEvent.click(screen.getByRole("button", {name: "取消排队"}));
+    release();
+    const calls = () => fetchMock.mock.calls.filter(([url]) => /gallery|media-workspace|hero-versions/.test(String(url))).slice(3);
+    if (outcome === "uncertain") {
+      await screen.findByText("已停止排队，后续 1 张未发送。");
+      expect(screen.getByRole("button", {name:"重试原请求"})).toBeInTheDocument();
+      expect(screen.queryByText("已上传并绑定。")).not.toBeInTheDocument();
+      expect(calls()).toHaveLength(2);
+      expect(count).toBe(1);
+      return;
+    }
+    const total = outcome === "cancel" ? 1 : 2;
+    await waitFor(() => expect(screen.getAllByText("已上传并绑定。")).toHaveLength(total));
+    expect(bindings.map(b => b.variant_id)).toEqual(["v1", "v2"].slice(0, total));
+    expect(calls().map(([url, init]) => [init?.method, readPath(String(url)).split("/").pop()])).toEqual(
+      Array(total).fill([["POST", "gallery"], ["POST", "actions"], ["GET", "hero-draft"]]).flat());
+    expect(new Set(calls().filter(([, init]) => init?.method === "POST").map(([, init]) => new Headers(init?.headers).get("Idempotency-Key"))).size).toBe(2 * total);
+  });
+
+  it("does not report success if the confirmed draft is missing a size in the shared colour", async () => {
+    identity();
+    const style = workspace.styles[0]!;
+    const fetchMock = fixtureFetch({
+      currentWorkspace: () => ({...workspace, styles: [{...style, variants: style.variants.map(v => ({
+        ...v, media_group_id: "mg-" + a, dimensions: {...v.dimensions, color:"azul"},
+      }))}]}),
+      upload: () => response({ ...assetA, byte_size: 3, product_key: "p-media", sha256: uploadHash1, mutation_id: "u", replayed: false }),
+      draft: () => ({ ...heroDraft, bindings: [{variant_id:"v1", sha256:uploadHash1}] }),
+    });
+    vi.stubGlobal("fetch", fetchMock); renderMediaPage("hero");
+    fireEvent.click(await screen.findByRole("button", { name: /Draft primavera/ }));
+    const file = new File([new Uint8Array([1, 2, 3])], "blue.png", {type: "image/png"});
+    fireEvent.change(screen.getByLabelText("上传并绑定"), {target:{files:[file]}});
+    await screen.findByText(/主图与当前草稿不一致/);
+    expect(screen.queryByText("已上传并绑定。")).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([,init]) => init?.method === "POST")).toHaveLength(2);
   });
 
   it("clears the uploading notice after a definite rejection", async () => {
@@ -331,7 +399,9 @@ describe("ProductMediaPage", () => {
     expect(sessionStorage.getItem("commerce-ops.product-media.upload.v1.editor-media.p-media")).toContain("recover.webp");
     first.unmount(); renderMediaPage("gallery");
     await screen.findByRole("button", { name: "选择原文件恢复上传" });
-    fireEvent.change(screen.getByLabelText("选择原文件以恢复上传"), { target: { files: [file] } });
+    const retry = screen.getByLabelText("选择原文件以恢复上传");
+    fireEvent.change(retry, { target: { files: [file] } });
+    fireEvent.change(retry, { target: { files: [file] } });
     expect(await screen.findByText("已恢复上传 recover.webp。")).toBeInTheDocument();
     expect(uploadCount).toBe(2); expect(keys[1]).toBe(keys[0]);
   });
