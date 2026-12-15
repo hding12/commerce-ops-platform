@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
-from commerce_ops.application.contracts.errors import ConflictError, IdempotencyConflictError, PermissionDeniedError
+from commerce_ops.application.contracts.errors import ConflictError, IdempotencyConflictError, InvalidStateError, PermissionDeniedError
 from commerce_ops.application.product.catalog import CatalogClassificationProduct
 from commerce_ops.application.product.catalog_classification import CatalogClassificationService
 from commerce_ops.infrastructure.sqlite.catalog_classification import SQLiteCatalogClassificationStore
@@ -68,6 +68,62 @@ def test_classification_read_uses_minimal_product_projection(tmp_path):
     context = ExecutionContext(actor="viewer", source=Source.WEB, capabilities=frozenset({Capability.READ}))
     assert service.list_classifications(context)["items"][0]["product_key"] == "p1"
     assert calls == {"minimal": 1, "full": 0}
+
+
+def test_assigned_products_skip_revision_body_and_unassigned_reads_current_identity(tmp_path):
+    service = _service(tmp_path)
+    class Assigned:
+        def to_public(self):
+            return {"product_key": "p1", "category_id": "cat", "category_path": ["cat"], "classification_source": "manual", "classification_version": 1, "needs_refinement": False}
+    class Store:
+        def snapshot(self, keys=()):
+            return 3, (), {"p1": Assigned()}
+    service._store = Store()
+    identity = SimpleNamespace(product_key="p1", revision_id="r1")
+    calls = []
+    service._products = SimpleNamespace(
+        list_classification_identities=lambda context: (identity,),
+        get_classification_product=lambda metadata, context: calls.append(metadata),
+    )
+    context = ExecutionContext(actor="viewer", source=Source.WEB, capabilities=frozenset({Capability.READ}))
+    assert service.list_classifications(context)["items"][0]["classification_source"] == "manual"
+    assert calls == []
+
+    class Store2:
+        def snapshot(self, keys=()): return 3, (), {}
+    service._store = Store2()
+    service._products.get_classification_product = lambda metadata, context: (calls.append(metadata) or CatalogClassificationProduct("p1", "Mat", None))
+    service.list_classifications(context)
+    assert calls == [identity]
+
+
+def test_classification_rejects_mismatched_projection_and_refreshes_each_read(tmp_path):
+    service = _service(tmp_path)
+    class Store:
+        def snapshot(self, keys=()): return 1, (), {}
+    service._store = Store()
+    calls = []
+    context = ExecutionContext(actor="viewer", source=Source.WEB, capabilities=frozenset({Capability.READ}))
+    service._products = SimpleNamespace(
+        list_classification_identities=lambda ctx: (SimpleNamespace(product_key="p1", revision_id=f"r{len(calls)+1}"),),
+        get_classification_product=lambda metadata, ctx: (calls.append(metadata) or CatalogClassificationProduct("wrong", "Mat", None)),
+    )
+    for _ in range(2):
+        try: service.list_classifications(context)
+        except InvalidStateError: pass
+        else: raise AssertionError("mismatched projection identity was accepted")
+    assert [item.revision_id for item in calls] == ["r1", "r2"]
+
+
+def test_classification_read_permission_precedes_catalog_io(tmp_path):
+    service = _service(tmp_path)
+    calls = []
+    service._products = SimpleNamespace(list_classification_identities=lambda context: calls.append("io"))
+    denied = ExecutionContext(actor="viewer", source=Source.WEB, capabilities=frozenset())
+    try: service.list_classifications(denied)
+    except PermissionDeniedError: pass
+    else: raise AssertionError("read without capability unexpectedly succeeded")
+    assert calls == []
 
 
 def test_viewer_cannot_write_and_admin_can_manage_only(tmp_path):

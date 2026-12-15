@@ -159,3 +159,25 @@ def test_sync_daemon_uses_worker_identity_and_once():
     assert run_sync(once=True,service=svc,authorization=Auth())==0
     assert [c[0] for c in svc.calls]==['schedule','run']
     assert all(c[1].source==Source.WORKER and c[1].actor=='system:ads.analytics' for c in svc.calls)
+
+
+def test_visits_progress_while_ads_are_busy():
+    from threading import Event
+    from commerce_ops.cli.ads_sync import run_sync
+    stop,entered,visited=Event(),Event(),Event()
+    class Operator:
+        def require_system_operator(self): pass
+        def principal_username(self): return "scheduler"
+    class Busy:
+        def schedule_due(self,ctx): pass
+        def run_once(self,ctx):
+            entered.set()
+            assert visited.wait(3)
+            stop.set()
+            return {"status":"running"}
+        def collect_product(self,ctx):
+            if entered.wait(3):
+                visited.set()
+            return True
+    assert run_sync(service=Busy(),authorization=Operator(),stop=stop)==0
+    assert visited.is_set()

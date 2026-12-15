@@ -3,7 +3,7 @@ import argparse
 import json
 
 
-def build_service(runtime, public_base_url, prepared_images_dir=None, *, approved_bottom_crops=None, approved_foregrounds=None):
+def build_service(runtime, public_base_url, prepared_images_dir=None, *, profile=None, approved_bottom_crops=None, approved_foregrounds=None):
     from commerce_ops.application.channel.paris_derived_media import ParisDerivedMediaService
     from commerce_ops.infrastructure.media.paris_outpaint import PreparedParisOutpaintRenderer
     from commerce_ops.infrastructure.sqlite import SQLiteChannelStore
@@ -11,14 +11,16 @@ def build_service(runtime, public_base_url, prepared_images_dir=None, *, approve
     from .paris_public_media import build_service as build_channel_media
     return ParisDerivedMediaService(channel_media=build_channel_media(runtime),
         store=SQLiteChannelStore(runtime.database), media_services=build_media_api_services(runtime),
-        renderer=PreparedParisOutpaintRenderer(prepared_images_dir, approved_bottom_crops=approved_bottom_crops, approved_foregrounds=approved_foregrounds), public_base_url=public_base_url)
+        renderer=PreparedParisOutpaintRenderer(prepared_images_dir, profile=profile, approved_bottom_crops=approved_bottom_crops, approved_foregrounds=approved_foregrounds), public_base_url=public_base_url)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['prepare', 'preview', 'confirm', 'stock-preview', 'stock-confirm'])
-    parser.add_argument('--plan-id')
     parser.add_argument('--prepared-images-dir')
+    parser.add_argument('--profile', choices=['paris-outpaint-v1', 'paris-outpaint-v2', 'paris-background-v2'], default='paris-outpaint-v1')
+    parser.add_argument('--approved-foregrounds-file')
+    parser.add_argument('--plan-id', help='legacy v1 single-SKU preparation only')
     parser.add_argument('--publish-submission-id')
     parser.add_argument('--public-base-url')
     parser.add_argument('--expected-fingerprint')
@@ -30,14 +32,22 @@ def main(argv=None):
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
     if args.action == 'prepare':
-        if not (args.plan_id and args.apply and args.idempotency_key and args.prepared_images_dir):
-            parser.error('prepare requires --plan-id, --prepared-images-dir, --apply and --idempotency-key')
+        if not ((args.publish_submission_id or args.plan_id) and args.apply and args.idempotency_key and args.prepared_images_dir):
+            parser.error('prepare requires --publish-submission-id (or legacy v1 --plan-id), --prepared-images-dir, --apply and --idempotency-key')
+        if args.publish_submission_id and args.plan_id:
+            parser.error('prepare accepts either --publish-submission-id or --plan-id, not both')
+        if args.profile != 'paris-outpaint-v1' and not args.publish_submission_id:
+            parser.error('v2 prepare requires --publish-submission-id')
     elif not args.publish_submission_id:
         parser.error('a publish submission is required')
     if args.action.endswith('confirm') and not (args.apply and args.idempotency_key and args.expected_fingerprint):
         parser.error('confirm requires --apply, --expected-fingerprint and --idempotency-key')
     if not args.action.startswith('stock-') and not args.public_base_url:
         parser.error('a trusted --public-base-url is required')
+    if not args.action.startswith('stock-') and args.profile == 'paris-background-v2' and not args.approved_foregrounds_file:
+        parser.error('paris-background-v2 requires --approved-foregrounds-file')
+    if args.approved_foregrounds_file and args.profile != 'paris-background-v2':
+        parser.error('--approved-foregrounds-file requires paris-background-v2')
     if (args.recovery_submission_id or args.recover_preflight_conflict or args.manual_recovery_reason or args.accept_delayed_effects) and args.action not in ('preview', 'confirm'):
         parser.error('recovery is only available for media preview/confirm')
     if args.recover_preflight_conflict and not args.recovery_submission_id:
@@ -63,9 +73,17 @@ def main(argv=None):
             service = ParisStockRepairService(query=channel.query, live=channel.live,
                 store=SQLiteChannelStore(runtime.database), write_gate=runtime.maintenance_gate)
         else:
-            service = build_service(runtime, args.public_base_url, args.prepared_images_dir)
+            approvals = None
+            if args.approved_foregrounds_file:
+                from pathlib import Path
+                path = Path(args.approved_foregrounds_file)
+                if path.is_symlink() or not path.is_file():
+                    parser.error('approved foreground evidence must be a regular file')
+                approvals = json.loads(path.read_text(encoding='utf-8'))
+            service = build_service(runtime, args.public_base_url, args.prepared_images_dir,
+                                    profile=args.profile, approved_foregrounds=approvals)
         if args.action == 'prepare':
-            result = service.prepare(ctx, plan_id=args.plan_id)
+            result = service.prepare(ctx, publish_submission_id=args.publish_submission_id, plan_id=args.plan_id)
         elif args.action.endswith('confirm'):
             result = service.confirm(ctx, publish_submission_id=args.publish_submission_id,
                 expected_fingerprint=args.expected_fingerprint, **recovery)

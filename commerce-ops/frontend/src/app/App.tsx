@@ -20,7 +20,10 @@ const SalesPackagingPage = lazy(() => import("../features/sales-packaging/SalesP
 
 const ProductMediaPage = lazy(() => import("../features/product-media/ProductMediaPage").then((module) => ({ default: module.ProductMediaPage })));
 
-const ProductInventoryPage = lazy(() => import("../features/product-inventory/ProductInventoryPage").then((module) => ({ default: module.ProductInventoryPage })));
+const ProductChannelInventoryPage = lazy(() => import("../features/channel-inventory/ProductChannelInventoryPage").then((module) => ({ default: module.ProductChannelInventoryPage })));
+const ProductCostPage = lazy(() => import("../features/product-inventory/ProductCostPage").then((module) => ({ default: module.ProductCostPage })));
+const ReviewsPage = lazy(() => import("../features/product-performance/ReviewsPage"));
+const ProductPerformancePage = lazy(() => import("../features/product-performance/ProductPerformancePage"));
 
 const ChannelCostingPage = lazy(() => import("../features/channel-costing/ChannelCostingPage").then((module) => ({ default: module.ChannelCostingPage })));
 const ChannelInventoryPage = lazy(() => import("../features/channel-inventory/ChannelInventoryPage").then((module) => ({ default: module.ChannelInventoryPage })));
@@ -123,7 +126,12 @@ function ProductMediaDiagnosticsRoute() {
 
 function ProductInventoryRoute() {
   const { productKey = "" } = useParams();
-  return <ProductInventoryPage key={productKey} productKey={productKey} />;
+  return <ProductChannelInventoryPage key={productKey} productKey={productKey} />;
+}
+
+function ProductCostRoute() {
+  const { productKey = "" } = useParams();
+  return <ProductCostPage key={productKey} productKey={productKey} />;
 }
 
 function SalesPackagingRoute() {
@@ -162,6 +170,9 @@ export function App() {
               <Route path="hero" element={<ProductMediaRoute view="hero" />} />
               <Route path="detail-media" element={<ProductMediaRoute view="detail" />} />
               <Route path="inventory" element={<ProductInventoryRoute />} />
+              <Route path="cost" element={<ProductCostRoute />} />
+              <Route path="reviews" element={<ReviewsPage />} />
+              <Route path="performance" element={<ProductPerformancePage />} />
               <Route path="channels" element={<ProductChannelsRoute />} />
             </Route>
             <Route path="/channel" element={<ChannelOverviewPage />} />

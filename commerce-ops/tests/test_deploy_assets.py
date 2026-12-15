@@ -119,6 +119,7 @@ def test_caddy_render_snapshot_matches_frozen_layout() -> None:
         "\t\t\timport /etc/commerce-ops-platform/caddy/users.caddy\n"
         "\t\t}\n"
         "\t\treverse_proxy 127.0.0.1:8000 {\n"
+        "\t\t\ttransport http {\n\t\t\t\tkeepalive off\n\t\t\t}\n"
         "\t\t\theader_up X-Authenticated-User {http.auth.user.id}\n"
         "\t\t\theader_up -X-Commerce-Machine-Transport\n"
         "\t\t}\n"

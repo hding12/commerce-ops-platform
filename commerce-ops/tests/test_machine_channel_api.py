@@ -84,6 +84,19 @@ def test_gate_requires_scope_role_method_and_idempotency_for_all_writes() -> Non
     assert error is None and allowed is not None
 
 
+def test_channel_stock_operations_require_read_scope_in_addition_to_write_scope() -> None:
+    preview = get_machine_operation("POST", "/machine/v1/channel/inventory/accounts/{account_key}/preview")
+    confirm = get_machine_operation("POST", "/machine/v1/channel/inventory/accounts/{account_key}/plans/{plan_id}/confirm")
+    reconcile = get_machine_operation("POST", "/machine/v1/channel/inventory/accounts/{account_key}/plans/{plan_id}/reconcile")
+    assert preview.required_scopes == frozenset({"channel.stock.read", "channel.stock.draft"})
+    assert confirm.required_scopes == frozenset({"channel.stock.read", "channel.stock.execute"})
+    assert reconcile.required_scopes == frozenset({"channel.stock.read", "channel.stock.execute"})
+    editor_without_read = MachineSecurityGate(_Identity(Role.EDITOR, frozenset({"channel.stock.draft"})), frozenset({"testclient"}))
+    editor_without_read.register_operations(MACHINE_OPERATIONS)
+    denied, error = editor_without_read.inspect(_scope("POST", "/machine/v1/channel/inventory/accounts/a/preview", key="preview-key"))
+    assert denied is None and error is not None and error.reason == "machine_scope_denied"
+
+
 @pytest.mark.parametrize("path", [
     "/machine/v1/channel/plans/a%2Fb",
     "/machine/v1/channel/plans/a/b",
@@ -164,6 +177,7 @@ def test_channel_routes_mount_only_exact_shared_handlers_and_scope_filtered_sche
     finally:
         sys.path.remove(str(tests_dir))
     from commerce_ops.web.api import ChannelApiServices
+    from commerce_ops.web.api import InventoryApiServices
     from commerce_ops.web.app import create_app
     from commerce_ops.web.security.roles import FixedUserAccessResolver
 
@@ -182,6 +196,18 @@ def test_channel_routes_mount_only_exact_shared_handlers_and_scope_filtered_sche
         payload_composer=source.composer, ai=source.ai,
         media_preparation=source.media, clock=source.clock, size_grid_management=size_grids,
     )
+    inventory_stub = SimpleNamespace(**{name: (lambda *args, **kwargs: ()) for name in (
+        "get_product_inventory", "get_sku_movements", "receive", "issue", "stocktake",
+        "record_cost", "get_product_availability", "get_sku_availability",
+        "create_reallocation", "query",
+    )})
+    stock_stub = SimpleNamespace(**{name: (lambda *args, **kwargs: {}) for name in (
+        "read", "preview", "confirm", "get", "list", "reconcile",
+    )})
+    stock_catalog_stub = SimpleNamespace(
+        accounts=lambda *args, **kwargs: {"accounts": []},
+        catalog=lambda *args, **kwargs: {"listings": []},
+    )
 
     class Identity:
         role = Role.EDITOR
@@ -197,6 +223,12 @@ def test_channel_routes_mount_only_exact_shared_handlers_and_scope_filtered_sche
         csrf_secret=channel_tests.SECRET,
         trusted_proxy_hosts={"testclient"}, allowed_hosts={"machine.internal"},
         channel_services=services, machine_identity=Identity(),
+        inventory_services=InventoryApiServices(
+            inventory_query=inventory_stub, inventory_commands=inventory_stub,
+            allocation_query=inventory_stub, allocation_commands=inventory_stub,
+            product_workspace_query=inventory_stub,
+            channel_stock_catalog=stock_catalog_stub, channel_stock=stock_stub,
+        ),
         published_content_service=SimpleNamespace(**{name: (lambda *args, **kwargs: {}) for name in (
             "accounts", "read", "preview", "confirm", "get", "list", "reconcile",
         )}),
@@ -214,6 +246,14 @@ def test_channel_routes_mount_only_exact_shared_handlers_and_scope_filtered_sche
             for name in ("read", "preview", "get", "confirm", "reconcile")
         }),
     )
+    Identity.scopes = Identity.scopes | frozenset({"channel.stock.read"})
+    stock_client = TestClient(app, base_url="http://machine.internal")
+    stock_headers = {"Authorization": "Bearer " + MACHINE_TOKEN, TRANSPORT_HEADER: TRANSPORT_VALUE, "Idempotency-Key": "synthetic-paris-read-001"}
+    paris_body = {"targets": [{"item_id":"MKTEST0001", "variation_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}]}
+    stock_response = stock_client.post("/machine/v1/channel/inventory/accounts/synthetic-paris/read", headers=stock_headers, json=paris_body)
+    assert stock_response.status_code == 200, stock_response.text
+    paris_body["targets"][0]["variation_id"] = "../unsafe"
+    assert stock_client.post("/machine/v1/channel/inventory/accounts/synthetic-paris/read", headers=stock_headers, json=paris_body).status_code == 400
     mounted = tuple(app.state.machine_operations)
     optional_association_operations = {
         "channel.external_listing_association_preview",

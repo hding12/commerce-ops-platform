@@ -23,9 +23,11 @@ class Tokens:
 
 
 class FakeTransport:
-    def __init__(self, *, user=None, item=None, extra=None, put=None, error=None):
+    def __init__(self, *, user=None, item=None, items=None, extra=None, put=None, error=None):
         self.user = user or {"id": 123, "site_id": "MLC", "tags": []}
         self.item = item or listing()
+        self.items = dict(items or {})
+        self.last_search = None
         self.extra = list(extra or [])
         self.put = put or Exchange(200)
         self.error = error
@@ -40,8 +42,13 @@ class FakeTransport:
             return self.put
         if url.endswith("/users/me"):
             payload = self.user
+        elif "/items/search?" in url:
+            if self.last_search is None:
+                self.last_search = self.extra.pop(0) if self.extra else {}
+            payload = self.last_search
         elif "/items/MLC" in url:
-            payload = self.item
+            item_id = url.rsplit("/", 1)[-1]
+            payload = self.items.get(item_id, self.item)
         elif self.extra:
             payload = self.extra.pop(0)
         else:
@@ -61,6 +68,7 @@ def account(**changes):
 def listing(**changes):
     value = {"id": "MLC100", "seller_id": 123, "site_id": "MLC", "status": "active",
              "sub_status": [], "available_quantity": 8, "title": "Synthetic listing",
+             "seller_custom_field": "SYNTHETIC-SKU",
              "family_id": "FAM_1", "pictures": [{"id": "P1", "secure_url": "https://img.mlstatic.com/p1.jpg"}],
              "family_name": "Synthetic family",
              "shipping": {"logistic_type": "cross_docking"}}
@@ -141,8 +149,8 @@ def test_stock_model_http_failure_keeps_verified_listing_projection_and_stays_re
 
 def test_up_stock_http_failure_reports_distinct_stage_and_keeps_metadata():
     transport = FakeTransport(item=listing(user_product_id="MLCU8"), extra=[
-        {"paging": {"total": 1}, "results": ["MLC100"]}, Exchange(502),
-    ])
+        {"paging": {"total": 1, "offset": 0, "limit": 50}, "results": ["MLC100"]}, Exchange(502),
+    ], items={"MLC101": listing(id="MLC101", user_product_id="MLCU8")})
     result = gateway(transport).read(account(), "MLC100")
 
     assert result["quantity"] == 8 and result["thumbnail"] == "https://img.mlstatic.com/p1.jpg"
@@ -230,7 +238,7 @@ def test_missing_variation_does_not_fall_back_to_item_quantity_or_image():
 def test_variation_put_keeps_every_id_and_changes_only_target_quantity():
     item = listing(available_quantity=15, variations=[
         {"id": 71, "available_quantity": 0}, {"id": 72, "available_quantity": 15},
-    ])
+    ], items={"MLC101": listing(id="MLC101", user_product_id="MLCU8")})
     transport = FakeTransport(item=item)
     api = gateway(transport)
     snapshot = api.read(account(), "MLC100", "72")
@@ -258,9 +266,9 @@ def test_non_variation_write_contains_quantity_only_and_allows_zero():
     ({"id": 123, "site_id": "MLC", "tags": []}, listing(stock_locations=[{"type": "selling_address"}]), [], "distributed_stock_read_only"),
     ({"id": 123, "site_id": "MLC", "tags": []}, listing(bundle=True), [], "bundle_stock_read_only"),
     ({"id": 123, "site_id": "MLC", "tags": []}, listing(user_product_id="MLCU8"),
-     [{"paging": {"total": 2}, "results": ["MLC100", "MLC101"]}], "shared_user_product_read_only"),
+     [{"paging": {"total": 2, "offset": 0, "limit": 50}, "results": ["MLC100", "MLC101"]}], "shared_user_product_read_only"),
     ({"id": 123, "site_id": "MLC", "tags": []}, listing(user_product_id="MLCU8"),
-     [{"paging": {"total": 1}, "results": ["MLC100"]},
+     [{"paging": {"total": 1, "offset": 0, "limit": 50}, "results": ["MLC100"]},
       {"id": "MLCU8", "user_id": 123, "locations": [{"type": "seller_warehouse", "quantity": 8}]}],
      "distributed_stock_read_only"),
 ])
@@ -273,13 +281,103 @@ def test_unsafe_stock_models_are_read_only(user, item, extra, reason):
 
 def test_single_item_single_selling_address_up_is_supported():
     transport = FakeTransport(item=listing(user_product_id="MLCU8"), extra=[
-        {"paging": {"total": 1}, "results": ["MLC100"]},
+        {"paging": {"total": 1, "offset": 0, "limit": 50}, "results": ["MLC100"]},
         {"id": "MLCU8", "user_id": 123, "locations": [{"type": "selling_address", "quantity": 8}]},
-    ])
+    ], items={"MLC101": listing(id="MLC101", user_product_id="MLCU8")})
     result = gateway(transport).read(account(), "MLC100")
     assert result["can_write"] is True and result["quantity"] == 8
-    assert transport.calls[-2]["url"].endswith("/users/123/items/search?user_product_id=MLCU8")
+    assert "/users/123/items/search?" in transport.calls[-3]["url"]
     assert transport.calls[-1]["url"].endswith("/user-products/MLCU8/stock")
+
+
+def test_shared_up_group_is_verified_and_stock_identity_uses_up():
+    transport = FakeTransport(item=listing(user_product_id="MLCU8"), extra=[
+        {"paging": {"total": 2, "offset": 0, "limit": 50}, "results": ["MLC100", "MLC101"]},
+        {"id": "MLCU8", "user_id": 123,
+         "locations": [{"type": "selling_address", "quantity": 8}]},
+    ], items={"MLC101": listing(id="MLC101", user_product_id="MLCU8", available_quantity=8)})
+    result = gateway(transport).read(account(), "MLC100")
+    assert result["can_write"] is True, result
+    assert result["affected_item_ids"] == ["MLC100", "MLC101"]
+    assert result["closed_item_ids"] == [] and result["group_verified"] is True
+    assert result["stock_identity"]
+
+
+def test_shared_up_mismatched_quantities_fail_closed():
+    transport = FakeTransport(item=listing(user_product_id="MLCU8"), extra=[
+        {"paging": {"total": 2, "offset": 0, "limit": 50}, "results": ["MLC100", "MLC101"]},
+        {"id": "MLCU8", "user_id": 123,
+         "locations": [{"type": "selling_address", "quantity": 8}]},
+    ], items={"MLC101": listing(id="MLC101", user_product_id="MLCU8", available_quantity=7)})
+    transport.item = listing(user_product_id="MLCU8", available_quantity=8)
+    result = gateway(transport).read(account(), "MLC100")
+    assert result["can_write"] is False and result["group_verified"] is False
+
+
+def test_shared_up_closed_member_is_reported_without_quantity_gate():
+    closed = listing(id="MLC101", user_product_id="MLCU8", status="closed", available_quantity=0)
+    transport = FakeTransport(item=listing(user_product_id="MLCU8"), extra=[
+        {"paging": {"total": 2, "offset": 0, "limit": 50}, "results": ["MLC100", "MLC101"]},
+        {"id": "MLCU8", "user_id": 123,
+         "locations": [{"type": "selling_address", "quantity": 8}]},
+    ], items={"MLC101": closed})
+    result = gateway(transport).read(account(), "MLC100")
+    assert result["can_write"] is True
+    assert result["affected_item_ids"] == ["MLC100", "MLC101"]
+    assert result["closed_item_ids"] == ["MLC101"] and result["group_verified"] is True
+
+
+def test_shared_up_different_skus_fail_closed():
+    other = listing(id="MLC101", user_product_id="MLCU8", seller_custom_field="OTHER-SKU")
+    transport = FakeTransport(item=listing(user_product_id="MLCU8"), extra=[
+        {"paging": {"total": 2, "offset": 0, "limit": 50}, "results": ["MLC100", "MLC101"]},
+        {"id": "MLCU8", "user_id": 123,
+         "locations": [{"type": "selling_address", "quantity": 8}]},
+    ], items={"MLC101": other})
+    result = gateway(transport).read(account(), "MLC100")
+    assert result["can_write"] is False and result["group_verified"] is False
+
+
+def test_shared_up_uses_sell_sku_attribute_and_binds_group_facts():
+    first = listing(user_product_id="MLCU8", seller_custom_field=None,
+                    attributes=[{"id": "SELLER_SKU", "value_name": "SYNTHETIC-SKU"}])
+    second = listing(id="MLC101", user_product_id="MLCU8", seller_custom_field=None,
+                     attributes=[{"id": "SELLER_SKU", "value_name": "SYNTHETIC-SKU"}])
+    transport = FakeTransport(item=first, extra=[
+        {"paging": {"total": 2, "offset": 0, "limit": 50},
+         "results": ["MLC100", "MLC101"]},
+        {"id": "MLCU8", "user_id": 123,
+         "locations": [{"type": "selling_address", "quantity": 8}]},
+    ], items={"MLC101": second})
+    result = gateway(transport).read(account(), "MLC100")
+    assert result["can_write"] is True and result["group_verified"] is True
+    assert result["fingerprint"]
+
+
+def test_shared_up_conflicting_sku_sources_fail_closed():
+    bad = listing(id="MLC101", user_product_id="MLCU8", seller_custom_field="SKU-A",
+                  attributes=[{"id": "SELLER_SKU", "value_name": "SKU-B"}])
+    transport = FakeTransport(item=listing(user_product_id="MLCU8"), extra=[
+        {"paging": {"total": 2, "offset": 0, "limit": 50},
+         "results": ["MLC100", "MLC101"]},
+        {"id": "MLCU8", "user_id": 123,
+         "locations": [{"type": "selling_address", "quantity": 8}]},
+    ], items={"MLC101": bad})
+    result = gateway(transport).read(account(), "MLC100")
+    assert result["can_write"] is False and result["group_verified"] is False
+
+
+def test_shared_up_member_full_model_is_rejected():
+    full = listing(id="MLC101", user_product_id="MLCU8",
+                   shipping={"logistic_type": "fulfillment"})
+    transport = FakeTransport(item=listing(user_product_id="MLCU8"), extra=[
+        {"paging": {"total": 2, "offset": 0, "limit": 50},
+         "results": ["MLC100", "MLC101"]},
+        {"id": "MLCU8", "user_id": 123,
+         "locations": [{"type": "selling_address", "quantity": 8}]},
+    ], items={"MLC101": full})
+    result = gateway(transport).read(account(), "MLC100")
+    assert result["can_write"] is False and result["group_verified"] is False
 
 
 def test_changed_fingerprint_rejects_before_put():
@@ -342,3 +440,113 @@ def test_invalid_quantity_is_rejected_without_io(quantity):
     result = gateway(transport).write(account(), "MLC100", None, quantity, "a" * 64)
     assert result == {"status": "rejected", "reason": "invalid_quantity"}
     assert not transport.calls
+
+
+@pytest.mark.parametrize("quantity", [8, 7])
+def test_batch_shared_up_reuses_evidence_only_inside_one_call(quantity):
+    stock = {"id": "MLCU8", "user_id": 123,
+             "locations": [{"type": "selling_address", "quantity": 8}]}
+    transport = FakeTransport(item=listing(user_product_id="MLCU8"), extra=[
+        {"paging": {"total": 2, "offset": 0, "limit": 50}, "results": ["MLC100", "MLC101"]},
+        stock, stock, stock, stock,
+    ], items={"MLC101": listing(id="MLC101", user_product_id="MLCU8", available_quantity=quantity)})
+    reader = gateway(transport)
+    targets = [{"item_id": "MLC101"}, {"item_id": "MLC100"}]
+    for _ in range(2):
+        transport.calls.clear()
+        rows = reader.read_many(account(), targets)
+        assert [r["item_id"] for r in rows] == ["MLC101", "MLC100"]
+        assert [r["quantity"] for r in rows] == [quantity, 8]
+        assert all(r["group_verified"] == (quantity == 8) for r in rows)
+        assert all(r["can_write"] == (quantity == 8) for r in rows)
+        assert sum("/items/search?" in c["url"] for c in transport.calls) == 2
+        assert sum("/items/MLC" in c["url"] for c in transport.calls) == 4
+        assert sum(c["url"].endswith("/stock") for c in transport.calls) == int(quantity == 8)
+
+
+@pytest.mark.parametrize("stage", ["seller", "listing", "stock"])
+def test_batch_reports_rate_limit_without_replay_or_sensitive_data(stage):
+    limited = Exchange(429, b"private-response")
+    transport = FakeTransport(
+        user=limited if stage == "seller" else None,
+        item=limited if stage == "listing" else listing(user_product_id="MLCU8"),
+        items={"MLC101": listing(id="MLC101", user_product_id="MLCU8")},
+        extra=[{"paging": {"total": 2, "offset": 0, "limit": 50}, "results": ["MLC100", "MLC101"]}, limited],
+    )
+    rows = gateway(transport).read_many(account(), [{"item_id": "MLC100"}, {"item_id": "MLC101"}])
+    assert rows[0]["http_status"] == 429
+    assert not rows[0]["can_write"]
+    assert "private-response" not in str(rows)
+    if stage == "stock":
+        assert rows[1]["http_status"] == 429
+        assert sum(c["url"].endswith("/stock") for c in transport.calls) == 1
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_batch_single_member_overlaps_second_pass_and_rejects_drift(drift):
+    from threading import Barrier
+    barrier = Barrier(2, timeout=3)
+    page = {"paging": {"total": 1, "offset": 0, "limit": 50}, "results": ["MLC100"]}
+    stock = {"id": "MLCU8", "user_id": 123, "locations": [{"type": "selling_address", "quantity": 8}]}
+    transport = FakeTransport(item=listing(user_product_id="MLCU8"), extra=[page, stock])
+    request = transport.request
+
+    def watch(method, url, **kwargs):
+        if any(c["url"] == url for c in transport.calls):
+            barrier.wait()
+            if drift and "/items/search?" in url:
+                return Exchange(200, json.dumps(dict(page, results=["MLC101"])).encode())
+        return request(method, url, **kwargs)
+
+    transport.request = watch
+    row, = gateway(transport).read_many(account(), [{"item_id": "MLC100"}])
+    assert row["can_write"] is (not drift)
+    assert sum(c["url"].endswith("/stock") for c in transport.calls) == int(not drift)
+    assert not barrier.broken
+
+
+@pytest.mark.parametrize("action,quantity,payload", [
+    ("resume", 8, {"status": "active"}), ("keep_paused", 12, {"available_quantity": 12}),
+])
+def test_seller_paused_is_explicit_and_single_member_only(action, quantity, payload):
+    item = listing(user_product_id="MLCU8", status="paused", sub_status=["paused_by_seller"])
+    page = {"paging": {"total": 1, "offset": 0, "limit": 50}, "results": ["MLC100"]}
+    stock = {"id": "MLCU8", "user_id": 123, "locations": [{"type": "selling_address", "quantity": 8}]}
+    transport = FakeTransport(item=item, extra=[page, stock, stock, stock])
+    reader = gateway(transport)
+    row = reader.read(account(), "MLC100")
+    assert row["pause_reason"] == "paused_by_seller" and row["can_manage_paused"] and not row["can_write"]
+    assert reader.write(account(), "MLC100", None, quantity, row["fingerprint"])["status"] == "rejected"
+    assert reader.write(account(), "MLC100", None, quantity, row["fingerprint"],
+                        authorize_snapshot=lambda current: True, paused_action=action)["status"] == "accepted"
+    assert [json.loads(c["body"]) for c in transport.calls if c["method"] == "PUT"] == [payload]
+    page["paging"]["total"] = 2
+    page["results"].append("MLC101")
+    assert not reader.read(account(), "MLC100").get("can_manage_paused")
+
+
+def test_pause_reason_never_derived_from_quantity():
+    for reason in ("out_of_stock", "paused_by_seller", "pending_documentation"):
+        item = listing(status="paused", sub_status=[reason], available_quantity=0)
+        row = gateway(FakeTransport(item=item)).read(account(), "MLC100")
+        assert row["pause_reason"] == (reason if reason != "pending_documentation" else None)
+        assert not row.get("can_manage_paused")
+
+
+@pytest.mark.parametrize("flags", [
+    ["out_of_stock", "paused_by_seller"], ["paused_by_seller", "out_of_stock"],
+])
+def test_manual_zero_requires_restock_before_explicit_resume(flags):
+    item = listing(user_product_id="MLCU8", status="paused", sub_status=flags, available_quantity=0)
+    page = {"paging": {"total": 1, "offset": 0, "limit": 50}, "results": ["MLC100"]}
+    stock = {"id": "MLCU8", "user_id": 123, "locations": [{"type": "selling_address", "quantity": 0}]}
+    transport = FakeTransport(item=item, extra=[page, stock, stock, stock])
+    reader = gateway(transport)
+    row = reader.read(account(), "MLC100")
+    assert row["pause_reason"] == "paused_by_seller" and row["can_manage_paused"] and not row["can_write"]
+    for action, expected in (("resume", "rejected"), ("keep_paused", "accepted")):
+        assert reader.write(account(), "MLC100", None, 6, row["fingerprint"],
+                            authorize_snapshot=lambda current: True, paused_action=action)["status"] == expected
+    assert [json.loads(c["body"]) for c in transport.calls if c["method"] == "PUT"] == [{"available_quantity": 6}]
+    item["sub_status"] = flags + ["pending_documentation"]
+    assert not reader.read(account(), "MLC100").get("can_manage_paused")

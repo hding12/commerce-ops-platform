@@ -16,6 +16,7 @@ from ..contracts import (
     ExecutionContext,
     IdempotencyConflictError,
     InvalidArgumentError,
+    InvalidStateError,
     PermissionDeniedError,
 )
 from ..contracts.dto import utc_now
@@ -65,6 +66,10 @@ class ProductCatalogReader(Protocol):
 
     def list_classification_products(self, context: ExecutionContext) -> Any: ...
 
+    def list_classification_identities(self, context: ExecutionContext) -> Any: ...
+
+    def get_classification_product(self, metadata: Any, context: ExecutionContext) -> Any: ...
+
 
 def _token(value: object, field: str) -> str:
     if not isinstance(value, str) or not value.strip() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
@@ -84,14 +89,31 @@ class CatalogClassificationService:
 
     def list_classifications(self, context: ExecutionContext) -> dict[str, object]:
         self._require_read(context)
-        minimal = getattr(self._products, "list_classification_products", None)
-        if callable(minimal):
-            product_items = minimal(context)
+        identities = getattr(self._products, "list_classification_identities", None)
+        suggestion_reader = getattr(self._products, "get_classification_product", None)
+        if callable(identities) and callable(suggestion_reader):
+            product_items = identities(context)
+            keys = tuple(_token(getattr(item, "product_key", None), "product_key") for item in product_items)
+            taxonomy_version, categories, assignments = self._store.snapshot(keys)
+            unresolved = [item for item in product_items if _token(getattr(item, "product_key", None), "product_key") not in assignments]
+            suggestions = {}
+            for metadata in unresolved:
+                projected = suggestion_reader(metadata, context)
+                expected_key = _token(getattr(metadata, "product_key", None), "product_key")
+                actual_key = _token(getattr(projected, "product_key", None), "product_key")
+                if actual_key != expected_key:
+                    raise InvalidStateError("classification product identity mismatch", details={"field": "product_key", "reason": "identity_mismatch"})
+                suggestions[expected_key] = projected
         else:
-            listing = self._products.list_products(context)
-            product_items = getattr(listing, "items", ())
-        keys = tuple(_token(getattr(item, "product_key", None), "product_key") for item in product_items)
-        taxonomy_version, categories, assignments = self._store.snapshot(keys)
+            minimal = getattr(self._products, "list_classification_products", None)
+            if callable(minimal):
+                product_items = minimal(context)
+            else:
+                listing = self._products.list_products(context)
+                product_items = getattr(listing, "items", ())
+            keys = tuple(_token(getattr(item, "product_key", None), "product_key") for item in product_items)
+            taxonomy_version, categories, assignments = self._store.snapshot(keys)
+            suggestions = {item.product_key: item for item in product_items}
         tree = TaxonomyTree(TaxonomyNode(c.category_id, c.parent_id, c.label, c.sort_order) for c in categories)
         items = []
         for product in product_items:
@@ -100,7 +122,8 @@ class CatalogClassificationService:
             if assignment is not None:
                 items.append(assignment.to_public())
                 continue
-            suggestion = suggest_category(getattr(product, "name", ""), getattr(product, "product_type_key", None), tree=tree)
+            suggestion_input = suggestions[key]
+            suggestion = suggest_category(getattr(suggestion_input, "name", ""), getattr(suggestion_input, "product_type_key", None), tree=tree)
             items.append({
                 "product_key": key, "category_id": suggestion.category_id,
                 "category_path": list(suggestion.category_path),

@@ -604,7 +604,7 @@ class InventoryCommandService:
     批次，不生成 ID/时间，不读时钟，不解析 ``internal_sku``。
     """
 
-    __slots__ = ("_ledger", "_costs", "_skus", "_maintenance_gate")
+    __slots__ = ("_ledger", "_costs", "_skus", "_maintenance_gate", "_local_stock_enabled")
 
     def __init__(
         self,
@@ -613,15 +613,24 @@ class InventoryCommandService:
         costs: PurchaseCostRepository,
         skus: SkuRegistryPort,
         maintenance_gate: InventoryWriteGate,
+        local_stock_enabled: bool = True,
     ) -> None:
         _require_dependency(ledger, InventoryLedgerRepository, "ledger")
         _require_dependency(costs, PurchaseCostRepository, "costs")
         _require_dependency(skus, SkuRegistryPort, "sku_registry")
         _require_dependency(maintenance_gate, InventoryWriteGate, "maintenance_gate")
+        if not isinstance(local_stock_enabled, bool):
+            raise TypeError("local_stock_enabled must be boolean")
+        self._local_stock_enabled = local_stock_enabled
         self._ledger = ledger
         self._costs = costs
         self._skus = skus
         self._maintenance_gate = maintenance_gate
+
+    def _require_local_stock(self) -> None:
+        if not self._local_stock_enabled:
+            raise InvalidStateError("Local stock management is retired; use channel stock",
+                                    details={"reason": "local_inventory_retired"})
 
     # ------------------------------------------------------------ receive
 
@@ -647,6 +656,7 @@ class InventoryCommandService:
                                  _MSG_PRODUCT_WRITE_CAPABILITY)
         self._maintenance_gate.require_write_allowed(context,
                                                      INVENTORY_RECEIVE_OPERATION)
+        self._require_local_stock()
         self._require_operation_identity(context, request.actor_id,
                                          request.idempotency_key)
         for line in request.lines:
@@ -684,6 +694,7 @@ class InventoryCommandService:
                                  _MSG_PRODUCT_WRITE_CAPABILITY)
         self._maintenance_gate.require_write_allowed(context,
                                                      INVENTORY_ISSUE_OPERATION)
+        self._require_local_stock()
         self._require_operation_identity(context, request.actor_id,
                                          request.idempotency_key)
         for line in request.lines:
@@ -725,6 +736,7 @@ class InventoryCommandService:
                                  _MSG_PRODUCT_WRITE_CAPABILITY)
         self._maintenance_gate.require_write_allowed(context,
                                                      INVENTORY_STOCKTAKE_OPERATION)
+        self._require_local_stock()
         self._require_operation_identity(context, request.actor_id,
                                          request.idempotency_key)
         key = clean_required_token(product_key, field="product_key")
@@ -758,6 +770,7 @@ class InventoryCommandService:
                                  _MSG_PRODUCT_WRITE_CAPABILITY)
         self._maintenance_gate.require_write_allowed(context,
                                                      INVENTORY_RECLASSIFY_OPERATION)
+        self._require_local_stock()
         self._require_operation_identity(context, request.actor_id,
                                          request.idempotency_key)
         key = clean_required_token(product_key, field="product_key")
@@ -815,6 +828,7 @@ class InventoryCommandService:
         self._maintenance_gate.require_write_allowed(
             context, INVENTORY_RECLASSIFY_OPERATION
         )
+        self._require_local_stock()
         if context.idempotency_key is None:
             raise _invalid("idempotency_key", _REASON_IDEMPOTENCY_KEY_REQUIRED,
                            _MSG_IDEMPOTENCY_REQUIRED)

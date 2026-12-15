@@ -731,7 +731,7 @@ def build_default_context(*, config: Any | None = None) -> ChannelAccountCommand
     runtime_config = config if config is not None else resolve_config()
     runtime = open_runtime(runtime_config)
     authorization = SystemOperatorAuthorization()
-    from commerce_ops.application.channel.paris_review_repair import ParisReviewRepairService
+    from commerce_ops.application.channel.paris_review_repair import ParisPublicReviewRepairService as ParisReviewRepairService
     from commerce_ops.cli.channel_composition import _default_credential_resolver
     from commerce_ops.adapters.channel.paris_account_router import ParisAccountRouter
     from commerce_ops.adapters.channel.media_blob_source import ContentAddressedMediaBlobSource

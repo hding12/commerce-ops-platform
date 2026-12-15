@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from commerce_ops.application.contracts import ExecutionContext, utc_now
 from commerce_ops.application.contracts.errors import CommerceOpsError, InvalidArgumentError, PermissionDeniedError
+from commerce_ops.application.channel._common import clean_identity_token
 
 
 class ChannelInventoryCatalogService:
@@ -15,7 +16,7 @@ class ChannelInventoryCatalogService:
 
     def __init__(self, *, query: object, snapshots: object, sales: object | None,
                  sales_repository: object, clock: Callable[[], datetime] = utc_now,
-                 packaging: object | None = None) -> None:
+                 packaging: object | None = None, associations: object | None = None) -> None:
         for dependency, names in ((query, ("list_accounts", "get_account", "list_listings_for_account")),
                                   (snapshots, ("get",)),
                                   (sales_repository, ("sales_by_item_variation",))):
@@ -30,6 +31,7 @@ class ChannelInventoryCatalogService:
         self._query, self._snapshots, self._sales = query, snapshots, sales
         self._sales_repository, self._clock = sales_repository, clock
         self._packaging = packaging
+        self._associations = associations
 
     def accounts(self, context: ExecutionContext) -> dict[str, Any]:
         rows = self._query.list_accounts(context)
@@ -38,10 +40,19 @@ class ChannelInventoryCatalogService:
                                "channel": account.channel.value,
                                "status": account.status.value} for account in rows]}
 
-    def catalog(self, context: ExecutionContext, account_key: str) -> dict[str, Any]:
+    def catalog(self, context: ExecutionContext, account_key: str, *, product_key: str | None = None) -> dict[str, Any]:
+        if product_key is not None:
+            product_key = clean_identity_token(product_key, field="product_key")
         account = self._query.get_account(context, account_key)
-        listings = self._query.list_listings_for_account(context, account_key)
-        sales_allowed, coverage = self._sales_access(context, account_key)
+        scoped_reader = getattr(self._query, "list_listings_for_account_product", None)
+        listings = (scoped_reader(context, account_key, product_key)
+                    if product_key is not None and callable(scoped_reader)
+                    else self._query.list_listings_for_account(context, account_key))
+        # Keep account authorization/query scope authoritative, then narrow before
+        # snapshot and packaging reads. Product pages do not show sales analytics.
+        if product_key is not None:
+            listings = tuple(row for row in listings if row.product_key == product_key)
+        sales_allowed, coverage = self._sales_access(context, account_key) if product_key is None else (False, None)
         now = self._clock()
         if not isinstance(now, datetime) or now.tzinfo is None:
             raise InvalidArgumentError("Channel inventory clock must return an aware datetime",
@@ -50,13 +61,18 @@ class ChannelInventoryCatalogService:
         until = today.isoformat()
         since = (today - timedelta(days=29)).isoformat()
         aggregate = (self._sales_repository.sales_by_item_variation(account_key, since=since, until=until)
-                    if sales_allowed else None)
+                    if sales_allowed and product_key is None else None)
         complete = bool(aggregate and aggregate.get("sales_complete"))
         sold = {(row["item_id"], row.get("variation_id")): row["sold_quantity"]
                 for row in (aggregate or {}).get("rows", ())}
         rows: list[dict[str, Any]] = []
+        snapshot_reader = getattr(self._snapshots, "get_many", None)
+        snapshots = snapshot_reader(account_key, [row.listing_key for row in listings]) if callable(snapshot_reader) else None
+        packaging_reader = getattr(self._packaging, "get_confirmed_member_packaging_many", None)
+        packaging = packaging_reader(account_key, [(row.listing_key, m.member_key) for row in listings
+                                     for m in row.members if m.packaging_kind != "fixed_bundle"]) if callable(packaging_reader) else None
         for listing in listings:
-            snapshot = self._snapshots.get(account_key, listing.listing_key)
+            snapshot = snapshots.get(listing.listing_key) if snapshots is not None else self._snapshots.get(account_key, listing.listing_key)
             values = snapshot.values if snapshot is not None else {}
             if not isinstance(values, Mapping):
                 values = {}
@@ -69,7 +85,8 @@ class ChannelInventoryCatalogService:
                 facts = None
                 if member.packaging_kind != "fixed_bundle" and self._packaging is not None:
                     try:
-                        facts = self._packaging.get_confirmed_member_packaging(account_key, listing.listing_key, member.member_key)
+                        facts = (packaging.get((listing.listing_key, member.member_key)) if packaging is not None else
+                                 self._packaging.get_confirmed_member_packaging(account_key, listing.listing_key, member.member_key))
                     except CommerceOpsError:
                         facts = None
                     candidate = facts.get("units_per_sale") if isinstance(facts, Mapping) else None
@@ -111,8 +128,8 @@ class ChannelInventoryCatalogService:
                     "listing_status": _snapshot_listing_status(values),
                     "sold_quantity_30d": (sold.get((listing.external_listing_id, variant), 0)
                                            if sales_allowed and complete else None),
-                    "sales_as_of": (aggregate or {}).get("sales_as_of") if sales_allowed else None,
-                    "sales_complete": complete if sales_allowed else False,
+                    "sales_as_of": (aggregate or {}).get("sales_as_of") if sales_allowed and product_key is None else None,
+                    "sales_complete": complete if sales_allowed and product_key is None else False,
                     "packaging_name": effective_name,
                     "units_per_sale": units,
                     "binding_version_id": facts.get("binding_version_id") if isinstance(facts, Mapping) else None,
@@ -122,6 +139,42 @@ class ChannelInventoryCatalogService:
                                             for component in member.components]
                                            if member.packaging_kind == "fixed_bundle" else None),
                 })
+        if self._associations is not None:
+            # Account authorization above always precedes provenance reads. Never
+            # create synthetic publishing records or change inventory allocations.
+            known = {(row["external_listing_id"], str(row["external_member_id"] or "")): row for row in rows}
+            for association in self._associations.list_for_account(account_key, product_key=product_key):
+                if association.get("channel_account_key") != account_key or (product_key is not None and association.get("product_key") != product_key):
+                    raise InvalidArgumentError("association scope mismatch", details={"reason": "association_scope_mismatch"})
+                values = association.get("evidence", {}).get("observed_values", {})
+                for member in association["members"]:
+                    variant = member.get("external_variant_id")
+                    identity = (association["external_listing_id"], str(variant or ""))
+                    existing = known.get(identity)
+                    if existing is not None:
+                        if existing["internal_sku"] != member["internal_sku"] or existing["product_key"] != association["product_key"]:
+                            raise InvalidArgumentError("listing mapping conflicts", details={"reason": "listing_mapping_conflict"})
+                        continue
+                    row = {
+                        "row_key": f"{association['listing_key']}:{member['member_key']}",
+                        "listing_key": association["listing_key"], "member_key": member["member_key"],
+                        "product_key": association["product_key"], "internal_sku": member["internal_sku"],
+                        "external_listing_id": identity[0], "external_member_id": variant,
+                        "origin": "external_association", "packaging_kind": None,
+                        "packaging_name": None, "units_per_sale": None, "binding_version_id": None,
+                        "family_id": _snapshot_value(values, "family_id"),
+                        "title": _snapshot_value(values, "title"),
+                        "label": _snapshot_label(values, identity[1]),
+                        "thumbnail": _snapshot_thumbnail(values, identity[1]),
+                        "lifecycle_status": association["lifecycle_status"],
+                        "listing_status": _snapshot_listing_status(values),
+                        "sold_quantity_30d": sold.get((identity[0], variant), 0) if sales_allowed and complete else None,
+                        "sales_as_of": (aggregate or {}).get("sales_as_of") if sales_allowed else None,
+                        "sales_complete": complete if sales_allowed else False,
+                        "target_kind": "sku", "bundle_components": None,
+                    }
+                    rows.append(row)
+                    known[identity] = row
         rows.sort(key=lambda row: (
             row["sold_quantity_30d"] is None,
             -(row["sold_quantity_30d"] or 0),
@@ -130,9 +183,9 @@ class ChannelInventoryCatalogService:
         return {"account": {"channel_account_key": account.channel_account_key,
                             "display_name": account.display_name, "channel": account.channel.value},
                 "rows": rows,
-                "sales_coverage": coverage if sales_allowed else None,
-                "sales_as_of": (aggregate or {}).get("sales_as_of") if sales_allowed else None,
-                "sales_complete": complete if sales_allowed else False}
+                "sales_coverage": coverage if sales_allowed and product_key is None else None,
+                "sales_as_of": (aggregate or {}).get("sales_as_of") if sales_allowed and product_key is None else None,
+                "sales_complete": complete if sales_allowed and product_key is None else False}
 
     def _sales_access(self, context: ExecutionContext, account_key: str) -> tuple[bool, Any]:
         if self._sales is None:

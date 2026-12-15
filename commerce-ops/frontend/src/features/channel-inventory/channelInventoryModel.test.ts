@@ -38,7 +38,8 @@ describe("channel inventory catalog model", () => {
     expect(isDeleted({ row_key: "d", lifecycle_status: "external_deleted" })).toBe(true);
     expect(supportsChannelInventory("Mercado Libre")).toBe(true);
     expect(supportsChannelInventory("ML")).toBe(true);
-    expect(supportsChannelInventory("Paris")).toBe(false);
+    expect(supportsChannelInventory("Paris")).toBe(true);
+    expect(supportsChannelInventory("unknown")).toBe(false);
   });
   it("accepts only controlled same-origin product images or HTTPS mlstatic hosts", () => {
     expect(safeImageUrl("https://http2.mlstatic.com/image.jpg", "https://ops.example")).toBe("https://http2.mlstatic.com/image.jpg");

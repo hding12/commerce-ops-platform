@@ -68,6 +68,7 @@ def build_inventory_distribution_service(runtime: "Runtime"):
     return InventoryDistributionService(
         store=store, source=source, products=product_source, skus=skus, ledger=runtime.inventory_ledger,
         allocation=allocations, maintenance_gate=runtime.maintenance_gate, clock=clock,
+        allow_new_distributions=False,
     )
 
 

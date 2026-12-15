@@ -193,6 +193,7 @@ class SQLiteDatabase:
         """只读 ``PRAGMA integrity_check``：正常为单个 ``ok``，异常列出问题行。"""
         conn = self._connect_read_only()
         try:
+            conn.execute("PRAGMA cache_size = -16384")
             rows = conn.execute("PRAGMA integrity_check").fetchall()
             return tuple(IntegrityIssue(detail=str(row[0])) for row in rows)
         except sqlite3.Error as exc:
@@ -204,6 +205,7 @@ class SQLiteDatabase:
         """只读 ``PRAGMA foreign_key_check``：返回全部失效外键引用（无则为空）。"""
         conn = self._connect_read_only()
         try:
+            conn.execute("PRAGMA cache_size = -16384")
             rows = conn.execute("PRAGMA foreign_key_check").fetchall()
             violations: list[ForeignKeyViolation] = []
             for row in rows:

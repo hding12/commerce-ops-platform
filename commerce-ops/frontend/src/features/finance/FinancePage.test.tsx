@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { FinancePage } from "./FinancePage";
 
-const overview = { period: "2026-12", mode: "month", currency: "CLP", status: "ready", last_synced_at: null, basis_label: "平台账单金额", totals: { income: "1000", expenses: "400", surplus: "600", margin_pct: 60, known_income: "1000", known_expenses: "400" }, income: [{ key: "gross", label: "销售收入", amount: "1000", known_amount: "1000", share_pct: 100 }], expenses: [{ key: "shipping", label: "运费", amount: "400", known_amount: "400", share_pct: 100 }], months: [], quality: { order_count: 1, issues: [] }, cancel_loss: "0" };
+const overview = { period: "2026-12", mode: "month", currency: "CLP", status: "ready", last_synced_at: null, basis_label: "平台账单金额", totals: { income: "1000", expenses: "400", surplus: "600", margin_pct: 60, known_income: "1000", known_expenses: "400" }, income: [{ key: "gross", label: "销售收入", amount: "1000", known_amount: "1000", share_pct: 100 }], expenses: [{ key: "shipping", label: "运费", amount: "400", known_amount: "400", share_pct: 100 }], months: [], quality: { order_count: 1, issues: [] }, cancel_loss: "0", billing_periods: [{ account_key: "a1", month: "2026-12", document_type: "BILL", date_from: "2026-11-30", date_to: "2026-12-29", key: "2026-12-01" }, { account_key: "a1", month: "2026-12", document_type: "CREDIT_NOTE", date_from: null, date_to: null, key: "2026-12-01" }] };
 const entry = { entry_id: "e1", account_key: "a1", order_id: "o1", product_title: "商品 A", status: "paid", occurred_at: "2026-12-01", amount: "400", contribution: "600", category: "shipping", description: "订单费用" };
 const detail = { order_id: "o1", account_key: "a1", occurred_at: "2026-12-01", status: "paid", items: [{ product_key: "p1", internal_sku: "sku1", title: "商品 A", quantity: 1, units_per_sale: 1, cost_amount: "200" }], income: [{ key: "gross", label: "商品销售额", amount: "1000", known_amount: "1000", share_pct: null }], expenses: [{ key: "shipping", label: "运费", amount: "400", known_amount: "400", share_pct: null }], contribution: "600", evidence: [{ label: "平台账单", reference: "bill-1", amount: "400" }], issues: [] };
 
@@ -30,7 +30,7 @@ describe("FinancePage", () => {
     document.head.innerHTML = '<meta name="app-role" content="admin">';
     const requests = mockApi();
     render(<MemoryRouter><FinancePage /></MemoryRouter>);
-    await screen.findByText("经营盈余");
+    await screen.findByText("账期参考差额");
     expect(requests.some((request) => request.includes("/entries"))).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: /总支出/ }));
     await screen.findByText("支出分类");
@@ -42,6 +42,19 @@ describe("FinancePage", () => {
     expect(await screen.findByRole("article", { name: "订单完整账目" })).toBeInTheDocument();
     fireEvent.click(screen.getByText("来源证据"));
     expect(await screen.findByText(/bill-1/)).toBeInTheDocument();
+  });
+
+  it("shows BILL and credit note periods and clarifies the refund basis", async () => {
+    document.head.innerHTML = '<meta name="app-role" content="admin">';
+    mockApi();
+    render(<MemoryRouter><FinancePage /></MemoryRouter>);
+    await screen.findByText("账期参考差额");
+    const basis = screen.getByText("计算口径").closest("details")!;
+    fireEvent.click(screen.getByText("计算口径"));
+    expect(basis).toHaveTextContent("2026-11-30 – 2026-12-29");
+    expect(basis).toHaveTextContent("贷项通知单（CREDIT_NOTE）");
+    expect(basis).toHaveTextContent("未知");
+    expect(basis).toHaveTextContent("截至同步时订单累计退款");
   });
 
   it("keeps unknown values visible and blocks viewer data access", async () => {
@@ -56,9 +69,9 @@ describe("FinancePage", () => {
     document.head.innerHTML = '<meta name="app-role" content="admin">';
     mockApi(true);
     render(<MemoryRouter><FinancePage /></MemoryRouter>);
-    await screen.findByText("经营盈余");
-    fireEvent.click(screen.getByRole("button", { name: /经营盈余/ }));
-    expect(screen.getByRole("region", { name: "盈余核对" })).toHaveTextContent("总收入");
+    await screen.findByText("账期参考差额");
+    fireEvent.click(screen.getByRole("button", { name: /账期参考差额/ }));
+    expect(screen.getByRole("region", { name: "账期参考核对" })).toHaveTextContent("总收入");
     fireEvent.click(screen.getByRole("region", { name: "财务汇总" }).querySelectorAll("button")[1]!);
     fireEvent.click(screen.getByRole("button", { name: /运费/ }));
     expect(await screen.findByRole("alert")).toHaveTextContent("服务暂时无法完成请求");
@@ -83,7 +96,7 @@ it("discards an order response after the user changes the selected metric", asyn
     return normalFetch(input, init);
   }));
   render(<MemoryRouter><FinancePage /></MemoryRouter>);
-  await screen.findByText("经营盈余");
+  await screen.findByText("账期参考差额");
   fireEvent.click(screen.getByRole("button", { name: /运费/ }));
   await screen.findByText(/30 笔/);
   fireEvent.click(screen.getByRole("button", { name: /o1/ }));
@@ -111,7 +124,7 @@ it("keeps the latest month when an older overview arrives late", async () => {
     return response(null);
   }));
   render(<MemoryRouter><FinancePage /></MemoryRouter>);
-  await screen.findByText("经营盈余");
+  await screen.findByText("账期参考差额");
   fireEvent.change(screen.getByLabelText("选择月份"), { target: { value: "2026-11" } });
   await waitFor(() => expect(finishOld).toBeDefined());
   fireEvent.change(screen.getByLabelText("选择月份"), { target: { value: "2026-10" } });
@@ -131,7 +144,7 @@ it("keeps a failed sync submission single and offers a read-only status check", 
     return normalFetch(input, init);
   }));
   render(<MemoryRouter><FinancePage /></MemoryRouter>);
-  await screen.findByText("经营盈余");
+  await screen.findByText("账期参考差额");
   fireEvent.click(screen.getByRole("button", { name: "手动同步" }));
   await screen.findByRole("button", { name: "核对同步状态" });
   expect(screen.getByRole("button", { name: "手动同步" })).toBeDisabled();
@@ -141,4 +154,26 @@ it("keeps a failed sync submission single and offers a read-only status check", 
   fireEvent.click(screen.getByRole("button", { name: "核对同步状态" }));
   await screen.findByText(/没有找到此筛选条件的同步任务/);
   expect(posts).toHaveLength(1);
+});
+
+it("release progress filters local orders and opens their ledger", async () => {
+  document.head.innerHTML = '<meta name="app-role" content="admin">';
+  const requests = mockApi();
+  const original = globalThis.fetch;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), window.location.origin);
+    if (url.pathname.endsWith("/overview")) return new Response(JSON.stringify({ data: { ...overview, release_progress: { total: 3, released: 1, pending: 1, partial: 1, not_applicable: 0, unknown: 1, percent: 100/3, checked_at: "2026-12-07T00:00:00Z" } } }), { headers: {"content-type":"application/json"} });
+    if (url.pathname.endsWith("/orders")) {
+      requests.push(url.search);
+      return new Response(JSON.stringify({ data: {items: [{order_id:"o1",account_key:"a1",occurred_at:null,product_title:"部分到账商品",status:"paid",release_status:"partial",release_checked_at:null,gross_amount:"1000",refund_amount:"0",cost_amount:"200",contribution:null}],total:1,page:1,page_size:25}}), { headers: {"content-type":"application/json"} });
+    }
+    return original(input, init);
+  }));
+  render(<MemoryRouter><FinancePage /></MemoryRouter>);
+  expect(await screen.findByRole("progressbar")).toHaveAttribute("value", "1");
+  fireEvent.click(screen.getByRole("button", {name:"待释放 1"}));
+  fireEvent.click(await screen.findByRole("button", {name:/部分到账商品/}));
+  expect(await screen.findByRole("article", {name:"订单完整账目"})).toBeInTheDocument();
+  expect(requests.some(url => url.includes("release_status=pending"))).toBe(true);
+  expect(requests.some(url => url.includes("/sync") && !url.includes("latest"))).toBe(false);
 });

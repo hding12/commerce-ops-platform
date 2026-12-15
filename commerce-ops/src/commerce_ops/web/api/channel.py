@@ -1835,13 +1835,17 @@ def _execute_product_listings(
         bindings_by_listing.setdefault(identity, []).append(binding)
     listings = []
     get_plan = getattr(query_service, "get_plan", None)
+    plans_by_id: dict[str, ListingPlan | None] = {}
     for listing in native_listings:
         projected = _project_listing(listing) | {"origin": "native_publish", "inventory_management_status": "managed"}
         if callable(get_plan) and listing.created_from_plan_id:
-            try:
-                plan = get_plan(ctx, listing.created_from_plan_id)
-            except NotFoundError:
-                plan = None
+            plan_id = listing.created_from_plan_id
+            if plan_id not in plans_by_id:
+                try:
+                    plans_by_id[plan_id] = get_plan(ctx, plan_id)
+                except NotFoundError:
+                    plans_by_id[plan_id] = None
+            plan = plans_by_id[plan_id]
             if plan is not None:
                 if (not isinstance(plan, ListingPlan) or plan.plan_id != listing.created_from_plan_id
                         or plan.product_key != listing.product_key
@@ -2040,6 +2044,9 @@ def _execute_catalog_publications(
     Submission 状态只用于区分待发布与结果待核实；这里绝不调用渠道实时查询。
     """
     _require_read(ctx)
+    summary = getattr(query_service, "catalog_publication_summary", None)
+    if callable(summary):
+        return _json_data(summary(ctx))
     accounts = _checked_rows(query_service.list_accounts(ctx), ChannelAccount, "account")
     plans_by_product: dict[str, list[ListingPlan]] = {}
     listings_by_product: dict[str, list[ChannelListing]] = {}

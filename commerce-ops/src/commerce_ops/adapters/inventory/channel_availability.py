@@ -7,14 +7,14 @@
 
 数据纪律与边界（本模块 docstring 即契约）：
 
-1. **只读窄面**：本适配器只消费既有 ``InventoryLedgerRepository.get_balance`` 与
-   ``ChannelAllocationRepository.get_allocations`` 两个只读方法；**不调用、不引用
-   任何写方法**（不开户 / 不入库 / 不盘点 / 不占用 / 不释放 / 不对账），不解析
-   ``internal_sku`` 字符串，不做任何存储 / 文件 / 网络 IO。构造接受真实 SQLite
-   Repository 实例（``SQLiteInventoryLedgerRepository`` /
-   ``SQLiteChannelAllocationRepository``）或结构兼容对象，并做既有
-   runtime_checkable Repository Protocol 形状校验（缺方法 → 构造期稳定拒绝，
-   fail-closed，避免把不完整/只读假象依赖接入生产发送前检查）。
+1. **只读窄面**：``check_available_units`` 只消费既有
+   ``InventoryLedgerRepository.get_balance`` 与
+   ``ChannelAllocationRepository.get_allocations``；``require_product_skus`` 只消费
+   最新 Revision 元数据、指定 Product Revision 与 SKU Registry 的按 SKU 读取面。
+   两种检查都**不调用、不引用任何写方法**（不开户 / 不入库 / 不盘点 / 不占用 /
+   不释放 / 不对账），不解析 ``internal_sku`` 字符串，不做任何存储 / 文件 / 网络
+   IO。库存依赖构造期做既有 Repository Protocol 形状校验；商品身份依赖需完整注入，
+   否则 direct 身份检查 fail-closed。
 2. **可用量 = 冻结规则推导**：``available_base_units`` **精确等于**把「当前余额
    ``on_hand`` + 该 SKU 全部渠道占用行」交给既有 ``derive_availability_snapshot``
    推导出的 ``remaining_publishable`` —— confirmed 占用与 UNKNOWN 暴露都从可发布
@@ -46,9 +46,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import datetime
 from typing import Any
+
+from core.v2 import ItemStatus, Product, ProductStatus
 
 from commerce_ops.application.channel.inventory_port import InventoryAvailability
 from commerce_ops.application.contracts import (
@@ -56,6 +58,8 @@ from commerce_ops.application.contracts import (
     InvalidArgumentError,
     InvalidStateError,
     NotFoundError,
+    RevisionMetadata,
+    RevisionMetadataRepository,
     utc_now,
 )
 from commerce_ops.application.inventory.allocation import (
@@ -67,6 +71,7 @@ from commerce_ops.application.inventory.contracts import (
     InventoryBalance,
     InventoryLedgerRepository,
 )
+from commerce_ops.application.product.sku import SkuAssignment
 
 # ---------------------------------------------------------------------------
 # 稳定 reason token（固定；追加须 Codex 审核；错误不回显任何输入正文/值）
@@ -88,6 +93,14 @@ _REASON_LEDGER_NOT_OPEN: str = "ledger_not_open"
 _REASON_STORE_INVALID: str = "store_invalid"
 #: 仓库调用抛出非稳定异常（原异常经 __cause__ 保留给受控日志）。
 _REASON_DEPENDENCY_FAILURE: str = "dependency_failure"
+#: channel_direct SKU 身份检查所需的可选只读依赖未全部注入。
+_REASON_PRODUCT_SKU_DEPENDENCY_UNAVAILABLE: str = "product_sku_dependency_unavailable"
+#: Product 最新 Revision 与计划冻结 Revision 不一致或缺失。
+_REASON_PRODUCT_REVISION_MISMATCH: str = "product_revision_mismatch"
+#: Product 当前状态或结构无法证明可发布。
+_REASON_PRODUCT_STRUCTURE_INVALID: str = "product_structure_invalid"
+#: SKU 未注册或归属不匹配当前 Product/Variant。
+_REASON_PRODUCT_SKU_MISMATCH: str = "product_sku_mismatch"
 
 #: 固定公开 message（静态文本；不回显 sku/路径/数值/底层异常正文）。
 _MSG_DEPENDENCY_INVALID: str = (
@@ -102,6 +115,18 @@ _MSG_LEDGER_NOT_OPEN: str = (
 )
 _MSG_STORE_INVALID: str = "the inventory dependency returned an invalid result"
 _MSG_DEPENDENCY_FAILURE: str = "the inventory dependency failed"
+_MSG_PRODUCT_SKU_DEPENDENCY_UNAVAILABLE: str = (
+    "the product sku eligibility dependencies are unavailable"
+)
+_MSG_PRODUCT_REVISION_MISMATCH: str = (
+    "the product revision does not match the current eligible revision"
+)
+_MSG_PRODUCT_STRUCTURE_INVALID: str = (
+    "the product structure is not eligible for channel publication"
+)
+_MSG_PRODUCT_SKU_MISMATCH: str = (
+    "a product sku does not match an active registered variant"
+)
 
 
 def _invalid(field: str, reason: str, message: str) -> InvalidArgumentError:
@@ -141,7 +166,7 @@ def _require_dependency(value: object, protocol: type[Any], field: str) -> None:
 
 
 class InventoryAvailabilityAdapter:
-    """``InventoryAvailabilityPort`` 的生产只读适配器（账本余额 + 全部渠道占用）。
+    """生产发送前只读适配器：本地可用量与 direct SKU 身份检查。
 
     构造依赖两个既有 Repository（keyword-only，构造期做 runtime_checkable Protocol
     形状校验）：
@@ -152,6 +177,12 @@ class InventoryAvailabilityAdapter:
       ``get_allocations``（该 SKU 全部渠道占用行：confirmed + UNKNOWN 暴露）。
     - ``now``：可选时钟（返回 tz-aware datetime 的零参可调用）；默认 ``utc_now``。
       每次 ``check_available_units`` 恰读取一次，作为结果 ``checked_at``。
+    - ``revision_metadata`` / ``products`` / ``sku_registry``：可选的完整身份读取组，
+      分别提供 ``latest``、``get(product_key, revision_id)`` 与
+      ``get_by_internal_sku``；全部注入时实现 ``ProductSkuEligibilityPort``。
+      ``require_product_skus`` 只核对计划 Revision 是否仍是最新、Product/Style/
+      Variant 是否活动，以及 Registry 的 SKU/Product/Variant 身份是否一致，绝不读取
+      账本余额或渠道占用。未完整注入时该方法稳定 fail-closed。
 
     ``check_available_units(internal_sku)`` 是只读查询：清洗键 → 读余额（None →
     ``NotFoundError``）→ 读全部占用行并核验 → 交给既有 ``derive_availability_snapshot``
@@ -160,7 +191,14 @@ class InventoryAvailabilityAdapter:
     库存或分配状态。
     """
 
-    __slots__ = ("_ledger", "_allocations", "_clock")
+    __slots__ = (
+        "_ledger",
+        "_allocations",
+        "_clock",
+        "_revision_metadata",
+        "_products",
+        "_sku_registry",
+    )
 
     def __init__(
         self,
@@ -168,6 +206,9 @@ class InventoryAvailabilityAdapter:
         ledger: InventoryLedgerRepository,
         allocations: ChannelAllocationRepository,
         now: Callable[[], datetime] | None = None,
+        revision_metadata: RevisionMetadataRepository | None = None,
+        products: object | None = None,
+        sku_registry: object | None = None,
     ) -> None:
         _require_dependency(ledger, InventoryLedgerRepository, "ledger")
         _require_dependency(allocations, ChannelAllocationRepository, "allocations")
@@ -176,9 +217,24 @@ class InventoryAvailabilityAdapter:
                 "now", _REASON_DEPENDENCY_INVALID,
                 "the availability clock must be callable",
             )
+        eligibility_dependencies = (revision_metadata, products, sku_registry)
+        if any(value is not None for value in eligibility_dependencies):
+            if (
+                not isinstance(revision_metadata, RevisionMetadataRepository)
+                or not callable(getattr(products, "get", None))
+                or not callable(getattr(sku_registry, "get_by_internal_sku", None))
+            ):
+                raise _invalid(
+                    "product_skus",
+                    _REASON_DEPENDENCY_INVALID,
+                    _MSG_DEPENDENCY_INVALID,
+                )
         self._ledger = ledger
         self._allocations = allocations
         self._clock = now if now is not None else utc_now
+        self._revision_metadata = revision_metadata
+        self._products = products
+        self._sku_registry = sku_registry
 
     # ------------------------------------------------------------ 入口
 
@@ -202,6 +258,132 @@ class InventoryAvailabilityAdapter:
             available_base_units=snapshot.remaining_publishable,
             checked_at=checked_at,
         )
+
+    def require_product_skus(
+        self,
+        product_key: str,
+        source_revision_id: str,
+        sku_set: Collection[str],
+    ) -> None:
+        """只读证明 SKU 仍属于商品当前 Revision 的活动 Variant。
+
+        该路径不读取库存余额或渠道占用，因此未开户 SKU 也可以通过身份验证；
+        未注入身份依赖、商品 Revision 已漂移、商品/变体归档或 Registry 归属
+        不符都会 fail-closed。
+        """
+        product_key = _clean_key(product_key, field="product_key")
+        source_revision_id = _clean_key(source_revision_id, field="source_revision_id")
+        if isinstance(sku_set, (str, bytes, bytearray)) or not isinstance(sku_set, Collection):
+            raise _invalid("sku_set", _REASON_KEY_INVALID_TYPE, _MSG_SKU_INVALID_TYPE)
+        requested = tuple(sku_set)
+        if not requested:
+            raise _invalid("sku_set", _REASON_KEY_EMPTY, _MSG_SKU_EMPTY)
+        cleaned_skus: list[str] = []
+        for sku in requested:
+            cleaned = _clean_key(sku, field="sku_set")
+            if cleaned != sku:
+                raise _invalid("sku_set", _REASON_KEY_WHITESPACE, _MSG_SKU_WHITESPACE)
+            cleaned_skus.append(cleaned)
+        if len(set(cleaned_skus)) != len(cleaned_skus):
+            raise _invalid("sku_set", _REASON_STORE_INVALID, _MSG_STORE_INVALID)
+        if (
+            self._revision_metadata is None
+            or self._products is None
+            or self._sku_registry is None
+        ):
+            raise _state(
+                "product_skus",
+                _REASON_PRODUCT_SKU_DEPENDENCY_UNAVAILABLE,
+                _MSG_PRODUCT_SKU_DEPENDENCY_UNAVAILABLE,
+            )
+
+        metadata = self._call(
+            self._revision_metadata.latest, product_key, field="product_skus"
+        )
+        if (
+            not isinstance(metadata, RevisionMetadata)
+            or metadata.product_key != product_key
+            or metadata.revision_id != source_revision_id
+        ):
+            raise _state(
+                "product_skus",
+                _REASON_PRODUCT_REVISION_MISMATCH,
+                _MSG_PRODUCT_REVISION_MISMATCH,
+            )
+        product = self._call(
+            self._products.get,
+            product_key,
+            metadata.revision_id,
+            field="product_skus",
+        )
+        if (
+            not isinstance(product, Product)
+            or product.product_key != product_key
+            or product.status is not ProductStatus.ACTIVE
+        ):
+            raise _state(
+                "product_skus",
+                _REASON_PRODUCT_STRUCTURE_INVALID,
+                _MSG_PRODUCT_STRUCTURE_INVALID,
+            )
+
+        variants: dict[str, tuple[Any, Any, bool]] = {}
+        for style in product.styles:
+            if not isinstance(style.status, ItemStatus):
+                raise _state(
+                    "product_skus",
+                    _REASON_PRODUCT_STRUCTURE_INVALID,
+                    _MSG_PRODUCT_STRUCTURE_INVALID,
+                )
+            for variant in style.variants:
+                if not isinstance(variant.status, ItemStatus) or variant.variant_id in variants:
+                    raise _state(
+                        "product_skus",
+                        _REASON_PRODUCT_STRUCTURE_INVALID,
+                        _MSG_PRODUCT_STRUCTURE_INVALID,
+                    )
+                variants[variant.variant_id] = (
+                    style,
+                    variant,
+                    style.status is ItemStatus.ACTIVE
+                    and variant.status is ItemStatus.ACTIVE,
+                )
+
+        seen_variants: set[str] = set()
+        for sku in cleaned_skus:
+            assignment = self._call(
+                self._sku_registry.get_by_internal_sku,
+                sku,
+                field="product_skus",
+            )
+            if not isinstance(assignment, SkuAssignment) or assignment.internal_sku != sku:
+                raise _state(
+                    "product_skus",
+                    _REASON_PRODUCT_SKU_MISMATCH,
+                    _MSG_PRODUCT_SKU_MISMATCH,
+                )
+            located = variants.get(assignment.variant_id)
+            if located is None:
+                raise _state(
+                    "product_skus",
+                    _REASON_PRODUCT_SKU_MISMATCH,
+                    _MSG_PRODUCT_SKU_MISMATCH,
+                )
+            _style, variant, active = located
+            if (
+                assignment.product_key != product_key
+                or assignment.product_id != product.product_id
+                or assignment.variant_key != variant.variant_key
+                or not active
+                or assignment.variant_id in seen_variants
+                or (variant.sku is not None and variant.sku.internal_sku != sku)
+            ):
+                raise _state(
+                    "product_skus",
+                    _REASON_PRODUCT_SKU_MISMATCH,
+                    _MSG_PRODUCT_SKU_MISMATCH,
+                )
+            seen_variants.add(assignment.variant_id)
 
     # ------------------------------------------------------------ 读取链路
 

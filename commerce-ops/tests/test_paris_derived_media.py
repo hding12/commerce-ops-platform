@@ -83,6 +83,8 @@ def build(monkeypatch, *, approval="rejected", rows=None, hero_matches=True):
     renderer=lambda content:b"jpeg-"+content
     derived={sha:__import__('hashlib').sha256(renderer(b"synthetic-media-"+sha.encode())).hexdigest() for sha in (source_asset.sha256,detail.sha256)}
     media=Media(original,[])
+    media.workspace_query.query=lambda *_:SimpleNamespace(styles=(SimpleNamespace(status=SimpleNamespace(value='active'),
+        variants=(SimpleNamespace(status=SimpleNamespace(value='active'),variant_key='variant-a',variant_id='variant-id-a',media_group_id=None),)),))
     hero_id='paris-'+module.fingerprint([PROFILE,plan.product_key,plan.hero_version_refs[0]])[:32]
     bindings=(SimpleNamespace(variant_id="variant-id-a",sha256=derived[source_asset.sha256]),) if hero_matches else ()
     media.heroes[hero_id]=media.hero(hero_id,bindings)
@@ -94,7 +96,7 @@ def build(monkeypatch, *, approval="rejected", rows=None, hero_matches=True):
     source=SimpleNamespace(submission_id="publish-a",plan_id="plan-a",channel_account_key="account-a",listing_key="listing-a",source_revision_id="revision-a",channel=__import__('commerce_ops.application.channel.accounts',fromlist=['Channel']).Channel.PARIS)
     listing=SimpleNamespace(members=(SimpleNamespace(internal_sku="sku-a",variant_key="variant-a"),),external_listing_id="external-a",listing_key="listing-a",product_key="product-a",source_revision_id="revision-a")
     account=SimpleNamespace(channel_account_key="account-a")
-    monkeypatch.setattr(module,"_source_submission",lambda *_:(source,account,listing,()))
+    monkeypatch.setattr(module,"_source_submission",lambda *_, **__:(source,account,listing,()))
     channel.live.query=lambda *_:SimpleNamespace(is_current=True,snapshot=SimpleNamespace(values={"paris.product.approval":approval}))
     svc=ParisDerivedMediaService(channel_media=channel,store=store,media_services=media,renderer=SimpleNamespace(render=renderer,verify=lambda *_:(1254,1756)),public_base_url="https://media.example.test")
     return svc,channel,store,plan,media
@@ -104,9 +106,9 @@ def test_prepare_clones_ready_hero_and_replay_keeps_source_immutable(monkeypatch
     svc,channel,_,plan,media=build(monkeypatch)
     media.heroes.pop(svc._hero_id(plan))
     before=media.heroes["hero-original"].bindings
-    result=svc.prepare(ctx(),plan_id=plan.plan_id)
+    result=svc.prepare(ctx(),publish_submission_id="publish-a")
     first_mutations=len(media.mutations)
-    repeated=svc.prepare(ctx("admin","another"),plan_id=plan.plan_id)
+    repeated=svc.prepare(ctx("admin","another"),publish_submission_id="publish-a")
     assert result["hero_version_id"]==repeated["hero_version_id"] and result["bindings"]==1
     assert media.heroes["hero-original"].bindings==before
     assert len(media.mutations)==first_mutations
@@ -116,8 +118,79 @@ def test_prepare_allows_draft_size_variants_without_expanding_repair_writes(monk
     svc,channel,_,plan,media=build(monkeypatch)
     plan.status.value='draft'
     plan.members=plan.members+(SimpleNamespace(internal_sku='sku-b',units_per_sale=1,variant_key='variant-b'),)
-    assert svc.prepare(ctx(),plan_id=plan.plan_id)['bindings']==1
+    assert svc.prepare(ctx(),publish_submission_id="publish-a")['bindings']==1
     with pytest.raises(InvalidStateError):svc.preview(ctx(),publish_submission_id='publish-a')
+
+
+def test_prepare_selects_only_the_exact_single_sku_listing_assets(monkeypatch):
+    svc,channel,_,plan,_=build(monkeypatch)
+    plan.members=plan.members+(SimpleNamespace(internal_sku='sku-b',units_per_sale=1,variant_key='variant-b'),)
+    other=asset('d'*64,'hero',0);other.internal_sku='sku-b'
+    other_detail=asset('e'*64,'detail',1);other_detail.internal_sku='sku-b'
+    original=channel.media.reference_inputs
+    channel.media.reference_inputs=lambda _: (SimpleNamespace(assets=[*original(None)[0].assets,other,other_detail]),None)
+    member, selected=svc._assets_for_listing(plan,SimpleNamespace(members=(SimpleNamespace(internal_sku='sku-a'),)))
+    assert member.internal_sku=='sku-a'
+    assert [a.sha256 for a in selected]==['a'*64,'b'*64]
+
+
+def test_v1_prepare_keeps_legacy_single_sku_plan_id_compatibility(monkeypatch):
+    svc, _, _, plan, _ = build(monkeypatch)
+    assert svc.prepare(ctx(), plan_id=plan.plan_id)['profile'] == PROFILE
+    plan.members = plan.members + (SimpleNamespace(internal_sku='sku-b', units_per_sale=1),)
+    with pytest.raises(InvalidStateError, match='multi-SKU'):
+        svc.prepare(ctx(), plan_id=plan.plan_id)
+
+
+def test_prepare_validates_publish_recovery_through_existing_parent_proof(monkeypatch):
+    import commerce_ops.application.channel.paris_derived_media as module
+    real_wrapper = module._source_submission
+    svc, _, _, plan, _ = build(monkeypatch)
+    monkeypatch.setattr(module, '_source_submission', real_wrapper)
+    calls = []
+    source = SimpleNamespace(submission_id='publish-a', plan_id=plan.plan_id)
+    account = SimpleNamespace(channel_account_key='account-a')
+    listing = SimpleNamespace(members=(SimpleNamespace(internal_sku='sku-a'),))
+    jobs = ()
+    def checked(store, submission_id, *, allow_completed_manual_retry=False):
+        calls.append((submission_id, allow_completed_manual_retry))
+        assert allow_completed_manual_retry is True
+        return source, account, listing, jobs
+    monkeypatch.setattr(module, '_initial_source_submission', checked)
+    svc.prepare(ctx(), publish_submission_id='publish-a')
+    assert calls == [('publish-a', True)]
+
+
+def test_v2_hero_identity_contains_the_selected_asset_set(monkeypatch):
+    svc,channel,_,plan,_=build(monkeypatch)
+    svc.profile='paris-outpaint-v2'
+    first=svc._hero_id(plan)
+    channel.media.reference_inputs=lambda _: (SimpleNamespace(assets=[asset('f'*64),asset('b'*64,'detail',1)]),None)
+    assert svc._hero_id(plan)!=first
+
+
+def test_v2_prepare_uses_listing_scoped_hero_identity_for_each_plan_member(monkeypatch):
+    import hashlib
+    svc, channel, _, plan, media = build(monkeypatch)
+    plan.members += (SimpleNamespace(internal_sku='sku-b', units_per_sale=1, variant_key='variant-b'),)
+    assets_a = list(channel.media.reference_inputs(plan)[0].assets)
+    assets_b = [asset('d'*64, 'hero', 0), asset('e'*64, 'detail', 1)]
+    for item in assets_b: item.internal_sku = 'sku-b'
+    all_assets = assets_a + assets_b
+    channel.media.reference_inputs = lambda _: (SimpleNamespace(assets=all_assets), None)
+    source_derivatives = {a.sha256: hashlib.sha256(b'jpeg-synthetic-media-'+a.sha256.encode()).hexdigest() for a in all_assets}
+    media.derivative_assets.extend(SimpleNamespace(basename=f'paris-outpaint-v2-{a.sha256}.png',
+        image_format='png', width=1254, height=1756, sha256=source_derivatives[a.sha256]) for a in assets_b)
+    source_id = 'publish-a'
+    monkeypatch.setattr('commerce_ops.application.channel.paris_derived_media._source_submission',
+        lambda store, sid, **kw:(SimpleNamespace(submission_id=sid,plan_id=plan.plan_id), None,
+            SimpleNamespace(members=(SimpleNamespace(internal_sku='sku-a' if sid=='publish-a' else 'sku-b'),)), ()))
+    svc.profile = 'paris-outpaint-v2'
+    svc.renderer = SimpleNamespace(profile='paris-outpaint-v2', render=lambda content:b'jpeg-'+content,
+        verify=lambda *_:(1254,1756), crop_evidence=lambda *_:None)
+    first = svc.prepare(ctx(), publish_submission_id=source_id)['hero_version_id']
+    second = svc.prepare(ctx(), publish_submission_id='publish-b')['hero_version_id']
+    assert first != second
 
 
 def test_preview_requires_rejected_remote_and_bound_ready_hero(monkeypatch):
@@ -151,11 +224,11 @@ def test_confirm_gate_claim_idempotency_actor_and_fingerprint(monkeypatch):
 
 def test_prepare_and_preview_reject_non_admin(monkeypatch):
     svc,_,_,plan,_=build(monkeypatch)
-    with pytest.raises(PermissionDeniedError):svc.prepare(ctx(admin=False),plan_id=plan.plan_id)
+    with pytest.raises(PermissionDeniedError):svc.prepare(ctx(admin=False),publish_submission_id="publish-a")
     with pytest.raises(PermissionDeniedError):svc.preview(ctx(admin=False),publish_submission_id="publish-a")
 
 
-def test_prepare_with_real_gallery_probe_and_hero_state_machine(tmp_path):
+def test_prepare_with_real_gallery_probe_and_hero_state_machine(tmp_path, monkeypatch):
     from dataclasses import replace
     from io import BytesIO
     from PIL import Image
@@ -192,15 +265,19 @@ def test_prepare_with_real_gallery_probe_and_hero_state_machine(tmp_path):
     channel=Channel(plan,[asset(sources[0]),asset(sources[1],'detail',1)],{})
     svc=ParisDerivedMediaService(channel_media=channel,store=Store(),media_services=media.bundle(),
         renderer=PreparedParisOutpaintRenderer(tmp_path),public_base_url='https://example.test')
+    source=SimpleNamespace(submission_id='publish-a',plan_id=plan.plan_id)
+    listing=SimpleNamespace(members=(SimpleNamespace(internal_sku='sku-a'),))
+    monkeypatch.setattr('commerce_ops.application.channel.paris_derived_media._source_submission',
+        lambda *_, **__:(source,None,listing,()))
     before=media.hero_query.get(product,original,context)
-    result=svc.prepare(context,plan_id=plan.plan_id)
+    result=svc.prepare(context,publish_submission_id="publish-a")
     hero=media.hero_query.get(product,result['hero_version_id'],context)
     assert hero.status.value=='ready' and len(hero.bindings)==3
     assert hero.version_name.startswith('Paris扩图-原像素保留-')
     assert media.hero_query.get(product,original,context)==before
     derivatives=[g for g in media.gallery_query.list(product,context) if g.basename.startswith(PROFILE)]
     assert len(derivatives)==2 and all((g.width,g.height,g.image_format)==(1254,1756,'png') for g in derivatives)
-    assert svc.prepare(context,plan_id=plan.plan_id)==result
+    assert svc.prepare(context,publish_submission_id="publish-a")==result
 
 
 def test_same_sku_multipack_requires_frozen_count_seller_and_quantity(monkeypatch):
@@ -290,7 +367,7 @@ def test_prepare_preserves_unselected_nonsquare_binding(monkeypatch):
     extra=SimpleNamespace(variant_id='unselected',sha256='f'*64)
     media.original.bindings+=(extra,)
     media.derivative_assets.append(SimpleNamespace(sha256='f'*64,width=1024,height=1536,basename='original.png'))
-    svc.prepare(ctx(),plan_id=plan.plan_id)
+    svc.prepare(ctx(),publish_submission_id="publish-a")
     assert any(b.variant_id=='unselected' and b.sha256=='f'*64 for b in media.heroes[svc._hero_id(plan)].bindings)
 
 
@@ -337,3 +414,11 @@ def test_explicit_manual_preview_binds_risk_and_keeps_source_images(monkeypatch)
     assert p['envelope']['rows'][0]['sha256']==first['envelope']['rows'][0]['sha256']
     result=svc.confirm(ctx(idem='manual'),expected_fingerprint=p['fingerprint'],accept_delayed_effects=True,**kwargs)
     assert not result['replayed'] and len(store.created)==2
+
+
+def test_preview_resolves_group_from_workspace_when_hero_view_omits_group_bindings(monkeypatch):
+    svc, _, _, _, media = build(monkeypatch)
+    media.workspace_query=SimpleNamespace(query=lambda *_:SimpleNamespace(styles=(SimpleNamespace(status='active',variants=(SimpleNamespace(status='active',variant_key='variant-a',internal_sku='sku-a',media_group_id='mg-'+'1'*64),)),)))
+    svc.prepare(ctx(),publish_submission_id='publish-a')
+    result=svc.preview(ctx(),publish_submission_id='publish-a')
+    assert result['envelope']['rows'][0]['source_media_group_id']=='mg-'+'1'*64

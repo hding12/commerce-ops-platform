@@ -55,6 +55,7 @@ from commerce_ops.application.channel.plan_checks import (
     _adapter_plan,
 )
 from commerce_ops.application.channel.plans import (
+    InventoryPolicy,
     ListingContent,
     ListingMode,
     ListingPlan,
@@ -155,6 +156,7 @@ def default_plan(**overrides: Any) -> ListingPlan:
         "adapter_version": "mercado.adapter.v1",
         "rules_version": "rules.v3",
         "schema_version": SCHEMA_VERSION,
+        "inventory_policy": InventoryPolicy.LEGACY_LOCAL,
         "created_by": "alice",
         "created_at": t(1),
     }
@@ -421,6 +423,19 @@ class _InventoryFake:
         )
 
 
+class _SkuEligibilityFake:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, frozenset[str]]] = []
+        self.error: Exception | None = None
+
+    def require_product_skus(
+        self, product_key: str, source_revision_id: str, sku_set: object
+    ) -> None:
+        self.calls.append((product_key, source_revision_id, frozenset(sku_set)))  # type: ignore[arg-type]
+        if self.error is not None:
+            raise self.error
+
+
 class _AdapterFake:
     """记录 8 方法面调用；只有 ``preflight`` 会被服务调用。
 
@@ -497,6 +512,7 @@ class _Harness:
         self.price_port = _PriceFake()
         self.hero_port = _HeroFake()
         self.inventory_port = _InventoryFake()
+        self.sku_eligibility_port = _SkuEligibilityFake()
         self.adapter = _AdapterFake()
         self.resolver = _ResolverFake()
         self.resolver.register(Channel.MERCADO_LIBRE, self.adapter)
@@ -524,6 +540,7 @@ class _Harness:
             prices=self.price_port,
             heroes=self.hero_port,
             inventory=self.inventory_port,
+            sku_eligibility=self.sku_eligibility_port,
             resolver=self.resolver,
             clock=self.clock,
         )
@@ -576,6 +593,37 @@ def test_run_is_deterministic_across_repeated_calls() -> None:
     assert first == second
     assert h.adapter.preflight_calls == 2
     assert h.adapter.other_calls == 0
+
+
+def test_channel_direct_checks_product_skus_without_reading_local_balance() -> None:
+    harness = _Harness()
+    plan = default_plan(inventory_policy=InventoryPolicy.CHANNEL_DIRECT)
+
+    validation = harness.build().run(plan)
+
+    assert_standard_rows(validation, (True, True, True, True))
+    assert harness.sku_eligibility_port.calls == [
+        ("prod-1", "rev-9", frozenset({"sku-a", "sku-b"}))
+    ]
+    assert harness.inventory_port.calls == []
+    assert harness.adapter.preflight_calls == 1
+
+
+def test_channel_direct_unknown_or_drifted_sku_fails_before_channel_preflight() -> None:
+    harness = _Harness()
+    harness.sku_eligibility_port.error = InvalidStateError(
+        "product sku identity drift", details={"reason": "product_sku_mismatch"}
+    )
+    plan = default_plan(inventory_policy=InventoryPolicy.CHANNEL_DIRECT)
+
+    with pytest.raises(InvalidStateError):
+        harness.build().run(plan)
+
+    assert harness.sku_eligibility_port.calls == [
+        ("prod-1", "rev-9", frozenset({"sku-a", "sku-b"}))
+    ]
+    assert harness.inventory_port.calls == []
+    assert harness.adapter.preflight_calls == 0
 
 
 def test_run_rejects_non_plan_input_before_any_port_call() -> None:

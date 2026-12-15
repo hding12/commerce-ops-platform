@@ -84,11 +84,14 @@ Intake / Media / Inventory / Channel 四组相互独立：可分别关闭、只�
 from __future__ import annotations
 
 import json
+import logging
+from time import monotonic
 from collections.abc import Callable, Iterable
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from anyio import CapacityLimiter, to_thread
 
 from commerce_ops.application.contracts import ErrorCode
 from commerce_ops.application.contracts.errors import ConfigurationError
@@ -491,12 +494,13 @@ def _validate_intake_composition(
 class SecurityMiddleware:
     """把 SecurityGate 的检查结果用于放行/拒绝，并把 GateState 写入 scope state。"""
 
-    __slots__ = ("app", "_gate", "_machine_gate")
+    __slots__ = ("app", "_gate", "_machine_gate", "_identity_slots")
 
     def __init__(self, app: Any, gate: SecurityGate, machine_gate: Any = None) -> None:
         self.app = app
         self._gate = gate
         self._machine_gate = machine_gate
+        self._identity_slots = CapacityLimiter(4)
 
     async def __call__(self, scope: dict[str, Any], receive: Callable, send: Callable) -> None:
         if not self._gate.should_apply(scope):
@@ -549,10 +553,30 @@ class SecurityMiddleware:
                     return await original_receive()
 
                 receive = replay_body
-            state, err = machine_gate.inspect(scope, body=machine_body)
+            inspect = machine_gate.inspect
+            options = {"body": machine_body}
         else:
-            state, err = self._gate.inspect(scope)
+            inspect = self._gate.inspect
+            options = {}
+        # Both identity resolvers can block on SQLite. Never run them on the event loop.
+        started = monotonic()
+        def resolve_identity():
+            running = monotonic()
+            return running, inspect(scope, **options)
+
+        try:
+            running, (state, err) = await to_thread.run_sync(resolve_identity, limiter=self._identity_slots)
+        except Exception:
+            logging.getLogger("commerce_ops.performance").warning(
+                "identity_check_failed elapsed_ms=%d", (monotonic() - started) * 1000)
+            raise
+        checked = monotonic()
         if err is not None:
+            # Fixed route label and server-generated reason only: never log headers,
+            # actor, account, query strings, bodies, or credentials.
+            if scope.get("path", "").startswith("/api/v1/channel/inventory/"):
+                logging.getLogger("commerce_ops.inventory_read").warning(
+                    "inventory_security_rejected status=%s reason=%s", err.status, err.reason)
             response = JSONResponse(status_code=err.status, content=err.to_envelope())
             await response(scope, receive, send)
             return
@@ -567,7 +591,20 @@ class SecurityMiddleware:
             "idempotency_key": state.idempotency_key,
         }
         scope.setdefault("state", {}).update(flattened)
-        await self.app(scope, receive, send)
+        # Time response headers, excluding background work and streamed downloads.
+        async def timed_send(message):
+            if message["type"] == "http.response.start":
+                elapsed = monotonic() - started
+                if elapsed >= 1 or message["status"] >= 500:
+                    # Only framework route names, never path parameters or request data.
+                    logging.getLogger("commerce_ops.performance").warning(
+                        "response_start route=%s status=%d identity_ms=%d elapsed_ms=%d request_id=%s identity_queue_ms=%d identity_work_ms=%d",
+                        getattr(scope.get("route"), "name", "unknown"), message["status"],
+                        (checked - started) * 1000, elapsed * 1000, state.request_id,
+                        (running - started) * 1000, (checked - running) * 1000)
+            await send(message)
+
+        await self.app(scope, receive, timed_send)
 
 
 def create_app(
@@ -963,6 +1000,9 @@ def create_app(
     if sales_workbench is not None:
         from .api.sales_workbench import create_sales_workbench_router
         app.include_router(create_sales_workbench_router(sales_workbench))
+        if channel_services is not None and media_services is not None:
+            from .api.product_performance import performance_router
+            app.include_router(performance_router(sales_workbench, channel_services, media_services, ads_services, hero_shop_service, finance_service))
     if finance_service is not None:
         from .api.finance import create_finance_router
         app.include_router(create_finance_router(finance_service))
@@ -1016,7 +1056,7 @@ _REACT_RELEASE_PATHS = (
     "/products/{productKey}/sales-packaging", "/products/{productKey}/gallery",
     "/products/{productKey}/hero", "/products/{productKey}/detail-media",
     "/products/{productKey}/media/diagnostics",
-    "/products/{productKey}/inventory", "/products/{productKey}/channels",
+    "/products/{productKey}/inventory", "/products/{productKey}/cost", "/products/{productKey}/performance", "/products/{productKey}/reviews", "/products/{productKey}/channels",
     "/products/{productKey}", "/channel", "/channel/accounts/{channelAccountKey}",
     "/channel/listings/{channelAccountKey}/{listingKey}", "/channel/size-grids",
     "/channel/size-grids/new", "/channel/content", "/channel/costing",

@@ -423,6 +423,8 @@ class MercadoAdsAnalyticsReader:
                         items_complete = False
                         continue
                     seen_item_keys.add(key)
+                    if _identity(member.get("family_id")):
+                        run.setdefault("families", {})[item_id] = _identity(member["family_id"])
                     thumbnail = _image(member.get("thumbnail"))
                     if thumbnail is None:
                         thumbnail = self._thumbnail(run, item_id)
@@ -491,6 +493,12 @@ class MercadoAdsAnalyticsReader:
                         fact_metrics = fact.get("metrics") if isinstance(fact.get("metrics"), dict) else fact
                         warning_count = len(run["warnings"])
                         normalized = _metrics(fact_metrics, shares=False, warnings=run["warnings"])
+                        for field, source in (("direct","direct_items_quantity"), ("indirect","indirect_items_quantity"), ("organic","organic_items_quantity")):
+                            if source in fact_metrics:
+                                normalized[field] = _number(fact_metrics[source], integer=True)
+                        family = _identity(fact.get("family_id")) or run.get("families", {}).get(_identity(fact.get("item_id") or fact.get("id")))
+                        if family:
+                            normalized["family_id"] = family
                         if is_split_group and group_metrics_by_campaign_day.get(
                             (group_id, str(campaign_id), day.isoformat())
                         ) is None:
@@ -533,6 +541,8 @@ class MercadoAdsAnalyticsReader:
                 run["warnings"].append("campaign_group_metrics_mismatch")
                 campaigns_complete = False
 
+        eligible = campaigns_complete and groups_complete and items_complete and start == end
+        matched = set()
         for (group_key, day_text), expected in list(daily_by_key.items()):
             if not group_key.startswith("group:"):
                 continue
@@ -548,7 +558,13 @@ class MercadoAdsAnalyticsReader:
             if not _normalized_metric_sums_match(expected, parts):
                 run["warnings"].append("group_item_metrics_mismatch")
                 groups_complete = False
+            else:
+                matched.update(k for k in item_keys if (k, day_text) in daily_by_key)
 
+        # Never infer the missing group's contribution for an item spanning groups.
+        items = [e for e in entities if e["level"] == "item"]
+        excluded = {e["id"] for e in items if e["key"] not in matched}
+        verified = [e["key"] for e in items if e["id"] not in excluded] if eligible and not groups_complete else []
         if not campaigns_complete:
             run["warnings"].append("campaign_coverage_incomplete")
         if not groups_complete:
@@ -563,8 +579,94 @@ class MercadoAdsAnalyticsReader:
                     "time_zone": _TIME_ZONE,
                     "currency_id": next(iter(currencies)) if len(currencies) == 1 else None,
                 },
+                **({"verified_item_keys": verified} if verified else {}),
                 "entities": entities, "daily": daily, "complete": complete,
                 "warnings": _warnings(run["warnings"])}
+
+    def product_history(self, account, item, until, span):
+        """Read one bound MLC item. No campaign discovery or advertising prerequisite."""
+        self._validate_account(account)
+        if not re.fullmatch(r"MLC[0-9]+", item) or not 1 <= span <= 90:
+            raise MercadoAdsReaderError("invalid_item_window")
+        try:
+            token = self._token_provider.token_for(account.credential_ref)
+        except Exception:
+            raise MercadoAdsReaderError("credential_unavailable") from None
+        if not isinstance(token, str) or not token or any(c.isspace() for c in token):
+            raise MercadoAdsReaderError("credential_unavailable")
+        run = dict(token=token, deadline=monotonic()+min(24,self._max_fetch_seconds), calls=0)
+        info = self._get_json(run, f"/items/{item}")
+        if not isinstance(info, dict) or info.get("id") != item or info.get("site_id") != "MLC":
+            raise MercadoAdsReaderError("item_identity_invalid")
+        result = dict(days=[], family=None, started=None, price=None, stock=None)
+        try:
+            stamp = datetime.fromisoformat(info.get("start_time") or info.get("date_created"))
+            if stamp.tzinfo:
+                result["started"] = stamp.astimezone(ZoneInfo("America/Santiago")).date().isoformat()
+        except (TypeError,ValueError):
+            pass
+        if info.get("currency_id") == "CLP":
+            result["price"] = _number(info.get("price"), integer=True)
+        result["stock"] = _number(info.get("available_quantity"), integer=True)
+        try:
+            body = self._get_json(run, f"/items/{item}/visits/time_window",
+                                  {"last":span,"unit":"day","ending":until.isoformat()})
+            result["days"] = self._visit_days(body,item,until,span)
+            if not result["days"]:
+                result["invalid_window"] = True
+            uid = _identity(info.get("user_product_id"))
+            if uid and re.fullmatch(r"MLCU[0-9]+",uid):
+                up = self._get_json(run, "/user-products/"+uid)
+                if (isinstance(up,dict) and up.get("id")==uid and info.get("seller_id") is not None
+                        and str(up.get("user_id"))==str(info["seller_id"])):
+                    result["family"] = _identity(up.get("family_id"))
+        except MercadoAdsReaderError as exc:
+            result["http_status"] = exc.http_status
+            result["throttle"] = getattr(exc,"http_status",None) in (401,403,429)
+        return result
+
+    @staticmethod
+    def _visit_days(body, item, until, span):
+        if not isinstance(body,dict) or body.get("item_id") != item or body.get("unit") != "day":
+            return []
+        try:
+            start, end = (datetime.fromisoformat(body[k]) for k in ("date_from","date_to"))
+            rows = body["results"]
+            if (not isinstance(rows, list) or not 1 <= span <= 90 or len(rows) > span
+                    or start.date() != until - timedelta(days=span) or end.date() != until
+                    or not start.tzinfo or not end.tzinfo or start.time() != datetime.min.time()
+                    or end.time() != datetime.min.time() or type(body["total_visits"]) is not int):
+                return []
+            if "last" in body and (type(body["last"]) is not int or body["last"] != span):
+                return []
+            points = sorted((datetime.fromisoformat(r["date"]), r["total"]) for r in rows)
+            if any(not at.tzinfo or at.time() != datetime.min.time() or not start.date() <= at.date() < until
+                   or type(n) is not int or n < 0 for at, n in points):
+                return []
+            counts = {at.date(): n for at, n in points}
+            if len(counts) != len(points) or sum(counts.values()) != body["total_visits"]:
+                return []
+            # MLC labels calendar days at 00:00Z even for a -04:00 reporting window.
+            # It omits zero days. Require a confirmed span and exact conservation
+            # of all visits before filling holes, never shift a label to yesterday.
+            if len(points) < span or points[0][0] != start:
+                if ("last" not in body or start.utcoffset() != end.utcoffset()
+                        or len({at.utcoffset() for at, _ in points}) > 1
+                        or any(at.utcoffset() not in (timedelta(0), start.utcoffset()) for at, _ in points)):
+                    return []
+                edges = [start + timedelta(days=i) for i in range(span)]
+                points = [(at, counts.get(at.date(), 0)) for at in edges]
+            days = []
+            for (at,n), (stop,_) in zip(points,points[1:]+[(end,0)]):
+                if (not at.tzinfo or not stop.tzinfo or at.time()!=datetime.min.time()
+                        or stop.time()!=datetime.min.time() or type(n) is not int or n<0
+                        or stop.date()!=at.date()+timedelta(days=1)
+                        or not 23*3600 <= (stop-at).total_seconds() <= 25*3600):
+                    return []
+                days.append((at.date().isoformat(),n,at.isoformat(),stop.isoformat()))
+            return days
+        except (TypeError,ValueError,KeyError,OverflowError):
+            return []
 
     def _validate_account(self, account: object) -> None:
         if getattr(getattr(account, "channel", None), "value", getattr(account, "channel", None)) != "mercado_libre":
@@ -596,7 +698,7 @@ class MercadoAdsAnalyticsReader:
 
     def _get_json(self, run: dict[str, Any], path: str, params: Mapping[str, Any] | None = None,
                   *, api_version: str = "2") -> Any:
-        if not path.startswith("/advertising/") and not path.startswith("/items/"):
+        if not path.startswith("/advertising/") and not path.startswith("/items/") and not re.fullmatch(r"/user-products/MLCU[0-9]+",path):
             raise MercadoAdsReaderError("unsupported_resource")
         remaining = run["deadline"] - monotonic()
         if remaining <= 0:
@@ -692,6 +794,8 @@ class MercadoAdsAnalyticsReader:
             run["warnings"].append("thumbnail_identity_invalid")
             self._thumbnail_cache[cache_key] = None
             return None
+        if _identity(body.get("family_id")):
+            run.setdefault("families", {})[item_id] = _identity(body["family_id"])
         thumbnail = _image(body.get("secure_thumbnail")) or _image(body.get("thumbnail"))
         self._thumbnail_cache[cache_key] = thumbnail
         return thumbnail

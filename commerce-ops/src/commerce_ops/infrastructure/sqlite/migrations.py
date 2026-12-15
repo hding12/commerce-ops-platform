@@ -4023,6 +4023,9 @@ from .fixed_bundle_binding_batch_migration import FIXED_BUNDLE_BINDING_BATCH_MIG
 
 from .paris_sales_migration import PARIS_SALES_MIGRATION
 from .finance_migration import FINANCE_MIGRATION
+from .hero_usage_migration import HERO_USAGE_MIGRATION
+
+from .feedback import FEEDBACK_SQL
 
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
@@ -4551,6 +4554,30 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
     )) ,
     SchemaMigration(version=56, name="create-paris-sales-projections", statements=PARIS_SALES_MIGRATION),
     SchemaMigration(version=57, name="create-manual-finance-snapshots", statements=FINANCE_MIGRATION),
+    SchemaMigration(version=58, name="project-hero-usage", statements=HERO_USAGE_MIGRATION),
+    SchemaMigration(version=59, name="product-performance-history", statements=(
+        """CREATE TABLE product_performance_cursor (
+          account_key TEXT NOT NULL REFERENCES channel_accounts(channel_account_key),
+          item TEXT NOT NULL, checked_at TEXT NOT NULL, last_success TEXT,
+          started TEXT, family TEXT, PRIMARY KEY(account_key,item)
+        ) STRICT""",
+        """CREATE TABLE product_performance_days (
+          account_key TEXT NOT NULL, item TEXT NOT NULL, day TEXT NOT NULL,
+          visits INTEGER CHECK(visits>=0), window_start TEXT, window_end TEXT,
+          price INTEGER CHECK(price>=0), stock INTEGER CHECK(stock>=0), observed_at TEXT,
+          PRIMARY KEY(account_key,item,day),
+          FOREIGN KEY(account_key,item) REFERENCES product_performance_cursor(account_key,item)
+        ) STRICT""",
+    )),
+    SchemaMigration(version=60, name="product-visit-schedule", statements=(
+        """CREATE TABLE product_visit_schedule (
+          account_key TEXT NOT NULL REFERENCES channel_accounts(channel_account_key),
+          item TEXT NOT NULL, requested_at TEXT, succeeded_at TEXT,
+          failure TEXT, attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts>=0),
+          retry_at TEXT, PRIMARY KEY(account_key,item)
+        ) STRICT""",
+    )),
+    SchemaMigration(version=61, name="sales-feedback", statements=FEEDBACK_SQL),
 )
 
 

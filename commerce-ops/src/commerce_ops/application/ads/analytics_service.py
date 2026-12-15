@@ -22,6 +22,11 @@ _COUNT_METRICS = frozenset({"impressions", "clicks", "conversions", "units"})
 
 
 class AdsAnalyticsStore(Protocol):
+    def enqueue_products(self, ctx, groups, now, today, gate) -> int: ...
+    def next_product(self, keys, *, today, now): ...
+    def save_product(self, ctx, key, item, previous, history, now, day, gate): ...
+    def product_history(self, key, items, start, end): ...
+    def verified_items(self, key, items, start, end): ...
     def enqueue(self, context: ExecutionContext, **kwargs: Any) -> dict[str, Any]: ...
     def claim_next(self, context: ExecutionContext, **kwargs: Any) -> dict[str, Any] | None: ...
     def save_segment(self, context: ExecutionContext, **kwargs: Any) -> bool: ...
@@ -39,6 +44,7 @@ class AdsAnalyticsStore(Protocol):
 
 
 class AdsAnalyticsCollector(Protocol):
+    def product_history(self, account, item, until, span): ...
     def fetch_segment(self, account: ChannelAccount, *, date_from: str, date_to: str) -> Mapping[str, Any]: ...
 
 
@@ -182,13 +188,14 @@ class AdsAnalyticsService:
                 segment_warnings = normalized["warnings"]
             if normalized is None:
                 saved = self._store.save_segment(context, run_id=run["run_id"], generation=run["generation"], claim_token=run["claim_token"], segment_key=key, date_from=lo,
-                    date_to=hi, payload=None, warnings=segment_warnings, error=read_error or "read_failed", observed_at=_now(self._clock),
+                    date_to=hi, payload=None, verified_items=_verified_items(raw, lo, hi), warnings=segment_warnings, error=read_error or "read_failed", observed_at=_now(self._clock),
                     write_gate=self._write_gate)
             else:
                 saved = self._store.save_segment(context, run_id=run["run_id"], generation=run["generation"], claim_token=run["claim_token"], segment_key=key, date_from=lo,
                     date_to=hi, payload=normalized, warnings=normalized["warnings"], error=None,
                     observed_at=_now(self._clock), write_gate=self._write_gate)
-                if saved:
+                # The final publish below also covers the last segment.
+                if saved and segment_end < end:
                     self._require_same_account_binding(account)
                     self._validate_manual_grant(run)
                     self._store.publish(context, run_id=run["run_id"], claim_token=run["claim_token"], finished_at=_now(self._clock), final=False, write_gate=self._write_gate)
@@ -203,6 +210,79 @@ class AdsAnalyticsService:
         except Exception:
             self._store.fail_run(context, run_id=run["run_id"], claim_token=run["claim_token"], finished_at=_now(self._clock), summary="refresh_validation_failed", write_gate=self._write_gate)
             raise
+
+    def enqueue_products(self, context, groups):
+        if (context.source is not Source.WEB or context.actor.startswith("machine:")
+                or not context.has_capability(Capability.ADMIN)):
+            raise PermissionDeniedError("Interactive admin required")
+        for key in groups:
+            require_ads_access(context,key,grants=self._grants,action="read")
+            self._active_account(key)
+        now = _now_dt(self._clock).astimezone(timezone.utc)
+        day = now.astimezone(ZoneInfo(_SITE_ZONE)).date()
+        return self._store.enqueue_products(context,groups,now.isoformat(),day.isoformat(),self._write_gate)
+
+    def collect_product(self, context):
+        """One bounded visit read per tick, independent of campaign refreshes."""
+        _require_worker(context)
+        now = _now_dt(self._clock).astimezone(timezone.utc)
+        if getattr(self,"_product_resume",now)>now:
+            return False
+        keys = [a.channel_account_key for a in self._accounts.list_accounts()
+                if a.channel is Channel.MERCADO_LIBRE and a.status is ChannelAccountStatus.ENABLED]
+        day = now.astimezone(ZoneInfo(_SITE_ZONE)).date()
+        target = self._store.next_product(keys,today=day.isoformat(),now=now.isoformat()) if keys else None
+        if target is None:
+            return False
+        key,item,previous,last = target
+        account = self._active_account(key)
+        span = min(90,max(7,(day-date.fromisoformat(last)).days+2)) if last else 90
+        try:
+            history = self._collector.product_history(account,item,day,span)
+        except Exception as exc:
+            history = {"http_status":getattr(exc,"http_status",None),
+                       "credential_error":getattr(exc,"code",None)=="credential_unavailable"}
+        status = history.get("http_status")
+        auth = history.get("credential_error") or status in (401,403)
+        if not history.get("days"):
+            history["failure"] = ("auth" if auth else "rate_limit" if status==429 else
+                                  "not_found" if status==404 else "window" if history.get("invalid_window")
+                                  else "upstream")
+        finished = _now_dt(self._clock).astimezone(timezone.utc)
+        if history.get("throttle") or auth or status==429:
+            self._product_resume = finished+timedelta(minutes=5)
+        self._require_same_account_binding(account)
+        self._store.save_product(context,key,item,previous,history,finished.isoformat(),day.isoformat(),self._write_gate)
+        return True
+
+    def product_metrics(self, context, key, items, start, end):
+        require_ads_access(context, key, grants=self._grants, action="read")
+        self._active_account(key)
+        version = self._store.latest_version(key)
+        rows = self._store.records(key, version, date_from=start.isoformat(), date_to=end.isoformat(), item_ids=items) if version is not None else []
+        verified = self._store.verified_items(key, items, start, end)
+        if verified:
+            replaced = {(r["entity"]["id"], r["date"]) for r in verified}
+            rows = [r for r in rows if (r["entity"]["id"], r["date"]) not in replaced] + verified
+        meta, history = self._store.product_history(key, items, start, end)
+        ads, visits, samples = [], [], []
+        for item, day, count, lo, hi, price, stock in history:
+            if count is not None:
+                visits.append(dict(account=key,item=item,day=day,visits=count,start=lo,end=hi))
+            if price is not None or stock is not None:
+                samples.append(dict(account=key,item=item,day=day,price=price,stock=stock))
+        for row in rows:
+            entity = row["entity"]
+            item = entity.get("id")
+            if entity.get("level") != "item" or item not in items:
+                continue
+            m = row["metrics"]
+            base = dict(day=row["date"], account=key, item=item)
+            ads.append(dict(**base, **{k: float(n) if (n := _number(m.get(k))) is not None else None for k in
+                        ("impressions","clicks","spend","direct","indirect","organic")}))
+            if m.get("family_id") and not meta.setdefault(item,{}).get("family"):
+                meta[item]["family"] = str(m["family_id"])
+        return ads, visits, meta, samples
 
     def report(self, context: ExecutionContext, account_key: str, date_from: str, date_to: str,
                scope_key: str = "store", version: int | None = None, view: str = "groups") -> dict[str, Any]:
@@ -388,6 +468,24 @@ def _date_range(first: Any, last: Any) -> tuple[date, date]:
 def _normalize_segment(raw: Mapping[str, Any], *, date_from: str, date_to: str) -> dict[str, Any]:
     if not isinstance(raw, Mapping) or raw.get("complete") is not True:
         raise InvalidArgumentError("Ads analytics segment is incomplete", details={"reason": "incomplete_segment"})
+    return _validate_rows(raw, date_from=date_from, date_to=date_to)
+
+
+def _verified_items(raw, lo, hi):
+    if not isinstance(raw, Mapping) or lo != hi or raw.get("complete") is not False or not raw.get("verified_item_keys"):
+        return []
+    checked = _validate_rows(raw, date_from=lo, date_to=hi)
+    keys = set(raw["verified_item_keys"])
+    items = {e["key"]: e["id"] for e in checked["entities"] if e["level"] == "item" and e["key"] in keys}
+    # Do not replace a prior observation with a slice missing direct attribution.
+    incomplete = {items[r["entity_key"]] for r in checked["daily"]
+                  if r["entity_key"] in items and r["metrics"].get("direct") is None}
+    return [{"entity": {"level": "item", "id": items[row["entity_key"]]}, "date": lo,
+             "metrics": row["metrics"]} for row in checked["daily"]
+             if row["entity_key"] in items and items[row["entity_key"]] not in incomplete]
+
+
+def _validate_rows(raw: Mapping[str, Any], *, date_from: str, date_to: str) -> dict[str, Any]:
     entities_raw, daily_raw = raw.get("entities"), raw.get("daily")
     if not isinstance(entities_raw, list) or not isinstance(daily_raw, list):
         raise InvalidArgumentError("Ads analytics segment shape is invalid", details={"reason": "invalid_segment"})

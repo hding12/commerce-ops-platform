@@ -134,11 +134,14 @@ class SQLiteSalesInventoryRepository:
     """Commits stock movement, fulfilment ledger, and audit in one IMMEDIATE tx."""
 
     def __init__(self, database: SQLiteDatabase, audit_repository: SQLiteAuditEventRepository | None = None,
-                 binding_resolver: object | None = None):
+                 binding_resolver: object | None = None, *, track_local_stock: bool = True):
         if not isinstance(database, SQLiteDatabase):
             raise InvalidArgumentError("Sales inventory repository requires SQLiteDatabase", details={"reason": "invalid_type"})
         if binding_resolver is not None and not callable(getattr(binding_resolver, "resolve_member", None)):
             raise InvalidArgumentError("Sales listing binding resolver is invalid", details={"reason": "dependency_invalid"})
+        if not isinstance(track_local_stock, bool):
+            raise InvalidArgumentError("track_local_stock must be boolean")
+        self._track_local_stock = track_local_stock
         self._database = database
         self._audit = audit_repository or SQLiteAuditEventRepository(database)
         self._ledger_identity = SQLiteInventoryLedgerRepository(database)
@@ -327,6 +330,20 @@ class SQLiteSalesInventoryRepository:
                                              ("pending", "invalid_quantity"), updated_at,
                                              **pending_mapping_kwargs)
                         continue
+                    issue_quantity = item["quantity"] * units_per_sale
+                    if not self._track_local_stock:
+                        # Keep immutable sales composition and historical cost evidence,
+                        # without treating retired local balances as channel availability.
+                        cost_snapshot = _sale_cost(conn, sku, sale_occurred_at, issue_quantity)
+                        self._upsert_pending(
+                            conn, identity, prior_item, item["quantity"], fact, sku, units_per_sale,
+                            ("applied", "cost_recorded"), updated_at,
+                            operation_id=f"sales_cost_{_hash_doc(list(identity))}",
+                            applied_at=updated_at, packaging=mapping,
+                            sale_occurred_at=sale_occurred_at, cost=cost_snapshot,
+                            mapping_fingerprint=mapping_fingerprint,
+                        )
+                        continue
                     blocker = _inventory_sync_blocker(conn, sku)
                     if blocker:
                         self._upsert_pending(conn, identity, prior_item, item["quantity"],
@@ -341,7 +358,6 @@ class SQLiteSalesInventoryRepository:
                                              ("pending", "inventory_not_initialized"), updated_at,
                                              **pending_mapping_kwargs)
                         continue
-                    issue_quantity = item["quantity"] * units_per_sale
                     if issue_quantity > balance.on_hand:
                         self._upsert_pending(conn, identity, prior_item, item["quantity"],
                                              fact, sku, units_per_sale,
@@ -378,6 +394,11 @@ class SQLiteSalesInventoryRepository:
                 counts = self._state_counts(conn, account, order)
                 order_status = _overall_status(counts)
                 order_reason = _overall_reason(counts)
+                if order_reason == "deducted" and conn.execute(
+                    "SELECT 1 FROM sales_inventory_order_items WHERE account_key=? AND order_id=? "
+                    "AND reason_code='cost_recorded' LIMIT 1", (account, order),
+                ).fetchone() is not None:
+                    order_reason = "processed"
                 last_observation_id = _latest_order_observation_id(conn, account, order)
                 conn.execute(
                     "UPDATE sales_inventory_orders SET status=?,reason_code=?,last_observation_id=?,updated_at=? WHERE account_key=? AND order_id=?",
@@ -469,6 +490,14 @@ class SQLiteSalesInventoryRepository:
             _insert_bundle_fact_row(conn, identity, facts, mapping, quantity, updated_at)
         else:
             assert mapping is not None
+        if not self._track_local_stock:
+            _upsert_pending_bundle(
+                self._upsert_pending, conn, identity, _fetch_inventory_item(conn, identity), quantity,
+                ("applied", "cost_recorded"), updated_at, mapping=mapping, facts=facts,
+                sale_time=sale_time, operation_id=f"sales_bundle_cost_{_hash_doc(list(identity))}",
+                applied_at=updated_at,
+            )
+            return True
         required = facts.required_inventory
         balances: dict[str, Any] = {}
         failure: str | None = None

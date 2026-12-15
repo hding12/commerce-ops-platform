@@ -71,10 +71,150 @@ def repair_setup(tmp_path):
     return h
 
 
+def gallery_repair_setup(tmp_path):
+    """Real SQLite publication fixture with Gallery URLs and no reference row."""
+    from commerce_ops.application.channel.public_media_reference import PlanPublicMediaReference, media_binding, publish_media_url
+    from commerce_ops.application.channel.payload import FrozenPayload, canonical_json_bytes
+    h=setup(tmp_path)
+    origin='https://gallery.example'
+    h.store.save_account(replace(h.target_account,config_profile={'public_media_origin':origin}))
+    refs={}
+    for asset in h.assets:
+        refs[asset.sha256]=PlanPublicMediaReference('target','paris','rev-1',media_binding(h.target),asset.media_id,
+            asset.sha256,publish_media_url(origin,'target',asset.sha256,'png'))
+    from commerce_ops.adapters.channel.paris_payload import compose_paris_publish_document
+    document=compose_paris_publish_document(plan=replace(h.target,schema_version='paris.publish.v1'),internal_sku='sku-a')
+    document['variants'][0]['medias']=[{'position':i,'src':refs[a.sha256].public_url}
+                                       for i,a in enumerate(h.assets,1)]
+    frozen=FrozenPayload(canonical_json_bytes(document),h.target.schema_version,frozen_at=t(30))
+    plan=h.target.confirm(frozen,by='operator',at=t(30))
+    h.store.save_plan(plan,expected_status=ch.ListingPlanStatus.DRAFT)
+    listing=ch.ChannelListing(listing_key='paris-listing',channel=ch.Channel.PARIS,channel_account_key='paris',
+        created_from_plan_id='target',members=(ch.ListingMember(member_key='p1',product_key='pkey-1',variant_key='var-sku-a',internal_sku='sku-a'),),
+        created_at=t(30),listing_mode=plan.listing_mode,product_key='pkey-1',source_revision_id='rev-1',created_by='operator')
+    h.store.save_listing(listing)
+    listing=listing.record_external_ids(external_listing_id='PARIS1',external_variant_ids={'p1':'VAR1'},recorded_at=t(31))
+    h.store.save_listing(listing)
+    sub=ch.Submission(submission_id='published',channel=ch.Channel.PARIS,channel_account_key='paris',
+        operation=ch.SubmissionOperation.PUBLISH,listing_key=listing.listing_key,payload=frozen,
+        created_by='operator',created_at=t(30),plan_id='target',source_revision_id='rev-1',idempotency_key='publish').queue(at=t(30))
+    h.store.save_submission(sub);sending=sub.send_started(at=t(31));h.store.save_submission(sending,expected_status=ch.SubmissionStatus.QUEUED)
+    attempt=ch.SubmissionAttempt(attempt_id='a1',submission_id='published',sequence=1,kind=ch.AttemptKind.SEND,
+        outcome=ch.AttemptOutcome.SUCCEEDED,started_at=t(31),finished_at=t(32),exchange=ch.SanitizedExchange(request_headers={},occurred_at=t(32)))
+    succeeded=sending.succeed(attempt);h.store.save_submission(succeeded,expected_status=ch.SubmissionStatus.SENDING)
+    job=ch.Job(job_id='publish.job.1',job_type='channel.publish',submission_id='published',created_by='operator',created_at=t(30))
+    h.store.create_job(job);running=job.start(at=t(31));h.store.save_job(running,expected_status=ch.JobStatus.PENDING)
+    h.store.save_job(running.succeed(at=t(32)),expected_status=ch.JobStatus.RUNNING)
+    class GalleryRefs:
+        def find(self,plan):return refs if plan.plan_id=='target' else {}
+    gallery=GalleryRefs();h.service.public_references=gallery;h.media._public_references=gallery
+    h.live.public_media_repair_snapshot=lambda *args:{'external_listing_id':'PARIS1','fingerprint':'a'*64,
+        'media_count':2,'approval':'rejected','rejection_codes':['IM0'],'document':base_document()}
+    h.repair=ParisPublicMediaRepairService(media_service=h.service,store=h.store)
+    h.paris_listing=listing
+    return h
+
+
 def repair_preview(h):return h.repair.preview(ctx(),publish_submission_id='published',source_plan_id='source')
 def repair_confirm(h,p=None,context=None):
     p=p or repair_preview(h)
     return h.repair.confirm(context or ctx(key='repair'),publish_submission_id='published',source_plan_id='source',expected_fingerprint=p['fingerprint'])
+
+
+def test_gallery_default_source_full_sqlite_preview_confirm_and_source_drift_rejection(tmp_path):
+    h=gallery_repair_setup(tmp_path)
+    preview=repair_preview(h)
+    assert preview['envelope']['evidence']['original_media']
+    result=repair_confirm(h,preview)
+    assert not result['replayed']
+    assert h.store.get_submission(result['submission_id']).status is ch.SubmissionStatus.QUEUED
+    conn=h.db.connect()
+    try:
+        assert conn.execute('SELECT count(*) FROM channel_public_media_references').fetchone()[0] == 0
+    finally:
+        conn.close()
+
+    drift=tmp_path/'drift';drift.mkdir()
+    h=gallery_repair_setup(drift)
+    preview=repair_preview(h)
+    prior=h.service.public_references
+    target=h.store.get_plan('target')
+    refs=prior.find(target)
+    first=next(iter(refs.values()))
+    changed=replace(first,public_url='https://evil.example/public/channel-media/publish/target/'+first.sha256+'.png')
+    class ChangedGallery:
+        def find(self,plan):return {**refs,first.sha256:changed} if plan.plan_id=='target' else {}
+    h.service.public_references=ChangedGallery();h.media._public_references=h.service.public_references
+    with pytest.raises(ConflictError):repair_confirm(h,preview)
+
+
+@pytest.mark.parametrize('tamper',['hash','url','sku','source_upload'])
+def test_gallery_sqlite_claim_revalidates_frozen_source_evidence(tmp_path,tamper):
+    from commerce_ops.infrastructure.sqlite.public_media_reference_repository import validate_repair_evidence
+    h=gallery_repair_setup(tmp_path)
+    envelope=repair_preview(h)['envelope']
+    first=envelope['evidence']['original_media'][0]
+    if tamper=='hash': first['sha256']='f'*64
+    elif tamper=='url': first['public_url']='https://evil.example/changed.png'
+    elif tamper=='sku': first['internal_sku']='sku-other'
+    else:
+        row=envelope['evidence']['rows'][0]
+        row['source_upload']['sha256']='f'*64
+    conn=h.db.connect()
+    try:
+        with pytest.raises(ConflictError):
+            validate_repair_evidence(conn,envelope,h.store.get_submission('published'))
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(('approval','codes','count','allowed'), [
+    ('rejected', ['IM0'], 2, True),
+    ('rejected', ['OTHER'], 2, False),
+    ('rejected', ['IM0', 'OTHER'], 2, False),
+    ('pending', ['IM0'], 2, False),
+    ('rejected', ['OTHER'], 1, True),
+])
+def test_full_listing_repair_requires_missing_media_or_exact_im0(tmp_path, approval, codes, count, allowed):
+    h=repair_setup(tmp_path)
+    h.live.public_media_repair_snapshot=lambda *args:{'external_listing_id':'PARIS1','fingerprint':'a'*64,
+        'media_count':count,'approval':approval,'rejection_codes':codes,'document':base_document()}
+    if allowed:
+        assert len(repair_preview(h)['envelope']['document']['variants'][0]['medias']) == 2
+    else:
+        with pytest.raises(InvalidStateError): repair_preview(h)
+
+
+def test_cli_build_service_keeps_sqlite_repository_and_wires_default_gallery_resolver(monkeypatch):
+    from types import SimpleNamespace
+    import commerce_ops.cli.paris_public_media as cli
+    import commerce_ops.cli.channel_composition as composition
+    import commerce_ops.infrastructure.sqlite.public_media_reference_repository as repository
+    runtime=SimpleNamespace(database=object(), maintenance_gate=object())
+    resolver=object(); refs=object()
+    services=SimpleNamespace(query=object(),media_preparation=SimpleNamespace(public_references=resolver),live_queries=object())
+    monkeypatch.setattr(composition,'build_channel_api_services',lambda *a,**k:services)
+    monkeypatch.setattr(repository,'SQLitePublicMediaReferenceRepository',lambda db:refs)
+    monkeypatch.setattr(cli,'verify_public_image',lambda url:None,raising=False)
+    service=cli.build_service(runtime)
+    assert service.references is refs
+    assert service.public_references is resolver
+
+
+def test_repair_freezes_only_original_images_for_listed_sku_in_multi_sku_plan(tmp_path, monkeypatch):
+    h=repair_setup(tmp_path)
+    a='a'*64; b='b'*64; other='c'*64
+    def reference(sha, media):
+        return SimpleNamespace(sha256=sha,media_id=media,public_url=f'https://media.example/public/channel-media/publish/target/{sha}.png')
+    h.service.public_references.find=lambda plan:{a:reference(a,'m1'),b:reference(b,'m2'),other:reference(other,'m3')}
+    selected=SimpleNamespace(assets=(SimpleNamespace(sha256=a,internal_sku='sku-a'),
+        SimpleNamespace(sha256=b,internal_sku='sku-a'),SimpleNamespace(sha256=other,internal_sku='sku-b')))
+    monkeypatch.setattr(type(h.service.media),'reference_inputs',lambda self,plan:(selected,{}))
+    rows=[{'sha256':a,'media_id':'m1','public_url':'https://http2.mlstatic.com/D_picture-1-F.jpg'},
+          {'sha256':b,'media_id':'m2','public_url':'https://http2.mlstatic.com/D_picture-2-F.jpg'}]
+    monkeypatch.setattr(type(h.service),'_preview',lambda self,*args,**kwargs:{'evidence':{'rows':rows}})
+    result=repair_preview(h)
+    assert {row['sha256'] for row in result['envelope']['evidence']['rows']} == {a,b}
 
 
 def test_repair_is_durable_one_shot_and_does_not_change_source_history(tmp_path):
@@ -357,3 +497,33 @@ def test_validation_recovery_does_not_accept_other_failures(tmp_path,mutation):
         doc=json.loads(prior.payload.payload_bytes);doc['document']['variants'][0]['status']='ENABLED'
         prior=replace(prior,payload=FrozenPayload(canonical_json_bytes(doc),prior.payload.payload_schema_version,frozen_at=t(50)))
     with pytest.raises(InvalidStateError):validate_recovery_source(prior)
+
+
+def test_cli_media_repair_actual_runtime_composition(tmp_path):
+    from commerce_ops.cli.bootstrap import initialize_runtime, open_runtime
+    from commerce_ops.config import RuntimeConfig
+    from commerce_ops.cli.paris_public_media import build_service
+    from commerce_ops.application.channel.public_media_reference import PlanPublicMediaReferences
+    from commerce_ops.infrastructure.sqlite.public_media_reference_repository import SQLitePublicMediaReferenceRepository
+    config = RuntimeConfig(data_root=str(tmp_path/'real-data'), secrets_root=str(tmp_path/'real-secrets'))
+    initialize_runtime(config)
+    service = build_service(open_runtime(config))
+    assert isinstance(service.public_references, PlanPublicMediaReferences)
+    assert isinstance(service.references, SQLitePublicMediaReferenceRepository)
+
+
+def test_adapter_rejection_evidence_is_bound_to_complete_snapshot(tmp_path):
+    from paris_ops.adapters.v2.public_media_repair import snapshot
+    h = repair_setup(tmp_path)
+    current = remote_document()
+    current['statusApproval'] = 'rejected'
+    current['rejectionReasons'] = [{'code': 'IM0', 'message': 'missing images'}]
+    current['variants'][0]['rejectionReasons'] = [{'code': 'IM0'}]
+    adapter = SimpleNamespace(description_update_read=lambda *a: deepcopy(current),
+        _get_attribute_items=lambda *a, variant: schemas()['variant' if variant else 'product'])
+    first = snapshot(adapter, None, h.paris_listing)
+    assert first['approval'] == 'rejected' and first['rejection_codes'] == ['IM0']
+    current['variants'][0]['rejectionReasons'].append({'code':'OTHER'})
+    second = snapshot(adapter, None, h.paris_listing)
+    assert second['rejection_codes'] == ['IM0', 'OTHER']
+    assert second['fingerprint'] != first['fingerprint']

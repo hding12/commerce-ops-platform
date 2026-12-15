@@ -83,6 +83,9 @@ class SQLiteSalesWorkbenchRepository:
             acc = {a["channel_account_key"]: a for a in accounts}
             paris_ids = [k for k, a in acc.items() if a["channel"] == "paris"]
             ids = [k for k, a in acc.items() if a["channel"] == "mercado_libre"]
+            def timestamp(value):
+                try: return datetime.fromisoformat(str(value).replace("Z","+00:00")).timestamp()
+                except (TypeError,ValueError,OverflowError): return float("-inf")
             candidate_limit = (page - 1) * page_size + page_size
             total = 0
             bucket_params = []
@@ -98,8 +101,10 @@ class SQLiteSalesWorkbenchRepository:
             elif view == "shipments":
                 table, datecol = "sales_shipments", "date_created"
                 from .sales_repository import _shipment_stage_sql
+                # Rank both channels before expanding any ML order lines or pictures.
+                conn.create_function("order_time", 1, timestamp)
                 sql = f"SELECT account_key,shipment_id,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json,{_shipment_stage_sql(now or datetime.now(timezone.utc))} FROM {table} WHERE account_key IN ({marks})"
-                order = "(SELECT MAX(julianday(o.date_created)) FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id) DESC,account_key DESC,shipment_id DESC"
+                order = "_order_time DESC,account_key DESC,shipment_id DESC"
                 if bucket and bucket != "all":
                     if bucket == "pending":
                         sql += f" AND {_awaiting_merchant_sql(query_now,'sales_shipments')}"
@@ -145,6 +150,16 @@ class SQLiteSalesWorkbenchRepository:
             if payment_status and view == "orders": sql += " AND payments_json LIKE ?"; params.append(f"%{payment_status}%")
             if ids:
                 total += int(conn.execute(f"SELECT count(*) FROM ({sql})", params).fetchone()[0])
+                if view == "shipments":
+                    # No per-shipment correlated scan of sales_orders. Keep rank
+                    # calculation out of the count and scoped to authorized accounts.
+                    sql = (
+                        f"SELECT filtered.*, ranked._order_time FROM ({sql}) filtered "
+                        "LEFT JOIN (SELECT account_key,shipment_id,MAX(order_time(date_created)) AS _order_time "
+                        f"FROM sales_orders WHERE account_key IN ({marks}) GROUP BY account_key,shipment_id) ranked "
+                        "USING(account_key,shipment_id)"
+                    )
+                    params.extend(ids)
                 rows = conn.execute(sql + " ORDER BY " + order + " LIMIT ?", [*params, candidate_limit]).fetchall()
             else:
                 rows=[]
@@ -156,13 +171,8 @@ class SQLiteSalesWorkbenchRepository:
                     v = v if isinstance(v,dict) else dict(zip(keys,v)); v["item_rows"] = json.loads(v.pop("item_rows_json"))
                     row_id = v["order_id"]
                 elif view == "shipments":
-                    keys=("account_key","shipment_id","status","substatus","logistic_type","mode","tracking_number","tracking_method","date_created","last_updated","expected_dispatch_date","sla_status","history_json","logistics_stage")
+                    keys=("account_key","shipment_id","status","substatus","logistic_type","mode","tracking_number","tracking_method","date_created","last_updated","expected_dispatch_date","sla_status","history_json","logistics_stage","_order_time")
                     v=v if isinstance(v,dict) else dict(zip(keys,v)); v["history"]=json.loads(v.pop("history_json") or "[]"); row_id=v["shipment_id"]
-                    v=self._sales_repository._with_shipment_orders(conn,v)
-                    v["order_items"]=[{**line,"order_id":order["order_id"]}
-                        for oid in v.get("order_ids",())
-                        for order in [self._sales_repository.get_order(v["account_key"],oid)] if order
-                        for line in order.get("item_rows",()) if isinstance(line,dict)]
                 else:
                     keys=("account_key","claim_id","status","date_created","last_updated","needs_attention","projection_json")
                     v=v if isinstance(v,dict) else dict(zip(keys,v)); v.update(json.loads(v.pop("projection_json"))); row_id=v["claim_id"]
@@ -252,18 +262,26 @@ class SQLiteSalesWorkbenchRepository:
                                "order_ids":[origin],"orders":[{"order_id":origin,"date_created":s["date_created"]}]}
                             v.update(channel="paris",account_display_name=a["display_name"],row_key=f"paris:{sk}:{origin}:{s['suborder_number']}")
                             items.append(v)
-            def timestamp(value):
-                try: return datetime.fromisoformat(str(value).replace("Z","+00:00")).timestamp()
-                except (TypeError,ValueError,OverflowError): return float("-inf")
             def sort_key(item):
                 value=item.get("last_updated") if view=="aftersales" else item.get(date_field if view=="orders" else "date_created")
                 if view=="shipments" and item.get("channel")=="mercado_libre":
-                    moments=[timestamp(o.get("date_created")) for o in item.get("orders",[]) if isinstance(o,dict)]
-                    return (max(moments,default=float("-inf")),str(item.get("row_key") or ""))
+                    moment = item["_order_time"]
+                    return (moment if moment is not None else float("-inf"), str(item["row_key"]))
                 return (timestamp(value),str(item.get("row_key") or ""))
             items.sort(key=sort_key,reverse=True)
             offset=(page-1)*page_size
-            return {"items":items[offset:offset+page_size],"total":total}
+            selected = items[offset:offset+page_size]
+            if view == "shipments":
+                ml_page = [item for item in selected if item["channel"] == "mercado_libre"]
+                self._sales_repository._hydrate_shipments(conn, ml_page)
+                for shipment in ml_page:
+                    del shipment["_order_time"]
+                    # Preserve the order_items contract without reopening each order.
+                    shipment["order_items"] = [
+                        {k: value for k, value in line.items() if k != "inventory_item"}
+                        for line in shipment["item_rows"]
+                    ]
+            return {"items":selected,"total":total}
         finally: conn.close()
 
     def summary(self, accounts: Sequence[dict[str, str]], *, now: datetime | None = None) -> dict[str, Any]:
@@ -333,3 +351,84 @@ class SQLiteSalesWorkbenchRepository:
             pictures=[{"item_id":i.get("item_id"),"variation_id":i.get("variation_id"),"url":i.get("picture_url")} for i in order["item_rows"] if i.get("picture_url")]
             return {"order":order,"shipment":shipment,"pictures":pictures}
         finally: conn.close()
+
+    def paris_performance_skus(self, account_key, listing_keys):
+        from .channel_repository import SQLiteObservedSnapshotRepository
+        snapshots = SQLiteObservedSnapshotRepository(self._database).get_many(account_key, sorted(listing_keys))
+        result = {}
+        for link, snapshot in snapshots.items():
+            if not snapshot or snapshot.channel.value != "paris" or snapshot.channel_account_key != account_key:
+                continue
+            values = snapshot.values or {}
+            parent = snapshot.external_listing_id
+            if not parent or values.get("paris.product.external_id") != parent:
+                continue
+            count = values.get("paris.variant.count")
+            if type(count) is not int or not 1 <= count <= 100:
+                continue
+            for index in range(count):
+                prefix = f"paris.variant.{index}."
+                variant, seller, official = (values.get(prefix + field) for field in
+                                             ("external_id", "seller_sku", "official_sku"))
+                if all(isinstance(x, str) and x.strip() for x in (variant, seller, official)):
+                    identity = (link, parent, variant, seller)
+                    result[identity] = None if identity in result else official
+        return result
+
+    def performance_returns(self, key, order_ids):
+        conn = self._database.connect()
+        try:
+            records = conn.execute("""
+                SELECT fetch_status,projection_json FROM sales_aftersales_cases c
+                WHERE account_key=? AND EXISTS (
+                  SELECT 1 FROM json_each(c.projection_json,'$.order_ids') ids
+                  WHERE ids.value IN (SELECT value FROM json_each(?)))""",
+                (key, json.dumps(sorted(order_ids)))).fetchall()
+            return [json.loads(r[1]) for r in records], all(r[0]=="complete" for r in records)
+        finally:
+            conn.close()
+
+    def performance_orders(self, accounts, listings, start, end):
+        """Read just the matching order lines in a single local snapshot."""
+        conn = self._database.connect()
+        try:
+            conn.create_function("paris_order_datetime", 1, paris_order_datetime, deterministic=True)
+            conn.execute("BEGIN")
+            result = []
+            for account in accounts:
+                key = account["channel_account_key"]
+                paris = account["channel"] == "paris"
+                fields = ("sku", "seller") if paris else ("item",)
+                ids = {l[f] for l in listings if l["account"] == key for f in fields if l[f]}
+                if not ids:
+                    continue
+                params = (key, _santiago_boundary(start.isoformat(), end=False),
+                          _santiago_boundary(end.isoformat(), end=True), json.dumps(sorted(ids)))
+                if paris:
+                    official = {l["official_sku"] for l in listings if l["account"] == key and l.get("official_sku")}
+                    params += (json.dumps(sorted(official)),)
+                    status = self._paris_category_sql(self._columns(conn, "paris_sales_suborders"))
+                    sql = f"""SELECT origin_order_number,{status},paris_order_datetime(created_at),items_json,suborder_number
+                         FROM paris_sales_suborders WHERE account_key=?
+                         AND julianday(paris_order_datetime(created_at))>=julianday(?)
+                         AND julianday(paris_order_datetime(created_at))<julianday(?)
+                         AND EXISTS (SELECT 1 FROM json_each(items_json) j WHERE
+                         coalesce(json_extract(j.value,'$.seller_sku'),json_extract(j.value,'$.sku'))
+                         IN (SELECT value FROM json_each(?))
+                         OR json_extract(j.value,'$.product_sku') IN (SELECT value FROM json_each(?)))"""
+                    for oid, state, moment, lines, sub in conn.execute(sql, params):
+                        part = dict(sub=sub,status=state, date_created=moment, item_rows=self._paris_items(lines))
+                        result.append(dict(account_key=key, channel="paris", order_id=oid, suborders=[part]))
+                else:
+                    sql = """SELECT order_id,status,date_created,currency_id,item_rows_json
+                         FROM sales_orders WHERE account_key=? AND julianday(date_created)>=julianday(?)
+                         AND julianday(date_created)<julianday(?) AND EXISTS (
+                         SELECT 1 FROM json_each(item_rows_json) j WHERE json_extract(j.value,'$.item_id')
+                         IN (SELECT value FROM json_each(?)))"""
+                    for oid, state, moment, currency, lines in conn.execute(sql, params):
+                        result.append(dict(account_key=key, channel="mercado_libre", order_id=oid,
+                                           status=state, date_created=moment, currency_id=currency,
+                                           item_rows=json.loads(lines)))
+            return result
+        finally:
+            conn.close()

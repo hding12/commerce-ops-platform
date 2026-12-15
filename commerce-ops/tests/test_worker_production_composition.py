@@ -307,6 +307,9 @@ def test_production_composition_object_graph_from_worker_bundle(tmp_path) -> Non
     availability = worker._availability
     assert isinstance(availability, InventoryAvailabilityAdapter)
     assert isinstance(availability, InventoryAvailabilityPort)  # runtime Protocol
+    assert worker.channel_worker._sku_eligibility is availability
+    assert availability._revision_metadata is bundle.runtime.revision_metadata_repository
+    assert availability._products._repository is bundle.revision_files
     assert availability._ledger is bundle.inventory_ledger
     assert isinstance(availability._ledger, InventoryLedgerRepository)
     allocations = availability._allocations

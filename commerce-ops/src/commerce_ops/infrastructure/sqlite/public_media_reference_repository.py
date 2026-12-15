@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import re
+from urllib.parse import urlsplit
 from commerce_ops.application.channel.public_media_reference import ExistingPublicMediaReference, media_binding, fingerprint
 from commerce_ops.application.channel.media_preparation_service import _plan_fingerprint
 from commerce_ops.application.channel.paris_public_media import OPERATION
@@ -34,13 +36,84 @@ def validate_repair_evidence(conn, envelope, published):
             or _plan_fingerprint(source) != doc.get('source_plan_fingerprint')
             or envelope.get('publish_submission_id') != published.submission_id):
         raise ConflictError('the repair plan evidence changed')
-    previous = conn.execute('SELECT reference_id,evidence_json FROM channel_public_media_references WHERE plan_id=? AND binding_hash=? ORDER BY rowid DESC LIMIT 1', (target.plan_id, media_binding(target))).fetchone()
-    if previous is None or previous['reference_id'] != doc.get('previous_reference_id'):
-        raise ConflictError('the original image reference changed')
-    original = json.loads(previous['evidence_json'])['rows']
     rows = doc.get('rows', [])
-    if {(r['media_id'], r['sha256']) for r in original} != {(r['media_id'], r['sha256']) for r in rows}:
-        raise ConflictError('the original image selection changed')
+    previous = conn.execute('SELECT reference_id,evidence_json FROM channel_public_media_references WHERE plan_id=? AND binding_hash=? ORDER BY rowid DESC LIMIT 1', (target.plan_id, media_binding(target))).fetchone()
+    if previous is not None:
+        if previous['reference_id'] != doc.get('previous_reference_id'):
+            raise ConflictError('the original image reference changed')
+        original = json.loads(previous['evidence_json'])['rows']
+        listing_members = conn.execute('SELECT internal_sku FROM channel_listing_members WHERE channel_account_key=? AND listing_key=?',
+                                       (published.channel_account_key, published.listing_key)).fetchall()
+        if len(listing_members) != 1:
+            raise ConflictError('the published listing SKU changed')
+        sku = listing_members[0]['internal_sku']
+        scoped = [row for row in original if row.get('internal_sku', sku) == sku]
+        if {(r['media_id'], r['sha256']) for r in scoped} != {(r['media_id'], r['sha256']) for r in rows}:
+            raise ConflictError('the original image selection changed')
+    else:
+        if doc.get('previous_reference_id') is not None:
+            raise ConflictError('the original image reference changed')
+        # Default Gallery references are frozen in the exact confirmed listing
+        # payload. Verify URL identity and hash instead of requiring a SQLite row.
+        account = conn.execute('SELECT config_profile FROM channel_accounts WHERE channel_account_key=?',
+                               (target.channel_account_key,)).fetchone()
+        profile = json.loads(account['config_profile']) if account else {}
+        origin = profile.get('public_media_origin')
+        originals = doc.get('original_media', [])
+        listing_members = conn.execute('SELECT internal_sku,seller_sku FROM channel_listing_members WHERE channel_account_key=? AND listing_key=?',
+                                       (published.channel_account_key, published.listing_key)).fetchall()
+        if len(listing_members) != 1:
+            raise ConflictError('the published listing SKU changed')
+        internal_sku = listing_members[0]['internal_sku']
+        seller_sku = listing_members[0]['seller_sku'] or internal_sku
+        try:
+            frozen = json.loads(published.payload.payload_bytes.decode('utf-8'))
+            document = frozen.get('document', frozen)
+            variants = document['variants']
+            if len(variants) != 1:
+                raise ValueError()
+            sku = variants[0].get('skuSeller', variants[0].get('sellerSku'))
+            frozen_media = variants[0]['medias']
+            if (not isinstance(sku, str) or sku != seller_sku
+                    or not isinstance(frozen_media, list)):
+                raise ValueError()
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            raise ConflictError('the published media snapshot is unavailable') from None
+        def parse_public_media_url(url):
+            if not isinstance(url, str):
+                raise ValueError()
+            parts = urlsplit(url)
+            match = re.fullmatch(r'/public/channel-media/publish/([A-Za-z0-9][A-Za-z0-9._-]{0,199})/([0-9a-f]{64})\.(png|jpg|webp)', parts.path)
+            if (not match or parts.scheme != 'https' or parts.netloc != urlsplit(origin or '').netloc
+                    or parts.query or parts.fragment):
+                raise ValueError()
+            return match.group(1), match.group(2)
+        try:
+            observed = []
+            for media in frozen_media:
+                url = media['src']
+                plan_id, sha = parse_public_media_url(url)
+                if plan_id != target.plan_id:
+                    raise ValueError()
+                observed.append((sha, url))
+            expected = []
+            original_identities = set()
+            for original in originals:
+                plan_id, url_sha = parse_public_media_url(original['public_url'])
+                if (plan_id != target.plan_id or url_sha != original['sha256']
+                        or original.get('internal_sku') != internal_sku):
+                    raise ValueError()
+                expected.append((url_sha, original['public_url']))
+                original_identities.add((url_sha, original['media_id'], original['internal_sku']))
+            if sorted(observed) != sorted(expected) or len(expected) != len(rows):
+                raise ValueError()
+            if ({(r['sha256'], r['internal_sku']) for r in rows} != {(sha, internal_sku) for sha, _ in expected}
+                    or {(r['sha256'], r['media_id'], r['internal_sku']) for r in rows} != original_identities
+                    or any(r.get('source_upload', {}).get('sha256') != r['sha256']
+                           or r.get('source_upload', {}).get('media_id') != r['media_id'] for r in rows)):
+                raise ValueError()
+        except (KeyError, TypeError, ValueError):
+            raise ConflictError('the frozen Gallery image selection changed') from None
     for key in (target.channel_account_key, source.channel_account_key):
         account = conn.execute('SELECT status FROM channel_accounts WHERE channel_account_key=?', (key,)).fetchone()
         if account is None or account['status'] != 'enabled':

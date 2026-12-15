@@ -561,12 +561,12 @@ def test_fixture_workspace_seed_viewer_readonly_and_capabilities() -> None:
         for sku in (SKU_STD, SKU_ROJ, SKU_NEG):
             assert rows[sku]["thumbnail_sha256"] is not None
         assert data["cover_sha256"] == rows[SKU_STD]["thumbnail_sha256"]
-    # Editor：写能力全 true；同一 workspace 可读。
+    # Editor：本地数量能力退休，采购成本仍可维护。
     with client_for(app, "bob") as client:
         data, rows = workspace_rows(client)
         caps = data["capabilities"]
         for flag in ("receive", "issue", "stocktake", "reallocate"):
-            assert caps[flag] is True
+            assert caps[flag] is False
         assert caps["record_cost"] is True
         # 带时间戳的占用行（ml / paris）投影。
         accounts = rows[SKU_STD]["allocations"]

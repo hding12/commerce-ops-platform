@@ -1,0 +1,18 @@
+.reviews{max-width:960px;margin:auto;padding:clamp(12px,3vw,32px);color:#203434;background:white;font-variant-numeric:tabular-nums}
+.reviews header,.reviews button{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.reviews button{background:white;color:inherit;border:1px solid #d5e1df;border-radius:8px;padding:9px 13px;cursor:pointer}
+.reviews button:disabled{opacity:.6}
+.reviews button:hover,.reviews button[aria-pressed=true]{background:#e6f4ef;color:#08594d}
+.reviews p,.reviews time,.reviews small{color:#526969;font-size:14px}
+.rv-summary{display:grid;grid-template-columns:1fr 1.5fr;align-items:center;gap:5%;padding:24px 4%;border-block:1px solid #dce7e6;margin-block:20px}
+.rv-summary button{width:100%;border-color:transparent}
+.rv-summary i{width:12px;height:12px;border-radius:4px}
+.rv-summary b{margin-left:auto}
+.rv-summary span{width:66px;text-align:right}
+.rv-ring,.rv-ring div{display:grid;place-items:center;align-content:center;aspect-ratio:1;border-radius:50%;margin:auto;width:min(100%,196px)}
+.rv-ring div{width:74%;background:white;color:#526969;font-size:13px}
+.rv-ring strong{font-size:32px;color:#163b35}
+.reviews article{padding:18px 0;display:grid;grid-template-columns:105px 108px 1fr;border-top:1px solid #e1eaea;line-height:1.65;overflow-wrap:anywhere;white-space:pre-wrap}
+.reviews article span{color:#ad6300;letter-spacing:2px}
+.reviews article b,.reviews small{display:block}
+@media(max-width:680px){.rv-summary{grid-template-columns:1fr;gap:10px}.reviews article{grid-template-columns:1fr 1fr}.reviews article div{grid-column:1/-1}}

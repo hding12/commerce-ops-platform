@@ -15,11 +15,19 @@ from commerce_ops.infrastructure.sqlite.paris_derived_evidence import _fingerpri
 from test_paris_review_repair_sqlite import _admin, _prepare, Gate
 
 
-def _case(tmp_path, kind, *, wrong_binding=None, setup=None, profile="paris-outpaint-v1"):
+def _case(tmp_path, kind, *, wrong_binding=None, setup=None, profile="paris-outpaint-v1", group_only=False, group_side=None, duplicate_group=False, frozen_hero="a"*64):
     import test_paris_review_repair_sqlite as fixture
     make_member=fixture.make_member
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(fixture,'make_member',lambda sku,**kw:replace(make_member(sku,**kw),variant_key='vk-'+sku))
+        if group_only or group_side:
+            original_confirm = fixture.per_sku_confirm_scenario
+            def with_public_hero(*args, **kwargs):
+                kwargs['docs'] = {sku: {**doc, 'variants': [{'skuSeller': sku, 'medias': [
+                    {'position': 1, 'src': 'https://example.test/public/channel-media/publish/plan-paris-review/'+frozen_hero+'.png'}]}]}
+                    for sku,doc in kwargs['docs'].items()}
+                return original_confirm(*args, **kwargs)
+            patch.setattr(fixture, 'per_sku_confirm_scenario', with_public_hero)
         db,store,_,audit,source,listing=(setup or _prepare)(tmp_path)
     plan=store.get_plan(source.plan_id);member=listing.members[0];now=source.created_at
     sid=('dmr-' if kind=='derived' else 'psr-')+'a'*24
@@ -36,29 +44,40 @@ def _case(tmp_path, kind, *, wrong_binding=None, setup=None, profile="paris-outp
         from commerce_ops.infrastructure.sqlite import SQLiteHeroVersionRepository
         from commerce_ops.infrastructure.sqlite.gallery_repository import SQLiteProductGalleryRepository
         from commerce_ops.application.media.assets import ProductGalleryAsset
-        from commerce_ops.application.media.hero import HeroVersion
+        from commerce_ops.application.media.hero import HeroVersion, HeroGroupBinding
         from commerce_ops.application.product.hero import HeroVersionBinding
         from test_sqlite_hero_repository import _seed_mutation
         gallery=SQLiteProductGalleryRepository(db);heroes=SQLiteHeroVersionRepository(db)
         # Real identities are distinct: plan variant_key versus immutable Hero variant_id.
         variant_id='var-'+member.internal_sku
-        for sha,basename,width,height in [('a'*64,'source-a.png',1254,1254),('b'*64,'source-b.png',1254,1254),
-                ('c'*64,profile+'-'+('a'*64)+'.png',1254,1756),('d'*64,profile+'-'+('b'*64)+'.png',1254,1756)]:
+        source_width = 800 if profile in ('paris-outpaint-v2','paris-background-v2') else 1254
+        target_width,target_height = (1000,1400) if profile in ('paris-outpaint-v2','paris-background-v2') else (1254,1756)
+        for sha,basename,width,height in [('a'*64,'source-a.png',source_width,source_width),('b'*64,'source-b.png',source_width,source_width),
+                ('c'*64,profile+'-'+('a'*64)+'.png',target_width,target_height),('d'*64,profile+'-'+('b'*64)+'.png',target_width,target_height)]:
             gallery.register(ProductGalleryAsset(product_key=plan.product_key,sha256=sha,basename=basename,
                 image_format='png' if basename.endswith('.png') else 'png',width=width,height=height,byte_size=1000,
                 created_by='admin:test',created_at=now))
+        group_id='mg-'+'1'*64
         for hero_id,sha in [(plan.hero_version_refs[0],'a'*64),('paris-derived','c'*64)]:
             mid='hero-'+hero_id;_seed_mutation(db,mid)
             side='source' if hero_id==plan.hero_version_refs[0] else 'derived'
+            use_group = group_only or group_side == side
             binding_id='other-immutable-id' if side==wrong_binding else variant_id
             draft=HeroVersion(hero_version_id=hero_id,product_key=plan.product_key,version_name=hero_id,
-                created_by='admin:test',created_at=now,bindings=(HeroVersionBinding(variant_id=binding_id,sha256=sha),))
+                created_by='admin:test',created_at=now,
+                bindings=() if use_group else (HeroVersionBinding(variant_id=binding_id,sha256=sha),),
+                group_bindings=((HeroGroupBinding(media_group_id=group_id,sha256=sha),) +
+                    ((HeroGroupBinding(media_group_id='mg-'+'2'*64,sha256=sha),) if duplicate_group else ())) if use_group else ())
             heroes.create_draft(draft,source_mutation_id=mid)
-            heroes.save(draft,draft.promote(active_variant_ids=[binding_id],at=now+timedelta(seconds=1)))
+            resolved = replace(draft, bindings=draft.resolved_bindings({variant_id:group_id})) if use_group else draft
+            promoted = resolved.promote(active_variant_ids=[variant_id if use_group else binding_id],at=now+timedelta(seconds=1))
+            if use_group:
+                promoted = replace(promoted,bindings=())
+            heroes.save(draft,promoted)
         origin='https://example.test';rows=[]
         for i,(src,target) in enumerate([('a'*64,'c'*64),('b'*64,'d'*64)],1):
             rows.append(dict(source_sha256=src,sha256=target,internal_sku=member.internal_sku,position=i,
-                role='hero' if i==1 else 'detail',width=1254,height=1756,public_url=f'{origin}/public/channel-media/{sid}/{target}.png'))
+                role='hero' if i==1 else 'detail',width=target_width,height=target_height,public_url=f'{origin}/public/channel-media/{sid}/{target}.png'))
         base={'product':{'name':'Synthetic','sellerSku':'seller-parent','category':'cat','familyId':'fam','attributes':[]},
               'variants':[{'skuSeller':member.effective_seller_sku,'status':'DISABLED','attributes':[],'medias':[]}]}
         doc=deepcopy(base);doc['variants'][0]['medias']=[{'position':r['position'],'src':r['public_url'],'name':r['sha256']+'.png'} for r in rows]
@@ -68,6 +87,11 @@ def _case(tmp_path, kind, *, wrong_binding=None, setup=None, profile="paris-outp
         schema='paris.derived_media_replace.v1';method=store.create_paris_derived_media_step
     if kind == 'derived' and profile == 'paris-background-v1':
         env['rows'][0]['foreground_preservation']={'polygon':[[100,100],[1100,100],[1100,1100],[100,1100]],'offset':[0,100],'derived_sha256':'c'*64}
+    if kind == 'derived' and profile == 'paris-background-v2':
+        for row in env['rows']:
+            row['foreground_preservation']={'polygon':[[100,100],[500,100],[500,500],[100,500]],'offset':[100,100],'derived_sha256':row['sha256']}
+    if kind == 'derived' and (group_only or group_side):
+        env['rows'][0]['source_media_group_id']='mg-'+'1'*64
     env['preview_fingerprint']=_fingerprint(env)
     ctx=_admin('claim-'+kind)
     sub=Submission(submission_id=sid,channel=Channel.PARIS,channel_account_key=source.channel_account_key,
@@ -88,6 +112,20 @@ def test_real_claim_success_replay_and_actor_binding(tmp_path,kind):
     assert len(audit.list(limit=20))==1
     assert method(sub,job,event,ctx,Gate()) is False
     with pytest.raises(ConflictError):method(sub,job,event,replace(ctx,actor='other-admin'),Gate())
+
+
+def test_sqlite_claim_accepts_explicit_v2_foreground_proof_for_each_image(tmp_path):
+    db,store,audit,method,sub,job,event,ctx,_=_case(tmp_path,'derived',profile='paris-background-v2')
+    assert method(sub,job,event,ctx,Gate()) is True
+    assert store.get_submission(sub.submission_id)==sub
+    assert len(audit.list(limit=20))==1
+
+
+def test_sqlite_claim_accepts_800px_outpaint_v2_profile(tmp_path):
+    db,store,audit,method,sub,job,event,ctx,_=_case(tmp_path,'derived',profile='paris-outpaint-v2')
+    assert method(sub,job,event,ctx,Gate()) is True
+    assert store.get_submission(sub.submission_id)==sub
+    assert len(audit.list(limit=20))==1
     with pytest.raises(ConflictError):method(sub,job,event,replace(ctx,idempotency_key='different'),Gate())
     second=replace(sub,submission_id=sub.submission_id+'x')
     second_job=replace(job,job_id=second.submission_id+'.job.1',submission_id=second.submission_id)
@@ -165,6 +203,35 @@ def test_worker_sends_once_and_generic_retry_stays_blocked(tmp_path,kind,ambiguo
 def test_claim_uses_authoritative_sku_variant_id(tmp_path,wrong_binding):
     db,store,audit,method,sub,job,event,ctx,env=_case(tmp_path,'derived',wrong_binding=wrong_binding)
     with pytest.raises(ConflictError):method(sub,job,event,ctx,Gate())
+    assert store.get_submission(sub.submission_id) is None and not audit.list(limit=20)
+
+
+def test_claim_resolves_group_only_source_and_derived_hero_bindings(tmp_path):
+    db,store,audit,method,sub,job,event,ctx,env=_case(tmp_path,'derived',group_only=True)
+    conn=db.connect()
+    try:
+        source_groups=conn.execute('SELECT media_group_id,media_sha256 FROM hero_color_media_bindings WHERE hero_version_id=?',(env['source_hero_version_id'],)).fetchall()
+        target_groups=conn.execute('SELECT media_group_id,media_sha256 FROM hero_color_media_bindings WHERE hero_version_id=?',(env['hero_version_id'],)).fetchall()
+        assert len(source_groups)==len(target_groups)==1
+        assert conn.execute('SELECT COUNT(*) FROM hero_version_bindings WHERE hero_version_id IN (?,?)',
+            (env['source_hero_version_id'],env['hero_version_id'])).fetchone()[0]==0
+    finally:
+        conn.close()
+    assert method(sub,job,event,ctx,Gate()) is True
+    assert store.get_submission(sub.submission_id)==sub
+    assert len(audit.list(limit=20))==1
+
+
+def test_claim_rejects_unrelated_group_id_even_when_other_group_has_same_hashes(tmp_path):
+    db,store,audit,method,sub,job,event,ctx,env=_case(tmp_path,'derived',group_only=True,duplicate_group=True)
+    # Both Heroes persist another, unrelated group with the same source/derived
+    # hashes. The payload naming that group must be rejected rather than accepted
+    # by a broad any-group lookup.
+    env['rows'][0]['source_media_group_id']='mg-'+'2'*64
+    env['preview_fingerprint']=_fingerprint({k:v for k,v in env.items() if k!='preview_fingerprint'})
+    sub=replace(sub,payload=FrozenPayload(canonical_json_bytes(env),sub.payload.payload_schema_version,frozen_at=sub.created_at))
+    with pytest.raises(ConflictError,match='paris_derived_media_source_group_binding_changed'):
+        method(sub,job,event,ctx,Gate())
     assert store.get_submission(sub.submission_id) is None and not audit.list(limit=20)
 
 
@@ -362,3 +429,66 @@ def test_background_claim_enforces_evidence_and_atomicity(tmp_path,monkeypatch,f
     else:
         assert method(sub,job,event,ctx,gate) is True
         assert method(sub,job,event,ctx,gate) is False
+
+
+def test_multi_sku_stock_repair_application_and_sqlite_claim(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import test_paris_review_repair_sqlite as fixture
+    from commerce_ops.application.channel.paris_stock_repair import ParisStockRepairService
+    original_confirm = fixture.per_sku_confirm_scenario
+    original_inventory = fixture.set_on_hand
+    def inventory(db, sku, quantity, **kw):
+        original_inventory(db, sku, quantity, **kw)
+        original_inventory(db, 'sku-2', 20, suffix='second-synthetic')
+    def confirm(store, commands, **kw):
+        kw['members'] += (fixture.make_member('sku-2', quantity=9),)
+        kw['docs']['sku-2'] = {'title':'Synthetic second','price_clp':10990,'quantity':9,'publish':True}
+        return original_confirm(store, commands, **kw)
+    monkeypatch.setattr(fixture, 'set_on_hand', inventory)
+    monkeypatch.setattr(fixture, 'per_sku_confirm_scenario', confirm)
+    db, store, audit, method, sub, job, event, ctx, env = _case(tmp_path, 'stock')
+    before = store.get_plan(sub.plan_id)
+    assert len(before.members) == 2
+    for wrong_sku in ('sku-1', 'sku-2'):
+        bad = deepcopy(env)
+        extra = dict(bad['base_snapshot']['rows'][0], internal_sku=wrong_sku, marketplace_sku='MK-OTHER')
+        bad['base_snapshot']['rows'].append(extra)
+        forged = replace(sub, payload=FrozenPayload(canonical_json_bytes(bad), sub.payload.payload_schema_version, frozen_at=sub.created_at))
+        with pytest.raises(ConflictError):
+            method(forged, job, event, ctx, Gate())
+        assert store.get_submission(sub.submission_id) is None
+    service = ParisStockRepairService(query=object(), store=store, write_gate=Gate(),
+        live=SimpleNamespace(paris_stock_repair_snapshot=lambda *a: env['base_snapshot']))
+    p = service.preview(ctx, publish_submission_id=sub.resubmits_submission_id)
+    result = service.confirm(ctx, publish_submission_id=sub.resubmits_submission_id, expected_fingerprint=p['fingerprint'])
+    saved = store.get_submission(result['submission_id'])
+    assert saved.status.value == 'queued'
+    assert [r['internal_sku'] for r in json.loads(saved.payload.payload_bytes)['rows']] == ['sku-1']
+    assert store.get_plan(sub.plan_id) == before
+    assert service.confirm(ctx, publish_submission_id=sub.resubmits_submission_id, expected_fingerprint=p['fingerprint'])['replayed']
+
+
+def test_group_claim_rejects_hero_not_from_frozen_sku_publish(tmp_path):
+    db,store,audit,method,sub,job,event,ctx,env=_case(tmp_path,'derived',group_only=True,frozen_hero='f'*64)
+    with pytest.raises(ConflictError,match='source_group_binding_changed'):
+        method(sub,job,event,ctx,Gate())
+    assert store.get_submission(sub.submission_id) is None
+
+
+@pytest.mark.parametrize("group_side", ["source", "derived"])
+def test_claim_accepts_mixed_legacy_variant_and_shared_group_heroes(tmp_path, group_side):
+    db,store,audit,method,sub,job,event,ctx,env=_case(tmp_path,"derived",group_side=group_side)
+    assert method(sub,job,event,ctx,Gate()) is True
+    assert store.get_submission(sub.submission_id)==sub
+    assert len(audit.list(limit=20))==1
+
+@pytest.mark.parametrize("group_side", ["source", "derived"])
+@pytest.mark.parametrize("bad", ["wrong_variant", "duplicate_group", "wrong_frozen_hero"])
+def test_mixed_binding_claim_preserves_sku_and_unique_group_proof(tmp_path, group_side,bad):
+    kwargs={"group_side":group_side}
+    if bad=="wrong_variant":kwargs["wrong_binding"]="derived" if group_side=="source" else "source"
+    if bad=="duplicate_group":kwargs["duplicate_group"]=True
+    if bad=="wrong_frozen_hero":kwargs["frozen_hero"]="f"*64
+    db,store,audit,method,sub,job,event,ctx,env=_case(tmp_path,"derived",**kwargs)
+    with pytest.raises(ConflictError):method(sub,job,event,ctx,Gate())
+    assert store.get_submission(sub.submission_id) is None and not audit.list(limit=20)

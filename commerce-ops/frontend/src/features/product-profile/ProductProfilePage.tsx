@@ -99,8 +99,14 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
   const requestSequence = useRef(0);
   const writable = !error && !needsRefresh && managementState === "ready" && Boolean(management) && !disabled && !detail?.merged_target && Boolean(actor) && canWriteFromMeta() && !pendingState.value && !pendingState.invalid && !busy;
   const embedded = useProductWorkspace();
-  const updateIdentity = useProductIdentity();
-  useEffect(() => { if (detail) updateIdentity?.(detail); }, [detail, updateIdentity]);
+  const workspaceIdentity = useProductIdentity();
+  const updateIdentity = workspaceIdentity?.setDetail;
+  useEffect(() => {
+    if (!workspaceIdentity) return;
+    setDetail(workspaceIdentity.detail);
+    if (workspaceIdentity.status === "error") setError("商品资料暂不可用，请重新读取。");
+    else if (workspaceIdentity.status === "ready") setError("");
+  }, [workspaceIdentity?.detail, workspaceIdentity?.status]);
   const href = useMemo(() => apiPath(productKey, "detail"), [productKey]);
   const currentHref = useHref(useLocation());
   const sourceDirty = sourceEditor && (sourceValue !== sourceSavedValue || Boolean(sourceReason.trim()));
@@ -158,10 +164,12 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
     try { target.click(); } finally { navigationAllowed.current = false; }
   };
 
-  const load = useCallback(async (signal?: AbortSignal, preserveSourceInput = false, quiet = false) => {
+  const load = useCallback(async (signal?: AbortSignal, preserveSourceInput = false, quiet = false, refreshDetail = true) => {
     const seq = ++requestSequence.current; if (!quiet) setLoading(true); setError("");
     const current = () => !signal?.aborted && seq === requestSequence.current;
-    const detailPromise = Promise.allSettled([apiRequest(href, { signal, schema: detailEnvelope })]);
+    const detailPromise = refreshDetail
+      ? Promise.allSettled([apiRequest(href, { signal, schema: detailEnvelope })])
+      : Promise.resolve(null);
     setManagement(null); setManagementState("pending"); setSourceState("pending"); setSourceLoaded(false); setNotesState("pending");
     const auxiliary = [
       apiRequest(apiPath(productKey, "management"), { signal, schema: managementEnvelope }).then((result) => { if (current()) { setManagement(result.data); setManagementState("ready"); } return true; }, () => { if (current()) { setManagement(null); setManagementState("error"); } return false; }),
@@ -186,17 +194,18 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
     ];
     const detailResult = await detailPromise;
     if (!current()) { await Promise.allSettled(auxiliary); return false; }
-    const detailOutcome = detailResult[0];
-    const detailOk = detailOutcome.status === "fulfilled";
-    if (detailOutcome.status === "fulfilled") setDetail(detailOutcome.value.data); else { if (!quiet) setDetail(null); setError(errorText(detailOutcome.reason)); }
+    const detailOutcome = detailResult?.[0];
+    const detailOk = detailOutcome ? detailOutcome.status === "fulfilled" : true;
+    if (detailOutcome?.status === "fulfilled") { setDetail(detailOutcome.value.data); updateIdentity?.(detailOutcome.value.data); }
+    else if (detailOutcome?.status === "rejected") { if (!quiet) setDetail(null); setError(errorText(detailOutcome.reason)); }
     setLoading(false);
     const auxiliaryResults = await Promise.allSettled(auxiliary);
     if (!current()) return false;
     return detailOk && auxiliaryResults.every((result) => result.status === "fulfilled" && result.value);
-  }, [href, productKey]);
+  }, [href, productKey, updateIdentity]);
   // Initial read synchronizes this view with the mounted route's existing APIs.
   // eslint-disable-next-line react-hooks/set-state-in-effect
-  useEffect(() => { const controller = new AbortController(); void load(controller.signal); return () => { controller.abort(); requestSequence.current += 1; }; }, [load]);
+  useEffect(() => { const controller = new AbortController(); void load(controller.signal, false, false, !embedded); return () => { controller.abort(); requestSequence.current += 1; }; }, [load, embedded]);
 
   useEffect(() => {
     if (!externalRevision) return;

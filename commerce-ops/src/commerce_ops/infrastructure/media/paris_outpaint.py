@@ -14,11 +14,19 @@ _LIMIT = 20 * 1024 * 1024
 
 
 class PreparedParisOutpaintRenderer:
-    def __init__(self, directory=None, *, approved_bottom_crops=None, approved_foregrounds=None):
+    def __init__(self, directory=None, *, profile=None, approved_bottom_crops=None, approved_foregrounds=None):
         self.approved_foregrounds = dict(approved_foregrounds or {})
-        self.profile = "paris-background-v1" if self.approved_foregrounds else "paris-outpaint-v1"
+        if profile is None:
+            profile = 'paris-background-v1' if self.approved_foregrounds else 'paris-outpaint-v1'
+        if profile not in ('paris-outpaint-v1', 'paris-outpaint-v2', 'paris-background-v1', 'paris-background-v2'):
+            raise InvalidStateError('unsupported Paris outpaint profile')
+        self.profile = profile
         if self.approved_foregrounds and approved_bottom_crops:
             raise InvalidStateError("background and crop approvals cannot be mixed")
+        if self.profile in ('paris-background-v1', 'paris-background-v2') and not self.approved_foregrounds:
+            raise InvalidStateError('background profile requires reviewed foreground evidence')
+        if self.profile not in ('paris-background-v1', 'paris-background-v2') and self.approved_foregrounds:
+            raise InvalidStateError('foreground evidence requires an explicit background profile')
         self.approved_bottom_crops = dict(approved_bottom_crops or {})
         if any(not isinstance(k, str) or len(k) != 64 or any(c not in '0123456789abcdef' for c in k)
                or type(v) is not int or v < 1 for k,v in self.approved_bottom_crops.items()):
@@ -51,13 +59,18 @@ class PreparedParisOutpaintRenderer:
         fmt,image=self._decode(derived)
         width,height=original.size
         evidence = self.foreground_evidence(hashlib.sha256(source).hexdigest())
-        if evidence is not None:
-            return self._verify_foreground(original, image, fmt, derived, evidence)
+        if self.profile in ('paris-background-v1','paris-background-v2'):
+            if evidence is None:
+                raise InvalidStateError('every selected background view requires reviewed foreground evidence')
+            return self._verify_foreground(original, image, fmt, derived, evidence, self.profile)
         retained = self.approved_bottom_crops.get(hashlib.sha256(source).hexdigest(), height)
-        if (width != height or width < 1000 or fmt != 'PNG'
+        min_width = 800 if self.profile == 'paris-outpaint-v2' else 1000
+        out_width = max(1000, width) if self.profile == 'paris-outpaint-v2' else width
+        x = (out_width - width) // 2 if self.profile == 'paris-outpaint-v2' else 0
+        if (width != height or width < min_width or fmt != 'PNG'
                 or not height//2 <= retained <= height
-                or image.size != (width,(width*7+4)//5)
-                or image.crop((0,0,width,retained)).tobytes() != original.crop((0,0,width,retained)).tobytes()):
+                or image.size != (out_width,(out_width*7+4)//5)
+                or image.crop((x,0,x+width,retained)).tobytes() != original.crop((0,0,width,retained)).tobytes()):
             raise InvalidStateError('outpaint must preserve every original pixel in a lossless portrait PNG')
         return image.size
 
@@ -66,19 +79,22 @@ class PreparedParisOutpaintRenderer:
         return deepcopy(self.approved_foregrounds.get(source_sha))
 
     @staticmethod
-    def _verify_foreground(original, image, fmt, derived, evidence):
+    def _verify_foreground(original, image, fmt, derived, evidence, profile):
         from PIL import Image, ImageDraw, ImageChops
         from commerce_ops.application.channel.paris_foreground import validate_foreground
         width, height = original.size
         try:
-            validate_foreground(evidence, width, height, hashlib.sha256(derived).hexdigest())
+            validate_foreground(evidence, width, height, hashlib.sha256(derived).hexdigest(), profile=profile)
             x, y = evidence['offset']
-            if (width != height or width < 1000 or fmt != 'PNG'
-                    or image.size != (width,(width*7+4)//5)):
+            is_v2 = profile == 'paris-background-v2'
+            output_size = (max(1000,width),(max(1000,width)*7+4)//5) if is_v2 else (width,(width*7+4)//5)
+            if (width != height or width < (800 if is_v2 else 1000) or fmt != 'PNG'
+                    or image.size != output_size):
                 raise ValueError
             mask=Image.new('L', original.size)
             ImageDraw.Draw(mask).polygon([tuple(p) for p in evidence['polygon']], fill=255)
-            if sum(mask.histogram()[1:]) < width*height//3:
+            min_protected = 90000 if profile == 'paris-background-v2' else width*height//3
+            if sum(mask.histogram()[1:]) < min_protected:
                 raise ValueError
             actual=image.crop((x,y,x+width,y+height))
             diff=ImageChops.difference(original,actual)

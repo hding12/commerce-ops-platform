@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from .cash import summarize_cash
 
 ZERO = Decimal(0)
 LABELS = {"gross": "商品销售额", "refunds": "退款／取消返还", "goods": "已售商品成本",
@@ -103,6 +104,7 @@ def _collect(snapshots, months, account_keys):
                 issue("income_unknown")
                 row_issues.append({"code": "income_unknown", "message": MESSAGES["income_unknown"], "count": 1})
             cost, known_cost, items = ZERO, ZERO, []
+            original_cost, known_original_cost = ZERO, ZERO
             status = str(raw.get("status", ""))
             canceled = status.lower() in {"cancelled", "canceled", "refunded"} or (refund is not None and refund > 0)
             no_sale = status.lower() in {"cancelled", "canceled", "payment_required", "payment_in_process", "invalid"} and gross == ZERO and refund == ZERO
@@ -119,8 +121,16 @@ def _collect(snapshots, months, account_keys):
                     amount = None; code = "cost_missing"
                 elif fact.get("quantity") is not None and fact["quantity"] != item.get("quantity"):
                     amount = None; code = "cost_quantity_mismatch"
+                original_amount = amount
+                if original_amount is None:
+                    original_cost = None
+                else:
+                    known_original_cost += original_amount
+                    if original_cost is not None:
+                        original_cost += original_amount
+                cost_state = "known" if amount is not None else "unlinked" if not fact.get("internal_sku") else "missing"
                 if not no_sale and canceled:
-                    amount = None; code = "return_cost_unconfirmed"
+                    amount = None; code = "return_cost_unconfirmed"; cost_state = "return_pending"
                 if code:
                     issue(code)
                     row_issues.append({"code": code, "message": MESSAGES[code], "count": 1})
@@ -133,11 +143,15 @@ def _collect(snapshots, months, account_keys):
                 items.append({"product_key": fact.get("product_key"), "internal_sku": fact.get("internal_sku"),
                               "title": str(item.get("title", "")), "quantity": item.get("quantity", 0),
                               "units_per_sale": fact.get("units_per_sale"), "cost_amount": text(amount),
+                              "original_cost_amount": text(original_amount), "cost_state": cost_state,
+                              "recovery_amount": None if cost_state == "return_pending" else "0",
                               "cost_record_id": fact.get("cost_record_id")})
             if not items and not no_sale:
-                cost = None; issue("cost_missing")
+                cost = original_cost = None; issue("cost_missing")
             orders[identity] = {"raw": raw, "gross": gross, "refund": refund, "net": net, "cost": cost,
                                 "known_cost": known_cost, "items": items, "fees": [], "shared": False,
+                                "original_cost": original_cost, "known_original_cost": known_original_cost,
+                                "recovery_pending": canceled and not no_sale,
                                 "canceled": canceled, "issues": row_issues}
         for raw in payload.get("charges", []):
             identity = (account, str(raw.get("detail_id", "")))
@@ -173,6 +187,13 @@ def _collect(snapshots, months, account_keys):
                                if row["net"] is not None and row["cost"] is not None
                                and source_complete and periods_match and not row["shared"]
                                and all(c["amount"] is not None for c in row["fees"]) else None)
+        # Once cash evidence is available, every order view uses the same cash
+        # contribution as the overview; reference billing fees are not deducted twice.
+        if any(s.get("account_key")==identity[0] and s.get("month") in months and
+               isinstance(s.get("payload",{}).get("cash"),Mapping) for s in snapshots):
+            cash=_cash_order(snapshots,identity[0],identity[1])
+            row["contribution"]=(sum((money(m["credit"])-money(m["debit"]) for m in cash["movements"]),ZERO)-row["cost"]
+                if cash and cash["complete"] and row["cost"] is not None else None)
         for category, value in (("gross", row["gross"]), ("refunds", -row["refund"] if row["refund"] is not None else None), ("goods", row["cost"])):
             entries_out.append(_entry(identity, row, category, value))
     for c in charges:
@@ -229,6 +250,34 @@ def _entry(identity, row, category, amount):
 
 def overview(snapshots, *, period, months, account_keys):
     result = _collect(snapshots, months, account_keys)
+    release_rows = [row["raw"].get("release") if isinstance(row["raw"].get("release"), Mapping) else {} for row in result["orders"].values()]
+    release_statuses = [row.get("status") if row.get("status") in {"released", "pending", "partial", "not_applicable"} else "unknown" for row in release_rows]
+    released = release_statuses.count("released")
+    partial = release_statuses.count("partial")
+    pending = release_statuses.count("pending") + partial
+    not_applicable = release_statuses.count("not_applicable")
+    unknown = release_statuses.count("unknown")
+    release_checks = [row.get("checked_at") for row in release_rows if isinstance(row.get("checked_at"), str)]
+    wanted = {(account, month) for account in account_keys for month in months}
+    billing_periods = []
+    for snapshot in snapshots:
+        account, month = snapshot.get("account_key"), snapshot.get("month")
+        if (account, month) not in wanted:
+            continue
+        payload = snapshot.get("payload", {})
+        periods = payload.get("document_periods")
+        if isinstance(periods, Mapping):
+            for document_type in ("BILL", "CREDIT_NOTE"):
+                value = periods.get(document_type)
+                if isinstance(value, Mapping):
+                    billing_periods.append({"account_key": account, "month": month, "document_type": document_type,
+                        "date_from": value.get("date_from"), "date_to": value.get("date_to"), "key": value.get("key")})
+        else:
+            value = payload.get("billing_period")
+            if isinstance(value, Mapping):
+                billing_periods.append({"account_key": account, "month": month, "document_type": "BILL",
+                    "date_from": value.get("date_from"), "date_to": value.get("date_to"), "key": value.get("key")})
+    billing_periods.sort(key=lambda row: (row["month"], row["account_key"], row["document_type"]))
     monthly = []
     if len(period) == 4:
         for month in months:
@@ -244,7 +293,12 @@ def overview(snapshots, *, period, months, account_keys):
             "income": [_category(k, result["values"][k], result["known"][k]) for k in ("gross", "refunds")],
             "expenses": [_category(k, result["values"][k], result["known"][k], result["income"]) for k in EXPENSES],
             "months": monthly, "quality": {"order_count": len(result["orders"]), "issues": result["issues"]},
-            "cancel_loss": text(result["cancel"])}
+            "cancel_loss": text(result["cancel"]), "billing_periods": billing_periods,
+            "cash": summarize_cash(snapshots, account_keys, months, result["orders"]),
+            "release_progress": {"total": len(release_statuses), "released": released, "pending": pending,
+                "partial": partial, "not_applicable": not_applicable, "unknown": unknown,
+                "percent": 100 * released / len(release_statuses) if release_statuses else 0,
+                "checked_at": min(release_checks) if release_checks else None}}
 
 
 def entries(snapshots, *, period, months, account_keys, category, page, page_size):
@@ -270,7 +324,7 @@ def order_detail(snapshots, *, period, months, account_key, order_id):
                          "reference": "ML billing " + str(c["raw"]["detail_id"]), "amount": text(c["amount"])})
     for item in row["items"]:
         if item.get("cost_record_id"):
-            evidence.append({"label": "成交时商品成本", "reference": str(item["cost_record_id"]), "amount": item["cost_amount"]})
+            evidence.append({"label": "成交时商品成本", "reference": str(item["cost_record_id"]), "amount": item["original_cost_amount"]})
     row_issues = list(row["issues"])
     if row["shared"]:
         row_issues.append({"code": "shared_fee", "message": MESSAGES["shared_fee"], "count": 1})
@@ -282,4 +336,60 @@ def order_detail(snapshots, *, period, months, account_key, order_id):
                        _category("refunds", -row["refund"] if row["refund"] is not None else None, -(row["refund"] or ZERO))],
             "expenses": [_category("goods", row["cost"], row["known_cost"])] +
                         [_category(k, fees[k] if row["source_complete"] else None, fees[k] or ZERO) for k in EXPENSES[1:]],
-            "contribution": text(row["contribution"]), "evidence": evidence, "issues": row_issues}
+            "contribution": text(row["contribution"]), "evidence": evidence, "issues": row_issues,
+            "cost_breakdown": {"original_cost": text(row["original_cost"]),
+                "known_original_cost": text(row["known_original_cost"]),
+                "recovery_amount": None if row["recovery_pending"] else "0",
+                "recovery_pending": row["recovery_pending"], "net_cost": text(row["cost"])},
+            "release": _release_projection(row["raw"].get("release")),
+            "cash": _cash_order(snapshots, account_key, order_id)}
+
+
+def _release_projection(value):
+    if not isinstance(value, Mapping):
+        return {"status": "unknown", "checked_at": None, "payments": []}
+    status = value.get("status") if value.get("status") in {"released", "pending", "partial", "not_applicable"} else "unknown"
+    payments = []
+    for payment in (value.get("payments") or []):
+        if isinstance(payment, Mapping):
+            payments.append({"payment_id": str(payment["payment_id"]) if payment.get("payment_id") is not None else None,
+                "status": str(payment["status"]) if payment.get("status") is not None else None,
+                "released_at": str(payment["released_at"]) if payment.get("released_at") is not None else None})
+    result = {"status": status, "checked_at": value.get("checked_at") if isinstance(value.get("checked_at"), str) else None,
+        "payments": payments}
+    if isinstance(value.get("reason"), str): result["reason"] = value["reason"]
+    return result
+
+
+def orders(snapshots, *, months, account_keys, release_status="all", page=1, page_size=25):
+    result = _collect(snapshots, months, account_keys)
+    rows = []
+    for (account, order_id), row in result["orders"].items():
+        release = _release_projection(row["raw"].get("release"))
+        status = release["status"]
+        if release_status != "all" and not (release_status == "pending" and status in {"pending", "partial"}) and status != release_status:
+            continue
+        rows.append({"order_id": order_id, "account_key": account, "occurred_at": row["raw"].get("occurred_at"),
+            "product_title": _title(row), "status": row["raw"].get("status", "unknown"), "release_status": status,
+            "release_checked_at": release["checked_at"], "gross_amount": text(row["gross"]),
+            "refund_amount": text(row["refund"]), "cost_amount": text(row["cost"]),
+            "contribution": text(row["contribution"])})
+    rows.sort(key=lambda row: (row["occurred_at"] or "", row["account_key"], row["order_id"]), reverse=True)
+    start = (page - 1) * page_size
+    return {"items": rows[start:start + page_size], "total": len(rows), "page": page, "page_size": page_size}
+
+
+def _cash_order(snapshots, account, order_id):
+    for snapshot in snapshots:
+        if snapshot.get("account_key") != account: continue
+        cash = snapshot.get("payload",{}).get("cash")
+        if not isinstance(cash, Mapping): continue
+        rows = cash.get("orders",{}).get(order_id,[])
+        if not rows: continue
+        group=next((g for g in cash.get("reconciled_groups",{}).values() if order_id in g["order_ids"]),None)
+        return {"complete": group is not None or cash.get("complete") is True, "as_of":cash.get("as_of"),
+            "group": {"order_count":len(group["order_ids"]),"net":group["net"]} if group else None,
+            "movements":[{"date":r["DATE"],"payment_id":r["SOURCE_ID"],"kind":r["RECORD_TYPE"],
+                "description":r["DESCRIPTION"],"credit":r["NET_CREDIT_AMOUNT"],"debit":r["NET_DEBIT_AMOUNT"],
+                "commission":r["MP_FEE_AMOUNT"],"shipping":r["SHIPPING_FEE_AMOUNT"]} for r in rows]}
+    return None

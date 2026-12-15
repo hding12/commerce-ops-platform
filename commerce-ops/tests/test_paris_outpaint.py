@@ -31,6 +31,25 @@ def test_import_and_verify_preserve_every_source_pixel(tmp_path,images):
     with pytest.raises(InvalidStateError):PreparedParisOutpaintRenderer().render(source)
 
 
+def test_v2_accepts_800_source_and_centers_original_pixels(tmp_path):
+    source_image=Image.new('RGB',(800,800),'#123456');source_image.putpixel((0,0),(1,2,3))
+    source=encode(source_image)
+    canvas=Image.new('RGB',(1000,1400),'#abcdef');canvas.paste(source_image,(100,0))
+    data=encode(canvas);(tmp_path/(hashlib.sha256(source).hexdigest()+'.png')).write_bytes(data)
+    renderer=PreparedParisOutpaintRenderer(tmp_path,profile='paris-outpaint-v2')
+    assert renderer.render(source)==data
+    assert renderer.verify(source,data)==(1000,1400)
+    changed=canvas.copy();changed.putpixel((100,0),(9,9,9))
+    with pytest.raises(InvalidStateError):renderer.verify(source,encode(changed))
+
+
+def test_v2_rejects_non_square_source(tmp_path):
+    source=encode(Image.new('RGB',(800,700),'#123456'))
+    output=encode(Image.new('RGB',(1000,1400),'#abcdef'))
+    with pytest.raises(InvalidStateError):
+        PreparedParisOutpaintRenderer(tmp_path,profile='paris-outpaint-v2').verify(source,output)
+
+
 @pytest.mark.parametrize('change',['pixel','size','lossy','truncated','animated'])
 def test_rejects_altered_original_or_invalid_output(images,change):
     source,data,_=images;image=Image.open(BytesIO(data)).convert('RGB')

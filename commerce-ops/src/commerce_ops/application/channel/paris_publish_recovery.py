@@ -41,12 +41,15 @@ class ParisPublishRecoveryStore(Protocol):
                                 audit_event: AuditEvent, write_gate: object) -> bool: ...
 
 
-def _require_web_editor(context: object) -> ExecutionContext:
-    if (not isinstance(context, ExecutionContext) or context.source is not Source.WEB
-            or context.actor.startswith("machine:")
-            or not (context.has_capability(Capability.PRODUCT_WRITE)
-                    or context.has_capability(Capability.CHANNEL_PUBLISH))):
-        raise PermissionDeniedError("publish recovery requires an authorized web user",
+def _require_recovery_actor(context: object) -> ExecutionContext:
+    web_user = (isinstance(context, ExecutionContext) and context.source is Source.WEB
+                and (context.has_capability(Capability.PRODUCT_WRITE)
+                     or context.has_capability(Capability.CHANNEL_PUBLISH)))
+    admin_cli = (isinstance(context, ExecutionContext) and context.source is Source.CLI
+                 and context.has_capability(Capability.ADMIN))
+    if (not isinstance(context, ExecutionContext) or context.actor.startswith("machine:")
+            or not (web_user or admin_cli)):
+        raise PermissionDeniedError("publish recovery requires an authorized web user or system Admin CLI",
                                     details={"reason": "capability_required"})
     return context
 
@@ -84,6 +87,43 @@ def _fingerprint(plan: ListingPlan, rows: Sequence[Submission],
     return hashlib.sha256(canonical_json_bytes(document)).hexdigest()
 
 
+def _reconcile_prefix(row: Submission) -> Submission | None:
+    """Undo exactly one trailing read-only UNKNOWN reconcile for hash comparison."""
+    if (row.status is not SubmissionStatus.NEEDS_REVIEW or len(row.attempts) < 2
+            or row.attempts[-1].kind is not AttemptKind.RECONCILE
+            or row.attempts[-1].outcome is not AttemptOutcome.UNKNOWN):
+        return None
+    previous = row.attempts[:-1]
+    if (previous[-1].kind is not AttemptKind.SEND
+            or previous[-1].outcome is not AttemptOutcome.FAILED):
+        return None
+    return replace(row, status=SubmissionStatus.FAILED, attempts=previous,
+                   updated_at=previous[-1].finished_at, needs_review_reason=None)
+
+
+def _source_binding_matches(plan: ListingPlan, rows: Sequence[Submission],
+                            listings: Sequence[Any], selected_ids: Sequence[str],
+                            original: str, *, context: object) -> bool:
+    """Keep the immutable binding; prove only one appended read-only reconcile."""
+    if _fingerprint(plan, rows, listings, selected_ids) == original:
+        return True
+    if (not isinstance(context, ExecutionContext) or context.source is not Source.CLI
+            or context.actor.startswith("machine:") or not context.has_capability(Capability.ADMIN)):
+        return False
+    selected = set(selected_ids)
+    chosen = [row for row in rows if row.submission_id in selected]
+    if len(chosen) != len(selected) or not selected:
+        return False
+    keys = {row.listing_key for row in chosen}
+    if any(row.external_listing_id for row in listings if row.listing_key in keys):
+        return False
+    prefixes = {row.submission_id: _reconcile_prefix(row) for row in chosen}
+    if any(row is None for row in prefixes.values()):
+        return False
+    historical = tuple(prefixes.get(row.submission_id, row) for row in rows)
+    return _fingerprint(plan, historical, listings, selected_ids) == original
+
+
 def _latest_send(row: Submission) -> Any | None:
     return next((a for a in reversed(row.attempts) if a.kind.value == "send"), None)
 
@@ -96,7 +136,7 @@ class ParisPublishRecoveryService:
         self._store, self._write_gate, self._clock = store, write_gate, clock
 
     def list_units(self, context: object, source_plan_id: object) -> Mapping[str, Any]:
-        ctx = _require_web_editor(context)
+        ctx = _require_recovery_actor(context)
         if not ctx.has_capability(Capability.READ):
             raise PermissionDeniedError("read capability is required", details={"reason": "read_required"})
         plan = self._source_plan(source_plan_id)
@@ -133,7 +173,7 @@ class ParisPublishRecoveryService:
     def create_draft(self, context: object, source_plan_id: object,
                      submission_ids: object, *, plan_id: str,
                      idempotency_key: str, at: datetime | None = None) -> Mapping[str, Any]:
-        ctx = _require_web_editor(context)
+        ctx = _require_recovery_actor(context)
         if not ctx.has_capability(Capability.CHANNEL_PUBLISH):
             raise PermissionDeniedError("channel publish capability is required",
                                         details={"reason": "publish_required"})
@@ -231,7 +271,7 @@ class ParisPublishRecoveryService:
         return {"plan": stored, "recovery": metadata, "replayed": not created}
 
     def preview(self, context: object, recovery_plan_id: object) -> Mapping[str, Any]:
-        _require_web_editor(context)
+        _require_recovery_actor(context)
         if not isinstance(context, ExecutionContext) or not context.has_capability(Capability.READ):
             raise PermissionDeniedError("read capability is required", details={"reason": "read_required"})
         if not isinstance(recovery_plan_id, str) or not recovery_plan_id:
@@ -249,6 +289,9 @@ class ParisPublishRecoveryService:
         listings = tuple(self._store.list_listings_for_plan(source.plan_id))
         selected = tuple(metadata["source_submission_ids"])
         actual = _fingerprint(source, rows, listings, selected)
+        compatible = (child.status is ListingPlanStatus.DRAFT
+                      and not self._store.list_submissions_for_plan(child.plan_id)
+                      and _source_binding_matches(source, rows, listings, selected, expected, context=context))
         selected_rows = [self._store.get_submission(item) for item in selected]
         unknown = [row.submission_id for row in selected_rows if row and _needs_attestation(row)]
         differences = []
@@ -259,8 +302,10 @@ class ParisPublishRecoveryService:
         return {
             "source_plan_id": source.plan_id,
             "source_submission_ids": list(selected),
-            "source_fingerprint": expected,
-            "source_changed_since_draft": actual != expected,
+            "source_fingerprint": actual if compatible else expected,
+            "source_changed_since_draft": actual != expected and not compatible,
+            "source_reconcile_only": actual != expected and compatible,
+            "original_source_fingerprint": expected,
             "differences": differences,
             "units": [{"source_submission_id": row.submission_id,
                        "listing_key": row.listing_key,
@@ -355,7 +400,7 @@ class ParisPublishRecoveryService:
             # 普通确认已由共享入口检查 READ / CHANNEL_PUBLISH；恢复专用网页
             # 身份门禁仅适用于真实恢复计划，不能误拦原有机器发布。
             return {}
-        ctx = _require_web_editor(context)
+        ctx = _require_recovery_actor(context)
         if not isinstance(confirmation, Mapping):
             raise InvalidArgumentError("recovery confirmation is required",
                                        details={"field": "recovery_confirmation", "reason": "required"})
@@ -364,7 +409,9 @@ class ParisPublishRecoveryService:
         listings = tuple(self._store.list_listings_for_plan(source.plan_id))
         selected_ids = tuple(metadata["source_submission_ids"])
         actual = _fingerprint(source, rows, listings, selected_ids)
-        if confirmation.get("expected_source_fingerprint") != actual or actual != metadata["source_fingerprint"]:
+        if (confirmation.get("expected_source_fingerprint") != actual
+                or not _source_binding_matches(source, rows, listings, selected_ids,
+                                               str(metadata["source_fingerprint"]), context=ctx)):
             raise ConflictError("the source publish changed after recovery preview",
                                 details={"field": "source_fingerprint", "reason": "source_changed_since_preview"})
         selected = [self._store.get_submission(item) for item in selected_ids]

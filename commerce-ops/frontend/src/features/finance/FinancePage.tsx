@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiRequest } from "../../shared/api/client";
 import { secureMutationKey } from "../../shared/api/secureMutationKey";
+import { FinanceReleaseProgress } from "./FinanceReleaseProgress";
+import { FinanceCashSummary } from "./FinanceCashSummary";
 import { FinanceOrderDetail } from "./FinanceOrderDetail";
 import { accountSchema, envelope, jobSchema, orderDetailSchema, overviewSchema, pageSchema, type Account, type Entry, type Job, type OrderDetail, type Overview } from "./financeTypes";
 import "./finance.css";
@@ -162,7 +164,7 @@ export function FinancePage() {
     }
   };
 
-  const openOrder = async (entry: Entry) => {
+  const openOrder = async (entry: Pick<Entry, "order_id" | "account_key">) => {
     const requestId = ++detailGeneration.current;
     setSelected(null);
     if (!entry.order_id) { setSelected(null); return; }
@@ -197,14 +199,20 @@ export function FinancePage() {
       {syncing && job && <p role="status">同步{job.status === "queued" ? "排队中" : "进行中"} · {job.completed_months}/{job.total_months} 月</p>}
       {scopedOverview && <>
         <p className="finance-status" role="status">{scopedOverview.status === "empty" ? "暂无本地数据" : scopedOverview.status === "partial" ? "部分数据 · 尚有金额或来源待核对" : `${job?.status === "succeeded" ? "同步完成" : "数据已就绪"}${scopedOverview.last_synced_at ? ` · 更新于 ${new Date(scopedOverview.last_synced_at).toLocaleString("zh-CN")}` : ""}`}</p>
-        <details className="finance-basis"><summary>计算口径</summary><p>{scopedOverview.basis_label}</p></details>
+        <details className="finance-basis"><summary>计算口径</summary><p>{scopedOverview.basis_label}</p><p>订单按创建自然月归档；退款金额是截至同步时订单累计退款，不按退款发生日期归月。</p>
+          {scopedOverview.billing_periods.length > 0 ? <table><caption>平台账单期间</caption><thead><tr><th scope="col">店铺</th><th scope="col">文档类型</th><th scope="col">起止日期</th></tr></thead><tbody>{scopedOverview.billing_periods.map((row) => <tr key={`${row.account_key}:${row.month}:${row.document_type}`}><td>{accounts.find((item) => item.account_key === row.account_key)?.display_name ?? row.account_key}</td><td>{row.document_type === "BILL" ? "账单（BILL）" : "贷项通知单（CREDIT_NOTE）"}</td><td>{row.date_from && row.date_to ? `${row.date_from} – ${row.date_to}` : "未知"}</td></tr>)}</tbody></table> : <p>平台未提供账单期间信息。</p>}
+        </details>
+        <FinanceReleaseProgress key={scope} overview={scopedOverview} period={periodValue} account={account} onOrder={openOrder} />
+        {scopedOverview.cash && <FinanceCashSummary cash={scopedOverview.cash} />}
+        <details open={!scopedOverview.cash}><summary>平台账单与费用（参考）</summary><p className="finance-foot">以下销售收入与平台账单可能跨期，仅作费用核对；经营结果以上方订单到账口径为准。</p>
         <section className="finance-metrics" aria-label="财务汇总">{([
-          ["income", "总收入", scopedOverview.totals.income, scopedOverview.totals.known_income, "已扣退款"], ["expenses", "总支出", scopedOverview.totals.expenses, scopedOverview.totals.known_expenses, "含已售商品成本"], ["surplus", "经营盈余", scopedOverview.totals.surplus, null, `盈余率 ${scopedOverview.totals.margin_pct === null ? "未知" : `${scopedOverview.totals.margin_pct.toFixed(1)}%`}`],
+          ["income", "总收入", scopedOverview.totals.income, scopedOverview.totals.known_income, "已扣退款"], ["expenses", "总支出", scopedOverview.totals.expenses, scopedOverview.totals.known_expenses, "含已售商品成本"], ["surplus", "账期参考差额", scopedOverview.totals.surplus, null, `参考差额率 ${scopedOverview.totals.margin_pct === null ? "未知" : `${scopedOverview.totals.margin_pct.toFixed(1)}%`}`],
         ] as const).map(([id, label, value, known, hint]) => <button key={id} type="button" aria-pressed={metric === id} onClick={() => { setMetric(id); setCategory(null); closeDetail(); setPage(1); }}>{label}<strong>{value === null && known !== null && scopedOverview.status !== "empty" ? `已确认 ${money(known)}` : money(value)}</strong><small>{hint}{value === null && known !== null && scopedOverview.status !== "empty" ? "（仍有未知金额）" : ""}</small></button>)}</section>
-        {metric === "surplus" && <section className="card" aria-label="盈余核对"><h2>盈余核对</h2><p><button className="finance-link" onClick={() => { setMetric("income"); setCategory(null); }}>总收入 {money(scopedOverview.totals.income)}</button> − <button className="finance-link" onClick={() => { setMetric("expenses"); setCategory(null); }}>总支出 {money(scopedOverview.totals.expenses)}</button> = {money(scopedOverview.totals.surplus)}</p></section>}
-        {mode === "year" && <section className="card"><h2>月度盈余</h2>{yearMonths.map((item) => <button className="finance-row" key={item.period} onClick={() => { setMode("month"); setPeriod(item.period); }}>{item.period} · {monthStatus(item.status)}<strong>{money(item.surplus)}</strong></button>)}</section>}
+        {metric === "surplus" && <section className="card" aria-label="账期参考核对"><h2>账期参考核对</h2><p><button className="finance-link" onClick={() => { setMetric("income"); setCategory(null); }}>总收入 {money(scopedOverview.totals.income)}</button> − <button className="finance-link" onClick={() => { setMetric("expenses"); setCategory(null); }}>总支出 {money(scopedOverview.totals.expenses)}</button> = {money(scopedOverview.totals.surplus)}</p></section>}
+        {mode === "year" && <section className="card"><h2>月度账期参考差额</h2>{yearMonths.map((item) => <button className="finance-row" key={item.period} onClick={() => { setMode("month"); setPeriod(item.period); }}>{item.period} · {monthStatus(item.status)}<strong>{money(item.surplus)}</strong></button>)}</section>}
         {metric !== "surplus" && scopedOverview.status !== "empty" && <section className="card finance-category-card"><h2>{metric === "income" ? "收入分类" : "支出分类"}</h2>{categories.map((item) => <button className="finance-row" key={item.key} aria-expanded={category === item.key} onClick={() => { setCategory(category === item.key ? null : item.key); closeDetail(); setPage(1); }}>{item.label}<strong>{item.amount === null ? `已确认 ${money(item.known_amount)}（总额未知）` : money(item.amount)}</strong></button>)}{metric === "expenses" && <button className="finance-row" aria-expanded={category === "cancel"} onClick={() => { setCategory("cancel"); closeDetail(); setPage(1); }}>取消/退款相关费用（已含在支出）<strong>{money(scopedOverview.cancel_loss)}</strong></button>}{!categories.length && <p>当前没有可显示的分类。</p>}</section>}
         {category && metric !== "surplus" && <section className="card"><h2>{categories.find((item) => item.key === category)?.label ?? (category === "cancel" ? "取消/退款相关费用" : category)} · 账单</h2><p>{total} 笔 · 第 {page} 页</p>{entriesLoading && <p role="status">正在读取账单…</p>}{entriesError && <p role="alert">{entriesError}</p>}{entries.map((entry) => entry.order_id ? <button className="finance-row" key={entry.entry_id} onClick={() => void openOrder(entry)}>{entry.order_id} · {entry.product_title}<strong>{money(entry.amount)}</strong></button> : <div className="finance-row" key={entry.entry_id}><span>{entry.description} · {entry.entry_id}</span><strong>{money(entry.amount)}</strong></div>)}{!entries.length && !entriesLoading && !entriesError && <p>当前分类暂无账单。</p>}<div className="finance-pager"><button type="button" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>上一页</button><button type="button" disabled={page * 25 >= total} onClick={() => setPage((p) => p + 1)}>下一页</button></div></section>}
+        </details>
         {detailLoading && <p role="status">正在读取订单账目…</p>}{selected && <FinanceOrderDetail detail={selected} onClose={closeDetail} />}
         {scopedOverview.quality.issues.length > 0 && <p className="finance-foot">{scopedOverview.quality.issues.map((item) => `${item.message}（${item.count}）`).join("；")}</p>}
       </>}
@@ -214,6 +222,8 @@ export function FinancePage() {
 
 function jobStatusMessage(job: Job) {
   if (job.status === "succeeded") return `同步完成：${job.completed_months}/${job.total_months} 月。`;
+  if (job.status === "partial" && ["cash_order_unmatched", "cash_group_unverified"].includes(job.last_error_code ?? "")) return "订单、账单和资金流水已保存；部分付款尚未与流水对齐，暂不计算最终盈余。";
+  if (job.status === "partial" && job.last_error_code === "cash_report_pending") return "订单与账单已保存；资金报表仍在生成或待核对，下次手动同步将读取原任务结果。";
   if (job.status === "partial") return `同步部分完成：${job.completed_months}/${job.total_months} 月。失败月份未返回，本地快照可能不完整。`;
   if (job.status === "failed") return `同步失败：${safeJobError(job.last_error_code)}。现有财务快照保持可查。`;
   if (job.status === "interrupted") return "同步任务已中断；请先核对本地快照与任务状态。";
@@ -222,7 +232,8 @@ function jobStatusMessage(job: Job) {
 
 function safeJobError(code: string | null) {
   const messages: Record<string, string> = {
-    unauthorized: "平台认证失败", credential_unavailable: "平台凭证不可用", write_not_allowed: "当前为只读模式", billing_summary_mismatch: "账单明细与平台汇总不一致", invalid_billing_summary: "平台账单格式待核对", request_budget_exceeded: "本次读取超出时间或分页上限", forbidden: "账号权限不足", rate_limited: "平台限流，请稍后查看状态", incomplete_response: "平台账单响应不完整", interrupted: "任务中断",
+    unauthorized: "平台认证失败", credential_unavailable: "平台凭证不可用", write_not_allowed: "当前为只读模式", billing_summary_mismatch: "账单明细与平台汇总不一致", incomplete_billing_paging: "平台账单记录不完整", invalid_billing_summary: "平台账单格式待核对", request_budget_exceeded: "本次读取超出时间或分页上限", forbidden: "账号权限不足", rate_limited: "平台限流，请稍后查看状态", incomplete_response: "平台账单响应不完整", interrupted: "任务中断",
+    billing_request_invalid: "平台账单请求参数未被接受", upstream_unavailable: "平台暂时不可用，请稍后查看状态", upstream_error: "平台请求未完成", disconnect: "连接中断，请先查看任务状态", response_lost: "平台响应中断，请先查看任务状态", malformed_response: "平台响应格式异常",
   };
   return code ? messages[code] ?? "服务未能完成任务" : "服务未能完成任务";
 }

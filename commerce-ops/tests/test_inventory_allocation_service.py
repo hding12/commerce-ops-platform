@@ -1749,3 +1749,12 @@ def test_result_dtos_validate_identity_coherence() -> None:
     )
     with pytest.raises(InvalidArgumentError):
         AdvanceReallocationResult(plan=plan, command=wrong_channel)
+
+
+def test_retired_new_local_allocation_is_rejected(world):
+    commands = AllocationCommandService(store=world.store, reconciliations=world.reconciliations,
+        skus=world.registry, ledger=world.ledger, maintenance_gate=world.gate,
+        allow_new_allocations=False)
+    with pytest.raises(InvalidStateError) as caught:
+        commands.create_reallocation(_editor(idempotency_key="idem-0001"), world.product_a, _create_request())
+    assert caught.value.details["reason"] == "local_inventory_retired"

@@ -11,7 +11,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlencode
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Lock
 
 _ROOT = "https://api.mercadolibre.com"
 _ITEM_ID = re.compile(r"MLC[0-9]{1,24}\Z")
@@ -19,6 +20,33 @@ _VARIATION_ID = re.compile(r"[0-9]{1,24}\Z")
 _UP_ID = re.compile(r"ML[A-Z]U[0-9]{1,24}\Z")
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _MAX_QUANTITY = 2_147_483_647
+
+
+class _BatchReads:
+    """One seller, one read_many call. Workers share GET evidence, never writable rows."""
+    def __init__(self):
+        self._lock = Lock()
+        self._reads = {}
+
+    def once(self, key, load, *args, **kwargs):
+        with self._lock:
+            result = self._reads.get(key)
+            if result is None:
+                result = self._reads[key] = Future()
+                owner = True
+            else:
+                owner = False
+        if owner:
+            try:
+                result.set_result(load(*args, **kwargs))
+            except BaseException as exc:
+                result.set_exception(exc)
+                raise
+        return result.result()
+
+
+def _direct(key, load, *args, **kwargs):
+    return load(*args, **kwargs)
 
 
 class MercadoDirectStockGateway:
@@ -44,40 +72,46 @@ class MercadoDirectStockGateway:
         try:
             headers = self._headers(account)
             seller, user = self._seller_identity(account, headers)
-        except Exception:
-            return [self._unavailable(row) for row in targets]
+        except Exception as exc:
+            return [self._unavailable(row, exc) for row in targets]
         groups: dict[str, list[tuple[int, dict]]] = {}
         for index, row in enumerate(targets):
             groups.setdefault(row["item_id"], []).append((index, row))
+
+        batch = _BatchReads()
 
         def inspect(group):
             item_id, entries = group
             try:
                 item, _ = self._request("GET", f"/items/{item_id}", {}, headers)
-            except Exception:
-                return [(index, self._unavailable(row)) for index, row in entries]
+            except Exception as exc:
+                return [(index, self._unavailable(row, exc)) for index, row in entries]
             return [(index, self._read(account, item_id, row.get("variation_id"),
-                    include_item=False, preload=(headers, seller, user, item))) for index, row in entries]
+                    include_item=False, preload=(headers, seller, user, item), once=batch.once,
+                    overlap=spare if len(groups) < 3 else None)) for index, row in entries]
 
         results: list[dict | None] = [None] * len(targets)
-        with ThreadPoolExecutor(max_workers=min(3, len(groups))) as pool:
+        with ThreadPoolExecutor(max_workers=min(3, len(groups))) as pool, ThreadPoolExecutor(max_workers=1) as spare:
             for rows in pool.map(inspect, groups.items()):
                 for index, row in rows:
                     results[index] = row
         return results
 
     @staticmethod
-    def _unavailable(row):
+    def _unavailable(row, exc):
+        status = exc.http_status if isinstance(exc, _GatewayFailure) else None
+        if type(status) is not int or not 400 <= status <= 599:
+            status = None
         return {"item_id": row["item_id"], "variation_id": row.get("variation_id"),
                 "quantity": None, "can_write": False, "reason": "read_failed",
                 "observed_at": _now(), "fingerprint": None, "stock_identity": None,
                 "listing_status": None, "title": None, "thumbnail": None, "family_id": None,
                 "family_name": None,
                 "user_product_id": None, "label": None, "read_reason": "read_failed",
-                "read_stage": None, "http_status": None}
+                "read_stage": "stock_check", "http_status": status}
 
     def _read(self, account: object, item_id: str,
-              variation_id: str | None, *, include_item: bool, preload=None) -> dict[str, Any]:
+              variation_id: str | None, *, include_item: bool, preload=None, once=_direct, overlap=None) -> dict[str, Any]:
         observed_at = _now()
         result: dict[str, Any] = {
             "item_id": item_id if isinstance(item_id, str) else None,
@@ -113,12 +147,22 @@ class MercadoDirectStockGateway:
             if not _owned_mlc_item(item, item_id, seller_id):
                 result["reason"] = "item_identity_mismatch"
                 return result
+            item["_affected_item_ids"] = [item_id]
+            item["_closed_item_ids"] = []
+            item["_group_facts"] = []
+            item["_up_stock_location"] = None
+            item["_group_verified"] = item.get("user_product_id") is None
             result.update(
                 listing_status=_safe_text(item.get("status"), limit=80),
+                pause_reason=_pause_reason(item),
                 title=_safe_text(item.get("title"), limit=512),
                 family_id=_safe_id(item.get("family_id")),
                 family_name=_safe_text(item.get("family_name"), limit=512),
                 user_product_id=_safe_user_product_id(item.get("user_product_id")),
+                affected_item_ids=item.get("_affected_item_ids", [item_id]),
+                closed_item_ids=item.get("_closed_item_ids", []),
+                group_verified=item.get("_group_verified", False),
+                group_facts=item.get("_group_facts", []),
             )
             stock_row = _target_stock(item, variation_id)
             if stock_row is None:
@@ -138,7 +182,7 @@ class MercadoDirectStockGateway:
             result["quantity"] = quantity
             try:
                 stock_model, model_reason = self._stock_model(
-                    account, item, user, seller_id, headers, variation_id
+                    account, item, user, seller_id, headers, variation_id, once=once, overlap=overlap
                 )
             except _GatewayFailure as exc:
                 status = exc.http_status if type(exc.http_status) is int and 100 <= exc.http_status <= 599 else None
@@ -153,6 +197,11 @@ class MercadoDirectStockGateway:
                 if include_item:
                     result["_item"] = item
                 return result
+            result.update(
+                affected_item_ids=item.get("_affected_item_ids", [item_id]),
+                closed_item_ids=item.get("_closed_item_ids", []),
+                group_verified=item.get("_group_verified", False),
+            )
             fingerprint_data = {
                 "item_id": item_id,
                 "variation_id": variation_id,
@@ -162,22 +211,38 @@ class MercadoDirectStockGateway:
                 "sub_status": _sorted_strings(item.get("sub_status")),
                 "stock_model": stock_model,
                 "user_product_id": item.get("user_product_id"),
+                "affected_item_ids": item.get("_affected_item_ids", [item_id]),
+                "closed_item_ids": item.get("_closed_item_ids", []),
+                "group_verified": item.get("_group_verified", False),
+                "up_stock_location": item.get("_up_stock_location"),
                 "stock_locations": item.get("stock_locations"),
                 "logistic_type": (item.get("shipping") or {}).get("logistic_type")
                     if isinstance(item.get("shipping"), dict) else None,
                 "quantity": quantity,
                 "variation_ids": _variation_ids(item.get("variations")),
             }
+            if item["_group_verified"] and item.get("user_product_id"):
+                # A matching quantity alone does not bind the seller SKU or sibling status.
+                fingerprint_data["member_identity"] = [
+                    (member["id"], _verified_seller_sku(member), member["status"])
+                    for member in item["_group_facts"]
+                ]
             result.update(
                 fingerprint=_fingerprint(fingerprint_data),
                 stock_identity=_fingerprint({
-                    "seller_id": seller_id, "site_id": "MLC", "item_id": item_id,
+                    "seller_id": seller_id, "site_id": "MLC",
+                    "user_product_id": item.get("user_product_id") or None,
+                    "item_id": None if item.get("user_product_id") else item_id,
                     "variation_id": variation_id,
                 }),
                 reason=model_reason,
                 read_reason=model_reason,
                 can_write=model_reason is None,
             )
+            if result["pause_reason"] == "paused_by_seller":
+                result.update(can_manage_paused=model_reason is None and stock_model == "single_selling_address"
+                              and variation_id is None and result["affected_item_ids"] == [item_id],
+                              can_write=False, reason="listing_not_writable", read_reason="listing_not_writable")
             status = item.get("status")
             if status not in {"active", "paused"}:
                 result.update(can_write=False, reason="listing_not_writable",
@@ -193,7 +258,7 @@ class MercadoDirectStockGateway:
             return result
 
     def write(self, account: object, item_id: str, variation_id: str | None,
-              quantity: int, expected_fingerprint: str) -> dict[str, Any]:
+              quantity: int, expected_fingerprint: str, *, authorize_snapshot=None, paused_action=None) -> dict[str, Any]:
         if not _valid_quantity(quantity):
             return {"status": "rejected", "reason": "invalid_quantity"}
         if not isinstance(expected_fingerprint, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_fingerprint):
@@ -202,15 +267,24 @@ class MercadoDirectStockGateway:
         if reason:
             return {"status": "rejected", "reason": reason}
         current = self._read(account, item_id, variation_id, include_item=True)
+        if authorize_snapshot is not None and not authorize_snapshot(current):
+            return {"status": "stale"}
         if current["quantity"] is None or current["fingerprint"] is None:
             return {"status": "rejected", "reason": current["reason"] or "read_failed"}
-        if not current["can_write"]:
+        if paused_action is not None:
+            if (paused_action not in ("resume", "keep_paused") or not authorize_snapshot
+                    or not current.get("can_manage_paused") or current.get("pause_reason") != "paused_by_seller"
+                    or (paused_action == "resume" and (quantity == 0 or quantity != current["quantity"]))
+                    or (paused_action == "keep_paused" and quantity == 0)):
+                return {"status": "rejected", "reason": "invalid_paused_action"}
+        elif not current["can_write"]:
             return {"status": "rejected", "reason": current["reason"] or "stock_model_read_only"}
         if current["fingerprint"] != expected_fingerprint:
             return {"status": "rejected", "reason": "remote_changed"}
         try:
             headers = self._headers(account)
-            body = self._write_body(account, item_id, variation_id, quantity, current)
+            body = ({"status": "active"} if paused_action == "resume" else
+                    self._write_body(account, item_id, variation_id, quantity, current))
             _, status = self._request("PUT", f"/items/{item_id}", {}, headers,
                                       body=body, allow_error_status=True)
         except _GatewayFailure as exc:
@@ -275,7 +349,7 @@ class MercadoDirectStockGateway:
 
     def _stock_model(self, account: object, item: dict[str, Any], user: dict[str, Any],
                      seller_id: str, headers: dict[str, str],
-                     variation_id: str | None) -> tuple[str, str | None]:
+                     variation_id: str | None, *, once=_direct, overlap=None) -> tuple[str, str | None]:
         tags = set(_string_list(user.get("tags")))
         item_tags = set(_string_list(item.get("tags")))
         shipping = item.get("shipping") if isinstance(item.get("shipping"), dict) else {}
@@ -289,7 +363,8 @@ class MercadoDirectStockGateway:
         if ({"warehouse_management", "multiwarehouse"} & (tags | item_tags)):
             return "warehouse", "warehouse_stock_read_only"
         sub_status = item.get("sub_status")
-        if not isinstance(sub_status, list) or any(status != "out_of_stock" for status in sub_status):
+        manual = _pause_reason(item) == "paused_by_seller"
+        if not manual and (not isinstance(sub_status, list) or any(status != "out_of_stock" for status in sub_status)):
             return "restricted", "listing_not_writable"
         variations = item.get("variations", [])
         variation_ids = _variation_ids(variations)
@@ -306,16 +381,41 @@ class MercadoDirectStockGateway:
                 return "user_product_variation", "variation_user_product_read_only"
             if not isinstance(user_product_id, str) or not _UP_ID.fullmatch(user_product_id):
                 return "unknown_user_product", "stock_model_unavailable"
-            related, _ = self._read_stock_model_endpoint(
-                "related_items", "GET", f"/users/{seller_id}/items/search",
-                {"user_product_id": user_product_id}, headers,
-            )
-            paging = related.get("paging") if isinstance(related, dict) else None
-            results = related.get("results") if isinstance(related, dict) else None
-            if (not isinstance(paging, dict) or type(paging.get("total")) is not int
-                    or paging["total"] != 1 or results != [item["id"]]):
+            # Cache both passes as a unit. Never collapse the two membership searches.
+            related_ids = once(("membership", user_product_id), self._user_product_item_ids,
+                               seller_id, user_product_id, headers,
+                               prefetch=(item["id"], once, overlap) if overlap else None)
+            if related_ids is None or item.get("id") not in related_ids:
                 return "shared_user_product", "shared_user_product_read_only"
-            stock, _ = self._read_stock_model_endpoint(
+            if manual and related_ids != [item["id"]]:
+                return "shared_user_product", "shared_user_product_read_only"
+            members = []
+            sku_values = set()
+            # Batch workers start with their own member, sharing each fresh GET.
+            order = related_ids if once is _direct else sorted(related_ids, key=lambda rid: rid != item["id"])
+            for related_id in order:
+                member, _ = once(
+                    ("member", user_product_id, related_id), self._read_stock_model_endpoint,
+                    "related_items", "GET", f"/items/{related_id}", {}, headers
+                )
+                if (not _owned_mlc_item(member, related_id, seller_id)
+                        or member.get("user_product_id") != user_product_id):
+                    return "shared_user_product", "shared_user_product_read_only"
+                sku = _verified_seller_sku(member)
+                if sku is None or not _writable_up_member(member, manual=manual):
+                    return "shared_user_product", "shared_user_product_read_only"
+                sku_values.add(sku)
+                members.append(member)
+            if len(sku_values) != 1:
+                return "shared_user_product", "shared_user_product_read_only"
+            active_members = [row for row in members if row.get("status") != "closed"]
+            closed_ids = sorted(row["id"] for row in members if row.get("status") == "closed")
+            quantities = [row.get("available_quantity") for row in active_members]
+            if (not active_members or any(not _valid_quantity(value) for value in quantities)
+                    or len(set(quantities)) != 1):
+                return "up_stock_mismatch", "stock_views_differ"
+            stock, _ = once(
+                ("stock", user_product_id), self._read_stock_model_endpoint,
                 "up_stock", "GET", f"/user-products/{user_product_id}/stock", {}, headers,
                 with_headers=True,
             )
@@ -327,14 +427,73 @@ class MercadoDirectStockGateway:
                     or not _valid_quantity(locations[0].get("quantity"))):
                 return "distributed", "distributed_stock_read_only"
             item_quantity = item.get("available_quantity")
-            if not _valid_quantity(item_quantity) or locations[0]["quantity"] != item_quantity:
+            if (not _valid_quantity(item_quantity) or item_quantity != quantities[0]
+                    or locations[0]["quantity"] != item_quantity):
                 return "up_stock_mismatch", "stock_views_differ"
+            item["_affected_item_ids"] = sorted(related_ids)
+            item["_closed_item_ids"] = closed_ids
+            item["_group_facts"] = [_up_member_facts(row) for row in sorted(members, key=lambda x: x["id"])]
+            item["_up_stock_location"] = locations[0]
+            item["_group_verified"] = True
             if logistic_type == "fulfillment":
                 return "full_flex", "full_stock_read_only"
             return "single_selling_address", None
         if logistic_type == "fulfillment":
             return "full", "full_stock_read_only"
         return "item", None
+
+    def _user_product_item_ids(self, seller_id: str, user_product_id: str,
+                               headers: dict[str, str], *, prefetch=None) -> list[str] | None:
+        """Collect the full bounded search result; incomplete pages fail closed."""
+        first_pass = self._fetch_user_product_item_ids_once(seller_id, user_product_id, headers)
+        if first_pass is None:
+            return None
+        # A sole member already verified as owned can be re-read during
+        # the second search. Discard its evidence if the searches disagree.
+        if prefetch and first_pass == [prefetch[0]]:
+            member, once, spare = prefetch
+            pending = spare.submit(once, ("member", user_product_id, member),
+                                   self._read_stock_model_endpoint, "related_items",
+                                   "GET", f"/items/{member}", {}, headers)
+            second_pass = self._fetch_user_product_item_ids_once(seller_id, user_product_id, headers)
+            if second_pass == first_pass:
+                pending.result()
+        else:
+            second_pass = self._fetch_user_product_item_ids_once(seller_id, user_product_id, headers)
+        return first_pass if second_pass == first_pass else None
+
+    def _fetch_user_product_item_ids_once(self, seller_id: str, user_product_id: str,
+                                          headers: dict[str, str]) -> list[str] | None:
+        limit, maximum = 50, 100
+        first, _ = self._read_stock_model_endpoint(
+            "related_items", "GET", f"/users/{seller_id}/items/search",
+            {"user_product_id": user_product_id, "limit": str(limit), "offset": "0"}, headers,
+        )
+        paging = first.get("paging") if isinstance(first, dict) else None
+        total = paging.get("total") if isinstance(paging, dict) else None
+        if type(total) is not int or total < 1 or total > maximum:
+            return None
+        found = []
+        for offset in range(0, total, limit):
+            if offset == 0:
+                page = first
+            else:
+                page, _ = self._read_stock_model_endpoint(
+                    "related_items", "GET", f"/users/{seller_id}/items/search",
+                    {"user_product_id": user_product_id, "limit": str(limit),
+                     "offset": str(offset)}, headers,
+                )
+            page_paging = page.get("paging") if isinstance(page, dict) else None
+            rows = page.get("results") if isinstance(page, dict) else None
+            if (not isinstance(page_paging, dict) or page_paging.get("total") != total
+                    or page_paging.get("offset") != offset or page_paging.get("limit") != limit
+                    or not isinstance(rows, list) or len(rows) != min(limit, total - offset)):
+                return None
+            found.extend(rows)
+        if (len(found) != total or any(not isinstance(value, str) or not _ITEM_ID.fullmatch(value)
+                                       for value in found) or len(set(found)) != total):
+            return None
+        return sorted(found)
 
     def _request(self, method: str, path: str, params: dict[str, str], headers: dict[str, str],
                  *, body: object = None, allow_error_status: bool = False,
@@ -378,6 +537,64 @@ class MercadoDirectStockGateway:
         except _GatewayFailure as exc:
             raise _GatewayFailure(exc.reason, http_status=exc.http_status,
                                   read_stage=stage) from None
+
+
+def _verified_seller_sku(item: dict[str, Any]) -> str | None:
+    values = []
+    direct = item.get("seller_custom_field")
+    if isinstance(direct, str) and direct:
+        values.append(direct)
+    attrs = item.get("attributes")
+    if attrs is not None:
+        if not isinstance(attrs, list):
+            return None
+        for attr in attrs:
+            if not isinstance(attr, dict):
+                return None
+            if attr.get("id") == "SELLER_SKU":
+                value = attr.get("value_name")
+                if not isinstance(value, str) or not value:
+                    return None
+                values.append(value)
+    return values[0] if values and len(set(values)) == 1 else None
+
+
+def _pause_reason(item):
+    if item.get("status") == "paused":
+        # Seller pause persists after restocking. Do not accept any other combination.
+        if item.get("sub_status") in (["out_of_stock", "paused_by_seller"],
+                                     ["paused_by_seller", "out_of_stock"]):
+            return "paused_by_seller"
+        for reason in ("out_of_stock", "paused_by_seller"):
+            if item.get("sub_status") == [reason]:
+                return reason
+    return None
+
+
+def _writable_up_member(item: dict[str, Any], *, manual=False) -> bool:
+    status = item.get("status")
+    if status == "closed":
+        return not manual
+    shipping = item.get("shipping")
+    if (status not in {"active", "paused"} or not isinstance(shipping, dict)
+            or shipping.get("logistic_type") in {"fulfillment", "self_service_fulfillment"}
+            or item.get("stock_locations") or item.get("bundle")
+            or "bundle" in set(_string_list(item.get("tags")))
+            or {"warehouse_management", "multiwarehouse"} & set(_string_list(item.get("tags")))):
+        return False
+    sub_status = item.get("sub_status")
+    variations = item.get("variations", [])
+    allowed = (_pause_reason(item) == "paused_by_seller" if manual else
+               isinstance(sub_status, list) and all(value == "out_of_stock" for value in sub_status))
+    return (allowed and variations == [] and _valid_quantity(item.get("available_quantity")))
+
+
+def _up_member_facts(item: dict[str, Any]) -> dict[str, Any]:
+    return {key: item.get(key) for key in (
+        "id", "seller_id", "site_id", "user_product_id", "status", "sub_status",
+        "shipping", "tags", "stock_locations", "bundle", "seller_custom_field",
+        "attributes", "available_quantity", "variations",
+    )}
 
 
 class _GatewayFailure(Exception):

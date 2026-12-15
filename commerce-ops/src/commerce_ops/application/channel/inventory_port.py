@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol, runtime_checkable
+from typing import Collection, Protocol, runtime_checkable
 
 from commerce_ops.application.contracts.dto import ensure_aware_datetime, to_iso8601, utc_now
 
@@ -73,6 +73,25 @@ class InventoryAvailabilityPort(Protocol):
 
     def check_available_units(self, internal_sku: str) -> InventoryAvailability:
         """返回当前可分配基础件数（只读查询；供发送前检查）。"""
+
+
+@runtime_checkable
+class ProductSkuEligibilityPort(Protocol):
+    """校验发布计划中的 SKU 仍属于当前活动商品结构的只读 Port。
+
+    该检查只读取商品最新 Revision 与 SKU Registry，不读取库存余额或渠道占用。
+    用于 ``channel_direct`` 计划：此策略跳过本地余额门禁，但不跳过 SKU 身份、
+    商品 Revision 和活动状态校验。任何不确定或身份不符必须抛稳定
+    ``CommerceOpsError``，调用方 fail-closed。
+    """
+
+    def require_product_skus(
+        self,
+        product_key: str,
+        source_revision_id: str,
+        sku_set: Collection[str],
+    ) -> None:
+        """要求所列 SKU 属于商品当前 Revision 中的活动 Variant。"""
 
 
 def base_units_required(publish_quantity: int, units_per_sale: int) -> int:

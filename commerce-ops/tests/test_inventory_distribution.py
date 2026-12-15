@@ -700,6 +700,14 @@ def test_preview_confirm_worker_readback_atomically_confirms_and_is_idempotent(t
     payload = {"reason": "Synthetic allocation", "rows": [
         {"internal_sku": sku, "targets": [{"channel_account_key": "account-1", "quantity": 3}]},
     ]}
+    from commerce_ops.application.contracts.errors import InvalidStateError
+    retired_service = InventoryDistributionService(
+        store=store, source=source, products=product_source, skus=skus, ledger=runtime.inventory_ledger,
+        allocation=allocations, maintenance_gate=gate, clock=clock, allow_new_distributions=False,
+    )
+    with pytest.raises(InvalidStateError) as retired:
+        retired_service.preview(preview_context, PRODUCT, payload)
+    assert retired.value.details["reason"] == "local_inventory_retired"
     adapter.quantities[("account-4", sku)] = 1
     with pytest.raises(ConflictError) as readonly_drift:
         service.preview(_context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-readonly-drift"),
@@ -708,6 +716,12 @@ def test_preview_confirm_worker_readback_atomically_confirms_and_is_idempotent(t
     assert readonly_drift.value.details["channel_account_key"] == "account-4"
     adapter.quantities[("account-4", sku)] = 0
     preview = service.preview(preview_context, PRODUCT, payload)
+    with pytest.raises(InvalidStateError) as retired:
+        retired_service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "retired-confirm"),
+                                PRODUCT, preview["distribution_id"])
+    assert retired.value.details["reason"] == "local_inventory_retired"
+    assert retired_service.get(_context("viewer", {Capability.READ}, "read-old"), PRODUCT,
+                               preview["distribution_id"])["status"] == "PREVIEW"
     # A retry returns the persisted frozen preview despite changed time or remote reads.
     assert service.preview(preview_context, PRODUCT, payload) == preview
     with pytest.raises(PermissionDeniedError):

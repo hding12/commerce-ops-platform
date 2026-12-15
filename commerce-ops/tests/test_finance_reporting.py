@@ -168,3 +168,107 @@ def test_different_billing_period_cannot_be_presented_as_exact_month_profit():
     assert result["totals"]["surplus"] is None
     assert result["status"] == "partial"
     assert detail([snap])["contribution"] is None
+
+
+def test_overview_exposes_selected_document_periods_and_legacy_bill_period_without_changing_totals():
+    current = snapshot()
+    current["payload"]["billing_period"] = {"date_from": "2026-09-30", "date_to": "2026-10-29", "key": "2026-10-01"}
+    current["payload"]["document_periods"] = {
+        "BILL": current["payload"]["billing_period"],
+        "CREDIT_NOTE": {"date_from": "2026-10-02", "date_to": "2026-10-29", "key": "2026-10-01"},
+    }
+    other = snapshot(month="2026-09")
+    other["payload"]["billing_period"] = {"date_from": "2026-08-30", "date_to": "2026-09-29", "key": "2026-09-01"}
+    before = summary([current])
+    result = reporting.overview([current, other], period="2026-10", months=["2026-10"], account_keys=["shop-a"])
+    assert result["billing_periods"] == [
+        {"account_key": "shop-a", "month": "2026-10", "document_type": "BILL", "date_from": "2026-09-30", "date_to": "2026-10-29", "key": "2026-10-01"},
+        {"account_key": "shop-a", "month": "2026-10", "document_type": "CREDIT_NOTE", "date_from": "2026-10-02", "date_to": "2026-10-29", "key": "2026-10-01"},
+    ]
+    assert result["totals"] == before["totals"]
+    legacy = snapshot()
+    legacy["payload"]["billing_period"] = current["payload"]["billing_period"]
+    legacy_result = summary([legacy])
+    assert len(legacy_result["billing_periods"]) == 1
+    assert legacy_result["billing_periods"][0]["document_type"] == "BILL"
+
+
+def test_cash_summary_is_separate_and_cost_is_not_multiplied_again():
+    rows=[snapshot()]
+    rows[0]['payload']['cash']={'complete':True,'as_of':'2026-12-07T02:59:59Z','orders':{'order-1':[
+        {'DATE':'2026-11-01T10:00:00-04:00','SOURCE_ID':'p1','RECORD_TYPE':'release','DESCRIPTION':'payment','NET_CREDIT_AMOUNT':'9000','NET_DEBIT_AMOUNT':'0','MP_FEE_AMOUNT':'-1000','SHIPPING_FEE_AMOUNT':'0'}]},'unassigned_movements':0,'ambiguous_movements':0}
+    cash=summary(rows)['cash']
+    assert cash['net']=='9000' and cash['goods_cost']=='2400' and cash['contribution']=='6600'
+    assert detail(rows)['cash']['movements'][0]['commission']=='-1000'
+    assert detail(rows)['contribution']=='6600'
+    assert reporting.orders(rows,months=['2026-10'],account_keys=['shop-a'])['items'][0]['contribution']=='6600'
+    rows[0]['payload']['cash']['complete']=False
+    assert detail(rows)['contribution'] is None
+    rows[0]['payload']['cash']['complete']=True
+    rows[0]['payload']['cost_facts']=[]
+    assert summary(rows)['cash']['contribution'] is None
+
+
+def cash_snapshot(orders, costs, amounts):
+    row = snapshot(orders=orders, costs=costs, fees=[])
+    row['payload']['cash'] = {'complete': True, 'as_of': '2026-11-01T00:00:00Z',
+        'orders': {oid: [{'DATE': '2026-10-20T00:00:00Z', 'SOURCE_ID': oid,
+            'RECORD_TYPE': 'release', 'DESCRIPTION': 'payment', 'NET_CREDIT_AMOUNT': value,
+            'NET_DEBIT_AMOUNT': '0', 'MP_FEE_AMOUNT': '0', 'SHIPPING_FEE_AMOUNT': '0'}]
+            for oid, value in amounts.items()}, 'unassigned_movements': 0, 'ambiguous_movements': 0}
+    return row
+
+
+def test_cash_partial_contribution_uses_only_the_same_confirmed_orders():
+    row = cash_snapshot([order(), order('order-2')], [cost()], {'order-1':'9000', 'order-2':'6000'})
+    cash = summary([row])['cash']
+    assert cash['goods_cost'] is None and cash['contribution'] is None
+    assert cash['known_goods_cost'] == '2400'
+    assert cash['known_contribution'] == '6600'  # Not 15000 - 2400.
+    assert cash['contribution_orders'] == 1
+    assert cash['cost_coverage'] == {'total':2, 'known':1, 'unlinked':1, 'missing':0, 'return_pending':0}
+    assert cash['operating_surplus'] is None
+    assert cash['operating_surplus_blockers'] == ['cost_incomplete', 'common_expenses_unreconciled']
+
+
+def test_refund_preserves_original_cost_separately_from_unconfirmed_recovery():
+    row = cash_snapshot([order(refund='10000', status='cancelled')], [cost()], {'order-1':'0'})
+    one = detail([row]); item = one['items'][0]; cash = summary([row])['cash']
+    assert item['original_cost_amount'] == '2400'
+    assert item['recovery_amount'] is None and item['cost_amount'] is None
+    assert item['cost_state'] == 'return_pending'
+    assert one['cost_breakdown']['original_cost'] == '2400'
+    assert one['cost_breakdown']['recovery_pending'] is True
+    assert one['contribution'] is None
+    assert cash['known_original_goods_cost'] == '2400'
+    assert cash['return_original_goods_cost'] == '2400'
+    assert cash['known_goods_cost'] == '0' and cash['contribution_orders'] == 0
+    assert cash['cost_coverage']['return_pending'] == 1
+    assert next(e for e in one['evidence'] if e['label']=='成交时商品成本')['amount'] == '2400'
+
+
+def test_partially_known_order_keeps_cost_lines_but_cannot_contribute_partial_profit():
+    row = cash_snapshot([order(items=[{'item_id':'item-1','quantity':2,'title':'known'},
+        {'item_id':'item-2','quantity':1,'title':'missing'}])], [cost()], {'order-1':'9000'})
+    cash = summary([row])['cash']
+    assert cash['known_goods_cost'] == '2400'
+    assert cash['contribution_orders'] == 0 and cash['known_contribution'] == '0'
+    assert cash['contribution'] is None and cash['goods_cost'] is None
+
+
+def test_unverified_cash_is_never_added_to_confirmed_contribution():
+    row = cash_snapshot([order()], [cost()], {'order-1':'9000'})
+    row['payload']['cash']['complete'] = False
+    cash = summary([row])['cash']
+    assert cash['known_contribution'] == '0' and cash['contribution_orders'] == 0
+    assert 'cash_incomplete' in cash['operating_surplus_blockers']
+
+
+def test_cash_basis_does_not_reuse_mismatched_billing_surplus_or_treat_unassigned_as_expenses():
+    row = cash_snapshot([order()], [cost()], {'order-1':'9000'})
+    row['payload']['source_issues']=[{'code':'billing_period_mismatch','count':1}]
+    row['payload']['cash']['unassigned_movements']=800
+    cash=summary([row])['cash']
+    assert cash['contribution'] == '6600'
+    assert cash['operating_surplus'] is None
+    assert cash['operating_surplus_blockers'] == ['common_expenses_unreconciled']

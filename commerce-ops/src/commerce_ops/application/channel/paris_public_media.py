@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from dataclasses import replace
 import re
 from commerce_ops.application.audit import AuditEvent, AuditResult
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
@@ -51,14 +52,15 @@ def _require_admin(ctx):
 
 
 class ParisPublicMediaService:
-    def __init__(self, *, query, media, live_queries, references, probe, write_gate, clock=utc_now):
+    def __init__(self, *, query, media, live_queries, references, probe, write_gate, clock=utc_now, public_references=None):
         self.query, self.media, self.live = query, media, live_queries
         self.references, self.probe, self.gate, self.clock = references, probe, write_gate, clock
+        self.public_references = public_references or references
 
     def preview(self, ctx, *, target_plan_id, source_plan_id):
         return self._preview(ctx, target_plan_id=target_plan_id, source_plan_id=source_plan_id)
 
-    def _preview(self, ctx, *, target_plan_id, source_plan_id, repair=False):
+    def _preview(self, ctx, *, target_plan_id, source_plan_id, repair=False, repair_sku=None):
         _require_admin(ctx)
         target = self.query.get_plan(ctx, target_plan_id)
         source = self.query.get_plan(ctx, source_plan_id)
@@ -73,6 +75,8 @@ class ParisPublicMediaService:
                 or target_account.channel != target.channel or source_account.channel != source.channel):
             raise InvalidStateError('both channel accounts must be enabled')
         selected, target_records = self.media.reference_inputs(target)
+        if repair and repair_sku:
+            selected = replace(selected, assets=tuple(a for a in selected.assets if a.internal_sku == repair_sku))
         if not selected.assets or len({a.sha256 for a in selected.assets}) > 30:
             raise InvalidStateError('the public reference set is empty or exceeds the bounded limit')
         source_selection, source_records = self.media.reference_inputs(source)

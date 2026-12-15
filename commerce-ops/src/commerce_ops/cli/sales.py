@@ -78,6 +78,7 @@ def dispatch(args, *, service=None, authorization=None, data_paths=None,
         from commerce_ops.infrastructure.caddy import SystemOperatorAuthorization
         authorization = SystemOperatorAuthorization()
     authorization.require_system_operator()
+    feedback_workbench = None
     if service is None:
         from .bootstrap import open_runtime, resolve_config
         from .sales_composition import build_sales_service, build_sales_history_service, build_sales_inventory_service
@@ -89,6 +90,8 @@ def dispatch(args, *, service=None, authorization=None, data_paths=None,
         if args.sales_action == "sync":
             from .paris_sales_composition import build_paris_sales_sync
             paris_service = build_paris_sales_sync(runtime, service)
+            from .paris_sales_composition import build_sales_workbench
+            feedback_workbench = build_sales_workbench(runtime, service)
             paris_account_keys = [a.channel_account_key for a in runtime.channel_store.list_accounts()
                                   if a.channel.value == "paris" and a.status.value == "enabled"]
             if getattr(args, "include_history", False):
@@ -185,7 +188,15 @@ def dispatch(args, *, service=None, authorization=None, data_paths=None,
                 results.append({"account_key": key, "channel": "paris", "status": result.get("status", "unknown")})
             except Exception:
                 results.append({"account_key": key, "channel": "paris", "status": "failed", "reason": "sync_failed"})
-    print(json.dumps({"accounts": results}, ensure_ascii=False))
+        output = {"accounts":results}
+        if feedback_workbench is not None:
+            from commerce_ops.application.sales.feedback import sync_feedback
+            selected = [k for k in paris_keys if not args.account_key or args.account_key==k]
+            try:
+                output["feedback"] = sync_feedback(ctx,feedback_workbench,keys,selected)
+            except Exception:
+                output["feedback"] = {"status":"failed"}
+    print(json.dumps(output, ensure_ascii=False))
     return 1 if any(row["status"] == "failed" for row in results) else 0
 
 

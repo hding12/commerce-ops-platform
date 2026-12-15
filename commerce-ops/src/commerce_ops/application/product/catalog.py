@@ -637,8 +637,9 @@ class ProductCatalogQueryService:
     - ``catalog``：``ProductCatalogRepository``（``list_active_revisions``）。
     - ``products``：``ProductRevisionReader``（严格 Product Revision 解码）。
 
-    每次查询独立完成「活动 Revision 元数据 → 严格 Product 解码 → 身份核验 →
-    结构投影」链路，不缓存、不共享状态、不做一致性写入。全部失败走稳定
+    商品列表与详情每次独立完成「活动 Revision 元数据 → 严格 Product 解码 →
+    身份核验 → 结构投影」链路；分类查询先读身份，只有需要建议的商品解码正文。
+    不缓存、不共享状态、不做一致性写入。全部失败走稳定
     ``CommerceOpsError``。
     """
 
@@ -691,17 +692,35 @@ class ProductCatalogQueryService:
 
     def list_classification_products(self, context: object) -> tuple[CatalogClassificationProduct, ...]:
         """分类列表需要的最小投影；仍严格读取并核验每个活动 Revision。"""
+        revisions = self.list_classification_identities(context)
+        return tuple(self.get_classification_product(raw, context) for raw in revisions)
+
+    def list_classification_identities(self, context: object) -> tuple[RevisionMetadata, ...]:
+        """只返回已校验的活动 Revision 身份，供分类先查人工分类。"""
         self._require_read(context)
         revisions = self._call(self._catalog.list_active_revisions, field="catalog")
         if not isinstance(revisions, Sequence) or isinstance(revisions, (str, bytes)):
             raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE)
-        result = []
+        result: list[RevisionMetadata] = []
+        seen: set[str] = set()
         for raw in revisions:
             if not isinstance(raw, RevisionMetadata):
                 raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE)
-            product = self._decode_product(raw)
-            result.append(CatalogClassificationProduct(raw.product_key, product.name.value, product.product_type_key))
+            if not isinstance(raw.product_key, str) or not raw.product_key or not isinstance(raw.revision_id, str) or not raw.revision_id:
+                raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE)
+            if raw.product_key in seen:
+                raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE)
+            seen.add(raw.product_key)
+            result.append(raw)
         return tuple(result)
+
+    def get_classification_product(self, metadata: object, context: object) -> CatalogClassificationProduct:
+        """严格读取指定活动身份的建议字段，不缓存也不重新选 Revision。"""
+        self._require_read(context)
+        if not isinstance(metadata, RevisionMetadata):
+            raise _state("metadata", _REASON_METADATA_INVALID, _MSG_METADATA_TYPE)
+        product = self._decode_product(metadata)
+        return CatalogClassificationProduct(metadata.product_key, product.name.value, product.product_type_key)
 
     def get_product(self, product_key: object, context: object) -> CatalogProductDetail:
         """单个商品活动 Revision 的落地页投影。

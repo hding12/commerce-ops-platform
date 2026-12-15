@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>系统维护中 · Commerce Ops</title>
+<style>
+body{margin:0;display:grid;min-height:100svh;place-items:center;background:#f6f8f8;color:#142d35;font:16px/1.65 "PingFang SC","Microsoft YaHei",sans-serif}
+main{width:min(85vw,440px)}strong{display:flex;gap:10px;align-items:center;letter-spacing:.04em}
+svg{color:#007467}h1{font-size:clamp(30px,6vw,40px);margin:2rem 0 .5rem}
+p{color:#486068;margin:0}section{margin:2rem 0;padding:1rem 0;border-block:1px solid #cddadb;display:flex;justify-content:space-between;align-items:center}
+time{font:600 clamp(28px,7vw,40px) "SFMono-Regular",Consolas,monospace;color:#00695c}
+button{background:#113d42;color:white;font:inherit;padding:10px 22px;border:0;border-radius:8px;cursor:pointer}button:focus-visible{outline:3px solid #027866;outline-offset:4px}
+</style>
+<main>
+<strong><svg width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M13 2 24 8v11l-11 5-11-5V8zM2 8l11 6 11-6M13 14v10M8 5l11 6"/></svg>Commerce Ops</strong>
+<h1>系统维护中</h1>
+<p id="notice" role="status">服务恢复后，将自动返回当前页面。</p>
+<section>已维护<time role="timer">--:--</time></section>
+<button onclick="location.reload()">刷新页面</button>
+</main>
+<script>
+const clock=document.querySelector('time'), notice=document.querySelector('#notice')
+let since
+function tick(){
+  if(since===undefined)return
+  const s=Math.max(0,Math.floor((performance.now()-since)/1000))
+  clock.textContent=[...(s>=3600?[Math.floor(s/3600)]:[]),Math.floor(s/60)%60,s%60].map(n=>String(n).padStart(2,'0')).join(':')
+}
+async function check(){
+  const abort=new AbortController(), timeout=setTimeout(()=>abort.abort(),4000)
+  try{
+    const r=await fetch('/_ops/maintenance',{cache:'no-store',signal:abort.signal})
+    if(r.status===204){location.reload();return}
+    if(!r.ok)throw Error()
+    const {start}=await r.json(), now=Date.parse(r.headers.get('Date'))
+    if(!Number.isSafeInteger(start)||!Number.isFinite(now))throw Error()
+    since=performance.now()-Math.max(0,now-start*1000)
+    tick()
+    notice.textContent='服务恢复后，将自动返回当前页面。'
+  }catch{notice.textContent='暂时无法连接，正在自动重试。'}
+  finally{clearTimeout(timeout)}
+  setTimeout(check,5000)
+}
+setInterval(tick,1000)
+check()
+</script>
+</html>

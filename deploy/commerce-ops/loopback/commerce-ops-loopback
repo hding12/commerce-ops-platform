@@ -1,0 +1,14 @@
+#!/bin/sh
+# Preserve the original site address and Host matching. Only restrict the listener.
+set -eu
+umask 077
+tmp=$(mktemp "$2.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+awk '
+/^:8080 \{$/ { count++; print; print "\tbind 127.0.0.1"; next }
+/^[^#[:space:]].*:8080/ { exit 1 }
+{ print }
+END { if (count != 1) exit 1 }
+' "$1" > "$tmp"
+/usr/bin/caddy validate --adapter caddyfile --config "$tmp" >/dev/null
+mv -f "$tmp" "$2"

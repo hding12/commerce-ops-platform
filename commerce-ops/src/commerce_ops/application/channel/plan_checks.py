@@ -106,12 +106,14 @@ from .errors import ChannelFailureKind
 from .inventory_port import (
     InventoryAvailability,
     InventoryAvailabilityPort,
+    ProductSkuEligibilityPort,
     availability_has_enough,
 )
 from .plans import (
     MODEL_MODE_ATTRIBUTE_ID,
     ListingPlan,
     ListingPlanStatus,
+    InventoryPolicy,
     PlanCheck,
     PlanMember,
     PlanValidation,
@@ -496,6 +498,7 @@ class ChannelPlanChecksService:
         "_prices",
         "_heroes",
         "_inventory",
+        "_sku_eligibility",
         "_resolver",
         "_clock",
     )
@@ -507,6 +510,7 @@ class ChannelPlanChecksService:
         prices: CurrentPricePort,
         heroes: HeroSelectionPort,
         inventory: InventoryAvailabilityPort,
+        sku_eligibility: ProductSkuEligibilityPort | None = None,
         resolver: ChannelAdapterResolver,
         clock: Clock | None = None,
     ) -> None:
@@ -514,6 +518,8 @@ class ChannelPlanChecksService:
         _require_dependency(prices, CurrentPricePort, "prices")
         _require_dependency(heroes, HeroSelectionPort, "heroes")
         _require_dependency(inventory, InventoryAvailabilityPort, "inventory")
+        if sku_eligibility is not None:
+            _require_dependency(sku_eligibility, ProductSkuEligibilityPort, "sku_eligibility")
         _require_dependency(resolver, ChannelAdapterResolver, "resolver")
         if clock is not None:
             _require_dependency(clock, Clock, "clock")
@@ -521,6 +527,7 @@ class ChannelPlanChecksService:
         self._prices = prices
         self._heroes = heroes
         self._inventory = inventory
+        self._sku_eligibility = sku_eligibility
         self._resolver = resolver
         self._clock = clock if clock is not None else _SystemClock()
 
@@ -549,6 +556,8 @@ class ChannelPlanChecksService:
         # 单一时钟读取：四行 checked_at 共用同一时间戳（确定性）。
         checked_at = self._clock.now()
         account = self._resolve_account(plan)
+        if plan.inventory_policy is InventoryPolicy.CHANNEL_DIRECT:
+            self._require_product_skus(plan)
         adapter = self._resolve_adapter(plan)
         # 对匹配 Adapter 恰调用一次 preflight：本地类目/账号/属性等实时校验只此一次。
         preflight = self._run_adapter_preflight(account, adapter, plan)
@@ -559,6 +568,24 @@ class ChannelPlanChecksService:
                 self._check_hero_selected(plan, checked_at),
                 self._build_final_preflight_row(plan, preflight, checked_at),
             )
+        )
+
+    def _require_product_skus(self, plan: ListingPlan) -> None:
+        """为 direct 计划校验当前商品 Revision、活动 Variant 与 Registry 归属。"""
+        checker = self._sku_eligibility
+        if checker is None:
+            raise _drift("sku_eligibility")
+        sku_set = frozenset(
+            internal_sku
+            for member in plan.members
+            for internal_sku in member.required_inventory()
+        )
+        if not sku_set:
+            raise _drift("sku_eligibility")
+        checker.require_product_skus(
+            plan.product_key,
+            plan.source_revision_id,
+            sku_set,
         )
 
     # ------------------------------------------------------------ 依赖解析
@@ -823,20 +850,21 @@ class ChannelPlanChecksService:
         合并进同一 message（可含「库存不足」安全文本与 internal_sku）。
         """
         short: list[str] = []
-        for member in plan.members:
-            requirements = (
-                member.required_inventory()
-                if member.packaging_kind == "fixed_bundle"
-                else {member.internal_sku: member.required_base_units}
-            )
-            for internal_sku, required_units in requirements.items():
-                availability = self._inventory.check_available_units(internal_sku)
-                if not isinstance(availability, InventoryAvailability):
-                    raise _drift("inventory")
-                if availability.internal_sku != internal_sku:
-                    raise _drift("inventory")  # 返回身份与请求 SKU 漂移
-                if not availability_has_enough(availability, required_units):
-                    short.append(internal_sku)
+        if plan.inventory_policy is InventoryPolicy.LEGACY_LOCAL:
+            for member in plan.members:
+                requirements = (
+                    member.required_inventory()
+                    if member.packaging_kind == "fixed_bundle"
+                    else {member.internal_sku: member.required_base_units}
+                )
+                for internal_sku, required_units in requirements.items():
+                    availability = self._inventory.check_available_units(internal_sku)
+                    if not isinstance(availability, InventoryAvailability):
+                        raise _drift("inventory")
+                    if availability.internal_sku != internal_sku:
+                        raise _drift("inventory")  # 返回身份与请求 SKU 漂移
+                    if not availability_has_enough(availability, required_units):
+                        short.append(internal_sku)
         channel_message: str | None = None
         if preflight is None:
             channel_message = _MSG_PREFLIGHT_UNAVAILABLE

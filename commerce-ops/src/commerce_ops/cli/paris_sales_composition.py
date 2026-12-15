@@ -10,8 +10,10 @@ def build_sales_workbench(runtime, sales_service):
     from .channel_composition import _default_credential_resolver
     credentials = ParisSalesCredentials(_default_credential_resolver(runtime))
     reader = ParisSalesReader(credentials, credentials.seller_for, ParisSalesTransport())
+    from commerce_ops.infrastructure.sqlite.feedback import FeedbackStore
     return SalesWorkbenchService(accounts=runtime.channel_store, sales_service=sales_service,
-                                 repository=SQLiteSalesWorkbenchRepository(runtime.database), paris_label_reader=reader)
+                                 repository=SQLiteSalesWorkbenchRepository(runtime.database), paris_label_reader=reader,
+                                 feedback=FeedbackStore(runtime.database))
 
 
 def build_paris_sales_sync(runtime, sales_service, *, credential_resolver=None, transport=None):

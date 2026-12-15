@@ -158,6 +158,13 @@ class ProductReferenceReader(Protocol):
 
 
 @runtime_checkable
+class ProductManagementReferenceQuery(Protocol):
+    """Narrow read port for product scoped channel history references."""
+
+    def list_product_references(self, product_key: str) -> object: ...
+
+
+@runtime_checkable
 class ProductAllocationReader(Protocol):
     def get_allocations(self, internal_sku: str) -> object: ...
 
@@ -350,6 +357,7 @@ class ProductManagementService:
         media_evidence_factory: ProductMediaEvidenceFactory,
         binding_archive_proof: Callable[[str], dict[str, object] | None] | None = None,
         binding_target: Callable[[str], str] | None = None,
+        product_reference_query: ProductManagementReferenceQuery | None = None,
     ) -> None:
         if not isinstance(product_reader, ProductManagementReader):
             raise _invalid("product_reader", "dependency_invalid", "product reader is invalid")
@@ -361,6 +369,8 @@ class ProductManagementService:
             raise _invalid("executor_factory", "dependency_invalid", "executor factory is invalid")
         if type(product_types) is not ProductTypeRegistry:
             raise _invalid("product_types", "dependency_invalid", "product type registry is invalid")
+        if product_reference_query is not None and not isinstance(product_reference_query, ProductManagementReferenceQuery):
+            raise _invalid("product_reference_query", "dependency_invalid", "product reference query is invalid")
         self._reader = product_reader
         self._metadata = revision_metadata
         self._snapshots = snapshot_repository
@@ -373,6 +383,7 @@ class ProductManagementService:
         self._media_evidence = media_evidence_factory
         self._binding_target = binding_target
         self._binding_archive_proof = binding_archive_proof
+        self._product_reference_query = product_reference_query
 
     @staticmethod
     def _require_read(context: ExecutionContext) -> None:
@@ -415,34 +426,50 @@ class ProductManagementService:
                     raise InvalidStateError("binding archive proof is incomplete", details={"reason": "binding_archive_proof_invalid"})
             covered_plans = set(proof["covered_plan_ids"])
             covered_listings = set(proof["covered_listing_keys"])
-        accounts = self._references.list_accounts()
-        from collections.abc import Sequence
+        from collections.abc import Mapping, Sequence
 
-        if isinstance(accounts, (str, bytes)) or not isinstance(accounts, Sequence):
-            raise InvalidStateError("channel references are unavailable", details={"reason": "reference_store_invalid"})
-        for account in accounts:
-            account_key = getattr(account, "channel_account_key", None)
-            if not isinstance(account_key, str):
+        if self._product_reference_query is not None:
+            references = self._product_reference_query.list_product_references(product.product_key)
+            if not isinstance(references, Mapping) or set(references) != {"plans", "listings"}:
                 raise InvalidStateError("channel references are unavailable", details={"reason": "reference_store_invalid"})
-            plans = self._references.list_plans_for_account(account_key)
-            listings = self._references.list_listings_for_account(account_key)
-            if (
-                isinstance(plans, (str, bytes))
-                or not isinstance(plans, Sequence)
-                or isinstance(listings, (str, bytes))
-                or not isinstance(listings, Sequence)
+            for kind, id_field, covered, blocker_code in (
+                ("plans", "plan_id", covered_plans, "channel_plan_exists"),
+                ("listings", "listing_key", covered_listings, "channel_listing_exists"),
             ):
+                rows = references[kind]
+                if isinstance(rows, (str, bytes)) or not isinstance(rows, Sequence):
+                    raise InvalidStateError("channel references are unavailable", details={"reason": "reference_store_invalid"})
+                seen_ids: set[tuple[str, str]] = set()
+                for row in rows:
+                    if (not isinstance(row, Mapping) or row.get("product_key") != product.product_key
+                            or not isinstance(row.get("channel_account_key"), str) or not row["channel_account_key"]
+                            or not isinstance(row.get(id_field), str) or not row[id_field]
+                            or (row["channel_account_key"], row[id_field]) in seen_ids):
+                        raise InvalidStateError("channel references are unavailable", details={"reason": "reference_store_invalid"})
+                    seen_ids.add((row["channel_account_key"], row[id_field]))
+                    if row[id_field] not in covered:
+                        blockers.append({"code": blocker_code, "message": "暂不支持移除有关联渠道历史的商品"})
+                        break
+        else:
+            # Compatibility fallback for older/test reference readers.
+            accounts = self._references.list_accounts()
+            if isinstance(accounts, (str, bytes)) or not isinstance(accounts, Sequence):
                 raise InvalidStateError("channel references are unavailable", details={"reason": "reference_store_invalid"})
-            for plan in plans:
-                if (getattr(plan, "product_key", None) == product.product_key
-                        and getattr(plan, "plan_id", None) not in covered_plans):
+            for account in accounts:
+                account_key = getattr(account, "channel_account_key", None)
+                if not isinstance(account_key, str):
+                    raise InvalidStateError("channel references are unavailable", details={"reason": "reference_store_invalid"})
+                plans = self._references.list_plans_for_account(account_key)
+                listings = self._references.list_listings_for_account(account_key)
+                if (isinstance(plans, (str, bytes)) or not isinstance(plans, Sequence)
+                        or isinstance(listings, (str, bytes)) or not isinstance(listings, Sequence)):
+                    raise InvalidStateError("channel references are unavailable", details={"reason": "reference_store_invalid"})
+                if any(getattr(plan, "product_key", None) == product.product_key
+                       and getattr(plan, "plan_id", None) not in covered_plans for plan in plans):
                     blockers.append({"code": "channel_plan_exists", "message": "暂不支持移除有关联渠道历史的商品"})
-                    break
-            for listing in listings:
-                if (getattr(listing, "product_key", None) == product.product_key
-                        and getattr(listing, "listing_key", None) not in covered_listings):
+                if any(getattr(listing, "product_key", None) == product.product_key
+                       and getattr(listing, "listing_key", None) not in covered_listings for listing in listings):
                     blockers.append({"code": "channel_listing_exists", "message": "暂不支持移除有关联渠道历史的商品"})
-                    break
         association_reader = getattr(self._references, "list_external_listing_associations_for_product", None)
         if callable(association_reader):
             associations = association_reader(product.product_key)

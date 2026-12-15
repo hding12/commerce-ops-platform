@@ -1002,7 +1002,7 @@ class AllocationCommandService:
     （``InvalidStateError``）。
     """
 
-    __slots__ = ("_store", "_reconciliations", "_skus", "_ledger", "_maintenance_gate")
+    __slots__ = ("_store", "_reconciliations", "_skus", "_ledger", "_maintenance_gate", "_allow_new_allocations")
 
     def __init__(
         self,
@@ -1012,12 +1012,16 @@ class AllocationCommandService:
         skus: SkuRegistryPort,
         ledger: InventoryLedgerRepository,
         maintenance_gate: InventoryWriteGate,
+        allow_new_allocations: bool = True,
     ) -> None:
         _require_dependency(store, ReallocationStore, "store")
         _require_dependency(reconciliations, ReconciliationRepository, "reconciliations")
         _require_dependency(skus, SkuRegistryPort, "sku_registry")
         _require_dependency(ledger, InventoryLedgerRepository, "ledger")
         _require_dependency(maintenance_gate, InventoryWriteGate, "maintenance_gate")
+        if not isinstance(allow_new_allocations, bool):
+            raise TypeError("allow_new_allocations must be boolean")
+        self._allow_new_allocations = allow_new_allocations
         self._store = store
         self._reconciliations = reconciliations
         self._skus = skus
@@ -1047,6 +1051,9 @@ class AllocationCommandService:
         context = self._require_command_context(context)
         self._require_capability(context)
         self._maintenance_gate.require_write_allowed(context, ALLOCATION_WRITE_OPERATION)
+        if not self._allow_new_allocations:
+            raise InvalidStateError("Local stock allocation is retired; use channel stock",
+                                    details={"reason": "local_inventory_retired"})
         self._require_operation_identity(context, request.actor_id, request.idempotency_key)
         key = clean_product_key(product_key)
         require_registered_sku(self._skus, key, request.internal_sku)

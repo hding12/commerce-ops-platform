@@ -1362,14 +1362,20 @@ class ChannelQueryService:
         self._require_read(context)
         return _checked_tuple(self._store.list_accounts(), ChannelAccount, "account")
 
+    def catalog_publication_summary(self, context: object) -> dict[str, object]:
+        self._require_read(context)
+        reader=getattr(self._store,"catalog_publication_summary_rows",None)
+        if not callable(reader):
+            raise InvalidStateError("catalog publication summary is unavailable", details={"reason":"store_invalid"})
+        from .catalog_publications import summarize_publications
+        return summarize_publications(reader())
+
     def list_listings_for_product(
         self, context: object, product_key: object
     ) -> tuple[ChannelListing, ...]:
         """按商品聚合全部本地 Listing（只读，不触发渠道查询）。
 
-        该窄面故意复用 ``list_accounts`` 与现有账号级 Listing Port，避免新增
-        Repository/schema；账号遍历顺序与存储顺序保持一致，结果再按 Listing
-        的既有 ``created_at``/``listing_key`` 顺序稳定排序。
+        按当前商品与绑定来源筛选，仍校验原始刊登和成员身份。
         """
         self._require_read(context)
         product = clean_identity_token(product_key, field="product_key")
@@ -1390,11 +1396,14 @@ class ChannelQueryService:
         accounts = _checked_tuple(self._store.list_accounts(), ChannelAccount, "account")
         rows: list[ChannelListing] = []
         for account in accounts:
-            account_rows = _checked_tuple(
-                self._store.list_listings_for_account(account.channel_account_key),
-                ChannelListing,
-                "listing",
-            )
+            key = account.channel_account_key
+            if callable(getattr(self._store, "list_listings_for_account_product", None)):
+                sources = {canonical}
+                sources.update(b["origin_product_key"] for b in binding_rows if b["channel_account_key"] == key)
+                account_rows = tuple(row for source in sorted(sources)
+                                     for row in self.list_listings_for_account_product(context, key, source))
+            else:
+                account_rows = _checked_tuple(self._store.list_listings_for_account(key), ChannelListing, "listing")
             for row in account_rows:
                 if row.channel_account_key != account.channel_account_key:
                     raise _state("store", _REASON_STORE_INVALID,
@@ -1708,6 +1717,18 @@ class ChannelQueryService:
             ChannelListing,
             "listing",
         )
+
+    def list_listings_for_account_product(self, context: object, channel_account_key: object,
+                                          product_key: object) -> tuple[ChannelListing, ...]:
+        self._require_read(context)
+        account = clean_identity_token(channel_account_key, field="channel_account_key")
+        product = clean_identity_token(product_key, field="product_key")
+        reader = getattr(self._store, "list_listings_for_account_product", None)
+        rows = (_checked_tuple(reader(account, product), ChannelListing, "listing") if callable(reader)
+                else tuple(r for r in self.list_listings_for_account(context, account) if r.product_key == product))
+        if any(r.channel_account_key != account or r.product_key != product for r in rows):
+            raise _state("store", _REASON_STORE_INVALID, "the store returned an out-of-scope listing")
+        return rows
 
     def list_submissions_for_account(
         self, context: object, channel_account_key: object
@@ -2838,7 +2859,7 @@ class ChannelCommandService:
         if plan.channel.value != "paris" or not isinstance(confirmation, Mapping):
             raise InvalidArgumentError("recovery confirmation is required",
                                        details={"field": "recovery_confirmation", "reason": "required"})
-        from .paris_publish_recovery import _fingerprint
+        from .paris_publish_recovery import _fingerprint, _source_binding_matches
         source = self._store.get_plan(str(metadata.get("source_plan_id", "")))
         if not isinstance(source, ListingPlan):
             raise ConflictError("the source plan is no longer available",
@@ -2847,7 +2868,8 @@ class ChannelCommandService:
         source_listings = tuple(self._store.list_listings_for_plan(source.plan_id))
         source_ids = tuple(metadata.get("source_submission_ids", ()))
         actual = _fingerprint(source, source_rows, source_listings, source_ids)
-        if (actual != metadata.get("source_fingerprint")
+        if (not _source_binding_matches(source, source_rows, source_listings, source_ids,
+                                        str(metadata.get("source_fingerprint")), context=context)
                 or confirmation.get("expected_source_fingerprint") != actual):
             raise ConflictError("the source publish changed after recovery preview",
                                 details={"field": "source_fingerprint", "reason": "source_changed_since_preview"})
@@ -3273,6 +3295,7 @@ class ChannelCommandService:
                 "source_plan_id": recovery_metadata["source_plan_id"],
                 "source_submission_ids": list(recovery_metadata["source_submission_ids"]),
                 "source_fingerprint": recovery_metadata["source_fingerprint"],
+                "confirmed_source_fingerprint": attestation.get("expected_source_fingerprint"),
                 "unknown_submission_ids": list(unknown_ids),
                 "manual_not_found_attested": bool(attestation.get("manual_not_found")),
                 "duplicate_publish_risk_acknowledged": bool(attestation.get("duplicate_risk_acknowledged")),

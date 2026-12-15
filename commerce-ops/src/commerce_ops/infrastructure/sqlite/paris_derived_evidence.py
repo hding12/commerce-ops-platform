@@ -42,7 +42,7 @@ def validate_derived_media_claim(conn, envelope, source, listing):
         raise InvalidStateError("paris_derived_media_payload_invalid")
     rows = envelope.get("rows")
     if (not isinstance(rows, list) or not 2 <= len(rows) <= 10
-            or envelope.get("profile") not in ("paris-outpaint-v1", "paris-background-v1")
+            or envelope.get("profile") not in ("paris-outpaint-v1", "paris-outpaint-v2", "paris-background-v1", "paris-background-v2")
             or not isinstance(envelope.get("expected_remote_fingerprint"), str)
             or not _SHA.fullmatch(envelope["expected_remote_fingerprint"])):
         raise InvalidStateError("paris_derived_media_rows_invalid")
@@ -54,8 +54,11 @@ def validate_derived_media_claim(conn, envelope, source, listing):
             or envelope.get("product_key") != plan.product_key
             or envelope.get("source_hero_version_id") not in plan.hero_version_refs):
         _conflict("paris_derived_media_source_binding_changed")
-    if len(listing.members) != 1 or len(plan.members) != 1:
+    if len(listing.members) != 1:
         _conflict("paris_derived_media_requires_single_sku")
+    plan_members = [m for m in plan.members if m.internal_sku == listing.members[0].internal_sku]
+    if len(plan_members) != 1:
+        _conflict("paris_derived_media_sku_binding_changed")
     sid, origin = envelope.get("submission_id"), envelope.get("delivery_origin")
     if not isinstance(sid, str) or not re.fullmatch(r"dmr-[0-9a-f]{24}", sid) or not isinstance(origin, str):
         _conflict("paris_derived_media_delivery_invalid")
@@ -80,10 +83,14 @@ def validate_derived_media_claim(conn, envelope, source, listing):
     source_hero = envelope.get("source_hero_version_id")
     hero_id = envelope.get("hero_version_id")
     hero_rows = conn.execute(
-        "SELECT hv.hero_version_id,hv.product_key,hv.status,hvb.variant_id,hvb.media_sha256"
-        " FROM hero_versions hv JOIN hero_version_bindings hvb USING(hero_version_id)"
-        " WHERE hv.hero_version_id IN (?,?) ORDER BY hv.hero_version_id,hvb.variant_id",
-        (source_hero, hero_id),
+        "SELECT hv.hero_version_id,hv.product_key,hv.status,'variant' AS binding_kind,"
+        "hvb.variant_id,NULL AS media_group_id,hvb.media_sha256 FROM hero_versions hv "
+        "JOIN hero_version_bindings hvb USING(hero_version_id) WHERE hv.hero_version_id IN (?,?) "
+        "UNION ALL SELECT hv.hero_version_id,hv.product_key,hv.status,'group' AS binding_kind,"
+        "NULL AS variant_id,hcb.media_group_id,hcb.media_sha256 FROM hero_versions hv "
+        "JOIN hero_color_media_bindings hcb USING(hero_version_id) WHERE hv.hero_version_id IN (?,?) "
+        "ORDER BY hero_version_id,binding_kind,variant_id,media_group_id",
+        (source_hero, hero_id, source_hero, hero_id),
     ).fetchall()
     heroes = {}
     for r in hero_rows:
@@ -94,8 +101,10 @@ def validate_derived_media_claim(conn, envelope, source, listing):
             or any(r["status"] not in ("ready", "archived") for r in heroes[source_hero])
             or any(r["status"] != "ready" for r in heroes[hero_id])):
         _conflict("paris_derived_media_hero_binding_changed")
-    source_bindings = {r["variant_id"]: r["media_sha256"] for r in heroes[source_hero]}
-    derived_bindings = {r["variant_id"]: r["media_sha256"] for r in heroes[hero_id]}
+    source_bindings = {r["variant_id"]: r["media_sha256"] for r in heroes[source_hero] if r['binding_kind']=='variant'}
+    derived_bindings = {r["variant_id"]: r["media_sha256"] for r in heroes[hero_id] if r['binding_kind']=='variant'}
+    source_groups = {r["media_group_id"]: r["media_sha256"] for r in heroes[source_hero] if r['binding_kind']=='group'}
+    derived_groups = {r["media_group_id"]: r["media_sha256"] for r in heroes[hero_id] if r['binding_kind']=='group'}
     positions = set()
     source_hashes, target_hashes, hero_roles = set(), set(), []
     if len({r.get("internal_sku") for r in rows if isinstance(r, dict)}) != 1:
@@ -125,10 +134,15 @@ def validate_derived_media_claim(conn, envelope, source, listing):
             " JOIN media_asset_facts maf USING(sha256) WHERE pga.product_key=? AND pga.sha256=?",
             (plan.product_key, target),
         ).fetchone()
-        if (src_gallery is None or gallery is None or src_gallery['width'] < 1000
+        small_source_profile = envelope['profile'] in ('paris-outpaint-v2','paris-background-v2')
+        min_source_width = 800 if small_source_profile else 1000
+        output_width = max(1000,src_gallery['width']) if src_gallery and small_source_profile else (src_gallery['width'] if src_gallery else 0)
+        expected_output = ((output_width,(output_width*7+4)//5) if small_source_profile
+                           else (src_gallery['width'],(src_gallery['width']*7+4)//5) if src_gallery else None)
+        if (src_gallery is None or gallery is None or src_gallery['width'] < min_source_width
                 or src_gallery['width'] != src_gallery['height']
                 or (gallery['basename'],gallery['image_format'],gallery['width'],gallery['height']) !=
-                   (f"{envelope['profile']}-{src}.png",'png',src_gallery['width'],(src_gallery['width']*7+4)//5)
+                   (f"{envelope['profile']}-{src}.png",'png',*expected_output)
                 or type(row.get('width')) is not int or type(row.get('height')) is not int
                 or (row['width'],row['height']) != (gallery['width'],gallery['height'])):
             _conflict("paris_derived_media_gallery_facts_changed")
@@ -136,12 +150,14 @@ def validate_derived_media_claim(conn, envelope, source, listing):
         if foreground is not None:
             from commerce_ops.application.channel.paris_foreground import validate_foreground
             try:
-                if envelope['profile'] != 'paris-background-v1' or row.get('source_crop') is not None:
+                if envelope['profile'] not in ('paris-background-v1','paris-background-v2') or row.get('source_crop') is not None:
                     raise ValueError
-                validate_foreground(foreground,src_gallery['width'],src_gallery['height'],target)
+                validate_foreground(foreground,src_gallery['width'],src_gallery['height'],target,profile=envelope['profile'])
             except (ValueError,TypeError,KeyError):
                 _conflict('paris_foreground_evidence_invalid')
         if envelope['profile'] == 'paris-background-v1' and row['role'] == 'hero' and foreground is None:
+            _conflict('paris_foreground_evidence_missing')
+        if envelope['profile'] == 'paris-background-v2' and foreground is None:
             _conflict('paris_foreground_evidence_missing')
         crop = row.get('source_crop')
         if crop is not None and (not isinstance(crop, dict) or set(crop) != {'retain_height','reason'}
@@ -149,9 +165,38 @@ def validate_derived_media_claim(conn, envelope, source, listing):
                 or type(crop.get('retain_height')) is not int
                 or not src_gallery['height']//2 <= crop['retain_height'] < src_gallery['height']):
             _conflict('paris_derived_media_crop_evidence_invalid')
-        if row.get("role") == "hero" and derived_bindings.get(variant_ids[sku]) != target:
+        proof_group = row.get('source_media_group_id')
+        # Group-only claims need a unique stored group AND the exact SKU's
+        # immutable original publish hero. Never infer ownership from any group.
+        source_hero_matches = False
+        if proof_group is not None:
+            try:
+                from commerce_ops.application.channel.public_media_reference import PUBLIC_PUBLISH_PATH
+                original = json.loads(source.payload.payload_bytes)
+                matches = [v for v in original['variants'] if v.get('skuSeller') == bound[sku].effective_seller_sku]
+                medias = [m for m in matches[0]['medias'] if m.get('position') == 1] if len(matches) == 1 else []
+                url = urlsplit(medias[0]['src']) if len(medias) == 1 else None
+                source_hero_matches = bool(url and url.scheme == 'https' and not url.query and not url.fragment
+                    and re.fullmatch(PUBLIC_PUBLISH_PATH, url.path)
+                    and url.path.rsplit('/',1)[-1].split('.')[0] == src)
+            except (KeyError, TypeError, ValueError, IndexError):
+                source_hero_matches = False
+        # A clone of a legacy variant-bound Hero is stored by the current
+        # shared-colour mutation as group bindings. Validate each side against
+        # its actual representation; keep the frozen SKU image and uniqueness
+        # proof when either side uses a group.
+        source_matches = (source_bindings.get(variant_ids[sku]) == src
+                          or [g for g,h in source_groups.items() if h == src] == [proof_group])
+        target_matches = (derived_bindings.get(variant_ids[sku]) == target
+                          or [g for g,h in derived_groups.items() if h == target] == [proof_group])
+        group_matches = (isinstance(proof_group,str) and source_hero_matches
+                         and source_matches and target_matches)
+        direct_matches = (source_bindings.get(variant_ids[sku]) == src and derived_bindings.get(variant_ids[sku]) == target)
+        if proof_group is not None and not group_matches and not direct_matches:
+            _conflict('paris_derived_media_source_group_binding_changed')
+        if row.get("role") == "hero" and derived_bindings.get(variant_ids[sku]) != target and not group_matches:
             _conflict("paris_derived_media_hero_binding_changed")
-        if row.get("role") == "hero" and source_bindings.get(variant_ids[sku]) != src:
+        if row.get("role") == "hero" and source_bindings.get(variant_ids[sku]) != src and not group_matches:
             _conflict("paris_derived_media_source_hero_binding_changed")
         if row.get("public_url") != f"{envelope.get('delivery_origin','').rstrip('/')}/public/channel-media/{envelope.get('submission_id')}/{target}.png":
             _conflict("paris_derived_media_delivery_binding_changed")
@@ -242,7 +287,7 @@ def validate_stock_claim(conn, envelope, source, listing):
         _conflict("paris_stock_repair_listing_identity_changed")
     planned={m.internal_sku:m.publish_quantity for m in plan.members}
     members={m.internal_sku:m for m in listing.members}
-    if not planned or len(planned)!=len(plan.members) or len(members)!=len(listing.members) or set(planned)!=set(members):
+    if not planned or len(planned)!=len(plan.members) or len(members)!=len(listing.members) or not members or not set(members).issubset(planned):
         _conflict("paris_stock_repair_members_changed")
     rows, snapshot=envelope.get("rows"), envelope.get("base_snapshot")
     if (not isinstance(rows,list) or not rows or not isinstance(snapshot,dict)
@@ -260,7 +305,7 @@ def validate_stock_claim(conn, envelope, source, listing):
                 or type(row.get("quantity")) is not int or row["quantity"]<0):
             _conflict("paris_stock_repair_snapshot_invalid")
         remote[sku]=row;marketplace.add(mk)
-    if set(remote)!=set(planned):
+    if set(remote)!=set(members):
         _conflict("paris_stock_repair_snapshot_members_changed")
     remote_fp=_fingerprint({"external_listing_id":listing.external_listing_id,
         "rows":sorted(snapshot["rows"],key=lambda r:r["marketplace_sku"])})

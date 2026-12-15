@@ -17,8 +17,10 @@ def build_service(runtime):
         capabilities=frozenset({AiCapability.TEXT, AiCapability.VISION}), parameters={}, credential_ref='unused',
     )
     services = build_channel_api_services(runtime, ai_profile=profile)
+    references = SQLitePublicMediaReferenceRepository(runtime.database)
     return ParisPublicMediaService(query=services.query, media=services.media_preparation,
-        live_queries=services.live_queries, references=SQLitePublicMediaReferenceRepository(runtime.database),
+        live_queries=services.live_queries, references=references,
+        public_references=services.media_preparation.public_references,
         probe=verify_public_image, write_gate=runtime.maintenance_gate)
 
 

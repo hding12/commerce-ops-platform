@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createBrowserRouter, RouterProvider } from "react-router-dom";
 import { App } from "./App";
+import { MaintenanceNotice } from "./MaintenanceNotice";
 import { ErrorBoundary } from "./ErrorBoundary";
 import "../shared/styles/theme.css";
 
@@ -28,6 +29,7 @@ if (rootElement) {
     <React.StrictMode>
       <QueryClientProvider client={queryClient}>
         <RouterProvider router={router} />
+        <MaintenanceNotice />
       </QueryClientProvider>
     </React.StrictMode>,
   );

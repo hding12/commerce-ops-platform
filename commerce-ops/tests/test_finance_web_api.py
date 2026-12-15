@@ -19,7 +19,7 @@ def test_finance_routes_are_local_and_do_not_sync_on_page_or_get():
     service, store, upstream, _ = make_service()
     client, app = client_for(service)
     with client:
-        for path in ("accounts", "overview?period=2026-11", "entries?period=2026-11&category=goods", "sync/latest?period=2026-11"):
+        for path in ("accounts", "overview?period=2026-11", "entries?period=2026-11&category=goods", "sync/latest?period=2026-11", "orders?period=2026-11&release_status=pending"):
             response = client.get("/api/v1/finance/" + path)
             assert response.status_code == 200
             assert response.headers["cache-control"] == "private, no-store"
@@ -53,11 +53,14 @@ def test_viewer_read_editor_sync_and_ungranted_account_are_denied():
     viewer, _ = client_for(service, "viewer")
     with viewer:
         assert viewer.get("/api/v1/finance/overview?period=2026-11").status_code == 403
+        assert viewer.get("/api/v1/finance/orders?period=2026-11").status_code == 403
     editor, app = client_for(service, "editor")
     headers = {"X-CSRF-Token": app.state.csrf.issue(actor="editor", host="testserver"), "Idempotency-Key": "editor-denied"}
     with editor:
         assert editor.get("/api/v1/finance/overview?period=2026-11").status_code == 200
         assert editor.get("/api/v1/finance/overview?period=2026-11&account_key=other").status_code == 404
+        assert editor.get("/api/v1/finance/orders?period=2026-11&account_key=other").status_code == 404
+        assert editor.get("/api/v1/finance/orders?period=2026-11&release_status=invalid").status_code == 400
         assert editor.post("/api/v1/finance/sync", headers=headers, json={"period": "2026-11", "idempotency_key": "editor-denied"}).status_code == 403
     assert upstream.calls == [] and store.writes == 0
 

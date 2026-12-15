@@ -379,6 +379,8 @@ _V53_ADDED_TRIGGERS = {
 _V54_ADDED_TABLES = {"channel_public_media_references"}
 _V55_ADDED_TABLES = {"hero_color_media_bindings"}
 _V56_ADDED_TABLES = {"paris_sales_suborders", "paris_sales_sync_state"}
+_V59_ADDED_TABLES = {"product_performance_cursor","product_performance_days"}
+_V58_ADDED_TABLES = {"hero_usage_plans"}
 _V57_ADDED_TABLES = {"finance_sync_jobs", "finance_month_snapshots", "finance_month_current"}
 _LATER_ADDED_TABLES = (
     _V21_ADDED_TABLES | _V22_ADDED_TABLES | _V23_ADDED_TABLES | _V24_ADDED_TABLES
@@ -389,7 +391,7 @@ _LATER_ADDED_TABLES = (
     | _V42_ADDED_TABLES | _V43_ADDED_TABLES | _V44_ADDED_TABLES | _V45_ADDED_TABLES
     | _V46_ADDED_TABLES | _V47_ADDED_TABLES | _V48_ADDED_TABLES | _V49_ADDED_TABLES
     | _V50_ADDED_TABLES | _V51_ADDED_TABLES | _V52_ADDED_TABLES | _V53_ADDED_TABLES
-    | _V54_ADDED_TABLES | _V55_ADDED_TABLES | _V56_ADDED_TABLES | _V57_ADDED_TABLES
+    | _V54_ADDED_TABLES | _V55_ADDED_TABLES | _V56_ADDED_TABLES | _V57_ADDED_TABLES | _V58_ADDED_TABLES | _V59_ADDED_TABLES | {"product_visit_schedule"}
 )
 _LATER_ADDED_TRIGGERS = {
     "public_media_reference_no_update", "public_media_reference_no_delete",

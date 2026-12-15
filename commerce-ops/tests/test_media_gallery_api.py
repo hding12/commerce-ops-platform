@@ -942,3 +942,34 @@ def test_read_service_result_type_drift_fails_closed() -> None:
         resp = c.get(f"{gallery_url()}/{sha_tag(1)}")
     assert_error_json(resp, code="invalid_state", reason="service_result_invalid")
     assert "not-media" not in resp.text
+
+
+def test_thumbnail_pressure_does_not_block_other_queries():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+
+    ready, release, lock = Event(), Event(), Lock()
+    active = peak = 0
+
+    class SlowImages(RecordingQuery):
+        def read_thumbnail(self, product_key, sha256, context):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                if active >= 2:
+                    ready.set()
+            assert release.wait(8)
+            with lock:
+                active -= 1
+            return MediaContent(sha256=sha_of(b"thumb"), image_format="webp", content=b"thumb")
+
+    with client(build_app(query=SlowImages()), "alice") as c, ThreadPoolExecutor(9) as pool:
+        images = [pool.submit(c.get, f"{gallery_url()}/{sha_tag(i)}?rendition=thumbnail") for i in range(1, 9)]
+        try:
+            assert ready.wait(4)
+            assert pool.submit(c.get, gallery_url()).result(timeout=3).status_code == 200
+        finally:
+            release.set()
+        assert all(job.result().status_code == 200 for job in images)
+        assert peak == 2

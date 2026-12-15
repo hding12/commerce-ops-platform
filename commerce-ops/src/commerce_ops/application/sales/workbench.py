@@ -13,8 +13,9 @@ from commerce_ops.application.contracts.errors import InvalidArgumentError, Inva
 
 class SalesWorkbenchService:
     def __init__(self, *, accounts: object, sales_service: object, repository: object,
-                 paris_label_reader: object | None = None, clock: Callable[[], datetime] = utc_now) -> None:
+                 paris_label_reader: object | None = None, feedback=None, clock: Callable[[], datetime] = utc_now) -> None:
         self._accounts, self._sales, self._repo, self._clock = accounts, sales_service, repository, clock
+        self.feedback = feedback
         self._paris_label_reader = paris_label_reader
 
     def paris_labels(self, context: ExecutionContext, account_key: str, suborder_numbers: list[str]) -> bytes:
@@ -88,6 +89,33 @@ class SalesWorkbenchService:
         for a in self._accounts_for(context):
             result.append({**a,"coverage":self._coverage(a["channel_account_key"])})
         return result
+
+    def paris_performance_skus(self, context, account_key, listing_keys):
+        if not any(a["channel_account_key"] == account_key and a["channel"] == "paris"
+                   for a in self._accounts_for(context)):
+            raise PermissionDeniedError("Sales account access changed")
+        return self._repo.paris_performance_skus(account_key, listing_keys)
+
+    def performance_returns(self, context, key, order_ids):
+        self._sales._require_account(context, key, "read")
+        state = self._sales._store.get_aftersales_sync_state(key) or {}
+        cases, complete = self._repo.performance_returns(key, order_ids)
+        return cases, complete and state.get("status") == "complete"
+
+    def feedback_snapshots(self, context, key, resources):
+        if context.source.value not in ("web","cli") or context.actor.startswith("machine:"):
+            raise PermissionDeniedError("Interactive access required")
+        if not self._accounts_for(context, account_key=key):
+            raise PermissionDeniedError("Sales account access changed")
+        return self.feedback.read(key,resources) if self.feedback else {}
+
+    def performance_orders(self, context, selected, listings, start, end):
+        # Read one local projection without per-order detail queries or remote calls.
+        keys = {a["channel_account_key"] for a in selected}
+        allowed = [a for a in self._accounts_for(context) if a["channel_account_key"] in keys]
+        if len(allowed) != len(keys):
+            raise PermissionDeniedError("Sales account access changed")
+        return self._repo.performance_orders(allowed, listings, start, end)
 
     def _coverage(self, key: str) -> dict[str, Any]:
         account=next((a for a in self._accounts.list_accounts() if a.channel_account_key==key),None)

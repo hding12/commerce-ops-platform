@@ -33,14 +33,17 @@ root / workspace / state / secrets / 日志 / 网络。
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import itertools
 import threading
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 import commerce_ops.application.channel as ch
+from commerce_ops.application.channel.plans import InventoryPolicy
 from commerce_ops.application.channel import services as svc_mod
 from commerce_ops.application.channel.adapter import (
     ListingPublishResult,
@@ -445,6 +448,15 @@ def make_worker(db: SQLiteDatabase, store: SQLiteChannelStore) -> WorkerBundle:
     return WorkerBundle(worker, adapter)
 
 
+def create_policy_fixture(svc, writer, *, inventory_policy=InventoryPolicy.LEGACY_LOCAL, **kwargs):
+    """在首次持久化前选择历史策略，不修改已存计划的不可变策略。"""
+    original = svc_mod.create_plan_draft
+    def factory(*args, **fields):
+        return dataclasses.replace(original(*args, **fields), inventory_policy=inventory_policy)
+    with patch.object(svc_mod, "create_plan_draft", side_effect=factory):
+        return svc.create_plan_draft(writer, **kwargs)
+
+
 def confirm_scenario(
     store: SQLiteChannelStore,
     svc: ChannelCommandService,
@@ -453,6 +465,7 @@ def confirm_scenario(
     members: tuple[ch.PlanMember, ...] = (make_member(),),
     price_amount: int = 10990,
     account_key: str = _ACCOUNT,
+    inventory_policy: InventoryPolicy = InventoryPolicy.LEGACY_LOCAL,
 ) -> svc_mod.PlanConfirmResult:
     """草稿 → 全绿验证 → 售价 → 确认发布（variations 单 Listing）。"""
     writer = ctx_writer()
@@ -464,8 +477,8 @@ def confirm_scenario(
             amount=price_amount,
             occurred_at=t(5),
         )
-    svc.create_plan_draft(
-        writer,
+    create_policy_fixture(
+        svc, writer, inventory_policy=inventory_policy,
         plan_id=plan_id,
         channel_account_key=account_key,
         product_key="pkey-1",
@@ -512,8 +525,8 @@ def per_sku_confirm_scenario(
             channel_account_key=_ACCOUNT, internal_sku=member.internal_sku,
             amount=member.price_clp, occurred_at=t(5),
         )
-    svc.create_plan_draft(
-        writer,
+    create_policy_fixture(
+        svc, writer,
         plan_id=plan_id,
         channel_account_key=_ACCOUNT,
         product_key="pkey-1",
@@ -678,8 +691,8 @@ def test_store_per_sku_single_document_fail_closed(db_path: str) -> None:
                               channel_account_key=_ACCOUNT,
                               internal_sku=member.internal_sku,
                               amount=member.price_clp, occurred_at=t(5))
-    svc.create_plan_draft(
-        writer, plan_id="plan-psk-single", channel_account_key=_ACCOUNT,
+    create_policy_fixture(
+        svc, writer, plan_id="plan-psk-single", channel_account_key=_ACCOUNT,
         product_key="pkey-1", source_revision_id="rev-1",
         listing_mode=ch.ListingMode.ONE_LISTING_PER_SKU, members=members,
         content=make_content(), adapter_version="mercado.adapter.v1",
@@ -2313,3 +2326,34 @@ def test_unknown_send_query_error_preserves_occupancy_without_crashing(db_path: 
     assert final.attempts[-1].outcome is ch.AttemptOutcome.UNKNOWN
     assert occupancy(db_path) == (0, 5)
     assert final.to_public()["recovery"]["can_resubmit"] is False
+
+
+@pytest.mark.parametrize("on_hand", [0, 10])
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_direct_publish_claim_and_finalize_without_local_reservation(db_path, on_hand, uncertain):
+    db, store = build_env(db_path, on_hand={_SKU: on_hand})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    result = confirm_scenario(store, svc, inventory_policy=InventoryPolicy.CHANNEL_DIRECT)
+    class Eligibility:
+        def require_product_skus(self, product_key, source_revision_id, sku_set):
+            assert (product_key, source_revision_id, sku_set) == ("pkey-1", "rev-1", frozenset({_SKU}))
+
+    adapter = AdapterHarness()
+    bundle = WorkerBundle(ChannelWorker(
+        store=store, adapters={ch.Channel.MERCADO_LIBRE: adapter},
+        availability=SqliteAvailabilityPort(db), write_gate=AllowWriteGate(),
+        clock=_MonotonicClock(1000), sku_eligibility=Eligibility(),
+    ), adapter)
+    if uncertain:
+        bundle.adapter.on_publish = TimeoutError("synthetic timeout")
+    before_history = history_count(db_path)
+    bundle.worker.run_once()
+    submission = store.get_submission(result.submissions[0].submission_id)
+    expected = ch.SubmissionStatus.UNKNOWN if uncertain else ch.SubmissionStatus.SUCCEEDED
+    assert submission.status is expected
+    assert len(submission.attempts) == 1
+    assert occupancy(db_path) == (0, 0)
+    assert history_count(db_path) == before_history
+    assert SQLiteInventoryLedgerRepository(db).get_balance(_SKU).on_hand == on_hand
+    bundle.worker.run_once()
+    assert len([c for c in bundle.adapter.calls if c[0] == "publish"]) == 1

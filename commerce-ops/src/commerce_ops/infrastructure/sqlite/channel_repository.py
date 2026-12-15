@@ -1244,11 +1244,11 @@ _CONTENT_DOC_REQUIRED_KEYS: frozenset[str] = frozenset(
     }
 )
 _CONTENT_DOC_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {"variation_attributes", "paris_classification", "paris_pricing", "paris_description_attribute_id"} | _CONTENT_DOC_REQUIRED_KEYS
+    {"variation_attributes", "paris_classification", "paris_pricing", "paris_description_attribute_id", "inventory_policy"} | _CONTENT_DOC_REQUIRED_KEYS
 )
 
 
-def _content_doc(content: ListingContent) -> dict[str, object]:
+def _content_doc(content: ListingContent, inventory_policy: object = "legacy_local") -> dict[str, object]:
     """ListingContent → content_json 文档；缺省可选字段不改变旧文档形状。"""
     document: dict[str, object] = {
         "category_id": content.category_id,
@@ -1261,6 +1261,9 @@ def _content_doc(content: ListingContent) -> dict[str, object]:
             for sku, per_sku in content.variation_attributes.items()
         },
     }
+    policy = getattr(inventory_policy, "value", inventory_policy)
+    if policy != "legacy_local":
+        document["inventory_policy"] = policy
     if content.paris_classification is not None:
         document["paris_classification"] = content.paris_classification.to_public()
     if content.paris_pricing is not None:
@@ -1286,6 +1289,8 @@ def _decode_content_doc(doc: object) -> ListingContent:
     if not _CONTENT_DOC_REQUIRED_KEYS.issubset(mapping) or (
         set(mapping) - _CONTENT_DOC_ALLOWED_KEYS
     ):
+        _fail()
+    if "inventory_policy" in mapping and mapping["inventory_policy"] not in ("legacy_local", "channel_direct"):
         _fail()
     for key in ("category_id", "title", "description"):
         if not isinstance(mapping[key], str):
@@ -1620,6 +1625,8 @@ def _decode_plan_snapshot(
                 or _int_column(bundle_row, "packaging_version") != packaging_version
             ):
                 raise _corrupt_record()
+        content_doc = _doc_mapping(_doc_column(snapshot, "content_json"), field="content")
+        inventory_policy = content_doc.get("inventory_policy", "legacy_local")
         return ListingPlan(
             plan_id=plan_id,
             channel=parse_channel(_canonical_text(identity, "channel")),
@@ -1651,6 +1658,7 @@ def _decode_plan_snapshot(
             canceled_at=_optional_ts(snapshot, "canceled_at"),
             packaging_id=packaging_id,
             packaging_version=packaging_version,
+            inventory_policy=inventory_policy,
         )
     except _DecodeFailure:
         raise _corrupt_record() from None
@@ -1848,7 +1856,7 @@ class SQLiteListingPlanRepository:
                 plan.status.value,
                 1 if plan.stale else 0,
                 _doc_text(_string_list_doc(plan.stale_reasons)),
-                _doc_text(_content_doc(plan.content)),
+                _doc_text(_content_doc(plan.content, plan.inventory_policy)),
                 _doc_text(
                     {key: item for key, item in (plan.account_config_snapshot or {}).items()}
                 ),
@@ -2149,25 +2157,31 @@ class _ListingMembers:
 
 
 
-def _decode_listing_row(conn: sqlite3.Connection, row: sqlite3.Row) -> ChannelListing:
+def _listing_batches(conn, account_key, rows):
+    """Bound parameters, keep the original listing and member order and schema checks."""
+    has_bundles = _has_fixed_bundle_schema(conn)
+    for start in range(0, len(rows), 250):
+        page = rows[start:start + 250]
+        ids = [row["listing_key"] for row in page]
+        suffix = (" WHERE channel_account_key = ? AND listing_key IN ("
+                  + ",".join("?" for _ in ids) + ") ORDER BY listing_key, member_key")
+        grouped = {key: ([], []) for key in ids}
+        for index, query in enumerate((_LISTING_MEMBER_SELECT, _FIXED_BUNDLE_LISTING_MEMBER_SELECT)):
+            if index == 1 and not has_bundles:
+                continue
+            for member in conn.execute(query + suffix, (account_key, *ids)):
+                grouped[member["listing_key"]][index].append(member)
+        for row in page:
+            yield row, grouped[row["listing_key"]]
+
+
+def _decode_listing_row(conn: sqlite3.Connection, row: sqlite3.Row, member_rows=None) -> ChannelListing:
     try:
         account_key = _canonical_token(row, "channel_account_key")
         listing_key = _canonical_token(row, "listing_key")
-        scalar_rows = conn.execute(
-            _LISTING_MEMBER_SELECT
-            + " WHERE channel_account_key = ? AND listing_key = ?"
-            + " ORDER BY member_key",
-            (account_key, listing_key),
-        ).fetchall()
-        bundle_rows = (
-            conn.execute(
-                _FIXED_BUNDLE_LISTING_MEMBER_SELECT
-                + " WHERE channel_account_key = ? AND listing_key = ?"
-                + " ORDER BY member_key",
-                (account_key, listing_key),
-            ).fetchall()
-            if _has_fixed_bundle_schema(conn) else ()
-        )
+        if member_rows is None:
+            _, member_rows = next(_listing_batches(conn, account_key, [row]))
+        scalar_rows, bundle_rows = member_rows
         if scalar_rows and bundle_rows:
             raise _corrupt_record()
         members = (
@@ -2763,17 +2777,21 @@ class SQLiteChannelListingRepository:
         finally:
             conn.close()
 
-    def list_by_account(self, channel_account_key: object) -> Sequence[ChannelListing]:
+    def list_by_account(self, channel_account_key: object, *, product_key: str | None = None) -> Sequence[ChannelListing]:
         account_key = _clean_key(channel_account_key, field="channel_account_key")
         conn = self._database.connect()
         try:
             _require_schema(conn)
+            conn.execute("BEGIN")
             rows = conn.execute(
                 _LISTING_SELECT
-                + " WHERE channel_account_key = ? ORDER BY created_at, listing_key",
-                (account_key,),
+                + " WHERE channel_account_key = ?"
+                + (" AND product_key = ?" if product_key is not None else "")
+                + " ORDER BY created_at, listing_key",
+                (account_key, _clean_key(product_key, field="product_key")) if product_key is not None else (account_key,),
             ).fetchall()
-            return tuple(_decode_listing_row(conn, row) for row in rows)
+            return tuple(_decode_listing_row(conn, row, members)
+                         for row, members in _listing_batches(conn, account_key, rows))
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:
@@ -4119,6 +4137,25 @@ class SQLiteObservedSnapshotRepository:
             conn.close()
 
 
+    def get_many(self, channel_account_key: str, listing_keys):
+        account = _clean_key(channel_account_key, field="channel_account_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            conn.execute("BEGIN")
+            result = {}
+            for key in listing_keys:
+                cleaned = _clean_key(key, field="listing_key")
+                row = conn.execute(_SNAPSHOT_SELECT + " WHERE channel_account_key=? AND listing_key=?",
+                                   (account, cleaned)).fetchone()
+                result[cleaned] = _decode_snapshot_row(row) if row is not None else None
+            return result
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+
 def _ensure_aware(value: datetime, *, field: str) -> datetime:
     """把显式时间参数归一为 tz-aware UTC 值（naive 属编程错误，抛稳定错误）。"""
     if not isinstance(value, datetime):
@@ -4607,6 +4644,8 @@ def _store_expected_occupancy_effects_locked(
     members = _members_for_submission_listing(plan, submission, listing)
     if members is None:
         raise _invalid_state("submission_listing_binding")
+    if plan.inventory_policy.value == "channel_direct":
+        return ()
     by_sku: dict[str, int] = {}
     for member in members:
         for internal_sku, quantity in member.required_inventory().items():
@@ -4750,7 +4789,7 @@ class SQLiteChannelStore:
         self._binding_clock = binding_clock or (lambda: datetime.now(timezone.utc))
 
     def _resolve_listing_binding(self, account: str, listing: str, member: str,
-                                 *, as_of: datetime | None = None):
+                                 *, as_of: datetime | None = None, _conn=None):
         resolver = self._binding_resolver
         if resolver is None:
             return None
@@ -4758,6 +4797,10 @@ class SQLiteChannelStore:
         if not isinstance(as_of, datetime) or as_of.tzinfo is None or as_of.utcoffset() is None:
             raise _invalid_state("binding_clock_invalid")
         try:
+            if _conn is not None and getattr(resolver, "_database", None) is self._database:
+                resolve = getattr(resolver, "resolve_member_in_transaction", None)
+                if callable(resolve):
+                    return resolve(_conn, account, listing, member, as_of=as_of)
             return resolver.resolve_member(account, listing, member, as_of=as_of)
         except Exception:
             raise _invalid_state("listing_binding_unavailable") from None
@@ -5163,37 +5206,90 @@ class SQLiteChannelStore:
             as_of=self._binding_clock() if self._binding_resolver is not None else None,
         )
 
-    def get_confirmed_member_packaging(
+    def get_confirmed_member_packaging(self, channel_account_key: str, listing_key: str,
+                                       member_key: str, *, as_of: datetime | None = None):
+        return self._get_confirmed_member_packaging(channel_account_key, listing_key, member_key, as_of=as_of)
+
+    def get_confirmed_member_packaging_many(self, channel_account_key: str, members):
+        from commerce_ops.application.contracts.errors import CommerceOpsError
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            conn.execute("BEGIN")
+            cache, result = {}, {}
+            as_of = self._binding_clock()
+            members = tuple(members)
+            ids = list(dict.fromkeys(key for key, _ in members if isinstance(key, str)))
+            if len(ids) > 1:
+                for start in range(0, len(ids), 250):
+                    page = ids[start:start + 250]
+                    rows = conn.execute(
+                        _LISTING_SELECT + " WHERE channel_account_key = ? AND listing_key IN ("
+                        + ",".join("?" for _ in page) + ")", (channel_account_key, *page)
+                    ).fetchall()
+                    for row, grouped in _listing_batches(conn, channel_account_key, rows):
+                        try:
+                            cache[("listing", row["listing_key"])] = _decode_listing_row(conn, row, grouped)
+                        except CommerceOpsError:
+                            # Retain the individual read's fail-closed handling.
+                            continue
+            for listing_key, member_key in members:
+                try:
+                    result[(listing_key, member_key)] = self._get_confirmed_member_packaging(
+                        channel_account_key, listing_key, member_key, as_of=as_of, _conn=conn, _cache=cache)
+                except CommerceOpsError:
+                    # Same fail-closed display semantics as the per-member catalog.
+                    result[(listing_key, member_key)] = None
+            return result
+        finally:
+            conn.close()
+
+    def _get_confirmed_member_packaging(
         self, channel_account_key: str, listing_key: str, member_key: str,
-        *, as_of: datetime | None = None,
+        *, as_of: datetime | None = None, _conn=None, _cache=None,
     ) -> Mapping[str, object] | None:
         """Resolve a member's immutable confirmed plan facts; never infer from current package state."""
         account = _clean_key(channel_account_key, field="channel_account_key")
         listing_id = _clean_key(listing_key, field="listing_key")
         member_id = _clean_key(member_key, field="member_key")
-        conn = self._database.connect()
+        conn = _conn if _conn is not None else self._database.connect()
         try:
-            _require_schema(conn)
-            listing = _load_listing(conn, account, listing_id)
+            if _conn is None:
+                _require_schema(conn)
+            # This cache belongs to one account, one read transaction only.
+            listing_key_cache = ("listing", listing_id)
+            listing = _cache.get(listing_key_cache) if _cache is not None else None
+            if listing is None:
+                listing = _load_listing(conn, account, listing_id)
+                if listing is not None and _cache is not None:
+                    _cache[listing_key_cache] = listing
             if listing is None:
                 return None
             members = [row for row in listing.members if row.member_key == member_id]
             if len(members) != 1:
                 return None
-            identity = conn.execute(
-                _PLAN_IDENTITY_SELECT + " WHERE plan_id = ?",
-                (listing.created_from_plan_id,),
-            ).fetchone()
-            if identity is None:
-                raise _corrupt_record()
-            snapshots = conn.execute(
-                _PLAN_SNAPSHOT_SELECT
-                + " WHERE plan_id = ? AND status = 'confirmed' ORDER BY snapshot_seq",
-                (listing.created_from_plan_id,),
-            ).fetchall()
-            if len(snapshots) != 1:
-                raise _invalid_state("confirmed_plan_snapshot_ambiguous")
-            confirmed = _decode_plan_snapshot(conn, identity, snapshots[0])
+            cache_key = ("confirmed", listing.created_from_plan_id)
+            cached = _cache.get(cache_key) if _cache is not None else None
+            if cached is None:
+                identity = conn.execute(
+                    _PLAN_IDENTITY_SELECT + " WHERE plan_id = ?",
+                    (listing.created_from_plan_id,),
+                ).fetchone()
+                if identity is None:
+                    raise _corrupt_record()
+                snapshots = conn.execute(
+                    _PLAN_SNAPSHOT_SELECT
+                    + " WHERE plan_id = ? AND status = 'confirmed' ORDER BY snapshot_seq",
+                    (listing.created_from_plan_id,),
+                ).fetchall()
+                if len(snapshots) != 1:
+                    raise _invalid_state("confirmed_plan_snapshot_ambiguous")
+                confirmed = _decode_plan_snapshot(conn, identity, snapshots[0])
+                snapshot_seq = _int_column(snapshots[0], "snapshot_seq")
+                if _cache is not None:
+                    _cache[cache_key] = (confirmed, snapshot_seq)
+            else:
+                confirmed, snapshot_seq = cached
             plan_members = [row for row in confirmed.members if row.internal_sku == members[0].internal_sku]
             if len(plan_members) != 1 or confirmed.channel_account_key != account:
                 raise _invalid_state("confirmed_member_identity_mismatch")
@@ -5207,10 +5303,10 @@ class SQLiteChannelStore:
                 "packaging_id": confirmed.packaging_id,
                 "packaging_version": confirmed.packaging_version,
                 "plan_id": confirmed.plan_id,
-                "snapshot_seq": _int_column(snapshots[0], "snapshot_seq"),
+                "snapshot_seq": snapshot_seq,
                 "units_per_sale": member.units_per_sale,
             }
-            binding = self._resolve_listing_binding(account, listing_id, member_id, as_of=as_of)
+            binding = self._resolve_listing_binding(account, listing_id, member_id, as_of=as_of, _conn=_conn)
             if binding is None:
                 return source
             if (getattr(binding, "channel_account_key", None) != account
@@ -5271,7 +5367,8 @@ class SQLiteChannelStore:
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:
-            conn.close()
+            if _conn is None:
+                conn.close()
 
     def get_link_occupancy(
         self, channel_account_key: str, listing_key: str, member_key: str,
@@ -5439,6 +5536,9 @@ class SQLiteChannelStore:
         self, channel_account_key: str
     ) -> Sequence[ChannelListing]:
         return self._listings.list_by_account(channel_account_key)
+
+    def list_listings_for_account_product(self, channel_account_key: str, product_key: str) -> Sequence[ChannelListing]:
+        return self._listings.list_by_account(channel_account_key, product_key=product_key)
 
     def list_external_listing_associations_for_product(self, product_key: str) -> Sequence[dict[str, Any]]:
         """Read association provenance separately; never decode it as ChannelListing."""
@@ -6388,20 +6488,22 @@ class SQLiteChannelStore:
                     members = _members_for_submission_listing(stored_plan, stored_sub, stored_listing)
                     if members is None:
                         raise _invalid_state("send_reservation_binding_invalid")
-                    by_sku: dict[str, int] = {}
-                    for member in members:
-                        for internal_sku, quantity in member.required_inventory().items():
-                            by_sku[internal_sku] = by_sku.get(internal_sku, 0) + quantity
-                    reservation_effects = tuple(
-                        SkuOccupancyEffect(
-                            internal_sku=internal_sku,
-                            channel_account_key=stored_sub.channel_account_key,
-                            base_units=quantity,
-                            kind=OccupancyEffectKind.RESERVE,
+                    # Direct plans keep identity/CAS checks but never reserve local stock.
+                    if stored_plan.inventory_policy.value != "channel_direct":
+                        by_sku: dict[str, int] = {}
+                        for member in members:
+                            for internal_sku, quantity in member.required_inventory().items():
+                                by_sku[internal_sku] = by_sku.get(internal_sku, 0) + quantity
+                        reservation_effects = tuple(
+                            SkuOccupancyEffect(
+                                internal_sku=internal_sku,
+                                channel_account_key=stored_sub.channel_account_key,
+                                base_units=quantity,
+                                kind=OccupancyEffectKind.RESERVE,
+                            )
+                            for internal_sku, quantity in sorted(by_sku.items())
                         )
-                        for internal_sku, quantity in sorted(by_sku.items())
-                    )
-                    self._apply_occupancy_effects_locked(conn, stored_sub, reservation_effects)
+                        self._apply_occupancy_effects_locked(conn, stored_sub, reservation_effects)
                 cursor = conn.execute(
                     "UPDATE channel_jobs SET status = 'running', started_at = ?,"
                     " updated_at = ?, lease_owner = ?, lease_expires_at = ?"
@@ -6606,8 +6708,10 @@ class SQLiteChannelStore:
         self, submission: Submission, job: Job, audit_event: object,
         context: object, write_gate: object,
     ) -> bool:
+        if submission.payload.payload_schema_version not in ("paris.review_resubmit.v1", "paris.public_review_resubmit.v1"):
+            raise _invalid_state("unsupported_review_repair")
         return self._create_paris_repair_step(submission, job, audit_event, context, write_gate,
-                                             schema="paris.review_resubmit.v1")
+                                             schema=submission.payload.payload_schema_version)
 
     def create_paris_public_media_repair_step(self, submission, job, audit_event, context, write_gate):
         return self._create_paris_repair_step(submission, job, audit_event, context, write_gate,
@@ -6647,7 +6751,7 @@ class SQLiteChannelStore:
                 or job.submission_id != submission.submission_id
                 or job.status is not JobStatus.PENDING):
             raise _invalid_state("paris_review_repair_shape_invalid")
-        if schema in ("paris.derived_media_replace.v1", "paris.stock_repair.v1"):
+        if schema in ("paris.derived_media_replace.v1", "paris.stock_repair.v1", "paris.public_review_resubmit.v1"):
             from commerce_ops.application.channel.paris_review_repair import _require_admin_cli
             _require_admin_cli(context)
             if (submission.created_by != context.actor or submission.idempotency_key != context.idempotency_key
@@ -6687,7 +6791,8 @@ class SQLiteChannelStore:
                     (source.submission_id,),
                 ).fetchall()
                 source_jobs_complete = bool(source_jobs) and all(row['status'] == JobStatus.SUCCEEDED.value for row in source_jobs)
-                if schema == 'paris.derived_media_replace.v1' and source.resubmits_submission_id is not None:
+                if schema in ('paris.derived_media_replace.v1', 'paris.review_resubmit.v1',
+                              'paris.public_review_resubmit.v1') and source.resubmits_submission_id is not None:
                     from commerce_ops.application.channel.manual_publish_retry import completed_manual_retry_jobs
                     source_jobs_complete = completed_manual_retry_jobs(tuple(_load_job(conn,row['job_id']) for row in source_jobs))
                 if not source_jobs_complete:
@@ -6698,6 +6803,11 @@ class SQLiteChannelStore:
                     (submission.channel_account_key, submission.listing_key,
                      schema),
                 ).fetchall()
+                if schema in ("paris.review_resubmit.v1", "paris.public_review_resubmit.v1"):
+                    prior = conn.execute(
+                        "SELECT submission_id FROM submissions WHERE channel_account_key=? AND listing_key=? AND payload_schema IN (?, ?)",
+                        (submission.channel_account_key, submission.listing_key, "paris.review_resubmit.v1", "paris.public_review_resubmit.v1"),
+                    ).fetchall()
                 manual_prior = source.submission_id
                 recovery = (json.loads(submission.payload.payload_bytes).get('recovery') or {}) if schema == 'paris.derived_media_replace.v1' else {}
                 if prior:
@@ -6709,8 +6819,12 @@ class SQLiteChannelStore:
                         manual_prior = validate_manual_media_history(submission, history)
                         for item in history:
                             jobs = conn.execute("SELECT job_type,status FROM channel_jobs WHERE submission_id = ?", (item.submission_id,)).fetchall()
-                            if (len(jobs) != 1 or jobs[0]['job_type'] != 'channel.update'
-                                    or jobs[0]['status'] != item.status.value):
+                            expected_jobs = [('channel.update', item.status.value)]
+                            if item.status is SubmissionStatus.NEEDS_REVIEW:
+                                # validate_manual_media_history already checked the exact
+                                # SEND/UNKNOWN then RECONCILE/UNKNOWN attempt history.
+                                expected_jobs = [('channel.reconcile', 'unknown'), ('channel.update', 'unknown')]
+                            if sorted((row['job_type'], row['status']) for row in jobs) != expected_jobs:
                                 raise _conflict('paris_manual_media_history_jobs_changed')
                     else:
                         if len(prior) != 1:
@@ -6728,7 +6842,8 @@ class SQLiteChannelStore:
                 elif recovery:
                     raise _conflict('paris_derived_recovery_source_missing')
                 approved_prior = source.submission_id
-                if schema == 'paris.derived_media_replace.v1' and source.resubmits_submission_id is not None:
+                if schema in ('paris.derived_media_replace.v1', 'paris.review_resubmit.v1',
+                              'paris.public_review_resubmit.v1') and source.resubmits_submission_id is not None:
                     from .paris_derived_evidence import validate_completed_publish_recovery
                     approved_prior = validate_completed_publish_recovery(conn, source)
                 if schema in ('paris.public_media_recovery.v1', 'paris.public_media_validation_recovery.v1'):
@@ -6772,6 +6887,19 @@ class SQLiteChannelStore:
                         validate_derived_media_claim(conn, frozen_envelope, source, bound_listing)
                     else:
                         validate_stock_claim(conn, frozen_envelope, source, bound_listing)
+                    frozen_product = {"id": frozen_envelope.get("external_listing_id")}
+                if schema == "paris.public_review_resubmit.v1":
+                    repair = frozen_envelope.get("repair", {})
+                    variants = frozen_envelope.get("document", {}).get("variants")
+                    expected_skus = {m.effective_seller_sku or m.seller_sku or m.internal_sku for m in bound_listing.members}
+                    if (not isinstance(variants, list) or len(variants) != len(expected_skus)
+                            or {v.get("skuSeller") for v in variants if isinstance(v, dict)} != expected_skus
+                            or repair.get("publish_submission_id") != source.submission_id
+                            or repair.get("pre_approval") != "rejected"
+                            or repair.get("refresh_media")
+                            or not isinstance(repair.get("expected_remote_fingerprint"), str)
+                            or len(repair["expected_remote_fingerprint"]) != 64):
+                        raise _conflict("paris_public_review_binding_changed")
                     frozen_product = {"id": frozen_envelope.get("external_listing_id")}
                 if (not isinstance(frozen_product, dict)
                         or frozen_product.get("id") != bound_listing.external_listing_id):
@@ -7005,7 +7133,7 @@ class SQLiteChannelStore:
     ) -> None:
         """CAS and persist a recovery publish bundle, linkage, and audit atomically."""
         from commerce_ops.application.audit import AuditEvent
-        from commerce_ops.application.channel.paris_publish_recovery import _fingerprint, _needs_attestation
+        from commerce_ops.application.channel.paris_publish_recovery import _fingerprint, _needs_attestation, _source_binding_matches
         from commerce_ops.infrastructure.audit.sqlite_repository import SQLiteAuditEventRepository
 
         if (not isinstance(previous_plan, ListingPlan) or not isinstance(confirmed_plan, ListingPlan)
@@ -7037,9 +7165,11 @@ class SQLiteChannelStore:
                 source = _load_latest_plan_snapshot(conn, source_id)
                 source_rows = tuple(_load_submissions_for_plan(conn, source_id))
                 source_listings = tuple(_load_listings_for_plan(conn, source_id))
-                if (source is None or _fingerprint(source, source_rows, source_listings, selected_ids)
-                        != str(association["source_fingerprint"])
-                        or recovery_confirmation.get("expected_source_fingerprint") != str(association["source_fingerprint"])):
+                if (source is None
+                        or not _source_binding_matches(source, source_rows, source_listings, selected_ids,
+                                                       str(association["source_fingerprint"]), context=context)
+                        or recovery_confirmation.get("expected_source_fingerprint")
+                        != _fingerprint(source, source_rows, source_listings, selected_ids)):
                     raise _conflict("publish_recovery_source_changed")
                 selected = [_load_submission(conn, item) for item in selected_ids]
                 if any(row is None for row in selected):
@@ -7657,3 +7787,18 @@ class SQLiteChannelStore:
             base_units=effect.base_units,
             occurred_at=submission.updated_at,
         )
+
+    def catalog_publication_summary_rows(self):
+        """Read only publication summary fields; never decode frozen payload JSON."""
+        conn=self._database.connect()
+        try:
+            _require_schema(conn)
+            accounts=[dict(r) for r in conn.execute("SELECT channel_account_key,channel,display_name FROM channel_accounts ORDER BY channel,channel_account_key")]
+            plans=[dict(r) for r in conn.execute("SELECT p.plan_id,p.channel_account_key,p.product_key,p.channel,s.status FROM listing_plans p LEFT JOIN listing_plan_snapshots s ON s.plan_id=p.plan_id AND s.snapshot_seq=(SELECT MAX(x.snapshot_seq) FROM listing_plan_snapshots x WHERE x.plan_id=p.plan_id) ORDER BY p.plan_id")]
+            listings=[dict(r) for r in conn.execute("SELECT channel_account_key,listing_key,channel,product_key,created_from_plan_id,external_listing_id FROM channel_listings")]
+            submissions=[dict(r) for r in conn.execute("SELECT channel_account_key,channel,listing_key,plan_id,status FROM submissions")]
+            associations=[dict(r) for r in conn.execute("SELECT a.channel_account_key,c.channel,a.product_key,a.external_listing_id FROM external_listing_associations a JOIN channel_accounts c USING(channel_account_key)")]
+            return {"accounts":accounts,"plans":plans,"listings":listings,"submissions":submissions,"associations":associations}
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally: conn.close()

@@ -25,6 +25,9 @@ __CADDY_PUBLIC_ADDR__ {
 			import __CADDY_USERS_FILE__
 		}
 		reverse_proxy __CADDY_UPSTREAM__ {
+			transport http {
+				keepalive off
+			}
 			header_up X-Authenticated-User {http.auth.user.id}
 			header_up -X-Commerce-Machine-Transport
 		}

@@ -1,0 +1,104 @@
+.pci-page{max-width:1200px;color:#223831;min-width:0}.pci-page>header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:22px}.pci-page h1{margin:0;font-size:22px;letter-spacing:-.4px}.pci-toolbar{display:flex;align-items:center;gap:16px}.pci-toolbar>span{font-size:12px;color:#687970}.pci-page button{padding:8px 12px;border:1px solid #ccd8d0;border-radius:6px;background:white;color:#23513e;font:inherit;cursor:pointer}.pci-page button:disabled{opacity:.5;cursor:default}.pci-page a{font-size:13px;color:#206348}.pci-page button:focus-visible,.pci-page input:focus-visible,.pci-page summary:focus-visible{outline:3px solid #87bca7;outline-offset:3px}.pci-grid{border:1px solid #dce5de;background:#fff;border-radius:10px;overflow:auto}.pci-head,.pci-row{display:grid;grid-template-columns:var(--pci-columns);gap:12px;align-items:center;padding:14px 24px;min-width:var(--pci-width);border-bottom:1px solid #edf1ed}.pci-head{background:#fff;font-size:12px;color:#65766c}.pci-head b{font-size:14px;color:#233b2e}.pci-head small{display:block;margin-top:2px;font-size:11px}.pci-style>h2{font-size:14px;font-weight:600;margin:0;padding:12px 24px;background:#edf3ee;border-bottom:1px solid #dce5de}.pci-thumb{width:40px;height:42px;border-radius:5px;background:#eaf0ea;display:grid;place-items:center;color:#809487;flex-shrink:0}.pci-thumb img{width:100%;height:100%;object-fit:contain}.pci-row{min-height:65px;padding-top:12px;padding-bottom:12px}.pci-row>strong{padding-left:52px;font-size:14px;font-weight:550}.pci-cell{min-width:0}.pci-identity+.pci-identity{border-top:1px dashed #dfe7df;margin-top:10px;padding-top:10px}.pci-identity>small{display:block;font-size:11px;margin:4px 0;line-height:1.5;overflow-wrap:anywhere}.pci-input{display:flex;align-items:center;gap:8px;min-height:36px}.pci-input input{width:76px;padding:7px 10px;height:36px;border:1px solid #d1dcd3;border-radius:5px;background:white;color:#243d2f;font:inherit;font-variant-numeric:tabular-nums;appearance:textfield}.pci-input input::-webkit-inner-spin-button{appearance:none}.pci-input input.is-zero{background:#fffdf8;color:#926124}.pci-input input:disabled{opacity:.7}.pci-input button{background:#17684e;border-color:#17684e;color:white;font-size:12px;padding:7px 10px}.pci-empty{font-size:12px;color:#7a887f}.pci-cell-error{color:#a34d2e;font-size:12px}.pci-success{color:#246b4f;font-size:12px}.pci-alert,.pci-pending{padding:12px 16px;border:1px solid #e1d6b6;background:#fffcf3;border-radius:6px;font-size:13px}.pci-pending{display:flex;align-items:center;gap:12px;margin:10px 0}.pci-shared{font-size:11px;color:#61796a;margin-top:4px}.pci-shared summary{cursor:pointer}.pci-shared span{display:block;overflow-wrap:anywhere}.pci-page footer{display:flex;justify-content:space-between;gap:16px;color:#6d7c72;font-size:12px;margin-top:12px}@media(max-width:800px){.pci-page>header{align-items:flex-start;flex-direction:column}.pci-toolbar{flex-wrap:wrap;gap:10px}.pci-pending{flex-wrap:wrap}.pci-grid{max-width:100%}}
+
+.pci-page .pci-grid{max-height:72vh;max-height:72dvh;isolation:isolate;overscroll-behavior:contain}
+.pci-head,.pci-row{padding-inline:14px;box-sizing:border-box}
+.pci-head{position:sticky;top:0;z-index:4}
+.pci-head{align-content:center}
+
+.pci-head>span,.pci-row>strong{position:sticky;left:0;z-index:1;background:white;align-self:stretch;display:flex;align-items:center;gap:8px;padding:6px 10px}
+
+.pci-row:focus-within,.pci-row:focus-within>strong{background:#eef8f5}
+.pci-cell{scroll-margin:150px 0 70px 165px}
+.pci-thumb{width:56px;height:56px;cursor:zoom-in}
+.pci-page input[type=checkbox]{accent-color:#17684e;width:16px;height:16px;cursor:pointer}
+.pci-head button,.pci-identity>button{border:0;padding:3px 7px;background:transparent}
+.pci-tools,.pci-batch{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:13px;padding-block:10px}
+.pci-tools input,.pci-batch input,.pci-tools select,.pci-batch select{border:1px solid #ccd8d0;border-radius:6px;padding:8px;background:#fff;color:inherit;font:inherit}
+.pci-tools button[aria-pressed=true],.pci-batch button:first-of-type{background:#17684e;color:white}
+.pci-tools button:last-child{margin-left:auto}
+.pci-batch{position:sticky;top:0;z-index:5;background:#edf5ef;padding:10px}
+.pci-batch input{width:95px}
+.pci-log{position:fixed;inset:12% 3% auto auto;margin:0;width:min(520px,94vw);max-height:75vh;overflow:auto;border:1px solid #ccd8d0;border-radius:8px;box-shadow:0 6px 26px #142e2329;background:white;z-index:20;font-size:13px;overflow-wrap:anywhere}
+.pci-log button{float:right;position:sticky;top:0}
+.pci-log img{width:100%;max-height:60vh;object-fit:contain}
+.pci-input{flex-wrap:wrap}
+.pci-row .pci-cell-error{line-height:1.4}
+.pci-page .pci-progress{color:#687970;font-size:12px}
+.pci-sizes{position:relative;z-index:7}
+.pci-sizes summary{cursor:pointer;padding:8px 12px;border-radius:6px;border:1px solid #ccd8d0;background:#fff}
+.pci-sizes>div{position:absolute;display:grid;min-width:126px;gap:8px;padding:10px;background:white;border:1px solid #ccd8d0;border-radius:8px;max-height:240px;overflow:auto}
+.pci-sizes label{display:flex;align-items:center;gap:6px}
+
+/* Shared left column for one design and all its sizes. */
+.pci-grid{--pci-side:clamp(216px,22vw,272px);--pci-header:54px}
+.pci-page>header{margin-bottom:4px}
+.pci-total{font-size:14px;color:#51695f;margin-left:12px;font-weight:500}
+.pci-grid .pci-head{grid-template-columns:calc(var(--pci-side) - 12px) var(--pci-columns);height:var(--pci-header);padding:0 12px 0 0}
+.pci-head>span:first-child{padding-left:16px}
+.pci-grid .pci-style>h2{padding:6px 14px;font-size:13px}
+.pci-color{display:grid;grid-template-columns:var(--pci-side) minmax(0,1fr);min-width:var(--pci-width);border-bottom:1px solid #cbdad3}
+.pci-label{position:sticky;left:0;z-index:2;display:grid;grid-template-columns:30px 80px minmax(0,1fr);align-items:center;gap:9px;padding:8px;background:#f8fbf9;border-right:1px solid #e3ebe6}
+.pci-index{display:grid;justify-items:center;gap:8px;font-size:14px;color:#23654d;font-variant-numeric:tabular-nums}
+.pci-page .pci-label button{border:0;padding:0;background:transparent;color:inherit}
+.pci-page .pci-label .pci-thumb{width:80px;height:80px;overflow:hidden;background:white;cursor:zoom-in}
+.pci-page .pci-label .pci-fold{display:flex;align-items:center;justify-content:space-between;gap:4px;min-height:38px;text-align:left;font-size:14px;overflow-wrap:anywhere}
+.pci-fold span{color:#547267}
+.pci-grid .pci-row{padding:4px 12px 4px 0;min-width:0;min-height:43px}
+.pci-lines{align-self:center}
+.pci-row:last-child{border-bottom:0}
+.pci-grid .pci-row>strong{position:static;padding:0 0 0 10px}
+.pci-grid .pci-input{min-height:32px;gap:5px}
+.pci-grid .pci-input input{height:32px;width:72px;padding:4px 8px;box-sizing:border-box}
+.pci-grid .pci-input button{padding:5px 8px}
+.pci-grid .pci-identity{display:flex;align-items:center;gap:4px 8px;flex-wrap:wrap}
+.pci-identity>.pci-shared{margin:0}
+.pci-grid .pci-identity>small{margin:0}
+.pci-grid .pci-cell{scroll-margin:65px 0 30px var(--pci-side)}
+.pci-color:has(.pci-lines[hidden]) .pci-thumb,.pci-color:has(.pci-lines[hidden]) .pci-thumb img{max-width:36px;max-height:36px}
+@media(max-width:800px){
+ .pci-grid{--pci-side:124px}
+ .pci-label{grid-template-columns:28px 1fr;gap:3px;padding:5px}
+ .pci-page .pci-label .pci-thumb{width:64px;height:64px}
+ .pci-page .pci-label .pci-fold{grid-column:1/-1;min-height:30px}
+ .pci-grid .pci-input input{height:38px;font-size:16px}
+}
+.pci-cell{container-type:inline-size}
+.pci-id-toggle{display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:#405c51}
+.pci-id-toggle input{accent-color:#17684e;margin:0}
+.pci-grid .pci-identity:has(.pci-listing){display:grid;grid-template-columns:114px minmax(0,1fr);gap:3px 8px}
+.pci-grid .pci-identity>.pci-listing{font:12px/1.3 ui-monospace,monospace;color:#405c51}
+.pci-listing span{display:block;font:11px/1.35 system-ui;color:#64766e}
+.pci-result{display:flex;align-items:center;gap:4px 7px;flex-wrap:wrap;min-width:0;overflow-wrap:anywhere}
+.pci-result>.pci-paused{color:#5c6963;font-size:12px}
+.pci-result>button{order:1;padding:3px 6px;font-size:12px;border:1px solid #bfd1c9;border-radius:4px;color:#17684e;background:white}
+.pci-result>.pci-shared{margin:0}
+@container (max-width:219px){.pci-grid .pci-identity:has(.pci-listing){grid-template-columns:minmax(0,1fr)}}
+.pci-grid .pci-identity:has(.pci-tail){grid-template-columns:46px minmax(0,1fr)}
+.pci-label{align-content:center}
+.pci-grid .pci-label:has(+.pci-lines[hidden]){grid-template-columns:30px 36px minmax(0,1fr);padding-block:3px}
+@media(max-width:800px){
+ .pci-grid .pci-label:has(+.pci-lines[hidden]){grid-template-columns:28px 1fr}
+ .pci-grid .pci-row>strong{position:sticky;left:var(--pci-side)}
+ .pci-grid .pci-head>span:nth-child(2){left:var(--pci-side)}
+}
+.pci-page .pci-label .pci-thumb{display:flex;align-items:center;justify-content:center;aspect-ratio:1;box-sizing:border-box}
+.pci-page .pci-label .pci-thumb img{display:block;min-width:0;min-height:0;width:100%;height:100%;object-fit:contain;object-position:center}
+.pci-inactive{font-size:12px;color:#52665e}
+.pci-inactive>summary{cursor:pointer;padding:5px 0;width:fit-content}
+.pci-inactive[open]>.pci-identity{padding:5px 0;border-top:1px solid #e0e8e4}
+.pci-result>.pci-shared{flex-basis:100%;line-height:1.6}
+.pci-result .pci-restock{color:#904b04;font-size:12px}
+.pci-known{min-width:32px;font-variant-numeric:tabular-nums;font-weight:550}
+.pci-input:has(button){flex-wrap:wrap}
+.pci-restock{display:flex;align-items:baseline}
+.pci-folded-stock{position:relative;background:#f3f6f5;border-radius:5px;padding:0 6px}
+.pci-identity+.pci-folded-stock{margin-top:5px}
+.pci-folded-stock>.pci-info{position:absolute;left:min(108px,calc(100% - 27px));top:2px}
+.pci-folded-stock .pci-inactive>summary{width:auto;line-height:18px;padding-right:22px}
+.pci-folded-id{display:block;font:12px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}
+.pci-inactive[open] .pci-folded-id{display:none}
+.pci-identity:has(input:focus){background:#edf7f2}
+.pci-grid .pci-identity+.pci-identity{border-top:1px solid #cbd9d1;margin-top:6px;padding-top:6px}
+.pci-page button.pci-info{display:inline-grid;place-items:center;width:24px;height:24px;padding:0;border:0;background:transparent;cursor:help;color:inherit;font-size:16px;line-height:1;vertical-align:middle}
+.pci-page button.pci-info:hover,.pci-page button.pci-info:focus-visible{background:#e8f2ef;color:#134f3d}
+.pci-tooltip{position:fixed;z-index:11000;pointer-events:none;width:min(268px,calc(100vw - 24px));box-sizing:border-box;padding:10px 13px;background:#183c34;color:white;border-radius:8px;font-size:13px;line-height:1.6;box-shadow:0 3px 12px #173b3326}

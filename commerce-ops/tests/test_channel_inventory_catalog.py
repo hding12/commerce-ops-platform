@@ -30,16 +30,20 @@ class _Query:
 class _Snapshots:
     def __init__(self, rows):
         self.rows = rows
+        self.calls = []
 
     def get(self, account, listing):
+        self.calls.append((account, listing))
         return self.rows.get((account, listing))
 
 
 class _Sales:
     def __init__(self, rows):
         self.rows = rows
+        self.calls = 0
 
     def accounts(self, _context):
+        self.calls += 1
         return self.rows
 
 
@@ -194,6 +198,40 @@ def test_catalog_sorts_complete_sales_descending():
     ]
 
 
+def test_product_filtered_catalog_skips_sales_and_unmatched_snapshots():
+    target = _listing("target-listing", "a", _member())
+    other = _listing("other-listing", "a", _member("m2", variant="v2"))
+    other.product_key = "p2"
+    service, repo = _service(sales=_Sales([{"channel_account_key": "a", "coverage": {}}]),
+                             listings={"a": [target, other]})
+    sales = service._sales
+
+    result = service.catalog(ExecutionContext("editor", Source.WEB), "a", product_key="p1")
+
+    assert [row["listing_key"] for row in result["rows"]] == ["target-listing"]
+    assert service._snapshots.calls == [("a", "target-listing")]
+    assert repo.calls == []
+    assert sales.calls == 0
+    assert result["sales_complete"] is False
+    assert result["sales_as_of"] is None
+    assert result["sales_coverage"] is None
+    assert result["rows"][0]["sold_quantity_30d"] is None
+
+
+def test_unfiltered_catalog_preserves_full_account_snapshot_and_sales_behavior():
+    target = _listing("target-listing", "a", _member())
+    other = _listing("other-listing", "a", _member("m2", variant="v2"))
+    other.product_key = "p2"
+    service, repo = _service(sales=_Sales([{"channel_account_key": "a", "coverage": {}}]),
+                             listings={"a": [target, other]})
+
+    result = service.catalog(ExecutionContext("editor", Source.WEB), "a")
+
+    assert {row["listing_key"] for row in result["rows"]} == {"target-listing", "other-listing"}
+    assert service._snapshots.calls == [("a", "target-listing"), ("a", "other-listing")]
+    assert len(repo.calls) == 1
+
+
 def test_sqlite_sales_aggregation_dedupes_orders_variations_and_excludes_cancelled(tmp_path: Path):
     database = SQLiteDatabase(str(tmp_path / "sales.db"))
     conn = database.connect()
@@ -225,3 +263,37 @@ def test_sqlite_sales_aggregation_dedupes_orders_variations_and_excludes_cancell
         {"item_id": "MLC1", "variation_id": "v1", "sold_quantity": 5},
         {"item_id": "MLC1", "variation_id": "v2", "sold_quantity": 1},
     ]
+
+
+def test_catalog_includes_external_associations_without_synthetic_publications():
+    service, _ = _service(listings={"a": [_listing("native", "a", _member(variant=None))]})
+    calls = []
+    def external(account, *, product_key=None):
+        calls.append((account, product_key))
+        return [{"channel_account_key": account, "product_key": "p1", "listing_key": "external:one",
+                 "external_listing_id": "MLC456", "lifecycle_status": "active",
+                 "evidence": {"observed_values": {"family_id": "123", "channel_status": "paused"}},
+                 "members": [{"member_key": "single", "external_variant_id": None, "internal_sku": "sku1"}]}]
+    service._associations = SimpleNamespace(list_for_account=external)
+    rows = service.catalog(ExecutionContext("editor", Source.WEB), "a", product_key="p1")["rows"]
+    assert calls == [("a", "p1")]
+    assert len(rows) == 2  # same SKU does not mean same listing or same stock
+    linked = next(r for r in rows if r.get("origin") == "external_association")
+    assert linked["family_id"] == "123"
+    assert linked["listing_status"] == "paused"
+    assert linked["units_per_sale"] is None
+
+
+def test_catalog_deduplicates_exact_external_identity_and_rejects_mapping_conflict():
+    import pytest
+    from commerce_ops.application.contracts.errors import InvalidArgumentError
+    service, _ = _service(listings={"a": [_listing("native", "a", _member(variant=None))]})
+    member = {"member_key": "single", "external_variant_id": None, "internal_sku": "sku1"}
+    service._associations = SimpleNamespace(list_for_account=lambda *a, **kw: [{
+        "channel_account_key": "a", "product_key": "p1", "listing_key": "external:one",
+        "external_listing_id": "MLC123", "lifecycle_status": "active", "members": [member]}])
+    assert len(service.catalog(ExecutionContext("editor", Source.WEB), "a")["rows"]) == 1
+    member["internal_sku"] = "different"
+    with pytest.raises(InvalidArgumentError) as error:
+        service.catalog(ExecutionContext("editor", Source.WEB), "a")
+    assert error.value.details["reason"] == "listing_mapping_conflict"

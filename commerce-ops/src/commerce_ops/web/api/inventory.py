@@ -745,13 +745,12 @@ def _project_accounts(accounts: Any) -> list[dict[str, Any]]:
 
 def _workspace_capabilities(ctx: ExecutionContext) -> dict[str, bool]:
     """按可信请求上下文能力的写控件面（权威授权仍在服务；只读角色全 false）。"""
-    product_write = ctx.has_capability(Capability.PRODUCT_WRITE)
     return {
-        "receive": product_write,
-        "issue": product_write,
-        "stocktake": product_write,
+        "receive": False,
+        "issue": False,
+        "stocktake": False,
         "record_cost": ctx.has_capability(Capability.PRICING_WRITE),
-        "reallocate": product_write,
+        "reallocate": False,
     }
 
 

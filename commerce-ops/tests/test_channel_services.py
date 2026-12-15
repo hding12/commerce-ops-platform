@@ -45,6 +45,7 @@ import pytest
 
 import commerce_ops.application.channel as ch
 from commerce_ops.application.channel.fixed_bundle import BundleComponent
+from commerce_ops.application.channel.plans import InventoryPolicy
 from commerce_ops.application.channel import services as svc_mod
 from commerce_ops.application.channel.services import (
     CHANNEL_WRITE_OPERATION,
@@ -171,6 +172,7 @@ def validated_plan(
         "adapter_version": "mercado.adapter.v1",
         "rules_version": "rules.v3",
         "schema_version": "mercado.publish.v1",
+        "inventory_policy": InventoryPolicy.LEGACY_LOCAL,
         "created_by": "alice",
         "created_at": t(1),
     }
@@ -685,8 +687,10 @@ class FakeAvailabilityPort:
     def __init__(self, ledger: LedgerInventory, *, checked_at: dt.datetime | None = None) -> None:
         self.ledger = ledger
         self.checked_at = checked_at
+        self.calls: list[str] = []
 
     def check_available_units(self, internal_sku: str) -> ch.InventoryAvailability:
+        self.calls.append(internal_sku)
         return ch.InventoryAvailability(
             internal_sku=internal_sku,
             available_base_units=self.ledger.available(internal_sku),
@@ -741,8 +745,9 @@ def create_validated_draft(
     mode: ch.ListingMode = ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
     members: Sequence[ch.PlanMember] | None = None,
     validation: ch.PlanValidation | None = None,
+    inventory_policy: InventoryPolicy = InventoryPolicy.LEGACY_LOCAL,
 ) -> ch.ListingPlan:
-    """经服务创建 DRAFT 计划并写入全绿验证（供 confirm）。"""
+    """经服务创建 DRAFT 计划并写入全绿验证（旧 worker 合同显式 legacy）。"""
     draft = svc.create_plan_draft(
         ctx,
         plan_id=plan_id,
@@ -758,6 +763,11 @@ def create_validated_draft(
         hero_version_refs=("hero-v1",),
         created_at=t(1),
     )
+    if draft.inventory_policy is not inventory_policy:
+        # 该测试 helper 的旧 worker 场景验证本地库存/占用合同。生产新草稿的
+        # 默认策略仍固定为 CHANNEL_DIRECT。
+        draft = dataclasses.replace(draft, inventory_policy=inventory_policy)
+        svc._store.save_plan(draft)
     checks = validation or ch.PlanValidation()
     if not checks.all_ok:
         checks = (
@@ -822,6 +832,7 @@ def confirm_scenario(
     payload_doc: object | None = None,
     payloads: ch.ComposedPlanPayloads | None = None,
     price_amount: int = 10990,
+    inventory_policy: InventoryPolicy = InventoryPolicy.LEGACY_LOCAL,
 ) -> tuple[svc_mod.PlanConfirmResult, ChannelCommandService]:
     """经服务完成 草稿→验证→售价→确认发布 全流程；返回 (确认结果, 命令服务)。
 
@@ -839,7 +850,8 @@ def confirm_scenario(
         set_price(svc, ctx_writer, sku=member.internal_sku, amount=price_amount,
                   account_key=account_key, at=t(5))
     draft = create_validated_draft(svc, ctx_writer, plan_id=plan_id, account_key=account_key,
-                                   mode=mode, members=members)
+                                   mode=mode, members=members,
+                                   inventory_policy=inventory_policy)
     assert draft.status is ch.ListingPlanStatus.DRAFT
     if payloads is None and mode is ch.ListingMode.ONE_LISTING_PER_SKU and len(members) > 1:
         if payload_doc is not None:
@@ -1050,6 +1062,7 @@ def test_create_plan_draft_persists_and_replays() -> None:
         hero_version_refs=("hero-v1",), created_at=t(1),
     )
     assert store.get_plan("plan-d1") == draft
+    assert draft.inventory_policy is InventoryPolicy.CHANNEL_DIRECT
     # 相同内容重放 → 返回既有草稿（幂等）。
     replay = command.create_plan_draft(
         ctx, plan_id="plan-d1", channel_account_key="ml-main-01", product_key="prod-1",

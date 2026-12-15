@@ -21,7 +21,7 @@ def payload(sub,data):
 def setup(tmp_path,kind):
     db,store,audit,method,base,job,event,ctx,env=_case(tmp_path,'derived')
     method(base,job,event,ctx,Gate())
-    if kind=='unknown':error=TimeoutError('synthetic')
+    if kind in ('unknown','reconciled_unknown'):error=TimeoutError('synthetic')
     else:
         from commerce_ops.adapters.channel.bridge import ChannelBridgeError
         from commerce_ops.application.channel.errors import ChannelError, ChannelFailureKind
@@ -30,6 +30,15 @@ def setup(tmp_path,kind):
     worker=ChannelWorker(store=store,adapters={base.channel:adapter},availability=SqliteAvailabilityPort(db),write_gate=Gate(),clock=_MonotonicClock(3000))
     assert worker.run_once()
     old=store.get_submission(base.submission_id)
+    if kind=='reconciled_unknown':
+        from test_channel_store_sqlite import ChannelCommandService, ListingStatusResult, t
+        adapter.on_status=ListingStatusResult(found=False, external_listing_id='EXT-1', observed_at=t(3002))
+        ChannelCommandService(store=store,write_gate=Gate()).reconcile_submission(
+            replace(ctx,idempotency_key='readonly-reconcile'),submission_id=old.submission_id,at=t(3001))
+        assert worker.run_once()
+        old=store.get_submission(base.submission_id)
+        assert old.status.value=='needs_review'
+        assert [(a.kind.value,a.outcome.value) for a in old.attempts]==[('send','unknown'),('reconcile','unknown')]
     if kind=='completed_recovery':
         r,rj,re,rc=_recovery_claim(base,job,event,ctx,env)
         d=json.loads(r.payload.payload_bytes);d['recovery']['kind']='preflight_conflict';r=payload(r,d)
@@ -46,7 +55,7 @@ def setup(tmp_path,kind):
     return store,audit,method,old,new,newjob,newevent,newctx,worker,adapter
 
 
-@pytest.mark.parametrize('kind',['unknown','completed_recovery'])
+@pytest.mark.parametrize('kind',['unknown','completed_recovery','reconciled_unknown'])
 def test_manual_recovery_preserves_history_once_with_atomic_rollback(tmp_path,kind):
     store,audit,method,old,new,job,event,ctx,worker,adapter=setup(tmp_path,kind)
     def deny(*_):raise PermissionDeniedError('maintenance')
@@ -84,4 +93,29 @@ def test_manual_recovery_rejects_drift_or_unrelated_unknown(tmp_path,change):
         store.save_submission(other)
     new=payload(new,d)
     with pytest.raises((ConflictError,InvalidStateError)):method(new,job,event,ctx,Gate())
+    assert store.get_submission(new.submission_id) is None
+
+
+@pytest.mark.parametrize('history,status',[
+    ([('send','unknown'),('send','unknown')],'needs_review'),
+    ([('send','unknown'),('reconcile','unknown'),('reconcile','unknown')],'needs_review'),
+    ([('send','unknown'),('reconcile','succeeded')],'needs_review'),
+    ([('send','unknown'),('reconcile','failed')],'needs_review'),
+    ([('send','unknown'),('reconcile','unknown')],'unknown'),
+])
+def test_reconciled_manual_recovery_rejects_other_histories(tmp_path,history,status):
+    from types import SimpleNamespace as N
+    old=setup(tmp_path,'reconciled_unknown')[3]
+    candidate=N(payload=old.payload,status=N(value=status),
+                attempts=[N(kind=N(value=k),outcome=N(value=o)) for k,o in history])
+    with pytest.raises(InvalidStateError):
+        manual_recovery_reference(candidate,reason='Explicit approval',accept_delayed_effects=True)
+
+
+def test_reconciled_manual_recovery_rejects_extra_job(tmp_path):
+    store,audit,method,old,new,job,event,ctx,worker,adapter=setup(tmp_path,'reconciled_unknown')
+    previous_job=store.list_jobs_for_submission(old.submission_id)[0]
+    store.create_job(replace(job,job_id='unexpected-extra-job',submission_id=old.submission_id))
+    with pytest.raises(ConflictError):
+        method(new,job,event,ctx,Gate())
     assert store.get_submission(new.submission_id) is None

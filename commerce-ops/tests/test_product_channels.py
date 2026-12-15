@@ -448,3 +448,14 @@ def test_hero_usage_projection_requires_read_and_retains_identity_validation() -
     store._plans["hero-evidence"] = replace(original, source_revision_id="different-revision")
     with pytest.raises(InvalidStateError):
         _execute_product_listings(query, product_key="prod-1", ctx=ctx_with_capabilities(Capability.READ))
+
+
+def test_product_projection_uses_scoped_port_without_account_scan():
+    class Scoped(FakeChannelStore):
+        def list_listings_for_account_product(self, account, product):
+            assert product == "prod-1"
+            return ()
+        def list_listings_for_account(self, account):
+            raise AssertionError("unbounded account scan")
+    store = Scoped().seed(make_account())
+    assert ChannelQueryService(store=store).list_listings_for_product(ctx_for(Role.VIEWER), "prod-1") == ()

@@ -3,5 +3,11 @@ export const ProductWorkspaceContext = createContext(false);
 export const useProductWorkspace = () => useContext(ProductWorkspaceContext);
 
 import type { ProductDetail } from "../../features/product-profile/productProfileDomain";
-export const ProductIdentityContext = createContext<((detail: ProductDetail) => void) | null>(null);
+export type ProductIdentityState = {
+  detail: ProductDetail | null;
+  status: "pending" | "ready" | "error";
+  setDetail: (detail: ProductDetail | null) => void;
+  refresh: () => Promise<boolean>;
+};
+export const ProductIdentityContext = createContext<ProductIdentityState | null>(null);
 export const useProductIdentity = () => useContext(ProductIdentityContext);

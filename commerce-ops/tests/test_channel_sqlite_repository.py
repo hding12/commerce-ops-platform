@@ -36,7 +36,7 @@ import threading
 import pytest
 
 import commerce_ops.application.channel as ch
-from commerce_ops.application.channel.plans import ParisClassification, ParisPricing
+from commerce_ops.application.channel.plans import InventoryPolicy, ParisClassification, ParisPricing
 from commerce_ops.application.channel import (
     Channel,
     ChannelAccount,
@@ -158,6 +158,7 @@ def validated_plan(plan_id: str = "plan-1", **overrides: object) -> ListingPlan:
         "adapter_version": "mercado.adapter.v1",
         "rules_version": "rules.v3",
         "schema_version": "mercado.publish.v1",
+        "inventory_policy": InventoryPolicy.LEGACY_LOCAL,
         "created_by": "alice",
         "created_at": t(1),
     }
@@ -1162,6 +1163,44 @@ def test_plan_legacy_five_key_content_doc_reads_losslessly(database) -> None:
     assert loaded.content.variation_attributes == {}
     assert loaded.content == legacy
     assert loaded.status is ch.ListingPlanStatus.DRAFT
+    assert loaded.inventory_policy is InventoryPolicy.LEGACY_LOCAL
+
+
+def test_plan_inventory_policy_roundtrips_and_old_json_defaults_to_legacy(database, db_path) -> None:
+    repo = SQLiteListingPlanRepository(database)
+    direct = dataclasses.replace(
+        validated_plan(plan_id="plan-direct-policy"),
+        inventory_policy=InventoryPolicy.CHANNEL_DIRECT,
+    )
+
+    repo.create(direct)
+
+    loaded = repo.get(direct.plan_id)
+    assert loaded == direct
+    assert loaded.inventory_policy is InventoryPolicy.CHANNEL_DIRECT
+    conn = _raw(db_path)
+    try:
+        row = conn.execute(
+            "SELECT content_json FROM listing_plan_snapshots WHERE plan_id = ?",
+            (direct.plan_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    assert json.loads(row[0])["inventory_policy"] == "channel_direct"
+
+
+def test_plan_rejects_unknown_inventory_policy_in_stored_json(database) -> None:
+    repo = SQLiteListingPlanRepository(database)
+    content = _content_doc_for(make_content())
+    _insert_plan_rows(
+        database,
+        "plan-invalid-policy",
+        content_doc={**content, "inventory_policy": "unrecognized"},
+    )
+
+    with pytest.raises(ConfigurationError):
+        repo.get("plan-invalid-policy")
 
 
 def test_plan_six_key_content_doc_roundtrips_multi_sku_isolation(database) -> None:
@@ -2174,13 +2213,36 @@ def test_paris_publish_recovery_prepares_and_confirms_linked_child_atomically(da
     store.save_plan(child, expected_status=ListingPlanStatus.DRAFT)
     recovery.validate_confirmation(ctx, child.plan_id, confirmation)
     commands = ChannelCommandService(store=store, write_gate=gate)
-    confirmed = commands.confirm_plan(
-        ctx, plan_id=child.plan_id,
-        payloads=ComposedPlanPayloads.single({
+    from types import SimpleNamespace
+    from commerce_ops.application.contracts import ExecutionContext, Source, capabilities_for_role
+    from commerce_ops.cli.paris_publish_recovery import run_action, _json_value
+    cli_ctx = ExecutionContext(actor="synthetic-admin", source=Source.CLI,
+        capabilities=capabilities_for_role(Role.ADMIN), idempotency_key="cli-recovery-confirm")
+    before_preview_plan = store.get_plan(child.plan_id)
+    preview_result = run_action(SimpleNamespace(action="preview", plan_id=child.plan_id),
+        recovery=recovery, commands=commands,
+        query=SimpleNamespace(get_plan=lambda *_: store.get_plan(child.plan_id)),
+        plan_checks=SimpleNamespace(run=lambda plan: plan.validation),
+        payload_composer=SimpleNamespace(compose=lambda plan: ComposedPlanPayloads.single({
             "category_id": "correct-category", "price_clp": 10990,
-        }),
-        recovery_confirmation=confirmation, at=t(12),
-    )
+        })), context=cli_ctx)
+    assert preview_result["recovery"]["source_fingerprint"] == confirmation["expected_source_fingerprint"]
+    assert preview_result["payload_count"] == 1
+    assert store.get_plan(child.plan_id) == before_preview_plan
+    cli_args = SimpleNamespace(action="confirm", plan_id=child.plan_id,
+        expected_source_fingerprint=confirmation["expected_source_fingerprint"],
+        manual_not_found=False, accept_duplicate_risk=False, reason="not ambiguous; synthetic test",
+        idempotency_key=cli_ctx.idempotency_key, at=t(12))
+    cli_result = run_action(cli_args, recovery=recovery, commands=commands,
+        query=SimpleNamespace(get_plan=lambda *_: store.get_plan(child.plan_id)),
+        plan_checks=SimpleNamespace(run=lambda plan: plan.validation),
+        payload_composer=SimpleNamespace(compose=lambda plan: ComposedPlanPayloads.single({
+            "category_id": "correct-category", "price_clp": 10990,
+        })), context=cli_ctx)
+    import json
+    serialized = json.loads(json.dumps(_json_value(cli_result)))
+    assert serialized["result"]["plan"]["status"] == "confirmed"
+    confirmed = cli_result["result"]
     assert confirmed.plan.status is ListingPlanStatus.CONFIRMED
     assert len(confirmed.submissions) == len(confirmed.jobs) == 1
     new_submission = confirmed.submissions[0]
@@ -2376,6 +2438,17 @@ def test_paris_publish_recovery_unknown_requires_admin_dual_attestation(database
                 prepared["plan"].plan_id, confirmation,
             )
     admin = _command_context(actor="admin", role=Role.ADMIN, key="unknown-admin-confirm")
+    from types import SimpleNamespace
+    from commerce_ops.application.contracts import ExecutionContext, Source, capabilities_for_role
+    from commerce_ops.cli.paris_publish_recovery import run_action
+    cli_admin = ExecutionContext(actor="synthetic-admin", source=Source.CLI,
+        capabilities=capabilities_for_role(Role.ADMIN), idempotency_key="missing-attestation")
+    with pytest.raises(PermissionDeniedError):
+        run_action(SimpleNamespace(action="confirm", plan_id=prepared["plan"].plan_id,
+            expected_source_fingerprint=fingerprint, manual_not_found=True,
+            accept_duplicate_risk=False, reason="synthetic refusal"), recovery=recovery,
+            commands=object(), query=object(), plan_checks=object(), payload_composer=object(),
+            context=cli_admin)
     assert recovery.validate_confirmation(
         admin, prepared["plan"].plan_id,
         {"expected_source_fingerprint": fingerprint, "manual_not_found": True,
@@ -2506,3 +2579,72 @@ def test_paris_publish_recovery_source_attempt_drift_keeps_child_draft_without_w
         conn.close()
     assert jobs_after == jobs_before
     assert occupancy_after == occupancy_before
+
+
+def test_listing_product_scope_is_applied_before_decoding(database):
+    _seed_confirmed_plan(database)
+    repo = SQLiteChannelListingRepository(database)
+    listing = repo.create(make_listing())
+    assert repo.list_by_account("acct-1", product_key=listing.product_key) == (listing,)
+    assert repo.list_by_account("acct-1", product_key="unrelated") == ()
+    assert repo.list_by_account("other", product_key=listing.product_key) == ()
+
+
+def test_packaging_batch_reuses_only_request_local_validated_plan(database, monkeypatch):
+    import commerce_ops.infrastructure.sqlite.channel_repository as module
+    _seed_confirmed_plan(database)
+    listing = SQLiteChannelListingRepository(database).create(make_listing())
+    from commerce_ops.infrastructure.sqlite.existing_listing_binding import SQLiteExistingListingBindingRepository
+    resolver = SQLiteExistingListingBindingRepository(database)
+    store = SQLiteChannelStore(database, binding_resolver=resolver)
+    member_key = listing.members[0].member_key
+    expected = store.get_confirmed_member_packaging("acct-1", "L-1", member_key)
+    assert expected is not None
+    connect = type(database).connect
+    connections = []
+    def counted(db):
+        connections.append(db)
+        return connect(db)
+    monkeypatch.setattr(type(database), "connect", counted)
+    original = module._decode_plan_snapshot
+    decoded = []
+    def decode(*args):
+        decoded.append(1)
+        return original(*args)
+    monkeypatch.setattr(module, "_decode_plan_snapshot", decode)
+    load = module._load_listing
+    loaded = []
+    def track(*args):
+        loaded.append(1)
+        return load(*args)
+    monkeypatch.setattr(module, "_load_listing", track)
+    pairs = [("L-1", member_key), ("L-1", member_key), ("L-1", "missing")]
+    result = store.get_confirmed_member_packaging_many("acct-1", pairs)
+    assert result[("L-1", member_key)] == expected
+    assert result[("L-1", "missing")] is None
+    assert connections == [database]
+    assert len(decoded) == 1
+    assert store.get_confirmed_member_packaging_many("acct-1", pairs) == result
+    assert len(loaded) == 2
+    assert len(decoded) == 2  # never reuse a previous request's data
+    assert store.get_confirmed_member_packaging_many("other", pairs)[("L-1", member_key)] is None
+
+
+def test_inventory_catalog_fetches_member_sets_per_page_not_per_listing(database, monkeypatch):
+    _seed_confirmed_plan(database)
+    repo = SQLiteChannelListingRepository(database)
+    expected = [repo.create(make_listing(f"L-{i}")) for i in range(8)]
+    pairs = [(row.listing_key, row.members[0].member_key) for row in expected]
+    store = SQLiteChannelStore(database)
+    facts = {pair: store.get_confirmed_member_packaging("acct-1", *pair) for pair in pairs}
+    calls = []
+    connect = type(database).connect
+    def trace(db):
+        conn = connect(db)
+        conn.set_trace_callback(calls.append)
+        return conn
+    monkeypatch.setattr(type(database), "connect", trace)
+    assert list(repo.list_by_account("acct-1", product_key="pkey-1")) == expected
+    assert store.get_confirmed_member_packaging_many("acct-1", pairs) == facts
+    assert sum(" FROM channel_listing_members WHERE" in q for q in calls) == 2
+    assert sum(" FROM channel_listings WHERE" in q for q in calls) == 2

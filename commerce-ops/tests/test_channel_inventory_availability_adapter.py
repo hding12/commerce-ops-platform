@@ -39,6 +39,16 @@ from typing import Any
 
 import pytest
 
+from core.v2 import (
+    DEFAULT_KEY,
+    ItemStatus,
+    Product,
+    ProductStatus,
+    Style,
+    Variant,
+    VariantDims,
+)
+
 from commerce_ops.adapters.inventory.channel_availability import (
     InventoryAvailabilityAdapter,
 )
@@ -50,6 +60,12 @@ from commerce_ops.application.contracts.errors import (
     InvalidArgumentError,
     InvalidStateError,
     NotFoundError,
+)
+from commerce_ops.application.contracts import RevisionMetadata
+from commerce_ops.application.product.sku import (
+    SkuAssignment,
+    SkuGenerationBasis,
+    build_internal_sku,
 )
 from commerce_ops.application.inventory.allocation import (
     ChannelAllocation,
@@ -220,6 +236,201 @@ def make_adapter(
     return InventoryAvailabilityAdapter(
         ledger=ledger, allocations=allocations, now=now if now is not None else t
     )
+
+
+def _product(*, variant_status: ItemStatus = ItemStatus.ACTIVE,
+             style_status: ItemStatus = ItemStatus.ACTIVE,
+             status: ProductStatus = ProductStatus.ACTIVE) -> Product:
+    return Product(
+        product_id="product-id-1",
+        product_key="product-key-1",
+        product_type_key="ai-unclassified",
+        adapter_version="0.3.0",
+        name="Producto sintetico",
+        status=status,
+        styles=(Style(
+            style_id="style-id-1",
+            style_key=DEFAULT_KEY,
+            name="Base",
+            status=style_status,
+            variants=(
+                Variant("variant-default", DEFAULT_KEY),
+                Variant(
+                    "variant-id-1",
+                    "variant-key-1",
+                    status=variant_status,
+                    dimensions=VariantDims(color="Rojo", size="M"),
+                ),
+            ),
+        ),),
+    )
+
+
+def _sku_assignment(product: Product, *, product_key: str | None = None,
+                    variant_id: str = "variant-id-1",
+                    variant_key: str = "variant-key-1") -> SkuAssignment:
+    basis = SkuGenerationBasis(
+        style_key="default", color="Rojo", color_code="ROJ", size="M", size_code="M"
+    )
+    return SkuAssignment(
+        internal_sku=build_internal_sku("CAL", 1, basis),
+        product_id=product.product_id,
+        product_key=product_key or product.product_key,
+        product_type_key=product.product_type_key,
+        variant_id=variant_id,
+        variant_key=variant_key,
+        category_code="CAL",
+        product_number=1,
+        basis=basis,
+        product_legacy_key=False,
+        variant_legacy_key=False,
+        assigned_at=t(),
+    )
+
+
+class _RevisionMetadataFake:
+    def __init__(self, product_key: str, revision_id: str = "revision-1") -> None:
+        self.value = RevisionMetadata(
+            revision_id=revision_id,
+            product_key=product_key,
+            revision_number=1,
+            parent_revision_id=None,
+            product_sha256="a" * 64,
+            media_manifest_sha256="b" * 64,
+            mutation_id="mutation-1",
+            changed_by="tester",
+            change_reason=None,
+            restored_from_revision_id=None,
+        )
+        self.calls: list[str] = []
+
+    def latest(self, product_key: str) -> RevisionMetadata:
+        self.calls.append(product_key)
+        return self.value
+
+    def get(self, revision_id: str) -> None:
+        raise AssertionError("unexpected metadata get")
+
+    def create(self, metadata: RevisionMetadata) -> None:
+        raise AssertionError("unexpected metadata write")
+
+    def list_for_product(self, product_key: str, *, limit: int | None = None) -> tuple[()]:
+        raise AssertionError("unexpected metadata list")
+
+
+class _ProductRevisionFake:
+    def __init__(self, product: Product) -> None:
+        self.product = product
+        self.calls: list[tuple[str, str]] = []
+
+    def get(self, product_key: str, revision_id: str) -> Product:
+        self.calls.append((product_key, revision_id))
+        return self.product
+
+
+class _SkuRegistryFake:
+    def __init__(self, assignments: dict[str, SkuAssignment] | None = None) -> None:
+        self.assignments = dict(assignments or {})
+        self.calls: list[str] = []
+
+    def get_by_internal_sku(self, internal_sku: str) -> SkuAssignment | None:
+        self.calls.append(internal_sku)
+        return self.assignments.get(internal_sku)
+
+
+def _eligibility_adapter(product: Product, assignment: SkuAssignment | None):
+    ledger = FakeLedger()  # 没有任何余额行；身份校验不得依赖余额开户。
+    allocations = FakeAllocations()
+    metadata = _RevisionMetadataFake(product.product_key)
+    products = _ProductRevisionFake(product)
+    sku = build_internal_sku(
+        "CAL", 1, SkuGenerationBasis(
+            style_key="default", color="Rojo", color_code="ROJ", size="M", size_code="M"
+        )
+    )
+    registry = _SkuRegistryFake({sku: assignment} if assignment is not None else {})
+    adapter = InventoryAvailabilityAdapter(
+        ledger=ledger,
+        allocations=allocations,
+        revision_metadata=metadata,
+        products=products,
+        sku_registry=registry,
+    )
+    return adapter, ledger, allocations, metadata, products, registry, sku
+
+
+def test_channel_direct_sku_eligibility_uses_latest_active_product_without_inventory_reads() -> None:
+    product = _product()
+    assignment = _sku_assignment(product)
+    adapter, ledger, allocations, metadata, products, registry, sku = _eligibility_adapter(
+        product, assignment
+    )
+
+    adapter.require_product_skus(product.product_key, "revision-1", {sku})
+
+    assert metadata.calls == [product.product_key]
+    assert products.calls == [(product.product_key, "revision-1")]
+    assert registry.calls == [sku]
+    assert ledger.calls == []
+    assert allocations.calls == []
+
+
+def test_channel_direct_rejects_unknown_or_cross_product_skus() -> None:
+    product = _product()
+    assignment = _sku_assignment(product)
+    adapter, _, _, _, _, _, sku = _eligibility_adapter(product, None)
+    with pytest.raises(InvalidStateError) as unknown:
+        adapter.require_product_skus(product.product_key, "revision-1", {sku})
+    assert unknown.value.details["reason"] == "product_sku_mismatch"
+
+    wrong_owner = _sku_assignment(product, product_key="another-product")
+    adapter, _, _, _, _, _, sku = _eligibility_adapter(product, wrong_owner)
+    with pytest.raises(InvalidStateError) as cross_product:
+        adapter.require_product_skus(product.product_key, "revision-1", {sku})
+    assert cross_product.value.details["reason"] == "product_sku_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("variant_status", "style_status", "product_status"),
+    [
+        (ItemStatus.ARCHIVED, ItemStatus.ACTIVE, ProductStatus.ACTIVE),
+        (ItemStatus.ACTIVE, ItemStatus.ACTIVE, ProductStatus.ARCHIVED),
+    ],
+)
+def test_channel_direct_rejects_archived_product_or_variant(
+    variant_status: ItemStatus,
+    style_status: ItemStatus,
+    product_status: ProductStatus,
+) -> None:
+    product = _product(
+        variant_status=variant_status,
+        style_status=style_status,
+        status=product_status,
+    )
+    assignment = _sku_assignment(product)
+    adapter, _, _, _, _, _, sku = _eligibility_adapter(product, assignment)
+
+    with pytest.raises(InvalidStateError) as excinfo:
+        adapter.require_product_skus(product.product_key, "revision-1", {sku})
+
+    assert excinfo.value.details["reason"] in {
+        "product_structure_invalid",
+        "product_sku_mismatch",
+    }
+
+
+def test_channel_direct_rejects_a_plan_revision_that_is_no_longer_latest() -> None:
+    product = _product()
+    assignment = _sku_assignment(product)
+    adapter, _, _, metadata, products, registry, sku = _eligibility_adapter(product, assignment)
+    metadata.value = dataclasses.replace(metadata.value, revision_id="revision-2")
+
+    with pytest.raises(InvalidStateError) as excinfo:
+        adapter.require_product_skus(product.product_key, "revision-1", {sku})
+
+    assert excinfo.value.details["reason"] == "product_revision_mismatch"
+    assert products.calls == []
+    assert registry.calls == []
 
 
 # ---------------------------------------------------------------------------

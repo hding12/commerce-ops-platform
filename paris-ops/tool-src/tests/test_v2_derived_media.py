@@ -56,8 +56,9 @@ class Adapter:
     def _member_skus(self, listing): return ("SELL-1",)
 
 
-def test_valid_replacement_issues_exactly_one_full_context_patch():
-    listing, envelope, _=fixture(); adapter=Adapter()
+@pytest.mark.parametrize("profile", ["paris-outpaint-v1", "paris-outpaint-v2", "paris-background-v1", "paris-background-v2"])
+def test_valid_replacement_issues_exactly_one_full_context_patch(profile):
+    listing, envelope, _=fixture(); adapter=Adapter(); envelope["profile"]=profile
     result=derived_media.update(adapter, object(), listing, envelope)
     assert result.external_listing_id == "external-1" and result.platform_status == "media_pending"
     assert len(adapter.patch_calls)==1
@@ -67,6 +68,7 @@ def test_valid_replacement_issues_exactly_one_full_context_patch():
 
 
 @pytest.mark.parametrize("mutate", [
+    lambda e,l: e.update(profile="unknown-profile"),
     lambda e,l: e["rows"][0].update(public_url="https://evil.example/public/channel-media/"+SID+"/"+SHA1+".png"),
     lambda e,l: e["rows"][1].update(position=1),
     lambda e,l: e.update(external_listing_id="other"),

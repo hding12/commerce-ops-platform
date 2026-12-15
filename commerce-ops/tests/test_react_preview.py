@@ -134,3 +134,18 @@ def test_shared_import_is_eager_even_if_seen_first_under_lazy_route(monkeypatch,
     assets = frontend_assets.frontend_entry()
     assert assets["styles"] == ["assets/vendor.css"]
     assert assets["preloads"] == ["assets/vendor.js"]
+
+
+def test_product_cost_deep_link_and_preview_alias_in_real_app(monkeypatch, tmp_path: Path) -> None:
+    root = _build(tmp_path, {"index.html": {"file": "assets/main.js", "isEntry": True}})
+    monkeypatch.setattr(frontend_assets, "STATIC_DIR", root)
+    monkeypatch.setattr(web_app, "UI_RELEASE_TYPE", "react")
+    with _client() as client:
+        headers = {X_AUTHENTICATED_USER: "viewer"}
+        assert client.get("/products/test-product/cost", headers=headers).status_code == 200
+        assert client.get("/products/test-product/performance", headers=headers).status_code == 200
+        assert client.get("/products/test-product/performance").status_code in {401, 403}
+        alias = client.get("/preview/react/products/test-product/cost", headers=headers, follow_redirects=False)
+        assert alias.status_code == 307
+        assert alias.headers["location"] == "/products/test-product/cost"
+        assert client.get("/products/test-product/cost").status_code in {401, 403}

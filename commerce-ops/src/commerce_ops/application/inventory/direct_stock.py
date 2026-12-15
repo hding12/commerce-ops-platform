@@ -12,8 +12,8 @@ from urllib.parse import urlsplit
 from commerce_ops.application.contracts import Capability, ExecutionContext, PermissionDeniedError, Source
 from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError, NotFoundError
 
-_ITEM_ID = re.compile(r"MLC[0-9]{1,20}\Z")
-_VARIATION_ID = re.compile(r"[0-9]{1,20}\Z")
+_ITEM_ID = re.compile(r"(?:MLC[0-9]{1,24}|MK[A-Z0-9]{1,30})\Z")
+_VARIATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _SAFE_REASON_CODE = re.compile(r"[a-zA-Z0-9_:-]{1,64}\Z")
 _SAFE_USER_PRODUCT_ID = re.compile(r"ML[A-Z]U[0-9]{1,24}\Z")
 _MAX_QUANTITY = 2_147_483_647
@@ -71,10 +71,10 @@ class DirectChannelStockService:
         account = self._account(ctx, account_key)
         clean = self._targets(targets, quantities=False)
         rows = self._read_targets(account, clean)
-        self._reject_duplicate_identity(rows)
+        self._group_targets([{**row, "quantity": 0, "expected_quantity": 0} for row in clean], rows)
         return {"rows": rows}
 
-    def preview(self, ctx: ExecutionContext, account_key: str, targets: list[dict[str, Any]], reason: str) -> dict[str, Any]:
+    def preview(self, ctx: ExecutionContext, account_key: str, targets: list[dict[str, Any]], reason: str, *, paused_action=None) -> dict[str, Any]:
         self._authorize(ctx, "preview")
         key = ctx.idempotency_key
         if not key:
@@ -82,34 +82,42 @@ class DirectChannelStockService:
         if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 500:
             raise InvalidArgumentError("reason is required", details={"field": "reason", "reason": "invalid_value"})
         clean = self._targets(targets, quantities=True)
-        request_fingerprint = _digest({"account_key": account_key, "targets": clean, "reason": reason.strip()})
+        if paused_action is not None and (ctx.source != Source.WEB or paused_action not in ("resume", "keep_paused")
+                or len(clean) != 1 or not clean[0]["item_id"].startswith("MLC") or clean[0]["variation_id"] is not None
+                or not clean[0]["quantity"] or (paused_action == "resume") != (clean[0]["quantity"] == clean[0]["expected_quantity"])):
+            raise InvalidArgumentError("Invalid paused listing action", details={"reason": "invalid_paused_action"})
+        action_fields = {"paused_action": paused_action} if paused_action else {}
+        request_fingerprint = _digest({"account_key": account_key, "targets": clean, "reason": reason.strip(), **action_fields})
         account = self._account(ctx, account_key)
         observed = self._read_targets(account, clean)
-        self._reject_duplicate_identity(observed)
+        clean, observed = self._group_targets(clean, observed)
         now = self._now()
         rows = []
         for requested, live in zip(clean, observed):
             status, why = "READY", None
-            if live["quantity"] is None or not live["can_write"]:
+            if live["quantity"] is None or not self._allowed(live, paused_action):
                 status, why = "BLOCKED", "无法读取或修改该渠道库存。"
             elif live.get("listing_status") not in {"active", "paused"}:
                 status, why = "BLOCKED", "渠道商品当前不可修改。"
             elif requested["expected_quantity"] != live["quantity"]:
                 status, why = "STALE", "当前渠道库存与预览输入不一致。"
-            elif requested["quantity"] == live["quantity"]:
+            elif paused_action != "resume" and requested["quantity"] == live["quantity"]:
                 status, why = "UNCHANGED", "目标数量与当前数量相同。"
-            rows.append({"row_id": uuid.uuid4().hex, "item_id": requested["item_id"], "variation_id": requested["variation_id"], "label": live.get("label"), "before_quantity": live["quantity"], "target_quantity": requested["quantity"], "status": status, "reason": why, "reason_code": live.get("reason_code"), "stock_identity": live["stock_identity"], "fingerprint": live["fingerprint"], "observed_at": live["observed_at"]})
+            rows.append({**action_fields, "row_id": uuid.uuid4().hex, "item_id": requested["item_id"], "variation_id": requested["variation_id"], "label": live.get("label"), "before_quantity": live["quantity"], "target_quantity": requested["quantity"], "status": status, "reason": why, "reason_code": live.get("reason_code"), "stock_identity": live["stock_identity"], "fingerprint": live["fingerprint"], "observed_at": live["observed_at"], "affected_item_ids": live.get("affected_item_ids", [requested["item_id"]]), "closed_item_ids": live.get("closed_item_ids", [])})
         plan = {"plan_id": uuid.uuid4().hex, "account_key": account_key, "status": "PREVIEW", "version": 1, "created_at": now.isoformat(), "expires_at": (now + timedelta(minutes=15)).isoformat(), "reason": reason.strip(), "rows": rows}
         self._write_gate.require_write_allowed(ctx, "channel.write")
         return self._store.save_preview(ctx, plan, actor=ctx.actor, idempotency_key=key, fingerprint=request_fingerprint, write_gate=self._write_gate)
 
-    def confirm(self, ctx: ExecutionContext, account_key: str, plan_id: str, expected_version: int) -> dict[str, Any]:
+    def confirm(self, ctx: ExecutionContext, account_key: str, plan_id: str, expected_version: int, *, enqueue=None, paused_action=None) -> dict[str, Any]:
         self._authorize(ctx, "execute")
         idempotency_key = ctx.idempotency_key
         if not idempotency_key:
             raise InvalidArgumentError("idempotency key is required", details={"field": "idempotency_key", "reason": "required"})
         plan = self._plan(ctx, account_key, plan_id)
         self._account(ctx, account_key)
+        if (any(row.get("paused_action") != paused_action for row in plan["rows"])
+                or (paused_action is not None and ctx.source != Source.WEB)):
+            raise InvalidArgumentError("Action does not match preview", details={"reason": "action_mismatch"})
         if isinstance(expected_version, bool) or not isinstance(expected_version, int):
             raise InvalidArgumentError("expected_version must be an integer", details={"field": "expected_version", "reason": "invalid_type"})
         self._write_gate.require_write_allowed(ctx, "channel.write")
@@ -118,39 +126,77 @@ class DirectChannelStockService:
             replay = plan.pop("_confirm_replay", False)
             if replay:
                 return plan
-            account = self._account(ctx, account_key)
-            for _ in range(len(plan["rows"])):
+            if enqueue is not None and len(plan["rows"]) == 1:
                 claim = self._store.claim_next(ctx, plan_id, write_gate=self._write_gate)
-                if claim is None:
-                    break
-                row = claim["row"]
-                try:
-                    fresh = self._read_one(account, row)
-                    if fresh["quantity"] is None or not fresh["can_write"] or fresh["listing_status"] not in {"active", "paused"} or fresh["fingerprint"] != row["fingerprint"] or fresh["quantity"] != row["before_quantity"] or fresh["stock_identity"] != row["stock_identity"]:
-                        self._finish(ctx, plan_id, row, "STALE", "渠道商品或库存已变化，请重新预览。", fresh, True)
-                        continue
-                except Exception:
-                    self._finish(ctx, plan_id, row, "BLOCKED", "无法确认当前渠道库存。", None, True)
-                    continue
-                try:
-                    self._write_gate.require_write_allowed(ctx, "channel.write")
-                    result = self._gateway.write(account, row["item_id"], row["variation_id"], row["target_quantity"], row["fingerprint"])
-                except Exception:
-                    self._finish(ctx, plan_id, row, "UNKNOWN", "渠道写入结果未知，需只读对账。", None, False)
-                    continue
-                status = result.get("status") if isinstance(result, dict) else None
-                if status == "rejected":
-                    self._finish(ctx, plan_id, row, "FAILED", "渠道拒绝了库存修改。", None, True)
-                elif status != "accepted":
-                    self._finish(ctx, plan_id, row, "UNKNOWN", "渠道写入结果未知，需只读对账。", None, False)
+                if claim is not None:
+                    enqueue(self._run_claim, ctx, account_key, plan_id, claim["row"]["row_id"])
+                return self._plan(ctx, account_key, plan_id)
+            return self._execute(ctx, account_key, plan_id, plan)
+
+    def _run_claim(self, ctx, account_key, plan_id, row_id):
+        # The task may only consume the single claim persisted by this confirmation.
+        self._authorize(ctx, "execute")
+        with self._store.execution_guard(plan_id):
+            plan = self._plan(ctx, account_key, plan_id)
+            row, = plan["rows"]
+            if (plan["status"] != "RUNNING" or row["status"] != "SENDING"
+                    or row["row_id"] != row_id or plan["confirmed_by"] != ctx.actor):
+                return plan
+            return self._execute(ctx, account_key, plan_id, plan, claimed=row)
+
+    def _execute(self, ctx, account_key, plan_id, plan, *, claimed=None):
+        account = self._account(ctx, account_key)
+        for _ in range(len(plan["rows"])):
+            claim = ({"row": claimed} if claimed is not None else
+                     self._store.claim_next(ctx, plan_id, write_gate=self._write_gate))
+            if claim is None:
+                break
+            row = claim["row"]
+            # Only trusted adapters supporting the guard may combine the two reads.
+            # The private channel response never enters the plan or the audit log.
+            paused_action = row.get("paused_action")
+            fresh = None
+            def authorize_snapshot(raw):
+                nonlocal fresh
+                fresh = self._read_one(account, row, raw)
+                if (not self._allowed(fresh, paused_action) or fresh["listing_status"] not in {"active", "paused"}
+                        or fresh["fingerprint"] != row["fingerprint"]
+                        or not self._target_verified({**row, "target_quantity": row["before_quantity"]}, fresh, before=True)):
+                    return False
+                self._write_gate.require_write_allowed(ctx, "channel.write")
+                return True
+
+            checked = getattr(self._gateway, "write_checked", None)
+            args = (account, row["item_id"], row["variation_id"], row["target_quantity"], row["fingerprint"])
+            try:
+                if paused_action:
+                    if not callable(checked):
+                        raise InvalidStateError("Guarded channel operation unavailable")
+                    result = checked(*args, authorize_snapshot=authorize_snapshot, paused_action=paused_action)
+                elif callable(checked):
+                    result = checked(*args, authorize_snapshot=authorize_snapshot)
+                elif authorize_snapshot(_UNSET):
+                    result = self._gateway.write(*args)
                 else:
-                    try:
-                        observed = self._read_one(account, row)
-                        ok = observed["quantity"] == row["target_quantity"] and observed["stock_identity"] == row["stock_identity"]
-                        self._finish(ctx, plan_id, row, "SUCCEEDED" if ok else "UNKNOWN", None if ok else "回读未确认目标库存。", observed, ok)
-                    except Exception:
-                        self._finish(ctx, plan_id, row, "UNKNOWN", "回读未确认目标库存。", None, False)
-            return self._plan(ctx, account_key, plan_id)
+                    result = {"status": "stale"}
+            except Exception:
+                self._finish(ctx, plan_id, row, "UNKNOWN", "渠道写入结果未知，需只读对账。", None, False)
+                continue
+            status = result.get("status") if isinstance(result, dict) else None
+            if status == "stale" and fresh is not None:
+                self._finish(ctx, plan_id, row, "STALE", "渠道商品或库存已变化，请重新预览。", fresh, True)
+            elif status == "rejected":
+                self._finish(ctx, plan_id, row, "FAILED", "渠道拒绝了库存修改。", None, True)
+            elif status != "accepted":
+                self._finish(ctx, plan_id, row, "UNKNOWN", "渠道写入结果未知，需只读对账。", None, False)
+            else:
+                try:
+                    observed = self._read_one(account, row)
+                    ok = self._target_verified(row, observed)
+                    self._finish(ctx, plan_id, row, "SUCCEEDED" if ok else "UNKNOWN", None if ok else "回读未确认目标库存。", observed, ok)
+                except Exception:
+                    self._finish(ctx, plan_id, row, "UNKNOWN", "回读未确认目标库存。", None, False)
+        return self._plan(ctx, account_key, plan_id)
 
     def get(self, ctx: ExecutionContext, account_key: str, plan_id: str) -> dict[str, Any]:
         self._authorize(ctx, "read")
@@ -174,7 +220,7 @@ class DirectChannelStockService:
                     continue
                 try:
                     observed = self._read_one(account, row)
-                    ok = observed["quantity"] == row["target_quantity"] and observed["stock_identity"] == row["stock_identity"]
+                    ok = self._target_verified(row, observed)
                     self._finish(ctx, plan_id, row, "SUCCEEDED" if ok else "UNKNOWN", None if ok else "只读对账尚未确认目标库存。", observed, ok, reconcile=True)
                 except Exception:
                     self._finish(ctx, plan_id, row, "UNKNOWN", "只读对账失败。", None, False, reconcile=True)
@@ -237,7 +283,7 @@ class DirectChannelStockService:
             if not isinstance(read_reason, str) or not _SAFE_REASON_CODE.fullmatch(read_reason):
                 read_reason = None
             read_stage = row.get("read_stage")
-            if read_stage not in {"stock_check", "related_items", "up_stock"}:
+            if read_stage not in {"stock_check", "related_items", "up_stock", "authentication", "product"}:
                 read_stage = None
             http_status = row.get("http_status")
             if isinstance(http_status, bool) or not isinstance(http_status, int) or not 100 <= http_status <= 599:
@@ -249,12 +295,23 @@ class DirectChannelStockService:
                 "read_stage": read_stage, "http_status": http_status,
                 "observed_at": row.get("observed_at"), "fingerprint": fingerprint,
                 "stock_identity": stock_identity, "listing_status": listing_status,
+                "pause_reason": row.get("pause_reason") if listing_status == "paused" and row.get("pause_reason") in ("paused_by_seller", "out_of_stock") else None,
+                "can_manage_paused": (row.get("can_manage_paused") is True and listing_status == "paused"
+                                      and row.get("pause_reason") == "paused_by_seller" and quantity is not None
+                                      and bool(stock_identity and fingerprint and row.get("user_product_id"))
+                                      and row.get("group_verified") is True and row.get("affected_item_ids") == [target["item_id"]]),
+                "approval_status": row.get("approval_status") if row.get("approval_status") in {"approved", "pending", "rejected"} else None,
+                "variant_status": _safe_projection_text(row.get("variant_status"), 80),
+                "rejection_reason": _safe_projection_text(row.get("rejection_reason"), 600),
                 "title": _safe_projection_text(row.get("title"), 512),
                 "thumbnail": _safe_projection_thumbnail(row.get("thumbnail")),
                 "label": _safe_projection_text(row.get("label"), 300),
                 "family_id": _safe_projection_id(row.get("family_id")),
                 "family_name": _safe_projection_text(row.get("family_name"), 512),
                 "user_product_id": _safe_projection_user_product_id(row.get("user_product_id")),
+                "affected_item_ids": self._group_ids(row.get("affected_item_ids", [target["item_id"]])),
+                "closed_item_ids": self._group_ids(row.get("closed_item_ids", [])),
+                "group_verified": row.get("group_verified", not row.get("user_product_id")) is True,
             }
         except Exception:
             return self._read_failure(target)
@@ -264,10 +321,48 @@ class DirectChannelStockService:
         return {"item_id": target["item_id"], "variation_id": target.get("variation_id"), "quantity": None, "can_write": False, "reason": "channel_read_failed", "reason_code": "channel_read_failed", "read_reason": None, "read_stage": None, "http_status": None, "observed_at": None, "fingerprint": None, "stock_identity": None, "listing_status": None, "title": None, "thumbnail": None, "label": None, "family_id": None, "family_name": None, "user_product_id": None}
 
     @staticmethod
-    def _reject_duplicate_identity(rows):
-        ids = [row["stock_identity"] for row in rows if row.get("stock_identity")]
-        if len(ids) != len(set(ids)):
-            raise InvalidArgumentError("Targets resolve to duplicate channel stock", details={"field": "targets", "reason": "duplicate_stock_identity"})
+    def _group_ids(value):
+        if not isinstance(value, list) or len(value) > 100 or any(not isinstance(v, str) or not _ITEM_ID.fullmatch(v) for v in value) or len(set(value)) != len(value):
+            raise ValueError("invalid stock group")
+        return sorted(value)
+
+    @staticmethod
+    def _allowed(live, action):
+        if action is None:
+            return live["can_write"] and live.get("pause_reason") != "paused_by_seller"
+        return action in ("resume", "keep_paused") and live.get("can_manage_paused") is True
+
+    @staticmethod
+    def _target_verified(row, observed, *, before=False):
+        if not before and row.get("paused_action"):
+            if row["paused_action"] == "resume":
+                if observed.get("listing_status") != "active":
+                    return False
+            elif not observed.get("can_manage_paused"):
+                return False
+        return (observed["quantity"] == row["target_quantity"]
+                and observed["stock_identity"] == row["stock_identity"]
+                and observed.get("group_verified", False)
+                and observed.get("affected_item_ids") == row.get("affected_item_ids", [row["item_id"]])
+                and observed.get("closed_item_ids") == row.get("closed_item_ids", []))
+
+    @staticmethod
+    def _group_targets(targets, observed):
+        selected, live, seen = [], [], {}
+        for target, row in zip(targets, observed):
+            identity = row.get("stock_identity")
+            if identity and identity in seen:
+                previous_target, previous = seen[identity]
+                if (not row.get("group_verified") or not previous.get("group_verified")
+                        or target["item_id"] not in previous.get("affected_item_ids", [])
+                        or previous.get("affected_item_ids") != row.get("affected_item_ids")
+                        or previous.get("closed_item_ids") != row.get("closed_item_ids")
+                        or any(target[k] != previous_target[k] for k in ("quantity", "expected_quantity"))):
+                    raise InvalidArgumentError("Targets resolve to conflicting or unverified duplicate channel stock", details={"field": "targets", "reason": "duplicate_stock_identity"})
+                continue
+            selected.append(target); live.append(row)
+            if identity: seen[identity] = (target, row)
+        return selected, live
 
     @staticmethod
     def _targets(targets, quantities):
@@ -280,6 +375,8 @@ class DirectChannelStockService:
             item = src.get("item_id"); variation = src.get("variation_id")
             allowed = {"item_id", "variation_id", "quantity", "expected_quantity"} if quantities else {"item_id", "variation_id"}
             if set(src) - allowed or not isinstance(item, str) or not _ITEM_ID.fullmatch(item) or (variation is not None and (not isinstance(variation, str) or not _VARIATION_ID.fullmatch(variation))):
+                raise InvalidArgumentError("target identity is invalid", details={"field": "targets", "reason": "invalid_identity"})
+            if item.startswith("MLC") and variation is not None and not re.fullmatch(r"[0-9]{1,24}", variation):
                 raise InvalidArgumentError("target identity is invalid", details={"field": "targets", "reason": "invalid_identity"})
             ident = (item, variation)
             if ident in seen:

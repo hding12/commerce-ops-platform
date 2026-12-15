@@ -704,3 +704,75 @@ def test_no_store_entity_is_emitted_and_page_requests_are_bounded():
 
     assert all(entity["level"] != "store" for entity in result["entities"])
     assert len(transport.calls) == 6
+
+
+def test_product_history_does_not_require_ad_or_advertiser_and_accepts_real_zeroes():
+    instance, transport = reader([
+        response(dict(id="MLC123",site_id="MLC",currency_id="CLP",price=100,available_quantity=0,
+                      start_time="2026-10-12T12:00:00Z",user_product_id="MLCU123",seller_id=7)),
+        response(dict(item_id="MLC123",date_from="2026-10-17T00:00:00Z",date_to="2026-10-18T00:00:00Z",
+                      total_visits=0,unit="day",results=[dict(date="2026-10-17T00:00:00Z",total=0)])),
+        response(dict(id="MLCU123",user_id=7,family_id=123)),
+    ])
+    projection = instance.product_history(account(),"MLC123",date(2026,10,18),1)
+    assert projection["family"]=="123" and projection["started"]=="2026-10-12"
+    assert projection["days"][0][1]==0 and projection["price"]==100 and projection["stock"]==0
+    assert len(transport.calls)==3 and all(c["method"]=="GET" for c in transport.calls)
+
+
+def test_product_history_never_matches_another_account_or_fabricates_failed_days():
+    instance,_ = reader([
+        response(dict(id="MLC123",site_id="MLC",user_product_id="MLCU123",seller_id=7)),
+        response({},429),
+    ])
+    projection = instance.product_history(account(),"MLC123",date(2026,10,18),1)
+    assert projection["throttle"] and projection["days"]==[] and projection["family"] is None
+
+
+def test_mlc_sparse_daily_labels_follow_window_offset_and_reconcile_total():
+    read = MercadoAdsAnalyticsReader._visit_days
+    end = date(2026, 9, 5)
+    rows = [dict(date="2026-09-04T00:00:00Z", total=4), dict(date="2026-09-02T00:00:00Z", total=2)]
+    window = dict(item_id="MLC123", unit="day", last=3, total_visits=6,
+                  date_from="2026-09-02T00:00:00-04:00", date_to="2026-09-05T00:00:00-04:00", results=rows)
+    days = read(window, "MLC123", end, 3)
+    assert [v[1] for v in days] == [2, 0, 4]
+    assert days[1] == ("2026-09-03", 0, "2026-09-03T00:00:00-04:00", "2026-09-04T00:00:00-04:00")
+    assert days[0][2] == window["date_from"] and days[-1][3] == window["date_to"]
+    empty = dict(window, last=1, date_from=days[2][2], total_visits=0, results=[])
+    assert read(empty, "MLC123", end, 1) == [(days[2][0], 0, *days[2][2:])]
+    for change in (dict(last=4), dict(last=True), dict(total_visits=7), dict(results=[]),
+                   dict(date_from="2026-09-02T04:00:00Z"), dict(date_to="2026-09-05T00:00:00-03:00"),
+                   dict(results=rows+[dict(rows[0], total=0)]),
+                   dict(results=[dict(rows[0], date="2026-09-05T00:00:00Z"), rows[1]]),
+                   dict(results=[dict(rows[0], date="2026-09-04T01:00:00Z"), rows[1]]),
+                   dict(results=[dict(rows[0], total=-1), rows[1]], total_visits=1),
+                   dict(results=[dict(rows[0], total=True), rows[1]], total_visits=3)):
+        assert not read(dict(window, **change), "MLC123", end, 3)
+    del window["last"]
+    assert not read(window, "MLC123", end, 3)
+
+
+def test_only_items_whose_every_group_reconciles_can_supplement_product_report():
+    responses = one_day_responses()
+    def unpack(i):
+        return json.loads(responses[i][2])
+    groups = unpack(3)
+    groups["paging"]["total"] = 2
+    groups["results"].append(dict(groups["results"][0], id=22))
+    summary = unpack(4)
+    discrepancy = dict(summary["results"][0]["metrics"], prints=0, units_quantity=0, total_amount=0)
+    summary["results"].append(dict(ad_group_id=22, metrics=discrepancy))
+    responses[3:5] = [response(groups), response(summary)]
+    good = unpack(5)
+    original = good["results"][0]
+    good["results"].append(dict(original, item_id="MLC67890", metrics=discrepancy))
+    good["paging"]["total"] = 2
+    responses[5] = response(good)
+    responses.append(response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+        dict(original, ad_group_id=22, metrics=dict(discrepancy, prints=1))]}))
+    instance, _ = reader(responses)
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+    assert not result["complete"]
+    assert "group_item_metrics_mismatch" in result["warnings"]
+    assert result["verified_item_keys"] == ["item:21:MLC67890"]

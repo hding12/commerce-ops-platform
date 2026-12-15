@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 import re
 import sqlite3
 from datetime import date, datetime, timedelta
@@ -29,6 +30,8 @@ class SQLiteAdsAnalyticsRepository:
         if not isinstance(database, SQLiteDatabase):
             raise InvalidArgumentError("Ads analytics repository requires SQLiteDatabase", details={"field": "database", "reason": "invalid_type"})
         self._database = database
+        # One worker-local, committed run only. No raw rows or metrics retained.
+        self._published_days = None
 
     @staticmethod
     def _gate(write_gate: Any, context: ExecutionContext, conn: sqlite3.Connection) -> None:
@@ -107,9 +110,14 @@ class SQLiteAdsAnalyticsRepository:
 
     def save_segment(self, context: ExecutionContext, *, run_id: str, generation: int, claim_token: str, segment_key: str, date_from: str,
                      date_to: str, payload: Mapping[str, Any] | None, warnings: list[str], error: str | None,
-                     observed_at: str, write_gate: Any) -> bool:
+                     observed_at: str, write_gate: Any, verified_items=None) -> bool:
         conn = self._database.connect()
         try:
+            # Prepare the large payload before acquiring the writer lock.
+            encoded = None if payload is None else _json(payload)
+            if payload is None and verified_items:
+                encoded = _json({"verified_items": verified_items})
+            encoded_warnings = _json(warnings)
             with self._database.transaction(conn):
                 self._gate(write_gate, context, conn)
                 run = conn.execute("SELECT status,generation,channel_account_key,claim_token,lease_until FROM ads_analytics_runs WHERE run_id=?", (run_id,)).fetchone()
@@ -123,7 +131,7 @@ class SQLiteAdsAnalyticsRepository:
                     "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(run_id,segment_key) DO UPDATE SET "
                     "status=excluded.status,payload_json=excluded.payload_json,warning_json=excluded.warning_json,error_summary=excluded.error_summary,observed_at=excluded.observed_at",
                     (run_id, segment_key, date_from, date_to, "complete" if payload is not None else "failed",
-                     None if payload is None else _json(payload), _json(warnings), error, observed_at),
+                     encoded, encoded_warnings, error, observed_at),
                 )
                 renewed = (datetime.fromisoformat(observed_at) + timedelta(minutes=20)).isoformat()
                 conn.execute("UPDATE ads_analytics_runs SET lease_until=? WHERE run_id=?", (renewed, run_id))
@@ -170,9 +178,18 @@ class SQLiteAdsAnalyticsRepository:
                 coverage: dict[str, Any] = {"segments": [], "warnings": []}
                 time_zone, currency_id = "America/Santiago", None
                 identity_metadata: dict[str, Any] | None = None
+                # A run expands one day at a time. Only skip an unchanged, already
+                # committed day if the database still has the exact dataset version.
+                prior = self._published_days
+                scope = (account, generation, run_id)
+                known = prior[2] if prior and prior[:2] == (scope, int(latest[0])) else {}
+                summaries = {}
                 for segment in complete:
                     segment_key, payload_text = str(segment[0]), str(segment[2])
-                    payload = json.loads(payload_text)
+                    digest = sha256(payload_text.encode()).digest()
+                    day_key = (segment_key, segment[6], segment[7], digest)
+                    summary = known.get(day_key)
+                    payload = summary if summary is not None else json.loads(payload_text)
                     time_zone = str(payload.get("time_zone") or time_zone)
                     currency_id = payload.get("currency_id", currency_id)
                     payload_metadata = payload.get("metadata")
@@ -184,6 +201,9 @@ class SQLiteAdsAnalyticsRepository:
                         raise ValueError("analytics identity changed between segments")
                     coverage["segments"].append({"key": segment_key, "date_from": payload.get("date_from"), "date_to": payload.get("date_to"), "status": "complete"})
                     coverage["warnings"].extend(json.loads(str(segment[3])))
+                    if summary is not None:
+                        summaries[day_key] = summary
+                        continue
                     entities = {str(item["key"]): item for item in payload.get("entities", [])}
                     segment_daily = payload.get("daily", [])
                     replacement_by_date: dict[str, set[str]] = {}
@@ -191,18 +211,27 @@ class SQLiteAdsAnalyticsRepository:
                         replacement_by_date.setdefault(str(daily["date"]), set()).add(str(daily["entity_key"]))
                     segment_start = date.fromisoformat(str(payload.get("date_from") or segment[6]))
                     segment_end = date.fromisoformat(str(payload.get("date_to") or segment[7]))
+                    if (segment_start == segment_end and segment_key == f"{segment_start}:{segment_end}"
+                            and segment[6] == segment[7] == segment_start.isoformat()):
+                        summaries[day_key] = {k: payload.get(k) for k in
+                                              ("date_from", "date_to", "currency_id", "time_zone", "metadata")}
+                    # The replacement scan already reads each day's current versions.
+                    heads = {}
                     for offset in range((segment_end - segment_start).days + 1):
                         metric_date = (segment_start + timedelta(days=offset)).isoformat()
                         keep_keys = replacement_by_date.get(metric_date, set())
                         old_rows = conn.execute(
-                            "SELECT h.entity_key,v.version_id,v.entity_json FROM ads_daily_heads h "
+                            "SELECT h.entity_key,v.version_id,v.entity_json,v.metrics_json FROM ads_daily_heads h "
                             "JOIN ads_daily_versions v USING(version_id) "
                             "WHERE h.channel_account_key=? AND h.metric_date=?",
                             (account, metric_date),
                         ).fetchall()
                         for old in old_rows:
                             old_key, old_version_id, old_entity_json = str(old[0]), int(old[1]), str(old[2])
-                            if old_key in keep_keys or _is_tombstone(old_entity_json):
+                            if old_key in keep_keys:
+                                heads[(metric_date, old_key)] = (old_version_id, old[3], old_entity_json)
+                                continue
+                            if _is_tombstone(old_entity_json):
                                 continue
                             cur = conn.execute(
                                 "INSERT INTO ads_daily_versions(channel_account_key,entity_key,metric_date,dataset_version,previous_version_id,entity_json,metrics_json,time_zone,currency_id,source_segment,observed_at) "
@@ -224,11 +253,9 @@ class SQLiteAdsAnalyticsRepository:
                             continue
                         metrics_json = _json(daily.get("metrics", {}))
                         entity_json = _json(entity)
-                        head = conn.execute(
-                            "SELECT v.version_id,v.metrics_json,v.entity_json FROM ads_daily_heads h "
-                            "JOIN ads_daily_versions v USING(version_id) WHERE h.channel_account_key=? AND h.entity_key=? AND h.metric_date=?",
-                            (account, entity_key, metric_date),
-                        ).fetchone()
+                        if not segment_start.isoformat() <= metric_date <= segment_end.isoformat():
+                            raise ValueError("daily metric outside segment")
+                        head = heads.get((metric_date, entity_key))
                         if head is not None and str(head[1]) == metrics_json and str(head[2]) == entity_json:
                             continue
                         previous = None if head is None else int(head[0])
@@ -261,8 +288,11 @@ class SQLiteAdsAnalyticsRepository:
                 else:
                     renewed = (datetime.fromisoformat(finished_at) + timedelta(minutes=20)).isoformat()
                     conn.execute("UPDATE ads_analytics_runs SET lease_until=? WHERE run_id=?", (renewed, run_id))
-                return {"status": status, "published": bool(changed), "version": next_version if changed else (int(latest[0]) or None), "changed_records": changed,
-                        "complete_segments": len(complete), "failed_segments": len(failed), "coverage": coverage}
+                version = next_version if changed else int(latest[0])
+            # Commit must succeed before advancing this optional optimization.
+            self._published_days = None if final else (scope, version, summaries)
+            return {"status": status, "published": bool(changed), "version": version or None, "changed_records": changed,
+                    "complete_segments": len(complete), "failed_segments": len(failed), "coverage": coverage}
         except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
             raise _storage_error() from exc
         finally:
@@ -345,7 +375,7 @@ class SQLiteAdsAnalyticsRepository:
         finally:
             conn.close()
 
-    def records(self, account_key: str, version: int, *, date_from: str | None = None, date_to: str | None = None) -> list[dict[str, Any]]:
+    def records(self, account_key: str, version: int, *, date_from: str | None = None, date_to: str | None = None, item_ids: set[str] | None = None) -> list[dict[str, Any]]:
         conn = self._database.connect()
         try:
             clauses = ["channel_account_key=?", "dataset_version<=?"]
@@ -357,12 +387,17 @@ class SQLiteAdsAnalyticsRepository:
                 clauses.append("metric_date<=?")
                 params.append(date_to)
             where = " AND ".join(clauses)
+            params.append(account_key)
+            selected = ""
+            if item_ids is not None:
+                selected = " AND json_extract(v.entity_json,'$.id') IN (SELECT value FROM json_each(?))"
+                params.append(json.dumps(sorted(item_ids)))
             rows = conn.execute(
                 "SELECT v.entity_key,v.metric_date,v.entity_json,v.metrics_json,v.observed_at FROM ads_daily_versions v "
                 "JOIN (SELECT entity_key,metric_date,MAX(dataset_version) AS dataset_version FROM ads_daily_versions "
                 f"WHERE {where} GROUP BY entity_key,metric_date) latest "
                 "ON v.entity_key=latest.entity_key AND v.metric_date=latest.metric_date AND v.dataset_version=latest.dataset_version "
-                "WHERE v.channel_account_key=? ORDER BY v.metric_date,v.entity_key", (*params, account_key),
+                f"WHERE v.channel_account_key=?{selected} ORDER BY v.metric_date,v.entity_key", params,
             ).fetchall()
             records = []
             for row in rows:
@@ -372,6 +407,30 @@ class SQLiteAdsAnalyticsRepository:
                                 "metrics": json.loads(str(row[3])), "observed_at": str(row[4])})
             return records
         except (sqlite3.Error, ValueError) as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def verified_items(self, key, items, start, end):
+        """Only supplement failed days newer than the last successful publication."""
+        conn = self._database.connect()
+        try:
+            rows = conn.execute(
+                """SELECT s.date_from,s.payload_json FROM ads_analytics_segments s
+                   JOIN ads_analytics_runs r USING(run_id)
+                   WHERE r.channel_account_key=? AND s.date_from BETWEEN ? AND ?
+                     AND s.date_from=s.date_to AND s.status='failed' AND s.payload_json IS NOT NULL
+                     AND ((r.status='failed' AND r.error_summary='all_segments_failed')
+                          OR (r.status='partial' AND r.error_summary='some_segments_failed'))
+                     AND NOT EXISTS (
+                       SELECT 1 FROM ads_analytics_segments n JOIN ads_analytics_runs a USING(run_id)
+                       WHERE a.channel_account_key=r.channel_account_key AND n.date_from=s.date_from
+                         AND n.date_to=s.date_to AND n.rowid>s.rowid AND n.payload_json IS NOT NULL
+                         AND (n.status='complete' OR a.error_summary IN ('all_segments_failed','some_segments_failed')))""",
+                (key, start.isoformat(), end.isoformat()))
+            return [row for day, payload in rows for row in json.loads(payload).get("verified_items", [])
+                    if row["date"] == day and row["entity"]["id"] in items]
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
             raise _storage_error() from exc
         finally:
             conn.close()
@@ -425,6 +484,135 @@ class SQLiteAdsAnalyticsRepository:
                     "failed_segments": failed_segments}
         except sqlite3.Error as exc:
             raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    _visit_links = """SELECT channel_account_key AS account_key, external_listing_id AS item
+        FROM channel_listings WHERE channel='mercado_libre' AND lifecycle_status='active'
+        UNION SELECT channel_account_key,external_listing_id FROM external_listing_associations"""
+
+    def next_product(self, keys, *, today, now):
+        conn = self._database.connect()
+        try:
+            # Materialize recent sales once, not a correlated order scan per listing.
+            return conn.execute(f"""WITH links AS ({self._visit_links}), recent AS MATERIALIZED (
+                SELECT DISTINCT o.account_key, json_extract(j.value,'$.item_id') AS item
+                FROM sales_orders o, json_each(o.item_rows_json) j
+                WHERE o.status='paid' AND o.date_created>=date(:now,'-14 days')
+                  AND o.account_key IN (SELECT value FROM json_each(:keys))
+            ) SELECT l.account_key,l.item,c.checked_at,c.last_success FROM links l
+              LEFT JOIN product_performance_cursor c USING(account_key,item)
+              LEFT JOIN product_visit_schedule q USING(account_key,item)
+              LEFT JOIN recent r USING(account_key,item)
+              WHERE l.account_key IN (SELECT value FROM json_each(:keys))
+                AND l.item GLOB 'MLC[0-9]*' AND substr(l.item,4) NOT GLOB '*[^0-9]*'
+                AND (q.retry_at IS NULL OR q.retry_at<=:now)
+                AND (c.checked_at IS NULL OR c.last_success IS NULL OR c.last_success<:today)
+              ORDER BY q.requested_at IS NULL,q.requested_at,
+                CASE WHEN c.last_success IS NULL AND r.item IS NOT NULL THEN 0
+                     WHEN c.last_success IS NULL THEN 1 ELSE 2 END,
+                c.checked_at,l.account_key,l.item LIMIT 1""",
+                dict(keys=_json(keys),today=today,now=now)).fetchone()
+        finally:
+            conn.close()
+
+    def enqueue_products(self, ctx, groups, now, today, gate):
+        from commerce_ops.application.audit import AuditEvent, AuditResult
+        from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
+        conn = self._database.connect()
+        count = 0
+        try:
+            with self._database.transaction(conn):
+                self._gate(gate,ctx,conn)
+                for key, items in groups.items():
+                    before = conn.total_changes
+                    conn.execute(f"""WITH links AS ({self._visit_links})
+                        INSERT INTO product_visit_schedule(account_key,item,requested_at)
+                        SELECT l.account_key,l.item,? FROM links l
+                        LEFT JOIN product_performance_cursor c USING(account_key,item)
+                        WHERE l.account_key=? AND l.item IN (SELECT value FROM json_each(?))
+                          AND (c.last_success IS NULL OR c.last_success<?)
+                        ON CONFLICT(account_key,item) DO UPDATE SET requested_at=excluded.requested_at
+                        WHERE requested_at IS NULL""",(now,key,_json(sorted(items)),today))
+                    added = conn.total_changes-before
+                    if added:
+                        count += added
+                        SQLiteAuditEventRepository(self._database).append_locked(conn,AuditEvent(
+                            event_id=uuid4().hex,actor=ctx.actor,source=ctx.source,triggered_by=ctx.triggered_by,
+                            action="ads.analytics.product.enqueue",object_type="ads.history",object_id=key,
+                            result=AuditResult.SUCCESS,request_id=ctx.request_id,change_summary={"queued":added},
+                            occurred_at=datetime.fromisoformat(now)))
+            return count
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def save_product(self, ctx, key, item, previous, history, now, day, gate):
+        from commerce_ops.application.audit import AuditEvent, AuditResult
+        from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                self._gate(gate,ctx,conn)
+                old = conn.execute("SELECT checked_at FROM product_performance_cursor WHERE account_key=? AND item=?",
+                                   (key,item)).fetchone()
+                if (old[0] if old else None) != previous:
+                    return
+                days = history.get("days",[])
+                failure = None if days else history.get("failure") or "unverified"
+                prior = conn.execute("SELECT attempts FROM product_visit_schedule WHERE account_key=? AND item=?",
+                                     (key,item)).fetchone()
+                attempts = 0 if days else (prior[0] if prior else 0)+1
+                delay = 360 if failure=="not_found" else min(360,5*2**min(7,max(0,attempts-1)))
+                retry = None if days else (datetime.fromisoformat(now)+timedelta(minutes=delay)).isoformat()
+                conn.execute("""INSERT INTO product_visit_schedule
+                    (account_key,item,succeeded_at,failure,attempts,retry_at) VALUES(?,?,?,?,?,?)
+                    ON CONFLICT(account_key,item) DO UPDATE SET
+                    requested_at=CASE WHEN excluded.failure IS NULL THEN NULL ELSE requested_at END,
+                    succeeded_at=coalesce(excluded.succeeded_at,succeeded_at),
+                    failure=excluded.failure,attempts=excluded.attempts,retry_at=excluded.retry_at""",
+                    (key,item,now if days else None,failure,attempts,retry))
+                conn.execute("""INSERT INTO product_performance_cursor(account_key,item,checked_at,last_success,started,family)
+                    VALUES(?,?,?,?,?,?) ON CONFLICT(account_key,item) DO UPDATE SET checked_at=excluded.checked_at,
+                    last_success=coalesce(excluded.last_success,last_success), started=coalesce(excluded.started,started),
+                    family=coalesce(excluded.family,family)""",
+                    (key,item,now,day if days else None,history.get("started"),history.get("family")))
+                conn.executemany("""INSERT INTO product_performance_days(account_key,item,day,visits,window_start,window_end)
+                    VALUES(?,?,?,?,?,?) ON CONFLICT(account_key,item,day) DO UPDATE SET visits=excluded.visits,
+                    window_start=excluded.window_start,window_end=excluded.window_end""",
+                    [(key,item,*r) for r in days])
+                if history.get("price") is not None or history.get("stock") is not None:
+                    conn.execute("""INSERT INTO product_performance_days(account_key,item,day,price,stock,observed_at)
+                        VALUES(?,?,?,?,?,?) ON CONFLICT(account_key,item,day) DO UPDATE SET
+                        price=excluded.price,stock=excluded.stock,observed_at=excluded.observed_at""",
+                        (key,item,day,history.get("price"),history.get("stock"),now))
+                SQLiteAuditEventRepository(self._database).append_locked(conn,AuditEvent(
+                    event_id=uuid4().hex,actor=ctx.actor,source=ctx.source,triggered_by=ctx.triggered_by,
+                    action="ads.analytics.product",object_type="ads.history",object_id=key,result=AuditResult.SUCCESS,
+                    request_id=ctx.request_id,change_summary={"item":item,"days":len(days),"failure":failure},
+                    occurred_at=datetime.fromisoformat(now)))
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def product_history(self, key, items, start, end):
+        conn = self._database.connect()
+        try:
+            ids = _json(sorted(items))
+            meta = {i:dict(started=d,family=f,visit_success=ok,visit_failure=error,
+                           visit_queued=bool(queued),visit_retry=retry,visit_until=until)
+                    for i,d,f,ok,error,queued,retry,until in conn.execute("""
+                SELECT ids.value,c.started,c.family,q.succeeded_at,q.failure,q.requested_at,q.retry_at,c.last_success
+                FROM json_each(?) ids
+                LEFT JOIN product_performance_cursor c ON c.account_key=? AND c.item=ids.value
+                LEFT JOIN product_visit_schedule q ON q.account_key=? AND q.item=ids.value
+                WHERE c.item IS NOT NULL OR q.item IS NOT NULL""",(ids,key,key))}
+            records = conn.execute("""SELECT item,day,visits,window_start,window_end,price,stock
+                FROM product_performance_days WHERE account_key=? AND item IN (SELECT value FROM json_each(?))
+                AND day BETWEEN ? AND ? ORDER BY day""",(key,ids,start.isoformat(),end.isoformat())).fetchall()
+            return meta,records
         finally:
             conn.close()
 

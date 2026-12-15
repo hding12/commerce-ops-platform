@@ -119,6 +119,8 @@ _OWNED_ARG: Mapping[str, tuple[int, str]] = {
     "read_listing": (0, "listing"),
     "review_repair_snapshot": (0, "listing"),
     "review_repair_reconcile": (0, "listing"),
+    "public_review_repair_snapshot": (0, "listing"),
+    "public_review_repair_reconcile": (0, "listing"),
     "description_update_read": (0, "listing"),
     "public_media_repair_snapshot": (0, "listing"),
     "paris_stock_repair_snapshot": (0, "listing"),
@@ -402,6 +404,12 @@ class ParisAccountRouter:
         self, account: ChannelAccount, listing: ChannelListing, payload: FrozenPayload
     ) -> ListingPublishResult:
         return self._execute("publish", account, listing, payload)
+
+    def public_review_repair_snapshot(self, account, listing, source_payload):
+        return self._execute("public_review_repair_snapshot", account, listing, source_payload)
+
+    def public_review_repair_reconcile(self, account, listing, repair_payload):
+        return self._execute("public_review_repair_reconcile", account, listing, repair_payload)
 
     def review_repair_snapshot(self, account, listing, source_payload):
         return self._execute("review_repair_snapshot", account, listing, source_payload)

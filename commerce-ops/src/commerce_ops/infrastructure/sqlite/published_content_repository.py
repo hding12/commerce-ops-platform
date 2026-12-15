@@ -99,15 +99,16 @@ class SQLitePublishedContentRepository:
             conn.close()
 
     def hero_plans(self, product_key: str) -> list[dict]:
-        """Complete local usage history; never truncate to the latest 100 plans."""
+        """All confirmed usage evidence, including unresolved rows, without channel snapshots."""
         conn = self._database.connect()
         try:
             rows = conn.execute(
-                "SELECT plan_json FROM published_content_plans WHERE json_extract(plan_json,'$.schema')=? "
-                "AND json_extract(plan_json,'$.product_key')=? ORDER BY rowid",
-                ('channel.hero_update.v1', product_key),
-            ).fetchall()
-            return [json.loads(row[0]) for row in rows]
+                "SELECT plan_id, account_key, hero_version_id, status, confirmed_at, rows_json "
+                "FROM hero_usage_plans WHERE product_key=? ORDER BY source_order", (product_key,),
+            )
+            return [dict(plan_id=pid, account_key=account, hero_version_id=hero, status=status,
+                         confirmed_at=confirmed, rows=json.loads(compact))
+                    for pid, account, hero, status, confirmed, compact in rows]
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:
@@ -393,6 +394,18 @@ class SQLitePublishedContentRepository:
 
     def _save(self, conn, plan):
         conn.execute("UPDATE published_content_plans SET state=?,version=?,plan_json=? WHERE plan_id=?", (plan["status"], plan["version"], self._json(plan), plan["plan_id"]))
+
+        if plan.get("schema") == "channel.hero_update.v1" and plan["status"] != "PREVIEW":
+            # Same transaction as confirmation, claim, result, reconciliation or recovery.
+            compact = [{key: row.get(key) for key in ("external_ids", "listing_keys", "status", "updated_at")}
+                       for row in plan["rows"]]
+            conn.execute(
+                """INSERT INTO hero_usage_plans
+                   (plan_id, product_key, source_order, account_key, hero_version_id, status, confirmed_at, rows_json)
+                   SELECT plan_id, ?, rowid, account_key, ?, state, ?, ? FROM published_content_plans WHERE plan_id=?
+                   ON CONFLICT(plan_id) DO UPDATE SET status=excluded.status, rows_json=excluded.rows_json""",
+                (plan["product_key"], plan["hero_version_id"], plan["confirmed_at"], self._json(compact), plan["plan_id"]),
+            )
 
     @classmethod
     def _aggregate(cls, plan):

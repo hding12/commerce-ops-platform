@@ -501,6 +501,10 @@ def test_production_composition_object_graph_from_runtime(tmp_path) -> None:
     assert checks._heroes._heroes is runtime.hero_versions
     assert isinstance(checks._inventory, InventoryAvailabilityAdapter)
     assert checks._inventory._ledger is runtime.inventory_ledger
+    assert checks._sku_eligibility is checks._inventory
+    assert checks._inventory._revision_metadata is runtime.revision_metadata_repository
+    assert checks._inventory._products._repository is runtime.revision_files
+    assert checks._inventory._sku_registry is checks._heroes._skus
     assert isinstance(
         checks._inventory._allocations, SQLiteChannelAllocationRepository)
     assert checks._inventory._allocations._database is runtime.database

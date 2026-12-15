@@ -178,7 +178,7 @@ def test_read_many_preserves_per_target_failures(tmp_path):
     assert rows[1]["quantity"] is None and rows[1]["reason_code"] == "full"
 
 
-@pytest.mark.parametrize("read_stage", ["related_items", "up_stock", "stock_check"])
+@pytest.mark.parametrize("read_stage", ["related_items", "up_stock", "stock_check", "authentication", "product"])
 def test_read_projects_explicit_safe_channel_metadata(tmp_path, read_stage):
     service, gateway, _ = setup(tmp_path)
     gateway.read = lambda account, item, variation: {
@@ -313,3 +313,124 @@ def test_stock_identity_lock_blocks_a_second_plan_and_crash_stays_reconcilable(t
     assert recovered["rows"][0]["status"] == "UNKNOWN"
     assert recovered["rows"][1]["status"] == "STALE"
     assert gateway.writes == []
+
+
+def test_shared_group_one_write_and_all_member_reconciliation(tmp_path):
+    service, gateway, _ = setup(tmp_path)
+    original = gateway.read
+    propagated = [False]
+    def read(account, item, variant):
+        row = original(account, 'MLC2', None)
+        return {**row, 'item_id':item, 'variation_id':variant,
+                'stock_identity':'shared-up', 'affected_item_ids':['MLC2','MLC3','MLC4'],
+                'closed_item_ids':['MLC4'], 'group_verified': row['quantity']==2 or propagated[0]}
+    gateway.read = read
+    targets=[{'item_id':item,'quantity':0,'expected_quantity':2} for item in ('MLC2','MLC3')]
+    editor=context('editor',{Capability.READ,Capability.PRODUCT_WRITE},'shared-preview')
+    plan=service.preview(editor,'acct-1',targets,'synthetic zero')
+    assert len(plan['rows'])==1
+    publisher=context('publisher',{Capability.READ,Capability.CHANNEL_PUBLISH},'shared-confirm')
+    result=service.confirm(publisher,'acct-1',plan['plan_id'],plan['version'])
+    assert result['rows'][0]['status']=='UNKNOWN' and len(gateway.writes)==1
+    propagated[0]=True
+    result=service.reconcile(publisher,'acct-1',plan['plan_id'])
+    assert result['rows'][0]['status']=='SUCCEEDED' and len(gateway.writes)==1
+
+
+def test_group_reconcile_rejects_changed_members_and_closed_status():
+    row={'item_id':'MLC1','target_quantity':0,'stock_identity':'up','affected_item_ids':['MLC1','MLC2'],'closed_item_ids':['MLC2']}
+    observed={'quantity':0,'stock_identity':'up','group_verified':True,'affected_item_ids':['MLC1','MLC2'],'closed_item_ids':['MLC2']}
+    assert DirectChannelStockService._target_verified(row,observed)
+    assert not DirectChannelStockService._target_verified(row,{**observed,'closed_item_ids':[]})
+    assert not DirectChannelStockService._target_verified(row,{**observed,'affected_item_ids':['MLC1']})
+
+
+def test_paris_variant_identity_and_zero_replay(tmp_path):
+    service, gateway, store = setup(tmp_path)
+    gateway.quantities[("MKTEST0001", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")] = 10
+    ctx = context("admin", {Capability.READ, Capability.PRODUCT_WRITE, Capability.CHANNEL_PUBLISH})
+    from dataclasses import replace
+    ctx = replace(ctx, idempotency_key="paris-preview")
+    targets = [{"item_id":"MKTEST0001","variation_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","quantity":0,"expected_quantity":10}]
+    plan = service.preview(ctx, "acct-1", targets, "synthetic zero")
+    ctx = replace(ctx, idempotency_key="paris-confirm")
+    result = service.confirm(ctx,"acct-1",plan["plan_id"],1)
+    assert result["status"] == "SUCCEEDED"
+    assert result["rows"][0]["observed"]["quantity"] == 0
+    assert service.confirm(ctx,"acct-1",plan["plan_id"],1)["status"] == "SUCCEEDED"
+    assert len(gateway.writes) == 1
+
+
+@pytest.mark.parametrize("item,variant",[("MKTEST/evil","abc"),("MKTEST0001","../abc"),("MLC1","a-b")])
+def test_channel_stock_rejects_unsafe_or_wrong_ml_identity(tmp_path,item,variant):
+    service, gateway, _ = setup(tmp_path)
+    with pytest.raises(InvalidArgumentError):
+        service.read(context("admin",{Capability.READ}),"acct-1",[{"item_id":item,"variation_id":variant}])
+    assert gateway.writes == []
+
+
+def test_read_projects_approval_reason_without_enabling_stock_writes(tmp_path):
+    service, gateway, _ = setup(tmp_path)
+    original = gateway.read
+    gateway.read = lambda *args: {**original(*args), "can_write": False,
+        "approval_status": "rejected", "variant_status": "LOCKED",
+        "rejection_reason": "Imagen inválida", "reason": "listing_not_writable"}
+    row = service.read(context("viewer", {Capability.READ}), "acct-1", [{"item_id": "MLC1", "variation_id": "1"}])["rows"][0]
+    assert row["approval_status"] == "rejected" and row["variant_status"] == "LOCKED"
+    assert row["rejection_reason"] == "Imagen inválida" and not row["can_write"]
+    assert gateway.writes == []
+
+
+@pytest.mark.parametrize("propagates", [True, False])
+def test_background_confirm_only_sends_once_and_checks_delayed_stock(tmp_path, propagates):
+    service, gateway, _ = setup(tmp_path)
+    editor = context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-async")
+    plan = service.preview(editor, "acct-1", [{"item_id":"MLC1", "variation_id":"1",
+        "quantity":3, "expected_quantity":8}], "test")
+    publisher = context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-async")
+    jobs = []
+    def enqueue(fn, *args):
+        jobs.append((fn, args))
+    for _ in range(2):
+        running = service.confirm(publisher, "acct-1", plan["plan_id"], plan["version"], enqueue=enqueue)
+        assert running["status"] == "RUNNING"
+    assert not gateway.writes and len(jobs) == 1
+    gateway.unknown = True
+    fn, args = jobs[0]
+    fn(*args)
+    assert len(gateway.writes) == 1
+    assert service.get(publisher, "acct-1", plan["plan_id"])["status"] == "UNKNOWN"
+    if propagates:
+        gateway.quantities[("MLC1", "1")] = 3
+    result = service.reconcile(publisher, "acct-1", plan["plan_id"])
+    assert result["status"] == ("SUCCEEDED" if propagates else "UNKNOWN")
+    assert len(gateway.writes) == 1
+
+
+@pytest.mark.parametrize("action,target", [("resume",2),("keep_paused",7)])
+def test_paused_action_requires_matching_confirm_and_exact_readback(tmp_path, action, target):
+    service, gateway, _ = setup(tmp_path)
+    original = gateway.read
+    paused = True
+    def read(*args):
+        return dict(original(*args), listing_status="paused" if paused else "active",
+                    pause_reason="paused_by_seller" if paused else None, can_manage_paused=paused,
+                    can_write=not paused, user_product_id="MLCU1", group_verified=True, affected_item_ids=["MLC2"])
+    def checked(*args, authorize_snapshot, paused_action):
+        assert paused_action == action and authorize_snapshot(read(*args[:3]))
+        gateway.writes.append(action)
+        return {"status":"accepted"}
+    gateway.read = read
+    gateway.write_checked = checked
+    editor = context("edit", {Capability.READ,Capability.PRODUCT_WRITE}, "paused-preview")
+    publisher = context("publish", {Capability.READ,Capability.CHANNEL_PUBLISH}, "paused-confirm")
+    plan = service.preview(editor,"acct-1",[dict(item_id="MLC2",quantity=target,expected_quantity=2)],"seller",paused_action=action)
+    assert plan["rows"][0]["status"]=="READY"
+    with pytest.raises(InvalidArgumentError):
+        service.confirm(publisher,"acct-1",plan["plan_id"],1)
+    result = service.confirm(publisher,"acct-1",plan["plan_id"],1,paused_action=action)
+    assert result["status"]=="UNKNOWN"
+    gateway.quantities[("MLC2",None)] = target
+    paused = action=="keep_paused"
+    assert service.reconcile(publisher,"acct-1",plan["plan_id"])["status"]=="SUCCEEDED"
+    assert gateway.writes==[action]

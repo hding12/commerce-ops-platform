@@ -219,10 +219,10 @@ def _context(*, source=Source.CLI, actor="operator"):
     return ExecutionContext(actor=actor, source=source, capabilities=capabilities_for_role(Role.ADMIN))
 
 
-def _service(db, gate=None, clock=lambda: NOW, binding_resolver=None):
+def _service(db, gate=None, clock=lambda: NOW, binding_resolver=None, track_local_stock=True):
     counter = iter(range(1, 1000))
     return SalesInventoryService(repository=SQLiteSalesInventoryRepository(
-                                     db, binding_resolver=binding_resolver), write_gate=gate or AllowGate(),
+                                     db, binding_resolver=binding_resolver, track_local_stock=track_local_stock), write_gate=gate or AllowGate(),
                                  clock=clock, event_id_factory=lambda: f"event-{next(counter)}")
 
 
@@ -453,7 +453,7 @@ def test_order_cutover_uses_member_binding_units_and_keeps_replay_idempotent(tmp
 
     assert (first.status, first.applied_items, first.pending_items) == ("applied", 2, 0)
     assert replay == first
-    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-2").on_hand == 12
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-2").on_hand == 20
     assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
     binding_3 = resolver.resolve_member("acct-1", "listing-key-1", "member-1", as_of=NOW)
     binding_5 = resolver.resolve_member("acct-1", "listing-key-2", "member-1", as_of=NOW)
@@ -464,10 +464,10 @@ def test_order_cutover_uses_member_binding_units_and_keeps_replay_idempotent(tmp
             "SELECT item_id,internal_sku,units_per_sale,issue_quantity,packaging_id,binding_version_id,binding_effective_at FROM sales_inventory_order_items ORDER BY item_id"
         ).fetchall()
         assert [tuple(row) for row in saved] == [
-            ("EXT-1", "SKU-2", 3, 3, "target-pack-3", binding_3.binding_version_id, TS),
-            ("EXT-2", "SKU-2", 5, 5, "target-pack-5", binding_5.binding_version_id, TS),
+            ("EXT-1", "SKU-2", 3, None, "target-pack-3", binding_3.binding_version_id, TS),
+            ("EXT-2", "SKU-2", 5, None, "target-pack-5", binding_5.binding_version_id, TS),
         ]
-        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 2
+        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 0
     finally:
         conn.close()
 
@@ -1163,3 +1163,36 @@ def test_nullable_payment_detail_matches_safe_order_projection(tmp_path, raw_det
         assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 2
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("on_hand,occupancy", [(0, 0), (20, 20)])
+def test_channel_stock_mode_records_cost_without_local_balance_or_movements(tmp_path, on_hand, occupancy):
+    db = _seed(str(tmp_path / "sales.sqlite"), units=3, on_hand=on_hand, occupancy=occupancy)
+    conn = db.connect()
+    try:
+        with conn:
+            conn.execute("INSERT INTO purchase_cost_records(cost_record_id,internal_sku,amount,currency,effective_at,recorded_by,reason,created_at,receipt_reference,set_as_current) VALUES('cost-known','SKU-1',100,'CLP','2026-10-09T11:00:00.000000+00:00','test','synthetic','2026-10-09T11:00:00.000000+00:00',NULL,1)")
+        before = tuple(conn.execute("SELECT on_hand,revision FROM inventory_balances WHERE internal_sku='SKU-1'").fetchone())
+    finally:
+        conn.close()
+    service = _service(db, track_local_stock=False)
+    first = service.process_order(_context(), "acct-1", "order-1")
+    assert first.applied_items == 2 and first.pending_items == 0
+    assert service.process_order(_context(), "acct-1", "order-1") == first
+    # Even an old-mode replay must not deduct a cost-only completed order.
+    assert _service(db).process_order(_context(), "acct-1", "order-1") == first
+    conn = db.connect()
+    try:
+        assert tuple(conn.execute("SELECT on_hand,revision FROM inventory_balances WHERE internal_sku='SKU-1'").fetchone()) == before
+        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 0
+        assert {tuple(r) for r in conn.execute("SELECT reason_code,issue_quantity,line_cost_amount,cost_status FROM sales_inventory_order_items")} == {("cost_recorded", None, 300, "known")}
+        assert conn.execute("SELECT count(*) FROM audit_events WHERE action='sales.inventory.process'").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_channel_stock_mode_preserves_legacy_deductions(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), units=2)
+    first = _service(db).process_order(_context(), "acct-1", "order-1")
+    assert _service(db, track_local_stock=False).process_order(_context(), "acct-1", "order-1") == first
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16

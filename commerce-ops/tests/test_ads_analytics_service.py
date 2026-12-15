@@ -778,3 +778,144 @@ def test_derived_ratios_without_raw_ratio_keys_match_report_and_exports():
         incomplete = [fact("c1", **metrics)]
         assert _aggregate_rows(incomplete, day, day)[0]["metrics"]["roas"] is None
         assert _aggregate_daily(incomplete, day, day, "store")[-1]["metrics"]["roas"] is None
+
+
+def test_seven_day_sync_no_redundant_publish_or_per_entity_head_reads(tmp_path, monkeypatch):
+    db, store, reader, service, viewer, worker = setup(tmp_path)
+    statements = []
+    connect = type(db).connect
+
+    def traced(database):
+        conn = connect(database)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(type(db), "connect", traced)
+    import json
+    decoded = []
+    loads = json.loads
+    def watch(text, *args, **kwargs):
+        payload = loads(text, *args, **kwargs)
+        if isinstance(payload, dict) and "daily" in payload and "entities" in payload:
+            decoded.append(payload["date_from"])
+        return payload
+    monkeypatch.setattr(json, "loads", watch)
+    service.schedule_due(worker)
+    assert refresh(service, worker, None)["status"] == "complete"
+    assert len(decoded) == len(set(decoded)) == 7
+    assert len(reader.calls) == 7
+    assert len([s for s in statements if s.startswith("SELECT segment_key,status,payload_json")]) == 7
+    assert not any("SELECT v.version_id,v.metrics_json,v.entity_json FROM ads_daily_heads" in s for s in statements)
+
+
+def test_ads_worker_restart_reconstructs_previous_days_from_sqlite(tmp_path):
+    db, store, reader, service, viewer, worker = setup(tmp_path)
+    service.schedule_due(worker)
+    assert service.run_once(worker)["status"] == "running"
+    pinned = store.latest_version("ml-test")
+    assert pinned == 1
+    service._store = SQLiteAdsAnalyticsRepository(db)
+    reader.amount = 120
+    result = refresh(service, worker, None)
+    assert result["status"] == "complete"
+    assert result["complete_segments"] == 7
+    assert result["version"] == 7
+    assert len(reader.calls) == 7
+    assert len(store.dataset("ml-test", 7)["coverage"]["segments"]) == 7
+    assert len(store.dataset("ml-test", pinned)["coverage"]["segments"]) == 1
+
+
+def test_non_ad_product_snapshots_use_gate_cas_and_keep_previous_visits(tmp_path):
+    db,store,reader,service,viewer,worker = setup(tmp_path)
+    with db.connect() as c:
+        c.execute("""INSERT INTO channel_accounts VALUES('ml-test','mercado_libre','Demo','enabled',
+                   'synthetic','{}','2026-01-01T00:00:00.000000+00:00')""")
+    history = dict(days=[("2026-10-17",7,"2026-10-17T00:00:00Z","2026-10-18T00:00:00Z")],
+                   started="2026-10-01",family="123",price=1200,stock=0)
+    day=date(2026,10,18)
+    now="2026-10-18T09:00:00+00:00"
+    with pytest.raises(RuntimeError):
+        store.save_product(worker,"ml-test","MLC1",None,history,now,str(day),Gate(True))
+    store.save_product(worker,"ml-test","MLC1",None,history,now,str(day),Gate())
+    store.save_product(worker,"ml-test","MLC1",None,dict(history,stock=80),now,str(day),Gate())
+    store.save_product(worker,"ml-test","MLC1",now,{},"2026-10-19T09:00:00+00:00","2026-10-19",Gate())
+    ads,traffic,meta,samples=service.product_metrics(viewer,"ml-test",{"MLC1"},date(2026,10,17),day)
+    assert not ads and traffic[0]["visits"]==7 and samples[0]["stock"]==0 and meta["MLC1"]["family"]=="123"
+    assert store.next_product(["ml-test"],today=str(day),now=now) is None
+    with pytest.raises(PermissionDeniedError):
+        service.collect_product(viewer)
+
+
+def test_visit_schedule_priority_backoff_and_replay(tmp_path):
+    from datetime import timedelta
+    db,store,reader,service,viewer,worker = setup(tmp_path)
+    admin = ExecutionContext("admin",Source.WEB,capabilities_for_role(Role.ADMIN))
+    store._visit_links = """SELECT 'ml-test' AS account_key,'MLC1' AS item
+                            UNION SELECT 'ml-test','MLC2'"""
+    with db.connect() as c:
+        c.execute("""INSERT INTO channel_accounts VALUES('ml-test','mercado_libre','Demo','enabled',
+                   'synthetic','{}','2026-01-01T00:00:00.000000+00:00')""")
+        c.execute("""INSERT INTO sales_orders(account_key,order_id,status,date_created,currency_id,item_rows_json,payments_json,fetched_at)
+            VALUES('ml-test','1','paid','2026-10-17','CLP','[{"item_id":"MLC2"}]','[]','2026-10-17')""")
+    now=service._clock()
+    groups={"ml-test":{"MLC1","MLC9"}}
+    assert store.next_product(["ml-test"],today="2026-10-18",now=now.isoformat())[1]=="MLC2"
+    with pytest.raises(PermissionDeniedError):
+        service.enqueue_products(viewer,groups)
+    with pytest.raises(RuntimeError):
+        store.enqueue_products(admin,groups,now.isoformat(),"2026-10-18",Gate(True))
+    assert service.enqueue_products(admin,groups)==1
+    assert service.enqueue_products(admin,groups)==0
+    calls=[]
+    def collect(account,item,day,span):
+        calls.append(item)
+        if len(calls)==1:
+            return {"http_status":429}
+        return {"days":[("2026-10-17",7,"lo","hi")]}
+    reader.product_history=collect
+    assert service.collect_product(worker)
+    assert calls==["MLC1"]
+    assert service.enqueue_products(admin,groups)==0
+    assert not service.collect_product(worker)
+    day=now.date()
+    meta,_=store.product_history("ml-test",groups["ml-test"],day,day)
+    assert meta["MLC1"]["visit_failure"]=="rate_limit"
+    assert not meta["MLC1"]["visit_success"]
+    service._clock=lambda:now+timedelta(minutes=5)
+    assert service.collect_product(worker)
+    assert calls[-1]=="MLC1"
+    assert service.enqueue_products(admin,groups)==0
+    assert service.collect_product(worker)
+    assert calls[-1]=="MLC2"
+    assert not service.collect_product(worker)
+    meta,_=store.product_history("ml-test",groups["ml-test"],day,day)
+    assert meta["MLC1"]["visit_success"] and not meta["MLC1"]["visit_failure"]
+    assert not meta["MLC1"]["visit_queued"]
+
+
+def test_verified_products_do_not_publish_failed_store_or_duplicate_prior_day(tmp_path):
+    _, store, reader, service, viewer, worker = setup(tmp_path)
+    admin = ExecutionContext("admin", Source.CLI, capabilities_for_role(Role.ADMIN))
+    day = date(2026, 10, 11)
+    def sync():
+        service.enqueue_backfill_days(admin, "ml-test", [day.isoformat()])
+        refresh(service, worker, day)
+    def ads():
+        return service.product_metrics(viewer, "ml-test", {"i1"}, day, day)[0]
+    sync()
+    version = store.latest_version("ml-test")
+    assert ads()[0]["direct"] is None
+    fetch = reader.fetch_segment
+    def partial(*args, **kwargs):
+        raw = fetch(*args, **kwargs)
+        raw.update(complete=False, verified_item_keys=["item:i1"], warnings=["group_item_metrics_mismatch"])
+        raw["daily"][-1]["metrics"]["direct"] = 2
+        return raw
+    reader.fetch_segment = partial
+    sync()
+    assert store.latest_version("ml-test") == version
+    assert [a["direct"] for a in ads()] == [2]
+    assert not store.verified_items("other", {"i1"}, day, day)
+    reader.fetch_segment = fetch
+    sync()
+    assert [a["direct"] for a in ads()] == [None]

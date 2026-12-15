@@ -23,6 +23,21 @@ def run_sync(*, once=False, service=None, authorization=None, stop=None, wait_se
     if stop is None and threading.current_thread() is threading.main_thread():
         for sig in (signal.SIGTERM, signal.SIGINT):
             previous[sig] = signal.signal(sig, lambda *_: stopped.set())
+    # One visit reader plus the existing ad worker. No unbounded fan-out.
+    def visits():
+        while not stopped.is_set():
+            try:
+                busy = service.collect_product(context)
+            except Exception as exc:
+                code = exc.code.value if isinstance(exc, CommerceOpsError) else "internal_error"
+                print("visit_sync_error=" + str(code), flush=True)
+                busy = False
+            stopped.wait(2 if busy else 15)
+
+    reader = None
+    if not once and hasattr(service,"collect_product"):
+        reader = threading.Thread(target=visits,name="ml-visits")
+        reader.start()
     next_schedule = 0.0
     try:
         while not stopped.is_set():
@@ -40,6 +55,9 @@ def run_sync(*, once=False, service=None, authorization=None, stop=None, wait_se
                 return 0
             stopped.wait(wait_seconds)
     finally:
+        if reader is not None:
+            stopped.set()
+            reader.join()
         for sig, handler in previous.items():
             signal.signal(sig, handler)
     return 0

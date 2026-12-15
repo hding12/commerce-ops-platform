@@ -76,3 +76,27 @@ export function shortDate(value: unknown): string {
   if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) return "时间待同步";
   return new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short", timeZone: "America/Santiago" }).format(new Date(value));
 }
+
+/** Display channel order facts only; never infer dimensions from SKU/title. */
+export function itemVariantText(item: Record<string, unknown>): string {
+  const scalar = (v: unknown): string => typeof v === "string" ? v.trim() : typeof v === "number" && Number.isFinite(v) ? String(v) : "";
+  const labels: Record<string, string> = { size: "尺码", talla: "尺码", tamaño: "尺寸", color: "颜色" };
+  const parts: string[] = [];
+  let hasSize = false;
+  const add = (name: unknown, value: unknown) => {
+    const label = scalar(name), content = scalar(value), key = label.toLowerCase();
+    if (!content) return;
+    if (["size", "talla", "tamaño", "尺码", "尺寸"].includes(key)) hasSize = true;
+    const part = label ? `${labels[key] || label}：${content}` : content;
+    if (!parts.includes(part)) parts.push(part);
+  };
+  if (Array.isArray(item.variation_attributes)) for (const attr of item.variation_attributes) {
+    if (attr && typeof attr === "object" && !Array.isArray(attr)) add(attr.name || attr.id, attr.value_name ?? attr.value);
+  }
+  if (!hasSize) {
+    const sizes = [...new Set([scalar(item.size), scalar(item.item_size)].filter(Boolean))];
+    if (sizes.length) add("size", sizes.join(" / "));
+  }
+  if (!hasSize) parts.push("尺码未提供");
+  return parts.join(" · ");
+}
