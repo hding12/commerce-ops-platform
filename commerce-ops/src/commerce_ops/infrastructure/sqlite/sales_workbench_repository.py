@@ -375,6 +375,19 @@ class SQLiteSalesWorkbenchRepository:
                     result[identity] = None if identity in result else official
         return result
 
+    def performance_returns(self, key, order_ids):
+        conn = self._database.connect()
+        try:
+            records = conn.execute("""
+                SELECT fetch_status,projection_json FROM sales_aftersales_cases c
+                WHERE account_key=? AND EXISTS (
+                  SELECT 1 FROM json_each(c.projection_json,'$.order_ids') ids
+                  WHERE ids.value IN (SELECT value FROM json_each(?)))""",
+                (key, json.dumps(sorted(order_ids)))).fetchall()
+            return [json.loads(r[1]) for r in records], all(r[0]=="complete" for r in records)
+        finally:
+            conn.close()
+
     def performance_orders(self, accounts, listings, start, end):
         """Read just the matching order lines in a single local snapshot."""
         conn = self._database.connect()

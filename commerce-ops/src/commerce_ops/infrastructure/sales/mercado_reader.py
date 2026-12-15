@@ -488,6 +488,41 @@ class MercadoSalesReader:
             result.append({"item_id": item_id, "variation_id": variation_id, "quantity": quantity})
         return result
 
+    def fetch_reviews(self, account, item, offset):
+        from datetime import datetime
+        self._validate_account(account)
+        if not re.fullmatch(r"MLC[0-9]+", item) or type(offset) is not int or offset < 0:
+            raise MercadoSalesReaderError("invalid_item_response")
+        run = self._run(account)
+        seller = self._seller(run)
+        raw = self._get_json(run, f"/items/{item}")
+        if raw.get("id") != item or _scalar_id(raw.get("seller_id")) != seller:
+            raise MercadoSalesReaderError("item_not_owned")
+        params = {"limit": 10, "offset": offset}
+        catalog = raw.get("catalog_product_id")
+        if catalog:
+            params["catalog_product_id"] = _safe_id(catalog)
+        body = self._get_json(run, f"/reviews/item/{item}", params)
+        paging = body["paging"]
+        total = int(paging["total"])
+        available = int(paging.get("total_pageable", total))
+        batch = body["reviews"]
+        if int(paging["offset"]) != offset or not 0 <= available <= total or not isinstance(batch, list):
+            raise MercadoSalesReaderError("invalid_reviews")
+        reviews = []
+        for entry in batch:
+            if entry.get("status") != "published":
+                continue
+            date = datetime.fromisoformat(entry["date_created"])
+            if not date.tzinfo or type(entry["rate"]) is not int or not 1 <= entry["rate"] <= 5:
+                raise MercadoSalesReaderError("invalid_reviews")
+            reviews.append(dict(id=_safe_id(entry["id"]), date=date.isoformat(), stars=entry["rate"],
+                                title=str(entry.get("title") or ""), content=str(entry.get("content") or "")))
+        cursor = offset + len(batch)
+        return dict(reviews=reviews, catalog=bool(catalog), total=total,
+                    incomplete=available < total or len(reviews) != len(batch) or (not batch and cursor < available),
+                    next_offset=cursor if batch and cursor < available else None)
+
     def fetch_item_picture(self, account: object, item_id: object, variation_id: object | None = None) -> dict[str, Any]:
         self._validate_account(account)
         item_id = _safe_id(item_id)

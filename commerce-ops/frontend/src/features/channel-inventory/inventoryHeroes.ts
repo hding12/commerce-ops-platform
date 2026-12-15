@@ -10,6 +10,10 @@ export function activeImages(index: ProductChannelIndex, versions: HeroVersion[]
     .map(v=>({v, listings:currentHeroListings(index,v.hero_version_id)}))
     .sort((a,b)=>b.listings.length-a.listings.length || Date.parse(b.v.updated_at)-Date.parse(a.v.updated_at));
   for(const {v,listings} of ranked){
+    for(const listing of listings)for(const binding of v.bindings){
+      const id=JSON.stringify([listing.channel_account_key,listing.external_listing_id,binding.variant_id]);
+      if(!result.has(id))result.set(id,binding.sha256);
+    }
     const skus = new Set(listings.flatMap(l=>l.members.map(m=>m.internal_sku).filter(Boolean)));
     for(const binding of v.bindings) for(const sku of skus){
       const key=JSON.stringify([sku,binding.variant_id]);

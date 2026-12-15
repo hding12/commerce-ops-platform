@@ -95,6 +95,23 @@ class SalesWorkbenchService:
             raise PermissionDeniedError("Sales account access changed")
         return self._repo.paris_performance_skus(account_key, listing_keys)
 
+    def performance_returns(self, context, key, order_ids):
+        self._sales._require_account(context, key, "read")
+        state = self._sales._store.get_aftersales_sync_state(key) or {}
+        cases, complete = self._repo.performance_returns(key, order_ids)
+        return cases, complete and state.get("status") == "complete"
+
+    def review_page(self, context, key, item, offset):
+        if context.source.value != "web" or context.actor.startswith("machine:"):
+            raise PermissionDeniedError("Interactive access required")
+        account = self._sales._require_account(context, key, "read")
+        try:
+            return self._sales._gateway.fetch_reviews(account, item, offset)
+        except (PermissionDeniedError, InvalidArgumentError):
+            raise
+        except Exception:
+            raise InvalidStateError("无法读取此刊登的评价") from None
+
     def performance_orders(self, context, selected, listings, start, end):
         # Read one local projection without per-order detail queries or remote calls.
         keys = {a["channel_account_key"] for a in selected}

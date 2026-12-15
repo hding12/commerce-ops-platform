@@ -19,9 +19,8 @@ def _catalog(ctx, product, channels, media, external, accounts):
     for style in workspace.to_public()["styles"]:
         for v in style["variants"]:
             dims = v["dimensions"]
-            pictures = v["detail_media"]
             variants[v["internal_sku"]] = dict(style=style["name"], color=dims.get("color"),
-                size=dims.get("size"), image=pictures[0]["sha256"] if pictures else None)
+                size=dims.get("size"), variant_id=v.get("variant_id"))
     bindings = {(r["channel_account_key"], r["listing_key"], r["member_key"]): r
                 for r in channels.effective_listing_bindings(ctx, product)}
     listings = [l.to_public() for l in channels.list_listings_for_product(ctx, product)]
@@ -132,6 +131,30 @@ def _sales(orders, listings, start, end, warnings, traffic):
                 yield dict(**identity, state=status, _oid=str(order["order_id"]), day=day.isoformat(), orders=[] if cancelled else [token],
                            cancelled=int(cancelled), units=0 if cancelled else quantity,
                            revenue=0 if cancelled else _amount(price, quantity))
+
+
+def attach_returns(rows, account, cases, complete):
+    index = defaultdict(list)
+    for row in rows:
+        if row["account"] == account and row["platform"] == "ml" and row["units"]:
+            index[row["_oid"], row["item"]].append(row)
+            row["returned"] = 0 if complete else None
+    seen = set()
+    for case in cases:
+        for ret in case.get("returns", ()):
+            if ret["status"] != "delivered" or ret["return_id"] in seen:
+                continue
+            seen.add(ret["return_id"])
+            for line in ret["orders"]:
+                matches = index.get((line["order_id"], line["item_id"]), [])
+                if line.get("variation_id") and any(m.get("variation") for m in matches):
+                    matches = [m for m in matches if m["variation"] == line["variation_id"]]
+                for m in matches:
+                    if len(matches) != 1 or m["returned"] is None or not line["return_quantity"]:
+                        m["returned"] = None
+                    else:
+                        count = m["returned"] + line["return_quantity"]
+                        m["returned"] = count if count <= m["units"] else None
 
 
 def _insights(ctx, product, listings, rows, hero, finance, warnings, versions):
@@ -278,6 +301,11 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
             span = sample if len(dates)<=3 else f"{sample} 等 {len(dates)} 天"
             warnings.add(f"ML 广告 {span} {reason}，未按零值计算。")
     rows = list(_sales(orders, listings, start, end, warnings, traffic))
+    for account in selected:
+        if account["channel"] == "mercado_libre" and hasattr(sales, "performance_returns"):
+            key = account["channel_account_key"]
+            cases, complete = sales.performance_returns(ctx, key, {r["_oid"] for r in rows if r["account"] == key})
+            attach_returns(rows, key, cases, complete)
     updates = _insights(ctx, product, listings, rows, hero, finance, warnings, versions)
     for collection in (listings,rows):
         for entry in collection:
@@ -285,3 +313,16 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
                 entry.pop(field,None)
     return dict(listings=listings,rows=rows,ads=ads,traffic=traffic,samples=samples,
                 updates=updates,warnings=sorted(warnings))
+
+
+def product_reviews(ctx, product, *, sales, channels, media, external, account=None, item=None, offset=0):
+    if ctx.actor.startswith("machine:") or ctx.source != Source.WEB:
+        raise PermissionDeniedError("Interactive access required")
+    accounts = {a["channel_account_key"]: a for a in sales.accounts(ctx) if a["channel"] == "mercado_libre"}
+    listings = _catalog(ctx, product, channels, media, external, accounts)
+    targets = sorted({(l["account"], l["item"]) for l in listings if l["platform"] == "ml"})
+    if account is None and item is None:
+        return {"targets": [dict(account=k, item=i) for k,i in targets]}
+    if (account, item) not in targets:
+        raise PermissionDeniedError("Listing outside product")
+    return sales.review_page(ctx, account, item, offset)

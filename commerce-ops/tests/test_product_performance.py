@@ -155,3 +155,31 @@ def test_order_coverage_distinguishes_unbounded_history_and_fresh_sync():
     assert "未完成" in _order_warning(acct,DAY,now)
     state.update(status="complete",coverage_start="2026-01-07")
     assert "2026-01-07" in _order_warning(acct,DAY,now)
+
+
+def test_return_quantity_by_sale_and_variation():
+    from commerce_ops.application.sales.product_performance import attach_returns
+    rows = [dict(account="a", _oid="1", item="i", variation=v, units=3, platform="ml") for v in ["1","2"]]
+    ret = dict(return_id="r", status="delivered", orders=[dict(order_id="1", item_id="i", variation_id="2", return_quantity=2)])
+    case = dict(returns=[ret,ret,dict(ret,status="pending_delivered",return_id="p")])
+    attach_returns(rows,"a",[case],True)
+    assert [r["returned"] for r in rows]==[0,2]
+    attach_returns(rows,"a",[],False)
+    assert all(r["returned"] is None for r in rows)
+
+
+def test_reviews_minimal_projection_and_owner():
+    from commerce_ops.infrastructure.sales.mercado_reader import MercadoSalesReader, MercadoSalesReaderError
+    raw = dict(id="MLC1", seller_id=1, catalog_product_id="MLC2")
+    review = dict(id=3, rate=4, date_created="2026-01-01T00:00:00Z",status="published",content="bien",order_id="private")
+    def get(run,path,params=None):
+        if path=="/items/MLC1":
+            return raw
+        assert path=="/reviews/item/MLC1" and params["catalog_product_id"]=="MLC2"
+        return dict(paging=dict(total=3,total_pageable=2,offset=0),reviews=[review])
+    fake = SimpleNamespace(_validate_account=lambda a:None,_run=lambda a:{},_seller=lambda r:"1",_get_json=get)
+    page = MercadoSalesReader.fetch_reviews(fake,None,"MLC1",0)
+    assert page["incomplete"] and page["next_offset"]==1 and "order_id" not in page["reviews"][0]
+    raw["seller_id"]=2
+    with pytest.raises(MercadoSalesReaderError):
+        MercadoSalesReader.fetch_reviews(fake,None,"MLC1",0)
