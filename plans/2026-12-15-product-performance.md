@@ -25,3 +25,7 @@ D 类发布，先在隔离环境验证 58 → 59，新表 product_performance_cu
 - [Visitas](https://developers.mercadolibre.com.ar/es_ar/metricas/recurso-de-visitas) 的单刊登逐日 results、date_from、date_to 和 total_visits，按原窗口核对。
 - [User Products](https://developers.mercadolibre.com.ar/es_ar/metricas/user-products) 的 User Product → family_id。
 - [Paris 开发者门户](https://developers.ecomm.cencosud.com/) 的既有 OpenAPI 副本含订单和子单，未找到可验证的曝光、点击或访问接口。未据此断言平台不提供其他渠道数据。
+
+### 2026-12-15 MLC 日访问量核验
+
+[官方 Visitas 文档](https://developers.mercadolibre.com.ar/es_ar/metricas/recurso-de-visitas)的本地副本说明了 last、ending、unit 与 total_visits，未说明零访问日的省略和日期标签偏移。线上只读比对同一刊登的长窗口与两个独立单日窗口，确认返回的统计边界为 -04:00、日期标签为 00:00Z，零访问单日可返回空数组。用标签的日历日期定位日期，以渠道窗口边界匹配订单。只有刊登、天数、日期边界、日标签和非负整数总量均核验一致，才能将稀疏窗口内省略日按零计入。稀疏窗口跨偏移变化、重复日期、无总量、未响应或对账不平仍保留未知，不用零覆盖。

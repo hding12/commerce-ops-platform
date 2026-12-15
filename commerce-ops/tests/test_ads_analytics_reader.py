@@ -727,3 +727,27 @@ def test_product_history_never_matches_another_account_or_fabricates_failed_days
     ])
     projection = instance.product_history(account(),"MLC123",date(2026,10,18),1)
     assert projection["throttle"] and projection["days"]==[] and projection["family"] is None
+
+
+def test_mlc_sparse_daily_labels_follow_window_offset_and_reconcile_total():
+    read = MercadoAdsAnalyticsReader._visit_days
+    end = date(2026, 9, 5)
+    rows = [dict(date="2026-09-04T00:00:00Z", total=4), dict(date="2026-09-02T00:00:00Z", total=2)]
+    window = dict(item_id="MLC123", unit="day", last=3, total_visits=6,
+                  date_from="2026-09-02T00:00:00-04:00", date_to="2026-09-05T00:00:00-04:00", results=rows)
+    days = read(window, "MLC123", end, 3)
+    assert [v[1] for v in days] == [2, 0, 4]
+    assert days[1] == ("2026-09-03", 0, "2026-09-03T00:00:00-04:00", "2026-09-04T00:00:00-04:00")
+    assert days[0][2] == window["date_from"] and days[-1][3] == window["date_to"]
+    empty = dict(window, last=1, date_from=days[2][2], total_visits=0, results=[])
+    assert read(empty, "MLC123", end, 1) == [(days[2][0], 0, *days[2][2:])]
+    for change in (dict(last=4), dict(last=True), dict(total_visits=7), dict(results=[]),
+                   dict(date_from="2026-09-02T04:00:00Z"), dict(date_to="2026-09-05T00:00:00-03:00"),
+                   dict(results=rows+[dict(rows[0], total=0)]),
+                   dict(results=[dict(rows[0], date="2026-09-05T00:00:00Z"), rows[1]]),
+                   dict(results=[dict(rows[0], date="2026-09-04T01:00:00Z"), rows[1]]),
+                   dict(results=[dict(rows[0], total=-1), rows[1]], total_visits=1),
+                   dict(results=[dict(rows[0], total=True), rows[1]], total_visits=3)):
+        assert not read(dict(window, **change), "MLC123", end, 3)
+    del window["last"]
+    assert not read(window, "MLC123", end, 3)

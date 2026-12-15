@@ -620,12 +620,30 @@ class MercadoAdsAnalyticsReader:
         try:
             start, end = (datetime.fromisoformat(body[k]) for k in ("date_from","date_to"))
             rows = body["results"]
-            if (not isinstance(rows,list) or len(rows)!=span or start.date()!=until-timedelta(days=span)
-                    or end.date()!=until or type(body["total_visits"]) is not int):
+            if (not isinstance(rows, list) or not 1 <= span <= 90 or len(rows) > span
+                    or start.date() != until - timedelta(days=span) or end.date() != until
+                    or not start.tzinfo or not end.tzinfo or start.time() != datetime.min.time()
+                    or end.time() != datetime.min.time() or type(body["total_visits"]) is not int):
                 return []
-            points = sorted((datetime.fromisoformat(r["date"]),r["total"]) for r in rows)
-            if points[0][0]!=start or sum(n for _,n in points)!=body["total_visits"]:
+            if "last" in body and (type(body["last"]) is not int or body["last"] != span):
                 return []
+            points = sorted((datetime.fromisoformat(r["date"]), r["total"]) for r in rows)
+            if any(not at.tzinfo or at.time() != datetime.min.time() or not start.date() <= at.date() < until
+                   or type(n) is not int or n < 0 for at, n in points):
+                return []
+            counts = {at.date(): n for at, n in points}
+            if len(counts) != len(points) or sum(counts.values()) != body["total_visits"]:
+                return []
+            # MLC labels calendar days at 00:00Z even for a -04:00 reporting window.
+            # It omits zero days. Require a confirmed span and exact conservation
+            # of all visits before filling holes, never shift a label to yesterday.
+            if len(points) < span or points[0][0] != start:
+                if ("last" not in body or start.utcoffset() != end.utcoffset()
+                        or len({at.utcoffset() for at, _ in points}) > 1
+                        or any(at.utcoffset() not in (timedelta(0), start.utcoffset()) for at, _ in points)):
+                    return []
+                edges = [start + timedelta(days=i) for i in range(span)]
+                points = [(at, counts.get(at.date(), 0)) for at in edges]
             days = []
             for (at,n), (stop,_) in zip(points,points[1:]+[(end,0)]):
                 if (not at.tzinfo or not stop.tzinfo or at.time()!=datetime.min.time()
