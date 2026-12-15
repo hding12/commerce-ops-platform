@@ -6,15 +6,6 @@ body:has(.pp){background:#f3f6fa}
 .product-workspace:has(.pp) .pw-image{width:36px;height:36px;border-color:transparent}
 .product-workspace:has(.pp) .pw-title strong{font-size:15px}
 .product-workspace:has(.pp) .pw-title p,.product-workspace:has(.pp) .pw-publish{display:none}
-.product-workspace:has(.pp) .pw-body{display:block;padding:0}
-.product-workspace:has(.pp) .pw-navigation{position:static;display:flex;overflow-x:auto;gap:4px;padding:0;border:0;background:none;margin:0}
-.product-workspace:has(.pp) .pw-nav-group{display:flex;flex:none;gap:4px;padding:0;border:0}
-.product-workspace:has(.pp) .pw-navigation a{font-size:13px;padding:6px 11px;box-shadow:none}
-.product-workspace:has(.pp) .pw-navigation a[aria-current]{background:#dfe9fb;color:#214ba8}
-@media(min-width:1150px){
- .product-workspace:has(.pp) .pw-heading{padding-right:610px}
- .product-workspace:has(.pp) .pw-navigation{margin-top:-47px;justify-content:flex-end;margin-bottom:15px;margin-left:auto;width:610px}
-}
 .pp{container-type:inline-size;--rule:#e2e8f0;--sub:#586880;--navy:#10233e;--accent:#1d54ca;--focus:#255ad4;color:var(--navy);font:14px/1.48 "Inter",-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
 .pp :is(h1,h2,p){margin:0}
 .pp :is(button,input,select){font:inherit;color:inherit;background:transparent;border:none;border-radius:0;padding:0;min-width:0}
