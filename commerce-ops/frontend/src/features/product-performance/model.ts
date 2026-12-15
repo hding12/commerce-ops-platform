@@ -45,8 +45,26 @@ export function windowStart(scope: Listing[], common: boolean) {
   return (starts as string[]).sort().at(common?-1:0)!;
 }
 
+// Keep the same sampled listings across all points, including rolling windows.
+function trafficCohort(data:Data,scope:Listing[],dates:string[]){
+  const keys=new Set(scope.map(skuKey));
+  const items=new Map(scope.filter(l=>l.platform==="ml").map(l=>[itemKey(l),l.started||""]));
+  for(const l of data.listings)if(!keys.has(skuKey(l)))items.delete(itemKey(l));
+  const counts=new Map<string,Set<string>>();
+  const period=new Set(dates);
+  for(const t of data.traffic){
+    const id=itemKey(t);
+    if(!period.has(t.day)||t.day<(items.get(id)??"~"))continue;
+    const seen=counts.get(id)??new Set<string>();
+    if(seen.has(t.day)||t.visits===null){items.delete(id);continue;}
+    seen.add(t.day);
+    counts.set(id,seen);
+  }
+  return new Set([...items].filter(([id,start])=>counts.get(id)?.size===dates.filter(d=>d>=start).length).map(([id])=>id));
+}
+
 // Never distribute an item’s traffic across its sizes or add it twice.
-export function summarize(data:Data, scope:Listing[], dates:string[]) {
+export function summarize(data:Data, scope:Listing[], dates:string[], cohort?:Set<string>) {
   const keys=new Set(scope.map(skuKey)), ml=scope.filter(l=>l.platform==="ml");
   const active=new Map(ml.map(l=>[itemKey(l),l.started||""]));
   const period=new Set(dates);
@@ -58,10 +76,12 @@ export function summarize(data:Data, scope:Listing[], dates:string[]) {
   const covered=(rows:Data["ads"]|Data["traffic"])=>new Set(rows.map(t=>JSON.stringify([itemKey(t),t.day]))).size;
   const coverage=covered(traffic), adCoverage=covered(ads);
   const expected=[...active.values()].reduce((sum,start)=>sum+dates.filter(d=>d>=start).length,0);
-  const missingSales=ml.some(l=>l.since && dates.some(d=>d>=(l.started||"")&&d<l.since!));
-  const complete=coverage>0&&coverage===expected&&traffic.length===coverage&&fullItems;
-  const mlOrders=complete&&!missingSales?distinct(traffic):null;
-  const visits=complete?total(traffic,t=>t.visits):null;
+  const eligible=cohort??trafficCohort(data,scope,dates);
+  const matched=traffic.filter(t=>eligible.has(itemKey(t)));
+  const missingSales=ml.some(l=>eligible.has(itemKey(l))&&l.since&&dates.some(d=>d>=(l.started||"")&&d<l.since!));
+  const mlOrders=matched.length&&!missingSales?distinct(matched):null;
+  const visits=matched.length?total(matched,t=>t.visits):null;
+  const parisSales=sales.filter(r=>r.platform==="paris");
   const ad=(key:Exclude<keyof Data["ads"][number],"day"|"item"|"account">)=>ads.length&&fullItems?total(ads,r=>r[key]):null;
   const clicks=ad("clicks"), impressions=ad("impressions"), spend=ad("spend"), direct=ad("direct");
   const revenue=total(sales,r=>r.revenue),units=total(sales,r=>r.units)!;
@@ -70,7 +90,9 @@ export function summarize(data:Data, scope:Listing[], dates:string[]) {
   const priced=samples.filter(s=>s.price!==null), stocked=samples.filter(s=>s.stock!==null);
   const missingDay=dates.length===1&&scope.every(l=>(l.started&&l.started>dates[0]!)||(l.since&&l.since>dates[0]!));
   const paris=(state:string)=>total(sales.filter(r=>r.platform==="paris"&&r.state===state),r=>r.units);
-  return {pending:paris("needs_action"),transit:paris("in_transit"),delivered:paris("completed"),revenue,units,orders:distinct(sales),cancelled:total(sales,r=>r.cancelled),
+  return {trafficCount:eligible.size,mlCount:active.size,
+    parisUnits:total(parisSales,r=>r.units),parisOrders:distinct(parisSales),parisRevenue:total(parisSales,r=>r.revenue),
+    pending:paris("needs_action"),transit:paris("in_transit"),delivered:paris("completed"),revenue,units,orders:distinct(sales),cancelled:total(sales,r=>r.cancelled),
     visits,mlOrders,conversion:ratio(mlOrders,visits),impressions,clicks,ctr:ratio(clicks,impressions),
     spend,direct,adConversion:ratio(direct,clicks),indirect:ad("indirect"),organic:ad("organic"),coverage,expected,adCoverage,
     cpc:clicks&&spend!==null?spend/clicks:null, ticket:units&&revenue!==null?revenue/units:null,
@@ -80,7 +102,7 @@ export function summarize(data:Data, scope:Listing[], dates:string[]) {
     missingDay};
 }
 export type Stats=ReturnType<typeof summarize>;
-export const titles={pending:"待处理件数",transit:"运输中件数",delivered:"已完成件数",revenue:"销售额",units:"销量",orders:"成交订单",conversion:"销售转化率",visits:"访问次数",mlOrders:"成交订单",
+export const titles={parisUnits:"销量",parisOrders:"成交订单",parisRevenue:"销售额",pending:"待处理件数",transit:"运输中件数",delivered:"已完成件数",revenue:"销售额",units:"销量",orders:"成交订单",conversion:"销售转化率",visits:"访问次数",mlOrders:"成交订单",
   impressions:"广告曝光",clicks:"广告点击",ctr:"点击率",spend:"广告费",direct:"直接成交",adConversion:"直接成交率",indirect:"间接成交",organic:"非广告成交",cpc:"单次点击成本",cancelled:"取消行数",
   price:"刊登均价",empty:"零库存刊登日",ticket:"成交均价",contribution:"已核算订单贡献"};
 export type Metric=keyof typeof titles;
@@ -89,7 +111,7 @@ const integer=new Intl.NumberFormat("es-CL",{maximumFractionDigits:0});
 export function fmt(metric:Metric,value:number|null){
   if(value===null)return "—";
   if(rate(metric))return value.toFixed(2)+"%";
-  return (["revenue","spend","cpc","ticket","price","contribution"].includes(metric)?"$":"")+integer.format(value);
+  return (["revenue","parisRevenue","spend","cpc","ticket","price","contribution"].includes(metric)?"$":"")+integer.format(value);
 }
 export function change(k:Metric,current:number|null,previous:number|null){
   if(current===null||previous===null)return {direction:0,label:"—"};
@@ -102,6 +124,7 @@ export function change(k:Metric,current:number|null,previous:number|null){
 
 // Window totals use raw numerators and denominators, never an average of percentages.
 export function dailySeries(data:Data,scope:Listing[],dates:string[],width=1){
+  const cohort=trafficCohort(data,scope,dates);
   const buckets = new Map(dates.map(day=>[day,{...data,ads:[],traffic:[],rows:[],samples:[]} as Data]));
   for(const r of data.ads)buckets.get(r.day)?.ads.push(r);
   for(const r of data.traffic)buckets.get(r.day)?.traffic.push(r);
@@ -112,6 +135,6 @@ export function dailySeries(data:Data,scope:Listing[],dates:string[],width=1){
     const span=dates.slice(i+1-width,i+1);
     const parts=span.map(d=>buckets.get(d)!);
     return summarize(width===1?buckets.get(day)!:{...data,rows:parts.flatMap(p=>p.rows),
-      ads:parts.flatMap(p=>p.ads),traffic:parts.flatMap(p=>p.traffic),samples:parts.flatMap(p=>p.samples??[])},scope,span);
+      ads:parts.flatMap(p=>p.ads),traffic:parts.flatMap(p=>p.traffic),samples:parts.flatMap(p=>p.samples??[])},scope,span,cohort);
   });
 }

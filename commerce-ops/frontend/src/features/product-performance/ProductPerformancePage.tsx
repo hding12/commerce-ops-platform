@@ -65,8 +65,10 @@ function Report({data,dates,productKey,page,setPage}:{data:Data;dates:string[];p
     {common&&pool.some(l=>!l.started)&&<p className="pp-warning">部分刊登没有渠道上架日期，共同起点采用本地关联日估算。</p>}
     {!!data.warnings.length&&<details className="pp-warning"><summary>部分数据不完整 · 查看范围</summary>{data.warnings.map(w=><div key={w}>{w}</div>)}</details>}
     {!active.length?<p role="status">所选日期不含共同在售时间，请调整范围。</p>:<>
-    <div className="pp-numbers">{main.map(k=><div key={k}><span>{k==="ctr"?"ML 广告点击率":k==="conversion"?"ML 销售转化率":titles[k]}</span>
+    <div className="pp-numbers">{main.map(k=><div key={k}><span>{k==="ctr"?"ML 广告点击率":k==="conversion"?(stats.trafficCount<stats.mlCount?"ML 样本销售转化率":"ML 销售转化率"):titles[k]}</span>
       <b>{fmt(k,stats[k])}</b></div>)}</div>
+    {ml&&page!==2&&<p className="pp-tip">ML 访问覆盖 {stats.trafficCount} / {stats.mlCount} 条刊登{stats.visits!==null&&stats.visits>0&&stats.mlOrders!==null?` · ${stats.mlOrders} 单 ÷ ${fmt("visits",stats.visits)} 次访问 = ${fmt("conversion",stats.conversion)}`:stats.visits===0?" · 无访问，无法计算转化率":stats.visits===null?" · 暂无完整访问记录或无法按规格拆分":" · 订单覆盖不完整"}{stats.trafficCount<stats.mlCount&&"。仅统计访问记录完整的刊登，销售总计保留全部成交。"}</p>}
+    {rows.some(l=>l.platform==="paris")&&page!==2&&<p className="pp-tip">Paris 尚未接入访问量，仅展示成交和履约数据。</p>}
     {exclude&&<p className="pp-tip">已剔除 {leader?.name} · 销量 {all.units} → {stats.units} 件{ml&&" · ML 销售转化率 "+fmt("conversion",all.conversion)+" → "+fmt("conversion",stats.conversion)}</p>}
     {page===2&&!ml&&<p className="pp-tip">Paris 按订单核对成交和履约，当前没有曝光、点击和结算贡献数据。</p>}
     {page===2&&ml&&<p className="pp-tip">ML 已核算 {stats.settled} 笔单商品订单，仅含已释放且成本和流水完整的贡献。价格与零库存按 {stats.stocked} 个有库存快照的刊登日观察。</p>}

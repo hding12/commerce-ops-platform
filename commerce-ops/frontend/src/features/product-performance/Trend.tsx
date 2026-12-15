@@ -10,7 +10,7 @@ function value(row:Stats|null|undefined,k:Metric) {
 }
 function Plot({values,index,line}:{values:(number|null)[];index:number;line:boolean}){
   const valid=values.filter((n):n is number=>n!==null);
-  if(!valid.length)return <span className="pp-blank">暂无可比数据</span>;
+  if(!valid.length)return <span className="pp-blank">缺少有效数据</span>;
   const hi=Math.max(0,...valid),lo=Math.min(0,...valid);
   const y=(v:number)=>44-38*(v-lo)/(hi-lo||1);
   const x=(i:number)=>pos(i,values.length)*10;
@@ -53,24 +53,25 @@ type Lane = {label:string;keys:Metric[];tone:string};
 export function Timeline({data,rows,dates,stats,insights}:{data:Data;rows:Listing[];dates:string[];stats:Stats;insights:boolean}){
   const [pinned,pin]=useState<number|null>(null);
   const [hover,aim]=useState<number|null>(null);
-  const [rolling,roll]=useState(false);
+  const [rolling,roll]=useState(1);
   const [weekday,setWeekday]=useState(false);
   const [details,more]=useState(false);
   const ml=rows.some(l=>l.platform==="ml");
   const index=Math.min(dates.length-1,hover??pinned??dates.length-1);
-  const week=rolling&&dates.length>=8;
-  const series=useMemo(()=>dailySeries(data,rows,dates,week?7:1),[data,rows,dates,week]);
-  const compareWeek=weekday&&dates.length>=(week?14:8);
+  const width=dates.length>=rolling?rolling:1;
+  const series=useMemo(()=>dailySeries(data,rows,dates,width),[data,rows,dates,width]);
+  const compareWeek=weekday&&dates.length>=(width+7);
   const prior=index-(compareWeek?7:1);
   const summary=readout(series[index],series[prior],ml,insights);
   const lanes:Lane[]=[];
   if(ml&&!insights){
     lanes.push({label:"ML 广告",tone:"blue",keys:["impressions","clicks","ctr","direct","adConversion"]});
     if(details)lanes.push({label:"广告归因",tone:"violet",keys:["indirect","organic","spend","cpc"]});
-    lanes.push({label:"ML 全流量",tone:"green",keys:["visits","mlOrders","conversion"]});
+    lanes.push({label:stats.trafficCount<stats.mlCount?"ML 样本":"ML 全流量",tone:"green",keys:["visits","mlOrders","conversion"]});
   }
   if(insights&&ml)lanes.push({label:"ML 经营",tone:"blue",keys:["price","empty","contribution"]});
   lanes.push({label:new Set(rows.map(r=>r.platform)).size>1?"全部渠道":ml?"ML 销售":"Paris 销售",tone:"orange",keys:["units","revenue","orders","ticket","cancelled"]});
+  if(ml&&rows.some(l=>l.platform==="paris"))lanes.push({label:"Paris 销售",tone:"violet",keys:["parisUnits","parisRevenue","parisOrders"]});
   const ticks=Array.from(new Set(Array.from({length:Math.min(7,dates.length)},(_,i)=>Math.round(i*(dates.length-1)/6))));
   if(dates.length<7)ticks.splice(0,ticks.length,...dates.map((_,i)=>i));
   const setDay=(i:number)=>{aim(null);pin(Math.max(0,Math.min(i,dates.length-1)));};
@@ -85,12 +86,12 @@ export function Timeline({data,rows,dates,stats,insights}:{data:Data;rows:Listin
     <div className="pp-section-title">
       <h2>{insights?"经营变化":"每日转化趋势"}</h2>
       {ml&&!insights&&<button className="pp-link" aria-expanded={details} onClick={()=>more(!details)}>{details?"收起归因与花费":"展开归因与花费"} {details?"−":"+"}</button>}
-      <div className="pp-seg"><button aria-pressed={!week} onClick={()=>roll(false)}>逐日</button><button disabled={dates.length<8} aria-pressed={week} onClick={()=>roll(true)}>滚动 7 天</button></div>
+      <div className="pp-seg">{[1,3,7].map(n=><button key={n} disabled={dates.length<n} aria-pressed={width===n} onClick={()=>roll(n)}>{n===1?"逐日":`滚动 ${n} 天`}</button>)}</div>
     </div>
-    <div className="pp-readout"><strong>{short(dates[index]!)}</strong><span>{summary||"当前日期缺少可比较的数据"}</span>
+    <div className="pp-readout"><strong>{width>1&&index>=width-1?short(dates[index-width+1]!)+" – ":""}{short(dates[index]!)}</strong><span>{summary||"当前日期缺少可比较的数据"}</span>
       <select aria-label="比较基准" value={compareWeek?"week":"day"} onChange={e=>setWeekday(e.target.value==="week")}>
-        <option value="day">{week?"较前一窗口":"较前日"}</option>
-        <option disabled={dates.length<(week?14:8)} value="week">{week?"较前 7 天":"较上周同日"}</option>
+        <option value="day">{width>1?"较前一窗口":"较前日"}</option>
+        <option disabled={dates.length<(width+7)} value="week">{width>1?"较上周同期":"较上周同日"}</option>
       </select>
     </div>
     <div className="pp-grid pp-axis">
@@ -119,7 +120,7 @@ export function Timeline({data,rows,dates,stats,insights}:{data:Data;rows:Listin
         })}
       </div>)}
     </div>
-    <div className="pp-foot"><span>{week?"右侧为截至所选日的连续 7 天":"移动查看同一天，点击固定日期"}{ml?" · pp 为百分点":" · 履约按下单日和当前状态统计"}</span>
+    <div className="pp-foot"><span>{width>1?`右侧为截至所选日的连续 ${width} 天`:"移动查看同一天，点击固定日期"}{ml?" · pp 为百分点":" · 履约按下单日和当前状态统计"}</span>
       {ml&&!insights&&<span>ML 广告归因窗口 14 天，近期成交仍会变化</span>}</div>
   </section>;
 }

@@ -49,3 +49,16 @@ test("Paris counts units by current fulfilment and never borrows ML visits",()=>
   const rows=["completed","needs_action","in_transit"].map((state,i)=>({...paris,state,day,orders:["o"],units:i+1,revenue:20,cancelled:0}));
   expect(summarize({...data,listings:[paris],rows},[paris],[day])).toMatchObject({delivered:1,pending:2,transit:3,orders:1,units:6,conversion:null});
 });
+
+test("three-day traffic keeps a stable covered cohort while all sales remain visible",()=>{
+  const dates=[day,"2026-01-05","2026-01-06","2026-01-07"];
+  const p={...a,platform:"paris" as const,account:"p"};
+  const d={...data,listings:[a,b,p],rows:[...data.rows,{...p,day,units:2,revenue:60,orders:["shared"],cancelled:0}],
+    traffic:[...dates.map((day,i)=>({...a,day,visits:[5,15,80,20][i]!,orders:i===1?["o"]:[]})),data.traffic[1]!]};
+  expect(summarize(d,d.listings,dates)).toMatchObject({trafficCount:1,mlCount:2,units:4,parisUnits:2,parisOrders:1,parisRevenue:60});
+  const s=dailySeries(d,d.listings,dates,3);
+  expect(s.slice(0,2)).toEqual([null,null]);
+  expect(s[2]).toMatchObject({conversion:1,visits:100,mlOrders:1});
+  expect(s[3]?.conversion).toBeCloseTo(100/115);
+  expect(dailySeries(d,d.listings,dates)[0]?.visits).toBe(5);
+});
