@@ -192,3 +192,23 @@ body:has(.pp){background:#f3f6fa}
 .pp-visit-progress summary{cursor:pointer;color:#894405}
 .pp-visit-progress details[open]{flex-basis:100%;line-height:1.9;overflow-wrap:anywhere}
 .pp-visit-progress [role=status]:empty{display:none}
+.pp .pp-after-link{display:flex;align-items:center;gap:10px;flex-wrap:wrap;text-align:left;background:white;border:1px solid var(--rule);border-radius:10px;padding:12px 18px;margin:12px 0;width:100%}
+.pp-after-link span{color:var(--sub);font-size:14px}
+.pp-after-link b{margin-left:auto;color:var(--accent);font-size:14px}
+.pp .pp-after-link:hover{border-color:var(--accent)}
+.pp-after{border:1px solid var(--rule);border-radius:12px;background:white;overflow:hidden}
+.pp-after h2{padding:18px 20px}
+.pp-after-total{display:grid;grid-template-columns:repeat(3,1fr);margin:0 16px 14px;background:#f2f6f9;border-radius:10px}
+.pp-after-total div{padding:16px;color:var(--sub);font-size:13px}
+.pp-after-total b{display:block;color:#15344a;font-size:clamp(16px,2.2cqw,27px);margin-top:6px}
+.pp .pp-after p{font-size:14px;line-height:1.6;padding:8px 20px 14px;color:var(--sub)}
+.pp .pp-after-total+p{color:#924d0c}
+.pp th.pp-sale-title{text-align:left}
+.pp-sale,.pp-sale button{display:flex;flex-wrap:wrap;align-items:center;gap:4px;max-width:210px;min-width:84px}
+.pp-sale span{border-radius:5px;padding:3px 7px;font-size:12px;font-weight:550;color:#46576a;background:#eef1f5}
+.pp-sale span[data-sale="在售"]{background:#e0f5ed;color:#12654c}
+.pp-sale span[data-sale="已售罄"]{background:#fff0d9;color:#90450b}
+.pp-sale span[data-sale="手动暂停"]{background:#ece9fb;color:#594594}
+.pp-sale span[data-sale="审核未通过"],.pp-sale span[data-sale="读取失败"]{background:#fce9e8;color:#9b3529}
+.pp-item details .pp-sale{display:inline-flex;margin:4px}
+@container(max-width:600px){.pp-after-total div{padding:10px 6px}.pp-after-total{margin-inline:6px}.pp .pp-after-link{gap:6px}.pp-after-link b{margin-left:0}}

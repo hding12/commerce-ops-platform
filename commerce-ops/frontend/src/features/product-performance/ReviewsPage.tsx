@@ -38,17 +38,17 @@ function Reviews({product}:{product:string}){
     return ()=>controller.abort();
   },[product,reload]);
   const n=list.length;
-  let end=0;
+
   const levels=colors.map((color,i)=>{
     const star=5-i,count=list.filter(r=>r.stars===star).length;
-    const start=end;
-    end+=n?count/n*100:0;
+    const start=n?list.filter(r=>r.stars>star).length/n*100:0;
+    const end=start+(n?count/n*100:0);
     return {star,count,color,segment:color+" "+start+"% "+end+"%"};
   });
   const shown=list.filter(r=>!filter||r.stars===filter);
   return <section className="reviews">
     <header><h2>商品评价</h2><button disabled={busy} onClick={()=>refresh(reload+1)}>刷新</button></header>
-    <p role="status">Mercado Libre · {status}　 Paris 暂未接入</p>
+    <p role="status">Mercado Libre · {status} · Paris 暂未接入</p>
     <div className="rv-summary">
       <div className="rv-ring" style={{background:n?"conic-gradient("+levels.map(l=>l.segment).join(",")+")":"#edf1f1"}}>
         <div><strong>{n?(list.reduce((s,r)=>s+r.stars,0)/n).toFixed(2):"—"}</strong>平均星级</div>

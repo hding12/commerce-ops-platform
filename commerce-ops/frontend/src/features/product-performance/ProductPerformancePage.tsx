@@ -6,11 +6,14 @@ import {VisitProgress} from "./VisitProgress";
 import {Timeline} from "./Trend";
 import {Insights} from "./Insights";
 import {useInventoryHeroes} from "../channel-inventory/inventoryHeroes";
+import {AfterSales} from "./AfterSales";
+import {useLiveStatus} from "./saleStatus";
+import {Status} from "./LiveStatus";
 import "./performance.css";
 
 const channel=(l:Listing)=>shop(l)+" · "+l.account;
 const share=(n:number,d:number)=>d?(100*n/d).toFixed(1)+"%":"—";
-const tabs=["转化趋势","款式对比","经营变化"] as const;
+const tabs=["转化趋势","款式对比","经营变化","售后"] as const;
 const sales:Metric[]=["units","revenue","orders","pending","transit","delivered","cancelled"];
 const adCols:Metric[]=["impressions","clicks","ctr","direct","adConversion","organic","spend"];
 const mlCols:Metric[]=["units","revenue","orders","visits","conversion","ctr"];
@@ -45,6 +48,8 @@ function Report({data,dates,productKey,page,setPage}:{data:Data;dates:string[];p
   const [asc,setAsc]=useState(false);
   const [ads,setAds]=useState(false);
   const [selected,select]=useState<string[]>([]);
+  const [reload,refresh]=useState(0);
+  const live=useLiveStatus(productKey,data.listings,reload);
   const [query,setQuery]=useState("");
   const [opened,expand]=useState("");
   const [common,align]=useState(false);
@@ -92,10 +97,10 @@ function Report({data,dates,productKey,page,setPage}:{data:Data;dates:string[];p
     {common&&pool.some(l=>!l.started)&&<p className="pp-warning">部分刊登没有渠道上架日期，共同起点采用本地关联日估算。</p>}
     {!!data.warnings.length&&<details className="pp-warning"><summary>部分数据不完整 · 查看范围</summary>{data.warnings.map(w=><div key={w}>{w}</div>)}</details>}
     {!active.length?<p role="status">所选日期不含共同在售时间，请调整范围。</p>:<>
+    {page===3?<AfterSales data={data} scope={rows} days={active} expanded open={()=>setPage(3)}/>:<>
     <div className="pp-numbers">{main.map(k=><div key={k}><span>{k==="ctr"?"ML 广告点击率":k==="conversion"?(stats.trafficCount<stats.mlCount?"ML 样本销售转化率":"ML 销售转化率"):titles[k]}</span>
       <b>{fmt(k,stats[k])}</b></div>)}</div>
-    <div className="pp-tip"><b>已退回率 {stats.units&&stats.returned!=null?(100*stats.returned/stats.units).toFixed(2)+"%":"—"}</b>
-      {" · "}{stats.returned==null?"售后记录不完整":(stats.returned+" 件已退回")} / {stats.units} 件售出 · 按下单日统计，ML 计签收，Paris 计到仓</div>
+    <AfterSales data={data} scope={rows} days={active} expanded={false} open={()=>{if(page===1)drill("");setPage(3);window.scrollTo({top:0,behavior:"instant"});}}/>
     {ml&&page!==2&&<p className="pp-tip">ML 访问覆盖 {stats.trafficCount} / {stats.mlCount} 条刊登{stats.visits!==null&&stats.visits>0&&stats.mlOrders!==null?` · ${stats.mlOrders} 单 ÷ ${fmt("visits",stats.visits)} 次访问 = ${fmt("conversion",stats.conversion)}`:stats.visits===0?" · 无访问，无法计算转化率":stats.visits===null?" · 暂无完整访问记录或无法按规格拆分":" · 订单覆盖不完整"}{stats.trafficCount<stats.mlCount&&"。仅统计访问记录完整的刊登，销售总计保留全部成交。"}</p>}
     {rows.some(l=>l.platform==="paris")&&page!==2&&<p className="pp-tip">Paris 尚未接入访问量，仅展示成交和履约数据。</p>}
     {exclude&&<p className="pp-tip">已剔除 {leader?.name} · 销量 {all.units} → {stats.units} 件{ml&&" · ML 销售转化率 "+fmt("conversion",all.conversion)+" → "+fmt("conversion",stats.conversion)}</p>}
@@ -106,7 +111,7 @@ function Report({data,dates,productKey,page,setPage}:{data:Data;dates:string[];p
     {page===0&&<section className="pp-breakdown"><div className="pp-section-title"><h2>店铺贡献</h2>{account&&<button className="pp-link" onClick={()=>changeStore("")}>全部渠道</button>}</div>
       <ShopShares rows={rows} data={data} active={active} total={stats.revenue} choose={changeStore}/></section>}
     {page!==2&&(!focus||page===1)&&<section className="pp-styles">
-    <div className="pp-section-title"><h2>款式表现</h2>
+    <div className="pp-section-title"><h2>款式表现</h2><button className="pp-link" onClick={()=>refresh(n=>n+1)}>↻ 刷新状态</button>
       {hasML&&<div className="pp-seg">{["销售","广告"].map((name,i)=><button key={name} aria-pressed={ads===!!i} onClick={()=>{setAds(!!i);setSort(i?"clicks":"units");setAsc(false);}}>{name}</button>)}</div>}
       <input aria-label="搜索款式或刊登" type="search" placeholder="搜索款式、SKU 或刊登" value={query} onChange={e=>setQuery(e.target.value)}/>
     </div>
@@ -116,7 +121,7 @@ function Report({data,dates,productKey,page,setPage}:{data:Data;dates:string[];p
       {compared.map((ls,i)=>{const s=summarize(data,ls,active);return ls.length?<div key={i}><b>{i?"其余 ":"已选 "}{new Set(ls.map(styleKey)).size} 款</b>
         {(hasML?["units","conversion","ctr","adConversion"] as const:["units","revenue"] as const).map(k=><span key={k}>{k!=="units"&&k!=="revenue"?"ML ":""}{titles[k]} <b>{fmt(k,s[k])}</b></span>)}{!i&&<button className="pp-link" onClick={()=>view("selection")}>看趋势 ↗</button>}</div>:null;})}
     </div>}
-    <div className="pp-scroll"><table><thead><tr><th>款式 / 颜色</th><th>销量占比</th>{cols.map(k=><th key={k} aria-sort={sort===k?asc?"ascending":"descending":"none"}>
+    <div className="pp-scroll"><table><thead><tr><th>款式 / 颜色</th><th className="pp-sale-title">当前状态</th><th>销量占比</th>{cols.map(k=><th key={k} aria-sort={sort===k?asc?"ascending":"descending":"none"}>
       <button onClick={()=>{setAsc(sort===k&&!asc);setSort(k);}}>{["visits","conversion","ctr"].includes(k)?"ML ":""}{titles[k]}{sort===k?asc?" ↑":" ↓":""}</button></th>)}<th>趋势</th></tr></thead>
       {filtered.filter(g=>!exclude||g.key!==leader?.key).map(({key,list,name,summary})=>{
         const hash=list.map(l=>images?.get(JSON.stringify([l.account,l.item,l.variant_id]))).find(Boolean)
@@ -125,15 +130,17 @@ function Report({data,dates,productKey,page,setPage}:{data:Data;dates:string[];p
         return <tbody key={key}><tr><td><div className="pp-name">
           <input type="checkbox" aria-label={"对比 "+name} checked={selected.includes(key)} onChange={e=>{select(e.target.checked?[...selected,key]:selected.filter(x=>x!==key));drill("");}}/>
           <button aria-expanded={opened===key} onClick={()=>expand(opened===key?"":key)}>{hash&&<img loading="lazy" alt="" src={"/api/v1/products/"+encodeURIComponent(productKey)+"/gallery/"+encodeURIComponent(hash)+"?rendition=thumbnail"}/>}{name}<span>{opened===key?"−":"＋"}</span></button></div></td>
+          <td><Status live={live} list={list} expand={()=>expand(opened===key?"":key)}/></td>
           <td><div className="pp-share">{share(summary.units,baseUnits)}<i style={{width:share(summary.units,baseUnits)}}/></div></td>{cols.map(k=><td key={k}>{fmt(k,summary[k])}</td>)}<td><button className="pp-link" onClick={()=>view(key)}>查看 ↗</button></td></tr>
           {opened===key&&partition(list,itemKey).map(([id,members])=>{
             const sub=summarize(data,members,active);
             return <tr className="pp-item" key={id}><td><details><summary>{members[0]!.account} · {members[0]!.item}</summary>
-              {members.map(l=><div key={l.sku}>{l.size} · {l.sku} · {summarize(data,[l],active).units} 件</div>)}</details></td>
-              <td>{share(sub.units,baseUnits)}</td>{cols.map(k=><td key={k}>{fmt(k,sub[k])}</td>)}<td><button className="pp-link" onClick={()=>view(id)}>查看 ↗</button></td></tr>;
+              {members.map(l=><div key={l.sku}>{l.size} · {l.sku} · 售出 {summarize(data,[l],active).units} 件 <Status live={live} list={[l]}/></div>)}</details></td>
+              <td><Status live={live} list={members}/></td><td>{share(sub.units,baseUnits)}</td>{cols.map(k=><td key={k}>{fmt(k,sub[k])}</td>)}<td><button className="pp-link" onClick={()=>view(id)}>查看 ↗</button></td></tr>;
           })}</tbody>;
       })}</table>{!filtered.length&&<p className="pp-message">没有匹配的款式</p>}</div>
     </section>}
+    </>}
     <details className="pp-notes"><summary>统计口径与数据覆盖</summary>
       <p>销售按智利下单日，未扣退货、费用及成本。订单跨款式去重。共同在售期从最晚的上架日开始，不代表每天都有货。</p>
       {rows.some(l=>l.platform==="paris"&&!l.since)&&<p>Paris 未记录最早覆盖日期，历史销量按本地已同步的订单统计。</p>}
