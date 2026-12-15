@@ -66,7 +66,15 @@ def test_local_report_includes_authorized_listing_only():
     result = report(SimpleNamespace(actor="demo"),"p",DAY,DAY,sales=sales,channels=channels,
                     media=media,external=external,analytics=None)
     assert [l["account"] for l in result["listings"]]==["a"]
-    assert result["warnings"]
+    assert any("2026-01-04 缺少部分" in w for w in result["warnings"])
+    for direct in (None,0):
+        ads=[dict(account="a",item="MLC1",day=DAY.isoformat(),direct=direct)]
+        analytics=SimpleNamespace(product_metrics=lambda *args:(ads,[],{},[]))
+        result=report(SimpleNamespace(actor="demo"),"p",DAY,DAY,sales=sales,channels=channels,
+                      media=media,external=external,analytics=analytics)
+        assert bool(result["warnings"]) == (direct is None)
+        if direct is None:
+            assert "缺少直接成交字段" in result["warnings"][0]
 
 
 def test_hero_and_cash_evidence_only_for_bound_store_and_one_order_line():
@@ -129,3 +137,21 @@ def test_paris_snapshot_identity_is_bound_to_parent_variant_and_store(monkeypatc
     snapshot.external_listing_id="MK1"
     snapshot.channel_account_key="b"
     assert load()=={}
+
+
+def test_order_coverage_distinguishes_unbounded_history_and_fresh_sync():
+    from datetime import datetime,timezone,timedelta
+    from commerce_ops.application.sales.product_performance import _order_warning
+    now=datetime(2026,12,15,10,tzinfo=timezone.utc)
+    state=dict(status="complete",coverage_start=None,last_success_at=(now-timedelta(minutes=6)).isoformat())
+    acct=dict(channel="paris",display_name="demo",coverage=state)
+    assert _order_warning(acct,DAY,now) is None
+    acct["channel"]="mercado_libre"
+    assert "起点" in _order_warning(acct,DAY,now)
+    state.update(status="running",coverage_start=str(DAY))
+    assert _order_warning(acct,DAY,now) is None
+    assert "15 分钟" in _order_warning(acct,DAY,now+timedelta(minutes=10))
+    state.update(status="failed")
+    assert "未完成" in _order_warning(acct,DAY,now)
+    state.update(status="complete",coverage_start="2026-01-07")
+    assert "2026-01-07" in _order_warning(acct,DAY,now)

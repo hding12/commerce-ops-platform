@@ -31,7 +31,7 @@ function Plot({values,index,line}:{values:(number|null)[];index:number;line:bool
 export function Delta({metric,now,before}:{metric:Metric;now:number|null;before:number|null}){
   const {direction,label}=change(metric,now,before);
   const trend=metric==="empty"||metric==="cancelled"?-direction:direction;
-  return <span className={"pp-delta "+(trend>0?"up":trend<0?"down":"")} title={rate(metric)?"变化单位为百分点":undefined}>{label}</span>;
+  return <span className={"pp-delta "+(trend>0?"up":trend<0?"down":"")} title={rate(metric)?"两期比率直接相减，单位为百分点":before===0?"上期为零，显示实际变化量":"相对上期的变化幅度"}>{label}</span>;
 }
 
 function readout(now:Stats|null|undefined,prev:Stats|null|undefined,ml:boolean,insights:boolean){
@@ -70,8 +70,8 @@ export function Timeline({data,rows,dates,stats,insights}:{data:Data;rows:Listin
     lanes.push({label:stats.trafficCount<stats.mlCount?"ML 样本":"ML 全流量",tone:"green",keys:["visits","mlOrders","conversion"]});
   }
   if(insights&&ml)lanes.push({label:"ML 经营",tone:"blue",keys:["price","empty","contribution"]});
-  lanes.push({label:new Set(rows.map(r=>r.platform)).size>1?"全部渠道":ml?"ML 销售":"Paris 销售",tone:"orange",keys:["units","revenue","orders","ticket","cancelled"]});
   if(ml&&rows.some(l=>l.platform==="paris"))lanes.push({label:"Paris 销售",tone:"violet",keys:["parisUnits","parisRevenue","parisOrders"]});
+  lanes.push({label:new Set(rows.map(r=>r.platform)).size>1?"全部渠道":ml?"ML 销售":"Paris 销售",tone:"orange",keys:["units","revenue","orders","ticket","cancelled"]});
   const ticks=Array.from(new Set(Array.from({length:Math.min(7,dates.length)},(_,i)=>Math.round(i*(dates.length-1)/6))));
   if(dates.length<7)ticks.splice(0,ticks.length,...dates.map((_,i)=>i));
   const setDay=(i:number)=>{aim(null);pin(Math.max(0,Math.min(i,dates.length-1)));};
@@ -120,7 +120,7 @@ export function Timeline({data,rows,dates,stats,insights}:{data:Data;rows:Listin
         })}
       </div>)}
     </div>
-    <div className="pp-foot"><span>{width>1?`右侧为截至所选日的连续 ${width} 天`:"移动查看同一天，点击固定日期"}{ml?" · pp 为百分点":" · 履约按下单日和当前状态统计"}</span>
+    <div className="pp-foot"><span>{width>1?`右侧为截至所选日的连续 ${width} 天`:"移动查看同一天，点击固定日期"}{ml?" · 比率显示百分点变化，数量和金额显示相对增幅":" · 履约按下单日和当前状态统计"}</span>
       {ml&&!insights&&<span>ML 广告归因窗口 14 天，近期成交仍会变化</span>}</div>
   </section>;
 }

@@ -183,6 +183,30 @@ def request_visits(ctx, product, *, sales, channels, media, external, analytics)
     return {"queued":analytics.enqueue_products(ctx,groups)}
 
 
+def _order_warning(account, start, now):
+    coverage = account["coverage"]
+    status = coverage["status"]
+    name = account["display_name"]
+    if status == "running":
+        try:
+            last = datetime.fromisoformat(coverage["last_success_at"].replace("Z","+00:00"))
+            if timedelta(0) <= now-last <= timedelta(minutes=15):
+                status = "complete"
+        except (ValueError,TypeError,AttributeError,KeyError):
+            pass
+    if status in ("running","stale"):
+        return f"{name} 超过 15 分钟未确认订单更新，当前显示上次同步结果。"
+    if status != "complete":
+        return f"{name} 订单同步未完成，当前显示上次同步结果。"
+    since = (coverage.get("coverage_start") or "")[:10]
+    # Paris starts with an unbounded scan. Its null lower bound is not an error.
+    if not since and account["channel"] != "paris":
+        return f"{name} 未记录订单覆盖起点，无法确认历史范围。"
+    if since and since > start.isoformat():
+        return f"{name} 订单记录从 {since} 开始，更早日期未覆盖。"
+    return None
+
+
 def report(ctx, product, start: date, end: date, *, sales, channels, media, external, analytics, hero=None, finance=None, versions=None):
     if ctx.actor.startswith("machine:"):
         raise PermissionDeniedError("Interactive access required")
@@ -198,10 +222,11 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
             warnings.add("尚未成功同步订单的店铺不参与汇总。")
     listings = _catalog(ctx, product, channels, media, external, accounts)
     selected = [v for k,v in accounts.items() if any(l["account"] == k for l in listings)]
+    now = datetime.now(ZONE)
     for a in selected:
-        coverage = a["coverage"]
-        if coverage["status"] != "complete" or str(coverage.get("coverage_start") or "9999")[:10] > start.isoformat():
-            warnings.add(a["display_name"]+" 订单覆盖不完整或同步延迟，显示本地已采集数据。")
+        warning = _order_warning(a,start,now)
+        if warning:
+            warnings.add(warning)
     ads, traffic, samples = [], [], []
     for account in selected:
         key = account["channel_account_key"]
@@ -230,8 +255,28 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
     orders = sales.performance_orders(ctx, selected, listings, start-timedelta(days=1), end+timedelta(days=1)) if selected else []
     expected = {(l["account"],l["item"]):max(start,date.fromisoformat(l["started"]) if l["started"] else start)
                 for l in listings if l["platform"]=="ml"}
-    if len({(a["account"],a["item"],a["day"]) for a in ads}) < sum(max(0,1+(end-d).days) for d in expected.values()):
-        warnings.add("广告记录未覆盖全部刊登和日期，广告指标仅汇总已采集记录。")
+    covered = set()
+    without_direct = set()
+    for ad in ads:
+        pair = (ad["account"], ad["item"])
+        day = date.fromisoformat(ad["day"])
+        if pair not in expected or day < expected[pair]:
+            continue
+        covered.add((*pair, day))
+        if ad.get("direct") is None:
+            without_direct.add(day)
+    missing = set()
+    for pair, first in expected.items():
+        for n in range((end-first).days+1):
+            day = first+timedelta(days=n)
+            if (*pair, day) not in covered:
+                missing.add(day)
+    for dates, reason in ((missing, "缺少部分或全部刊登记录"),
+                          (without_direct, "缺少直接成交字段")):
+        if dates:
+            sample = "、".join(d.isoformat() for d in sorted(dates)[:3])
+            span = sample if len(dates)<=3 else f"{sample} 等 {len(dates)} 天"
+            warnings.add(f"ML 广告 {span} {reason}，未按零值计算。")
     rows = list(_sales(orders, listings, start, end, warnings, traffic))
     updates = _insights(ctx, product, listings, rows, hero, finance, warnings, versions)
     for collection in (listings,rows):

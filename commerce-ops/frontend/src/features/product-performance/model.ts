@@ -120,7 +120,7 @@ export function change(k:Metric,current:number|null,previous:number|null){
   const diff=current-previous;
   if(!diff||rate(k)&&Math.abs(diff)<.005)return {direction:0,label:"持平"};
   const pct=100*Math.abs(diff/previous);
-  const magnitude=rate(k)?Math.abs(diff).toFixed(2)+" pp":previous<=0?fmt(k,Math.abs(diff)):pct<.05?"<0.1%":pct.toFixed(1)+"%";
+  const magnitude=rate(k)?Math.abs(diff).toFixed(2)+" 个百分点":previous<=0?fmt(k,Math.abs(diff)):pct<.05?"<0.1%":pct.toFixed(1)+"%";
   return {direction:Math.sign(diff),label:(diff>0?"↑ ":"↓ ")+magnitude};
 }
 

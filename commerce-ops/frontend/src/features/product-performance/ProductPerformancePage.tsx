@@ -13,6 +13,30 @@ const tabs=["转化趋势","款式对比","经营变化"] as const;
 const sales:Metric[]=["units","revenue","orders","pending","transit","delivered","cancelled"];
 const adCols:Metric[]=["impressions","clicks","ctr","direct","adConversion","organic","spend"];
 const mlCols:Metric[]=["units","revenue","orders","visits","conversion","ctr"];
+const shopColors=["#2458c4","#078474","#c46b19","#8247ab","#b44067"];
+function ShopShares({rows,data,active,total,choose}:{rows:Listing[];data:Data;active:string[];total:number|null;choose:(key:string)=>void}){
+  const stores=partition(rows,l=>l.account).map(([key,list])=>({
+    key,name:channel(list[0]!),stats:summarize(data,list,active),
+  })).sort((a,b)=>(b.stats.revenue??-1)-(a.stats.revenue??-1)||a.key.localeCompare(b.key));
+  const shares=stores.map(({key,name,stats},i)=>{
+    const pct=ratio(stats.revenue,total);
+    const color=shopColors[i]??`hsl(${i*137.5} 55% 40%)`;
+    const offset=ratio(stores.slice(0,i).reduce((n,s)=>n+(s.stats.revenue??0),0),total)??0;
+    const slice=`${color} ${offset}% ${offset+(pct??0)}%`;
+    return {key,name,stats,pct,color,slice};
+  });
+  return <div className="pp-shops">
+    {total!==null&&total>0?<div className="pp-pie" aria-hidden="true" style={{background:`conic-gradient(${shares.map(s=>s.slice).join(",")})`}}/>:
+      <span className="pp-no-share">{total===null?"销售金额不完整":"本期暂无销售额"}</span>}
+    <div className="pp-shop-list">
+      {shares.map(({key,name,color,pct,stats})=><button key={key} onClick={()=>choose(key)}>
+        <i style={{background:color}}/><span>{name}<small>{stats.units} 件 · {stats.orders} 单</small></span>
+        <b>{pct===null?"—":pct.toFixed(1)+"%"}</b><strong>{fmt("revenue",stats.revenue)}</strong>
+      </button>)}
+    </div>
+  </div>;
+}
+
 function Report({data,dates,productKey,page,setPage}:{data:Data;dates:string[];productKey:string;page:number;setPage:(n:number)=>void}){
   const [account,setAccount]=useState("");
   const [family,setFamily]=useState("");
@@ -76,10 +100,7 @@ function Report({data,dates,productKey,page,setPage}:{data:Data;dates:string[];p
     {page!==1&&<Timeline key={account+family+focus+common+exclude+page+active[0]+active.length} data={data} rows={rows} dates={active} stats={stats} insights={page===2}/>}
     {page===2&&<Insights data={data} scope={rows} dates={active}/>}
     {page===0&&<section className="pp-breakdown"><div className="pp-section-title"><h2>店铺贡献</h2>{account&&<button className="pp-link" onClick={()=>changeStore("")}>全部渠道</button>}</div>
-      <div className="pp-shops">{partition(rows,l=>l.account).map(([k,ls])=>{
-        const s=summarize(data,ls,active),pct=ratio(s.revenue,stats.revenue);
-        return <button key={k} onClick={()=>changeStore(k)}><span>{channel(ls[0]!)} ↗</span><strong>{fmt("revenue",s.revenue)}</strong><span>{s.units} 件 · {s.orders} 单</span><i><em style={{width:(pct??0)+"%"}}/></i><span>{pct===null?"—":pct.toFixed(1)+"%"}</span></button>;
-      })}</div></section>}
+      <ShopShares rows={rows} data={data} active={active} total={stats.revenue} choose={changeStore}/></section>}
     {page!==2&&(!focus||page===1)&&<section className="pp-styles">
     <div className="pp-section-title"><h2>款式表现</h2>
       {hasML&&<div className="pp-seg">{["销售","广告"].map((name,i)=><button key={name} aria-pressed={ads===!!i} onClick={()=>{setAds(!!i);setSort(i?"clicks":"units");setAsc(false);}}>{name}</button>)}</div>}
@@ -109,6 +130,8 @@ function Report({data,dates,productKey,page,setPage}:{data:Data;dates:string[];p
     </section>}
     <details className="pp-notes"><summary>统计口径与数据覆盖</summary>
       <p>销售按智利下单日，未扣退货、费用及成本。订单跨款式去重。共同在售期从最晚的上架日开始，不代表每天都有货。</p>
+      {rows.some(l=>l.platform==="paris"&&!l.since)&&<p>Paris 未记录最早覆盖日期，历史销量按本地已同步的订单统计。</p>}
+      <p>比率用百分点表示差值，例如从 2% 到 3.62% 上升 1.62 个百分点。数量和金额按上期计算增幅，上期为零时显示实际变化量。</p>
       {ml&&<><p>ML 销售转化率 = 与访问统计窗口一致的成交订单 ÷ 刊登访问次数。访问覆盖 {stats.coverage} / {stats.expected} 个刊登日。缺失或不能拆分时显示 —。</p>
         <p>广告数据覆盖 {stats.adCoverage} / {stats.expected} 个刊登日，仅统计已采集记录。点击率 = 点击 ÷ 曝光。直接成交率 = 广告直接成交笔数 ÷ 点击。间接成交来自其他商品，非广告成交不等同于自然点击。</p>
         <p>经营变化中的刊登均价、零库存仅代表取样时点，不推断断货时长。订单贡献为已核实净到账减历史成本，未分摊公共费用。</p></>}

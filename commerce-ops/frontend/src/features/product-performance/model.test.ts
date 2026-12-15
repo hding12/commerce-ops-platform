@@ -32,7 +32,7 @@ test("direct sales only, unweighted rolling percentages would be wrong",()=>{
   const series=dailySeries(d,[a],[day,"2026-01-05"],2);
   expect(series[0]).toBeNull();
   expect(series[1]).toMatchObject({ctr:10,adConversion:10,clicks:10,direct:1});
-  expect(change("adConversion",5,4).label).toContain("1.00 pp");
+  expect(change("adConversion",5,4).label).toContain("1.00 个百分点");
   expect(change("ctr",1.002,1.003).direction).toBe(0);
   expect(change("orders",4,0).label).not.toContain("%");
 });
@@ -61,4 +61,9 @@ test("three-day traffic keeps a stable covered cohort while all sales remain vis
   expect(s[2]).toMatchObject({conversion:1,visits:100,mlOrders:1});
   expect(s[3]?.conversion).toBeCloseTo(100/115);
   expect(dailySeries(d,d.listings,dates)[0]?.visits).toBe(5);
+});
+
+test("rates use percentage points and counts use relative growth",()=>{
+  expect(change("ctr",3.62,2).label).toBe("↑ 1.62 个百分点");
+  expect(change("clicks",21,8).label).toBe("↑ 162.5%");
 });
