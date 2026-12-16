@@ -261,18 +261,6 @@ export function ProductsListPage() {
       snapshot: actorKey && !loading && !error ? { products, observed: catalogObservedAt, role,
         taxonomy: taxonomy && {...taxonomy, can_write:false, can_manage:false} } : undefined };
   };
-  useLayoutEffect(() => {
-    const saved = detailReturnPosition;
-    if (!saved) return;
-    if (navigationType !== "POP" || saved.key !== location.key || saved.url !== location.pathname + location.search || saved.actor !== actorKey) {
-      detailReturnPosition = null;
-      return;
-    }
-    if ((loading && !initial) || error) return;
-    window.scrollTo({ left: saved.x, top: saved.y, behavior: "instant" });
-    detailReturnPosition = null;
-  }, [navigationType, location.key, location.pathname, location.search, actorKey, loading, error, initial]);
-
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const dialogElement = useRef<HTMLDialogElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
@@ -328,10 +316,14 @@ export function ProductsListPage() {
   useEffect(()=>{
     if (!metricsEnabled) return;
     const controller = new AbortController();
+    const timeout = window.setTimeout(() => {
+      controller.abort();
+      setResult({url:metricsUrl});
+    }, 15000);
     apiRequest(metricsUrl,{schema:metricSchema, signal:controller.signal}).then(v=>{
       if(!controller.signal.aborted) setResult({url:metricsUrl,data:v.data});
-    },e=>{if(!controller.signal.aborted)setResult({url:metricsUrl,denied:e instanceof ApiError && e.status===403});});
-    return ()=>controller.abort();
+    },e=>{if(!controller.signal.aborted)setResult({url:metricsUrl,denied:e instanceof ApiError && e.status===403});}).finally(()=>window.clearTimeout(timeout));
+    return ()=>{window.clearTimeout(timeout);controller.abort();};
   },[metricsEnabled,metricsUrl,retry]);
   const parisOnly = metrics?.stores.find(s=>s.key===store)?.channel==="paris";
 
@@ -355,7 +347,21 @@ export function ProductsListPage() {
   const pageStart = (currentPage - 1) * PAGE_SIZE;
   const grid = useRef<HTMLDivElement>(null);
   // Browser-local milestones only. No URLs, actor names or product identifiers.
-  const hasCards = shown.length > 0;
+  const waitingForSort = visible && order !== 0 && result?.url !== metricsUrl;
+  const hasCards = !waitingForSort && shown.length > 0;
+  useLayoutEffect(() => {
+    const saved = detailReturnPosition;
+    if (!saved) return;
+    if (navigationType !== "POP" || saved.key !== location.key || saved.url !== location.pathname + location.search || saved.actor !== actorKey) {
+      detailReturnPosition = null;
+      return;
+    }
+    if (waitingForSort || (loading && !initial) || error) return;
+    window.scrollTo({ left: saved.x, top: saved.y, behavior: "instant" });
+    detailReturnPosition = null;
+  }, [navigationType, location.key, location.pathname, location.search, actorKey, loading, error, initial, waitingForSort]);
+
+
   useLayoutEffect(() => {
     if (!performance.mark || !performance.clearMarks) return;
     for (const name of ["start", "cards", "images", "image-error", "metrics"]) {
@@ -391,18 +397,18 @@ export function ProductsListPage() {
   }, [currentPage, pageCount, location.key, loading, error, saveData]);
   // The gallery sends no-store. Keep the actual keyed image mounted across page turns.
   const lookahead = !saveData && prefetchFor === location.key ? FIRST_ROW : 0;
-  const pageProducts = shown.slice(pageStart, pageStart + PAGE_SIZE + lookahead);
+  const pageProducts = waitingForSort ? [] : shown.slice(pageStart, pageStart + PAGE_SIZE + lookahead);
   const visibleCount = Math.min(PAGE_SIZE, pageProducts.length);
-  if (!saveData && pageStart > 0) {
+  if (!waitingForSort && !saveData && pageStart > 0) {
     // Retain the previous first row when paging forward, including its decoded images.
     pageProducts.push(...shown.slice(pageStart - PAGE_SIZE, pageStart - PAGE_SIZE + FIRST_ROW));
   }
   useLayoutEffect(() => {
-    if (pageTurn.current) {
+    if (pageTurn.current && !waitingForSort) {
       pageTurn.current = false;
       grid.current?.scrollIntoView?.({ block: "start", behavior: "instant" });
     }
-  }, [currentPage]);
+  }, [currentPage, waitingForSort]);
   const writeLocked = loading || !actorKey || Boolean(pending) || pendingInvalid || busy;
   const counts = useMemo(() => {
     const result = new Map<string, number>();
@@ -606,7 +612,7 @@ export function ProductsListPage() {
             setStore(e.target.value); if(order===3&&metrics?.stores.find(s=>s.key===e.target.value)?.channel==="paris"){setOrder(0);setDescending(true);}setRouteValue({page:1});
           }}><option value="">全部店铺</option>{result?.data?.stores.map(s=><option key={s.key} value={s.key}>{s.name}</option>)}</select>
           <select aria-label="统计周期" value={days} onChange={e=>{setDays(Number(e.target.value));setRouteValue({page:1});}}><option value="7">近 7 天</option><option value="30">近 30 天</option></select>
-          {metrics?<details><summary>{metrics.partial?"部分数据不完整 · ":""}统计口径</summary><p>{metrics.start} 至 {metrics.end}，按智利下单日统计已同步成交。售后按店铺内订单去重，含 ML 投诉、退款和 Paris 退货申请，同单商品均计入。退回仅计确认收货件数。星级按 ML 历史评价计算，同分按评价数降序。缺失值排最后。</p></details>:result?.url===metricsUrl?<button onClick={()=>{setResult(undefined);setRetry(v=>v+1);}}>{order ? "暂按入库时间显示，重试读取经营数据" : "重试读取经营数据"}</button>:<span>正在汇总…</span>}
+          {metrics?<details><summary>{metrics.partial?"部分数据不完整 · ":""}统计口径</summary><p>{metrics.start} 至 {metrics.end}，按智利下单日统计已同步成交。售后按店铺内订单去重，含 ML 投诉、退款和 Paris 退货申请，同单商品均计入。退回仅计确认收货件数。星级按 ML 历史评价计算，同分按评价数降序。缺失值排最后。</p></details>:result?.url===metricsUrl?<button onClick={()=>{setResult(undefined);setRetry(v=>v+1);}}>{order ? "暂按入库时间显示，重试读取经营数据" : "重试读取经营数据"}</button>:<span role="status">{waitingForSort ? `正在按${sorts[order]}排序…` : "正在汇总…"}</span>}
         </div>}
 
         <div className="pl-grid" ref={grid}>{pageProducts.map((product, index) => {
