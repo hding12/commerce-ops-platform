@@ -7,7 +7,7 @@
 
 语义要点：
 
-- 每个公开方法独占一个新连接，写操作经显式事务；不共享跨线程连接。
+- latest 可复用线程内只读点查连接，其余方法独占新连接，写操作经显式事务。
 - 状态迁移（``mark_completed`` / ``mark_needs_review``）先在同一 IMMEDIATE 事务内读取
   并借用 DTO 的迁移校验，再以 ``WHERE status = 'pending'`` 做原子 ``UPDATE``；
   行数不为 1（并发/重复终态迁移）抛 ``InvalidStateError``，绝不静默成功。
@@ -460,19 +460,17 @@ class SQLiteRevisionMetadataRepository:
     def latest(self, product_key: str) -> RevisionMetadata | None:
         """返回指定商品 revision_number 最大的元数据；无修订返回 None。"""
         product_key = _require_token(product_key, field="product_key")
-        conn = self._database.connect()
         try:
-            _require_schema(conn, table=self._TABLE)
-            row = conn.execute(
-                "SELECT * FROM product_revisions WHERE product_key = ?"
-                " ORDER BY revision_number DESC LIMIT 1",
-                (product_key,),
-            ).fetchone()
-            return _parse_revision_row(row) if row is not None else None
+            with self._database.point_read() as conn:
+                _require_schema(conn, table=self._TABLE)
+                row = conn.execute(
+                    "SELECT * FROM product_revisions WHERE product_key = ?"
+                    " ORDER BY revision_number DESC LIMIT 1",
+                    (product_key,),
+                ).fetchone()
+                return _parse_revision_row(row) if row is not None else None
         except sqlite3.Error as exc:
             raise _storage_error() from exc
-        finally:
-            conn.close()
 
     def list_for_product(
         self, product_key: str, *, limit: int | None = None

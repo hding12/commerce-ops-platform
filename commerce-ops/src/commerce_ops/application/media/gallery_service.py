@@ -959,8 +959,11 @@ class GalleryQueryService:
         self._require_read(context)
         self._require_product_exists(key)
         self._get_asset(key, asset_sha)
-        content = self._get_blob(asset_sha)
-        rendered = self._thumbnail_renderer.render(content, sha256=asset_sha)
+        cached_read = getattr(self._thumbnail_renderer, "read_cached", None)
+        if callable(cached_read):
+            rendered = cached_read(asset_sha, lambda: self._get_blob(asset_sha))
+        else:
+            rendered = self._thumbnail_renderer.render(self._get_blob(asset_sha), sha256=asset_sha)
         if not isinstance(rendered, bytes) or not rendered:
             raise InvalidStateError(
                 "gallery thumbnail renderer returned invalid content",

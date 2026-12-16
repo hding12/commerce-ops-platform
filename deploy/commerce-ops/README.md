@@ -179,6 +179,10 @@ release 目录（build-release.sh 产物，安装目标 /opt/commerce-ops）布�
 | `/opt/commerce-ops/venv/` | release 虚拟环境 | root:root | 0755 |
 | `/opt/commerce-ops/share/deploy/` | 随包安装的部署资产副本 | root:root | 0755 |
 
+商品列表与缩略图在服务账号首次读取时按需生成，位于数据根下的 `.read-cache-v1/`（目录 0700，文件 0600）。`catalog.sqlite3` 按商品保存列表摘要，`thumbs.sqlite3` 最多使用 128 MiB，接近上限时分批淘汰旧图。业务库表结构、商品版本和原图均保持原样。
+
+发布后通过已登录的商品库读取首页即可预热。首次生成和更换主图后的首次读取仍有处理成本。缓存不可用时自动从原始数据读取。若缓存库整体损坏，停止使用该目录的服务后可仅移走此缓存目录，再由服务账号重新生成。恢复或回滚不依赖这些文件。修改商品摘要的计算规则时需要更新缓存目录版本，调整缩略图生成规则时需要更新 `PRESET`。
+
 专用用户 `commerce-ops`：system account、nologin、无密码；web/worker/caddy 三个 systemd
 单元均以该用户运行（Caddy 绑定高位端口无需特权）。测试注入：`COMMERCE_OPS_DEPLOY_PREFIX`、
 `COMMERCE_OPS_SYSTEMCTL`、`COMMERCE_OPS_CADDY_BIN`（生产路径下缺失即按冻结默认）。
