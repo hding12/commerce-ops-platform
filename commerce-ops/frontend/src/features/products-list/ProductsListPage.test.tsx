@@ -154,8 +154,12 @@ describe("ProductsListPage", () => {
     setActor("scroll-editor");
     const scroll = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
     vi.stubGlobal("scrollY", 640);
+    let hold = false;
+    let finish!: (value: Response) => void;
+    const delayed = new Promise<Response>(resolve => { finish = resolve; });
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
+      if (hold && url.endsWith("/products/catalog")) return delayed;
       if (url.endsWith("/products/catalog")) return Promise.resolve(json({ items: [product] }));
       if (url.endsWith("/catalog/classifications")) return Promise.resolve(json(tax().data));
       return Promise.resolve(json(publications));
@@ -166,9 +170,13 @@ describe("ProductsListPage", () => {
     </MemoryRouter>);
     await screen.findByRole("heading", { name: "Alfombra" });
     fireEvent.click(screen.getByRole("link", { name: "p1" }));
+    hold = true;
     fireEvent.click(screen.getByRole("button", { name: "测试后退" }));
     await screen.findByRole("heading", { name: "Alfombra" });
     expect(scroll).toHaveBeenCalledWith({ left: 0, top: 640, behavior: "instant" });
+    hold = false;
+    finish(json({items:[{...product,name:"Nueva"}]}));
+    await screen.findByRole("heading", {name:"Nueva"});
     expect(routerSearch().get("q")).toBe("p1");
     expect(routerSearch().get("category")).toBe("leaf");
     expect(routerSearch().get("page")).toBe("1");

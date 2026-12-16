@@ -140,7 +140,9 @@ type LiveListing = { payload?: ReturnType<typeof listingDetailEnvelopeSchema.par
 type DialogState = { productKey: string; channel: string; loadingList: boolean; loadingLive: boolean; error: string; model: ProductListings | null; live: Record<string, LiveListing> };
 
 // Only a same-tab detail departure arms restoration for this history entry.
-let detailReturnPosition: { key: string; url: string; actor: string | null; x: number; y: number } | null = null;
+let detailReturnPosition: { key: string; url: string; actor: string | null; x: number; y: number;
+  snapshot?: { products: Product[]; taxonomy: Taxonomy | null; observed: string; role: string };
+} | null = null;
 
 const metricSchema = z.object({ data: z.object({
   partial: z.boolean(), start: z.string(), end: z.string(),
@@ -199,14 +201,25 @@ export function ProductsListPage() {
   const navigationType = useNavigationType();
   const route = useMemo(() => readRoute(location.search), [location.search]);
   const [expandedCategories, setExpandedCategories] = useState<Set<string>>(() => new Set());
-  const [products, setProducts] = useState<Product[]>([]);
-  const [taxonomy, setTaxonomy] = useState<Taxonomy | null>(null);
+  const actorKey = readActorKey();
+  const role = document.querySelector<HTMLMetaElement>('meta[name="app-role"]')?.content ?? "";
+  // One navigation entry, memory only. Never restore write permissions or store data.
+  const [initial] = useState(() => {
+    const saved = detailReturnPosition;
+    if (!actorKey || navigationType !== "POP" || saved?.actor !== actorKey ||
+        saved.key !== location.key || saved.url !== location.pathname + location.search ||
+        saved.snapshot?.role !== role) return;
+    const age = Date.now() - Date.parse(saved.snapshot.observed);
+    if (age >= 0 && age < 120_000) return saved.snapshot;
+  });
+  const [products, setProducts] = useState<Product[]>(initial?.products ?? []);
+  const [taxonomy, setTaxonomy] = useState<Taxonomy | null>(initial?.taxonomy ?? null);
   const [publications, setPublications] = useState<Record<string, PublicationSummary>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [catalogObservedAt, setCatalogObservedAt] = useState("");
+  const [catalogObservedAt, setCatalogObservedAt] = useState(initial?.observed ?? "");
   const [taxonomyError, setTaxonomyError] = useState("");
-  const [taxonomyLoaded, setTaxonomyLoaded] = useState(false);
+  const [taxonomyLoaded, setTaxonomyLoaded] = useState(Boolean(initial?.taxonomy));
   const [publicationError, setPublicationError] = useState("");
   const [publicationLoaded, setPublicationLoaded] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
@@ -222,10 +235,11 @@ export function ProductsListPage() {
   const [categoryParent, setCategoryParent] = useState("");
   const [categoryOrder, setCategoryOrder] = useState("0");
   const [imageFailures, setImageFailures] = useState<Record<string, number>>({});
-  const actorKey = readActorKey();
   const rememberDetailPosition = (event: React.MouseEvent<HTMLAnchorElement>) => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    detailReturnPosition = { key: location.key, url: location.pathname + location.search, actor: actorKey, x: window.scrollX, y: window.scrollY };
+    detailReturnPosition = { key: location.key, url: location.pathname + location.search, actor: actorKey, x: window.scrollX, y: window.scrollY,
+      snapshot: actorKey && !loading && !error ? { products, observed: catalogObservedAt, role,
+        taxonomy: taxonomy && {...taxonomy, can_write:false, can_manage:false} } : undefined };
   };
   useLayoutEffect(() => {
     const saved = detailReturnPosition;
@@ -234,10 +248,10 @@ export function ProductsListPage() {
       detailReturnPosition = null;
       return;
     }
-    if (loading || error) return;
+    if ((loading && !initial) || error) return;
     window.scrollTo({ left: saved.x, top: saved.y, behavior: "instant" });
     detailReturnPosition = null;
-  }, [navigationType, location.key, location.pathname, location.search, actorKey, loading, error]);
+  }, [navigationType, location.key, location.pathname, location.search, actorKey, loading, error, initial]);
 
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const dialogElement = useRef<HTMLDialogElement>(null);
@@ -266,8 +280,8 @@ export function ProductsListPage() {
         setProducts(sortProducts(envelope.data.items));
         setCatalogObservedAt(new Date().toISOString());
         setError("");
-      } catch (cause) { setError(titleError(cause)); if (!preserveCatalogOnError) setProducts([]); }
-    } else { setError(titleError(catalogResult.reason)); if (!preserveCatalogOnError) setProducts([]); }
+      } catch (cause) { setError(titleError(cause)); if (!preserveCatalogOnError) { setProducts([]); setCatalogObservedAt(""); } }
+    } else { setError(titleError(catalogResult.reason)); if (!preserveCatalogOnError) { setProducts([]); setCatalogObservedAt(""); } }
     setLoading(false);
     await Promise.allSettled([taxonomyPromise, publicationPromise]);
   }, []);
@@ -343,7 +357,7 @@ export function ProductsListPage() {
       grid.current?.scrollIntoView?.({ block: "start", behavior: "instant" });
     }
   }, [currentPage]);
-  const writeLocked = !actorKey || Boolean(pending) || pendingInvalid || busy;
+  const writeLocked = loading || !actorKey || Boolean(pending) || pendingInvalid || busy;
   const counts = useMemo(() => {
     const result = new Map<string, number>();
     for (const category of taxonomy?.categories ?? []) result.set(category.category_id, activeProducts.filter((product) => itemByKey.get(product.product_key)?.category_path.includes(category.category_id)).length);
@@ -533,7 +547,7 @@ export function ProductsListPage() {
       </aside>
       <section className="pl-results" aria-label="商品列表">
 
-        {loading && <p role="status" className="pl-loading">{products.length > 0 ? "正在刷新商品…" : "正在读取商品…"}</p>}
+        {loading && !initial && <p role="status" className="pl-loading">{products.length > 0 ? "正在刷新商品…" : "正在读取商品…"}</p>}
         {error && <div className="pl-error" role="alert"><p>商品目录读取失败：{error}{catalogObservedAt ? ` 上次成功读取：${formatTime(catalogObservedAt)}；当前仍显示该次结果。` : ""}</p><button className="pl-button pl-secondary" onClick={() => { setLoading(true); setError(""); void load(undefined, products.length > 0); }}>重新读取</button></div>}
         {!loading && !error && products.length === 0 && <section className="pl-empty"><h2>暂无商品</h2><p>请联系有商品入库权限的成员添加商品；如果你预期已有商品，请联系管理员核对当前账号范围。</p></section>}
         {!loading && !error && route.category && !taxonomyLoaded && <p className="pl-loading" role="status">正在读取分类，稍后显示筛选结果…</p>}
