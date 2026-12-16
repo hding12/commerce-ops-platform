@@ -165,7 +165,7 @@ describe("ProductsListPage", () => {
       <Route path="/products/:id" element={<Link to="/products">Fresh list</Link>} /></Routes>
     </MemoryRouter>);
     await screen.findByRole("heading", { name: "Alfombra" });
-    fireEvent.click(screen.getByRole("link", { name: "Alfombra" }));
+    fireEvent.click(screen.getByRole("link", { name: "p1" }));
     fireEvent.click(screen.getByRole("button", { name: "测试后退" }));
     await screen.findByRole("heading", { name: "Alfombra" });
     expect(scroll).toHaveBeenCalledWith({ left: 0, top: 640, behavior: "instant" });
@@ -173,7 +173,7 @@ describe("ProductsListPage", () => {
     expect(routerSearch().get("category")).toBe("leaf");
     expect(routerSearch().get("page")).toBe("1");
     scroll.mockClear();
-    fireEvent.click(screen.getByRole("link", { name: "Alfombra" }));
+    fireEvent.click(screen.getByRole("link", { name: "p1" }));
     fireEvent.click(screen.getByRole("link", { name: "Fresh list" }));
     await screen.findByRole("heading", { name: "Alfombra" });
     expect(scroll).not.toHaveBeenCalled();
@@ -240,12 +240,14 @@ describe("ProductsListPage", () => {
     renderPage();
     expect(await screen.findByRole("heading", { name: "Alfombra" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "历史商品" })).toHaveAttribute("href", "/preview/products?view=archived");
-    expect(screen.getByText("Casa / Textil")).toBeInTheDocument();
+    expect(screen.getByTitle(/^Casa \/ Textil ·/)).toBeInTheDocument();
+    expect(screen.getByRole("link", {name:"p1"})).toHaveTextContent("p1");
+    expect(screen.getByRole("button", {name:"复制 p1"})).toBeEnabled();
     fireEvent.change(screen.getByLabelText("搜索商品"), { target: { value: "p1" } });
     expect(routerSearch().get("q")).toBe("p1");
     fireEvent.click(screen.getByRole("button", { name: "Casa1" }));
     expect(routerSearch().get("category")).toBe("root");
-    expect(screen.getByRole("link", { name: "Alfombra" })).toHaveAttribute("href", "/preview/products/p1");
+    expect(screen.getByRole("link", { name: "p1" })).toHaveAttribute("href", "/preview/products/p1");
   });
 
   it("explains taxonomy limits and excludes third-level parents and cycle choices", async () => {

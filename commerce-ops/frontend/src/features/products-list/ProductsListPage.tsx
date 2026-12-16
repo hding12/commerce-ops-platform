@@ -136,7 +136,6 @@ function ListingObservations({ channel, values, members }: { channel: string; va
   })}</section>;
 }
 
-
 type LiveListing = { payload?: ReturnType<typeof listingDetailEnvelopeSchema.parse>["data"]; failed: boolean };
 type DialogState = { productKey: string; channel: string; loadingList: boolean; loadingLive: boolean; error: string; model: ProductListings | null; live: Record<string, LiveListing> };
 
@@ -153,19 +152,44 @@ const metricSchema = z.object({ data: z.object({
 }) });
 type Metrics = z.infer<typeof metricSchema>["data"];
 const sorts = ["最新入库", "销量", "售后订单", "评价星级"];
-function CardMetrics({m, path, days, store}: {m:Metrics["products"][string]; path:string; days:number; store:string}) {
-  const max = Math.max(1,...m.daily);
-  return <div className="pl-figures">
-    <Link to={path+"/performance"}><span>近 {days} 天销量</span><b>{m.units.toLocaleString()} 件</b>
-      <svg width="100%" height="26" viewBox="0 0 160 26" preserveAspectRatio="none" role="img" aria-label="每日销量">
-        <title>{m.daily.join(" · ")}</title>
-        <polyline fill="none" stroke="#007764" strokeWidth="1.6" vectorEffect="non-scaling-stroke" points={m.daily.map((v,i)=>[i*160/(days-1),24-v*22/max].join(",")).join(" ")}/>
-      </svg></Link>
-    {!store && <div><span>ML {m.ml}</span><span>Paris {m.units-m.ml}</span></div>}
-    <Link to={path+"/reviews"}><span>ML 评价</span><strong>{m.stars===null?"—":"★ "+m.stars.toFixed(2)+" ("+m.count+")"}{m.partial?" · 部分":""}</strong></Link>
-    <Link to={path+"/performance"}><span>售后订单</span><strong>{m.after===null?"待同步":m.after+" 单"}</strong></Link>
-    <Link to={path+"/performance"}><span>退回</span><strong>{m.returned===null?"待同步":m.returned+" 件"+(m.units?" · "+(100*m.returned/m.units).toFixed(1)+"%":"")}</strong></Link>
-    <Link to={path+"/inventory"}>查看渠道库存 →</Link>
+function CopyKey({value}:{value:string}) {
+  const [status,setStatus]=useState("");
+  useEffect(()=>{
+    if(!status)return;
+    const timer=setTimeout(()=>setStatus(""),2000);
+    return ()=>clearTimeout(timer);
+  },[status]);
+  async function copy(){
+    try { await navigator.clipboard.writeText(value); setStatus("已复制"); }
+    catch {
+      const input=document.createElement("textarea");
+      input.value=value;
+      input.style.position="fixed";
+      input.style.opacity="0";
+      const previous=document.activeElement;
+      document.body.append(input);
+      input.select();
+      try { if(!document.execCommand("copy")) throw Error(); setStatus("已复制"); }
+      catch { window.prompt("请手动复制商品 key",value); }
+      finally {input.remove(); if(previous instanceof HTMLElement)previous.focus();}
+    }
+  }
+  return <button className="pl-copy" type="button" title="复制商品 key" aria-label={"复制 "+value} onClick={copy}>
+    <svg width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" viewBox="0 0 20 20" aria-hidden="true"><rect x="6" y="6" width="11" height="12" rx="2"/><path d="M13 4V3a1 1 0 0 0-1-1H3a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h1"/></svg>
+    <span role="status">{status}</span></button>;
+}
+
+function CardMetrics({m,path,store,loading}:{m?:Metrics["products"][string];path:string;store:string;loading:boolean}) {
+  const max=Math.max(1,...(m?.daily??[]));
+  const missing=loading?"…":"—";
+  return <div className="pl-figures" aria-busy={loading}>
+    <Link to={path+"/performance"}><span>销量 <b>{m?m.units.toLocaleString():missing}</b></span>
+      {m&&<svg width="42%" height="22" viewBox="0 0 100 26" preserveAspectRatio="none" role="img" aria-label="每日销量"><title>{m.daily.join(" · ")}</title>
+      <polyline fill="none" stroke="#007764" strokeWidth="1.5" vectorEffect="non-scaling-stroke" points={m.daily.map((v,i)=>[i*100/Math.max(1,m.daily.length-1),24-v*22/max].join(",")).join(" ")}/></svg>}</Link>
+    {!store&&<div><span>ML {m?.ml??missing}</span><span>Paris {m?m.units-m.ml:missing}</span></div>}
+    <Link to={path+"/reviews"} title={m?.partial?"仅含部分评价":"ML 历史评价"}><span>ML 评价</span><strong>{m?.stars==null?missing:"★ "+m.stars.toFixed(2)+" ("+m.count+")"}{m?.partial?"*":""}</strong></Link>
+    <Link to={path+"/performance"}><span>售后订单</span><strong>{!m?missing:m.after===null?"待同步":m.after+" 单"}</strong></Link>
+    <Link to={path+"/performance"}><span>退回</span><strong>{!m?missing:m.returned===null?"待同步":m.returned+" 件"+(m.units?" · "+(100*m.returned/m.units).toFixed(1)+"%":"")}</strong></Link>
   </div>;
 }
 
@@ -487,7 +511,7 @@ export function ProductsListPage() {
   });
 
   return <main id="main" tabIndex={-1} className="products-list-page">
-    <header className="pl-header"><div><h1>{route.view === "archived" ? "历史商品" : "商品库"}</h1>{(!visible||(!order&&descending))&&<p>按首次入库时间从新到旧排列</p>}</div><Link className="pl-button pl-quiet" to={route.view === "archived" ? "/products" : "/products?view=archived"}>{route.view === "archived" ? "返回商品库" : "历史商品"}</Link></header>
+    <header className="pl-header"><div><h1>{route.view === "archived" ? "历史商品" : "商品库"}</h1></div><Link className="pl-button pl-quiet" to={route.view === "archived" ? "/products" : "/products?view=archived"}>{route.view === "archived" ? "返回商品库" : "历史商品"}</Link></header>
     <section className="pl-tools" aria-label="商品搜索与分类操作">
       <label htmlFor="pl-search">搜索商品</label><input id="pl-search" type="search" value={route.query} placeholder="按名称或商品 key 搜索" onChange={(event) => setRouteValue({ query: event.currentTarget.value, page: 1 }, true)} />
       <span className="pl-count" role="status" aria-live="polite">{route.category && !taxonomyLoaded ? "正在读取分类筛选结果…" : `${shown.length} / ${activeProducts.length} 件商品`}</span>
@@ -507,7 +531,7 @@ export function ProductsListPage() {
         </>}
       </aside>
       <section className="pl-results" aria-label="商品列表">
-        <p className="pl-muted">发布状态仅反映本系统已关联记录</p>
+
         {loading && <p role="status" className="pl-loading">{products.length > 0 ? "正在刷新商品…" : "正在读取商品…"}</p>}
         {error && <div className="pl-error" role="alert"><p>商品目录读取失败：{error}{catalogObservedAt ? ` 上次成功读取：${formatTime(catalogObservedAt)}；当前仍显示该次结果。` : ""}</p><button className="pl-button pl-secondary" onClick={() => { setLoading(true); setError(""); void load(undefined, products.length > 0); }}>重新读取</button></div>}
         {!loading && !error && products.length === 0 && <section className="pl-empty"><h2>暂无商品</h2><p>请联系有商品入库权限的成员添加商品；如果你预期已有商品，请联系管理员核对当前账号范围。</p></section>}
@@ -540,13 +564,13 @@ export function ProductsListPage() {
                   else setImageFailures(old => ({ ...old, [product.product_key]: -1 }));
                 }} /> : <span className={imageUrl ? "pl-cover-failure" : "pl-cover-empty"} role="img" aria-label={imageUrl ? "图片加载失败" : "无可用缩略图"}>{imageUrl ? <>图片加载失败 <button type="button" onClick={(event) => { event.preventDefault(); event.stopPropagation(); setImageFailures((old) => ({ ...old, [product.product_key]: Date.now() })); }}>手动重试</button></> : "无图"}</span>}
             </Link>
-            {!preview && <div className="pl-card-body">{taxonomyLoaded && <p className="pl-type">{classification ? categoryLabel(classification.category_id, taxonomy?.categories ?? []) : productType(product.product_type_key)}</p>}<h2><Link onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`}>{product.name}</Link></h2><p className="pl-key">{product.product_key}</p>
-              {visible && cardData && <CardMetrics m={cardData} days={days} store={store} path={"/products/"+encodeURIComponent(product.product_key)}/>}
-              <ul className="pl-stats"><li>款式 <strong>{product.style_count}</strong></li><li>活动 SKU <strong>{product.active_variant_count}</strong></li>{product.variant_count > product.active_variant_count && <li>历史 SKU <strong>{product.variant_count - product.active_variant_count}</strong></li>}</ul>
-              <p className="pl-meta"><span className="pl-badge">{statusName[product.status] ?? `未知状态（${product.status}）`}</span><span>首次入库：{formatTime(product.intake_created_at)}</span></p>
-              {classification && <p className="pl-source">{classification.classification_source === "manual" ? "人工分类" : classification.classification_source === "suggested" ? "系统建议 · 可人工调整" : "尚未分类"}{classification.needs_refinement ? " · 需要细化" : ""}</p>}
+            {!preview && <div className="pl-card-body">
+              <div className="pl-identity"><h2 aria-label={product.name}><Link className="pl-key" title={product.product_key} onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`}>{product.product_key}</Link></h2><CopyKey value={product.product_key}/></div>
+              {visible&&!result?.denied&&<CardMetrics m={cardData} store={store} loading={result?.url!==metricsUrl} path={"/products/"+encodeURIComponent(product.product_key)}/>}
+              <div className="pl-brief" title={[classification ? categoryLabel(classification.category_id, taxonomy?.categories ?? []) : productType(product.product_type_key),statusName[product.status],formatTime(product.intake_created_at),"历史 SKU "+(product.variant_count-product.active_variant_count)].join(" · ")}><span>{product.style_count} 款 · {product.active_variant_count} SKU</span>{visible&&!result?.denied&&<Link to={"/products/"+encodeURIComponent(product.product_key)+"/inventory"}>库存</Link>}</div>
+
               <section className="pl-publication" aria-label="发布状态"><p>{publication ? publication.state === "published" ? "已发布" : publication.state === "uncertain" ? "发布结果待核实" : publication.pending_count ? `尚未发布 · 待发布 ${publication.pending_count}` : "尚未发布" : publicationError ? "发布信息暂不可用" : publicationLoaded ? "尚未发布" : "正在读取发布信息…"}</p>
-                {publication?.channels.map((channel) => { const names = channel.accounts.map((account) => account.display_name || account.channel_account_key); const label = names.slice(0, 2).join("、") + (names.length > 2 ? ` +${names.length - 2}账号` : ""); return <button key={channel.channel} type="button" className="pl-publication-channel" title={channel.accounts.map((account) => `${account.display_name}（${account.channel_account_key}）`).join("、")} aria-label={`查看${channelName[channel.channel] ?? channel.channel}发布信息`} onClick={(event) => openPublication(product.product_key, channel.channel, event.currentTarget)}>{channelName[channel.channel] ?? channel.channel}{label ? ` · ${label}` : ""}</button>; })}</section>
+                {publication?.channels.map((channel) => { return <button key={channel.channel} type="button" className="pl-publication-channel" title={channel.accounts.map((account) => `${account.display_name}（${account.channel_account_key}）`).join("、")} aria-label={`查看${channelName[channel.channel] ?? channel.channel}发布信息`} onClick={(event) => openPublication(product.product_key, channel.channel, event.currentTarget)}> {channel.channel==="mercado_libre"?"ML":channelName[channel.channel]??channel.channel} {channel.accounts.length}</button>; })}</section>
             </div>}
           </article>;
         })}</div>
