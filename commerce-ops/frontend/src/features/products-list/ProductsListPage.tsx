@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent, ReactNode } from "react";
+import type { FormEvent, ImgHTMLAttributes, ReactNode } from "react";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
 import { z } from "zod";
 import { ApiError, apiRequest } from "../../shared/api/client";
@@ -181,6 +181,26 @@ function CopyKey({value}:{value:string}) {
     <span role="status">{status}</span></button>;
 }
 
+// Chrome may start native lazy images more than a screen ahead. Keep lower
+// rows out of the authenticated queue until they approach the viewport.
+function CatalogImage({src, ...props}: ImgHTMLAttributes<HTMLImageElement>) {
+  const ref = useRef<HTMLImageElement>(null);
+  const [requested, setRequested] = useState(false);
+  const defer = props.loading === "lazy" && !requested && typeof IntersectionObserver !== "undefined";
+  useEffect(() => {
+    if (!ref.current || !defer) return;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        observer.disconnect();
+        setRequested(true);
+      }
+    }, {rootMargin: "450px 0px"});
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [defer]);
+  return <img {...props} ref={ref} src={defer ? undefined : src} />;
+}
+
 function CardMetrics({m,path,store,loading}:{m?:Metrics["products"][string];path:string;store:string;loading:boolean}) {
   const max=Math.max(1,...(m?.daily??[]));
   const missing=loading?"…":"—";
@@ -334,6 +354,32 @@ export function ProductsListPage() {
   const currentPage = Math.min(route.page, pageCount);
   const pageStart = (currentPage - 1) * PAGE_SIZE;
   const grid = useRef<HTMLDivElement>(null);
+  // Browser-local milestones only. No URLs, actor names or product identifiers.
+  const hasCards = shown.length > 0;
+  useLayoutEffect(() => {
+    if (!performance.mark || !performance.clearMarks) return;
+    for (const name of ["start", "cards", "images", "image-error", "metrics"]) {
+      performance.clearMarks("catalog:" + name);
+    }
+    performance.mark("catalog:start");
+  }, [location.key]);
+  useLayoutEffect(() => {
+    if (!hasCards || !grid.current || !performance.mark) return;
+    performance.mark("catalog:cards");
+    const cards = Array.from(grid.current.querySelectorAll<HTMLElement>(".pl-card")).slice(0, FIRST_ROW);
+    const images = cards.filter(card => card.offsetTop === cards[0]?.offsetTop)
+      .flatMap(card => Array.from(card.querySelectorAll<HTMLImageElement>(".pl-cover img")));
+    let active = true;
+    if (images.length && images.every(image => typeof image.decode === "function")) {
+      void Promise.allSettled(images.map(image => image.decode())).then(results => {
+        if (active) performance.mark(results.every(r => r.status === "fulfilled") ? "catalog:images" : "catalog:image-error");
+      });
+    }
+    return () => { active = false; };
+  }, [hasCards, location.key]);
+  useLayoutEffect(() => {
+    if (metrics && visible) performance.mark?.("catalog:metrics");
+  }, [metrics, visible, location.key]);
   const pageTurn = useRef(false);
   const [prefetchFor, setPrefetchFor] = useState("");
   const [prefetchFailures, setPrefetchFailures] = useState<Set<string>>(() => new Set());
@@ -573,7 +619,7 @@ export function ProductsListPage() {
           return <article className={preview ? undefined : "pl-card"} hidden={preview} key={product.product_key}>
             {!preview && taxonomy?.can_write && <label className="pl-select"><input type="checkbox" checked={selected.includes(product.product_key)} disabled={!actorKey || !taxonomy || !classification || busy || Boolean(pending) || pendingInvalid} onChange={(event) => setSelected((old) => event.target.checked ? [...old, product.product_key] : old.filter((key) => key !== product.product_key))} /><span>选择商品</span></label>}
             <Link className="pl-cover" onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`} aria-label={`打开商品：${product.name}`}>
-              {imageUrl && imageFailures[product.product_key] !== -1 ? <img src={imageUrl} alt={product.name} width={240} height={240} loading={saveData && index >= FIRST_ROW ? "lazy" : "eager"} fetchPriority={index < FIRST_ROW ? "high" : preview ? "low" : "auto"} decoding="async"
+              {imageUrl && imageFailures[product.product_key] !== -1 ? <CatalogImage src={imageUrl} alt={product.name} width={240} height={240} loading={!preview && index >= FIRST_ROW * (saveData ? 1 : 2) ? "lazy" : "eager"} fetchPriority={index < FIRST_ROW ? "high" : index >= FIRST_ROW * 2 || preview ? "low" : "auto"} decoding="async"
                 onError={() => {
                   if (preview) setPrefetchFailures(old => new Set(old).add(product.product_key));
                   else setImageFailures(old => ({ ...old, [product.product_key]: -1 }));

@@ -431,7 +431,9 @@ describe("ProductsListPage", () => {
     const first = screen.getAllByRole("img");
     expect(first).toHaveLength(24);
     expect(first.slice(0, 5).every(img => img.getAttribute("fetchpriority") === "high")).toBe(true);
-    expect(first[23]).toHaveAttribute("loading", "eager");
+    expect(first[5]).toHaveAttribute("loading", "eager");
+    expect(first[23]).toHaveAttribute("loading", "lazy");
+    expect(first[23]).toHaveAttribute("fetchpriority", "low");
     first.forEach(img => fireEvent.load(img));
     const next = await waitFor(() => {
       const image = document.querySelector('img[alt="Product 24"]');

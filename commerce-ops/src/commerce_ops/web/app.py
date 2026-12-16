@@ -595,6 +595,19 @@ class SecurityMiddleware:
         async def timed_send(message):
             if message["type"] == "http.response.start":
                 elapsed = monotonic() - started
+                path = scope.get("path", "")
+                if (scope.get("method") == "GET" and message["status"] == 200 and (
+                    path in {"/products", "/preview/react/products", "/api/v1/products/catalog",
+                             "/api/v1/channel/catalog-publications", "/api/v1/catalog/classifications",
+                             "/api/v1/sales/workbench/catalog-metrics"}
+                    or path.startswith("/static/frontend/assets/")
+                    or "thumbnail_timing" in scope
+                )):
+                    # Numeric durations only. App includes thumbnail queue and work.
+                    timings = {"identity_queue": running - started, "identity_work": checked - running,
+                               "app": elapsed - (checked - started), **scope.get("thumbnail_timing", {})}
+                    value = ", ".join(f"{k};dur={v*1000:.2f}" for k, v in timings.items())
+                    message["headers"] = [*message.get("headers", []), (b"server-timing", value.encode("ascii"))]
                 if elapsed >= 1 or message["status"] >= 500:
                     # Only framework route names, never path parameters or request data.
                     logging.getLogger("commerce_ops.performance").warning(

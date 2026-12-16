@@ -465,6 +465,8 @@ def test_thumbnail_route_uses_thumbnail_method_and_no_store() -> None:
     assert response.content == derived
     assert response.headers["content-type"] == "image/webp"
     assert response.headers["cache-control"] == "private, no-store"
+    assert "thumbnail_queue;dur=" in response.headers["server-timing"]
+    assert "thumbnail_work;dur=" in response.headers["server-timing"]
     assert response.headers["etag"] == f'"{hashlib.sha256(derived).hexdigest()}"'
     assert len(query.thumbnail_calls) == 1
     assert query.read_calls == []

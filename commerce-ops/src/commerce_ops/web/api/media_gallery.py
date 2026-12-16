@@ -48,6 +48,7 @@ from typing import Any, Final, Protocol, runtime_checkable
 
 from fastapi import APIRouter, Depends, Request, Response
 import asyncio
+from time import monotonic
 from fastapi.concurrency import run_in_threadpool
 
 from commerce_ops.application.contracts import (
@@ -490,8 +491,14 @@ def create_gallery_router(
         ctx: ExecutionContext = Depends(web_execution_context),
     ) -> Response:
         if request.query_params.get("rendition") == "thumbnail":
+            queued = monotonic()
             async with thumbnail_slots:
-                return await asyncio.to_thread(render_gallery_media, product_key, sha256, request, ctx)
+                started = monotonic()
+                response = await asyncio.to_thread(render_gallery_media, product_key, sha256, request, ctx)
+                request.scope["thumbnail_timing"] = {
+                    "thumbnail_queue": started - queued, "thumbnail_work": monotonic() - started,
+                }
+                return response
         return await run_in_threadpool(render_gallery_media, product_key, sha256, request, ctx)
 
     def render_gallery_media(

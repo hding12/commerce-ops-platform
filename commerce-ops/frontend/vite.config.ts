@@ -10,6 +10,12 @@ export default defineConfig(({ command }) => ({
   },
   build: {
     manifest: true,
+    // Keep stable framework bytes reusable across feature deployments.
+    rolldownOptions: {
+      output: { codeSplitting: { groups: [
+        { name: "framework", test: /node_modules\/(react|react-dom|react-router|react-router-dom|scheduler|zod|@tanstack)\// },
+      ] } },
+    },
     outDir: "dist",
     emptyOutDir: true,
     sourcemap: false,
