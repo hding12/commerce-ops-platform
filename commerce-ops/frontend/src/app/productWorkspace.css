@@ -158,3 +158,5 @@
 .pw-content .pm-binding-row.is-target { border-left:3px solid var(--primary); padding-left:12px; }
 .pw-content .pi-panel-heading > button { flex-shrink:0; white-space:nowrap; }
 @media(max-width:600px) { .pw-content .pi-panel-heading { flex-wrap:wrap; } }
+@media(min-width:1051px){.pw-navigation{max-height:calc(100vh - 36px);overflow:auto;gap:2px}.pw-navigation a{padding:8px 12px}.pw-navigation a[href*="view=profile"],.pw-navigation a[href$="/inventory"]{border-top:1px solid var(--border);margin-top:6px}}
+.pw-context{display:flex;align-items:center;flex-wrap:wrap;gap:10px 18px;padding:10px 12px;margin-bottom:14px;border-bottom:1px solid var(--border);font-size:13px}.pw-context span{color:var(--muted)}.pw-context a{margin-left:auto;color:var(--primary)}
