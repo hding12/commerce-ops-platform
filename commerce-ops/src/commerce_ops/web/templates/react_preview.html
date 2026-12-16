@@ -10,6 +10,14 @@
     {% for capability, enabled in page_capabilities.items() %}<meta name="app-{{ capability }}-enabled" content="{{ '1' if enabled else '0' }}">{% endfor %}
     <meta name="app-build" content="{{ assets.build_id }}">
     <title>{{ page_title }}</title>
+    {% if assets.entry and catalog_list and page_capabilities.catalog %}
+    <link rel="preload" as="fetch" crossorigin="anonymous" href="/api/v1/products/catalog">
+    <link rel="preload" as="fetch" crossorigin="anonymous" href="/api/v1/catalog/classifications">
+    <link rel="preload" as="fetch" crossorigin="anonymous" href="/api/v1/channel/catalog-publications">
+    {% if page_capabilities.sales and role_value in ('editor', 'publisher', 'admin') and not archived_list %}
+    <link rel="preload" as="fetch" crossorigin="anonymous" href="/api/v1/sales/workbench/catalog-metrics?days=30">
+    {% endif %}
+    {% endif %}
     {% for style in assets.styles %}<link rel="stylesheet" href="/static/frontend/{{ style }}">{% endfor %}
     {% for preload in assets.preloads %}<link rel="modulepreload" href="/static/frontend/{{ preload }}">{% endfor %}
   </head>

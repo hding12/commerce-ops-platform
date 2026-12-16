@@ -149,3 +149,25 @@ def test_product_cost_deep_link_and_preview_alias_in_real_app(monkeypatch, tmp_p
         assert alias.status_code == 307
         assert alias.headers["location"] == "/products/test-product/cost"
         assert client.get("/products/test-product/cost").status_code in {401, 403}
+
+
+def test_catalog_preloads_only_on_list_with_sales_access(monkeypatch, tmp_path):
+    root = _build(tmp_path, {"index.html": {"file": "assets/main.js", "isEntry": True}})
+    monkeypatch.setattr(frontend_assets, "STATIC_DIR", root)
+    app = create_app(resolve_user_role=FixedUserAccessResolver({"v": Role.VIEWER, "e": Role.EDITOR}),
+                     csrf_secret="react-preview-test-secret-0123456789abcdef",
+                     trusted_proxy_hosts={"testclient"}, allowed_hosts={"testserver"})
+    app.state.sales_pages_enabled = True
+    def hints(actor, suffix=""):
+        r = client.get("/preview/react/products"+suffix, headers={X_AUTHENTICATED_USER: actor})
+        assert r.status_code == 200
+        return re.findall(r'as="fetch"[^>]*href="([^"]+)"', r.text)
+    with TestClient(app) as client:
+        assert not hints("e")
+        app.state.catalog_pages_enabled = True
+        base = ["/api/v1/products/catalog", "/api/v1/catalog/classifications", "/api/v1/channel/catalog-publications"]
+        assert hints("v") == hints("e","?view=archived") == base
+        assert hints("e") == base + ["/api/v1/sales/workbench/catalog-metrics?days=30"]
+        assert not hints("e","/example")
+        app.state.sales_pages_enabled = False
+        assert hints("e") == base
