@@ -26,7 +26,11 @@ class FeedbackStore:
                 WITH links(item) AS (
                     SELECT external_listing_id FROM channel_listings WHERE channel_account_key=?
                     UNION SELECT external_listing_id FROM external_listing_associations WHERE channel_account_key=?)
-                SELECT item, failed, attempted_at IS NULL OR
+                SELECT item, failed,
+                    CASE WHEN failed=0 AND json_extract(snapshot,'$.incomplete')=1
+                         AND json_type(snapshot,'$.pageable') IS NULL THEN 1 ELSE 0 END AS legacy,
+                    json_extract(snapshot,'$.reviews[0].id'),
+                    attempted_at IS NULL OR
                     julianday(?) >= julianday(attempted_at) + CASE
                       WHEN failed=0 THEN 720
                       WHEN last_error_code IN ('http_401','http_403','http_429') THEN 60
@@ -34,11 +38,23 @@ class FeedbackStore:
                 FROM links LEFT JOIN sales_feedback f ON f.account_key=? AND f.resource=item
                 WHERE item GLOB 'MLC[0-9]*' ORDER BY attempted_at,item""", (key,key,now,key))
             normal, retries, waiting = [], [], 0
-            for item, failed, ready in rows:
+            # Give each distinct review pool a turn before revisiting its siblings.
+            # The first ID is only a scheduling hint, never proof of membership.
+            first, siblings, pools = [], [], set()
+            for item, failed, legacy, hint, ready in rows:
+                if legacy:
+                    (siblings if hint and hint in pools else first).append(item)
+                    pools.add(hint)
+                    continue
                 if ready:
                     (retries if failed else normal).append(item)
                 elif failed:
                     waiting += 1
+            if first or siblings:
+                # Keep capacity for normal refreshes during the one-time backfill.
+                priority = first + siblings
+                slots = max(1, limit // 2)
+                normal = priority[:slots] + normal + priority[slots:]
             take = min(len(retries), max(limit // 4, limit - len(normal)))
             batch = retries[:take] + normal[:limit-take]
             counts = dict(refresh_due=len(normal), retry_due=len(retries), retry_waiting=waiting)

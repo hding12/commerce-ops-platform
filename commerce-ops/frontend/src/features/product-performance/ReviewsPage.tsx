@@ -63,7 +63,7 @@ function Reviews({product}:{product:string}){
         <span>{n?(100*count/n).toFixed(1)+"%":"—"}</span></button>)}</div>
     </div>
     <header><h3>{filter?filter+" 星明细":"评价明细"} · {shown.length}</h3>{filter>0&&<button onClick={()=>choose(0)}>查看全部</button>}</header>
-    {rating && n>list.length&&<p>ML 共计 {n} 条评分，可查看 {list.length} 条明细。</p>}
+    {rating && n>list.length&&<p>{n} 条评分 · {list.length} 条可查看明细</p>}
     {!shown.length&&!busy&&<p>{filter&&counts[filter-1]?"该星级有评分，暂无可查看的明细":"当前范围暂无评价明细"}</p>}
     {shown.map(r=><article key={r.id}><time dateTime={r.date}>{dateFormat.format(new Date(r.date))}</time>
       <span aria-label={r.stars+" 星"}>{"★".repeat(r.stars)}{"☆".repeat(5-r.stars)}</span>

@@ -155,6 +155,15 @@ def test_feedback_upgrade_retry_lanes_and_pause(tmp_path, monkeypatch):
     assert not row["failed"] and row["failure_count"]==0 and row["error_code"] is None
 
 
+    stamp = "2026-01-01T01:11:00+00:00"
+    for item, hint in [("MLC6","a"),("MLC7","a"),("MLC8","b")]:
+        store.save(None,gate,key,item,stamp,dict(incomplete=True,reviews=[dict(id=hint)]))
+    batch, _ = store.queue(key,stamp,12)
+    assert [i for i in batch if i in ("MLC6","MLC7","MLC8")] == ["MLC6","MLC8","MLC7"]
+    store.save(None,gate,key,"MLC6",stamp.replace("11:00","12:00"),dict(incomplete=True,pageable=1,reviews=[]))
+    assert "MLC6" not in store.queue(key,stamp,12)[0]
+
+
 def test_feedback_pause():
     from commerce_ops.application.sales.feedback import _pause_until
     from datetime import datetime, timezone

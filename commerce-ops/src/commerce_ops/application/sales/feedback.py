@@ -116,22 +116,29 @@ def sync_feedback(ctx, workbench, keys, paris_keys):
 def rating_summary(snapshots, reviews):
     """Count one consistent distribution per ML catalog/family. Never sum overlapping sets."""
     groups, owners = {}, {}
+    shared, legacy = set(), set()
     for snap in snapshots:
         if not snap or not snap.get("observed") or snap.get("failed"):
             return None
         data = snap["data"]
         rating = data.get("rating")
+        fingerprint = frozenset((row["id"], row["stars"]) for row in data["reviews"])
         if not rating:
+            if fingerprint and "pageable" not in data and data["incomplete"]:
+                legacy.add(fingerprint)
+                continue
             if data["reviews"] or data["incomplete"]:
                 return None
             continue
         scope = rating["scope"]
+        if scope.startswith(("family:", "catalog:")) and fingerprint:
+            shared.add(fingerprint)
         if groups.setdefault(scope, rating) != rating:
             return None
         for row in data["reviews"]:
             if owners.setdefault(row["id"], scope) != scope:
                 return None
-    if not groups:
+    if not groups or not legacy.issubset(shared):
         return None
     levels = [sum(g["levels"][i] for g in groups.values()) for i in range(5)]
     if sum(levels) < len(reviews):

@@ -206,4 +206,9 @@ def test_shared_rating_summary_uses_official_counts():
     item=snapshot("family:1",[3,0,0,0,8],3.9)
     assert rating_summary([item]*41,reviews)==dict(count=11,stars=3.9,levels=[3,0,0,0,8])
     assert rating_summary([item,snapshot("family:2",[0,0,0,0,2],5)],reviews) is None
-    assert rating_summary([item,dict(observed="old",data=dict(reviews=reviews,incomplete=True))],reviews) is None
+    old = dict(observed="old",data=dict(reviews=reviews,incomplete=True))
+    assert rating_summary([old]*40+[item],reviews)["count"] == 11
+    assert rating_summary([item, snapshot("family:1",[0,0,0,0,8],5)],reviews) is None
+    assert rating_summary([old,snapshot("item:1",[0,0,0,0,1],5)],reviews) is None
+    for other in ([], [dict(id="y",stars=5)], [dict(id="x",stars=4)]):
+        assert rating_summary([item,dict(old,data=dict(reviews=other,incomplete=True))],reviews) is None
