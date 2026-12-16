@@ -5,7 +5,7 @@ from time import monotonic
 from datetime import datetime, timedelta
 
 from .feedback import rating_summary
-from .product_performance import ZONE, _sales, _order_warning, attach_returns, attach_paris_returns
+from .product_performance import ZONE, _sales, _order_warning, attach_aftersales
 from commerce_ops.application.contracts import Source
 from commerce_ops.application.contracts.errors import PermissionDeniedError, InvalidArgumentError
 
@@ -85,25 +85,7 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
     warnings = set()
     orders = sales.performance_orders(ctx,list(selected.values()),listings,start-timedelta(days=1),end+timedelta(days=1)) if groups else []
     rows = list(_sales(orders,listings,start,end,warnings,[]))
-    affected = defaultdict(set)
-    missing = set()
-    for key, links in groups.items():
-        if links[0]["platform"] == "paris":
-            snap = sales.feedback_snapshots(ctx,key,{"returns"}).get("returns")
-            if not snap or snap["failed"] or not snap["observed"] or now-datetime.fromisoformat(snap["observed"]) >= timedelta(hours=2):
-                missing.add(key)
-                continue
-            attach_paris_returns(rows,key,snap["data"])
-            requests = {(r["sub"],r["item"]) for r in snap["data"] if r["sub"] and r["item"]}
-            affected[key].update(r["_oid"] for r in rows if r["account"]==key and (r["_sub"],r["_line"]) in requests)
-        else:
-            ids = {r["_oid"] for r in rows if r["account"]==key}
-            cases, complete = sales.performance_returns(ctx,key,ids)
-            if not complete:
-                missing.add(key)
-            attach_returns(rows,key,cases,complete)
-            affected[key].update(str(oid) for case in cases for oid in case["order_ids"])
-            affected[key].update(sales.catalog_refunds(ctx,key,ids))
+    attach_aftersales(ctx, sales, selected.values(), rows, now, warnings, start)
     by_product = defaultdict(list)
     for r in rows:
         by_product[r["product"]].append(r)
@@ -116,11 +98,14 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
         detail_average = (round(sum(ratings)/len(ratings), 2)
                           if ratings and product not in incomplete else None)
         # Only actual order lines can be affected by a missing account feed.
-        unavailable = {r["account"] for r in lines if r["account"] in missing}
+        eligible = [r for r in lines if r.get("after_order")]
+        unavailable = {r["account"] for r in eligible if r["after_partial"]}
+        covered = [r for r in eligible if not r["after_unavailable"]]
+        order_count = len({r["after_order"] for r in covered})
         uncertain = {r["account"] for r in lines if r.get("return_partial")
                      or (r["units"] and r.get("returned") is None)}
         returned = sum(r.get("returned") or 0 for r in lines)
-        after = {(r["account"],r["_oid"]) for r in lines if r["_oid"] in affected[r["account"]] or r.get("returned")}
+        after = {r["after_order"] for r in covered if r["after"]}
         daily = [0]*days
         by_store = defaultdict(int)
         for row in lines:
@@ -128,6 +113,7 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
             daily[(datetime.fromisoformat(row["day"]).date()-start).days] += row["units"]
         result[product] = dict(daily=daily,units=sum(r["units"] for r in lines),
             ml=sum(r["units"] for r in lines if r["platform"]=="ml"),
+            after_base=order_count, after_ml_only=bool(covered and len(covered) < len(eligible)),
             after=len(after) if after or not unavailable else None,
             returned=returned if returned or not (uncertain or unavailable) else None,
             stars=summary["stars"] if summary else detail_average,

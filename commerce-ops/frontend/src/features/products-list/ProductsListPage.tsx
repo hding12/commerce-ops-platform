@@ -148,10 +148,9 @@ const metricSchema = z.object({ data: z.object({
   partial: z.boolean(), start: z.string(), end: z.string(),
   stores: z.array(z.object({key:z.string(), name:z.string(), channel:z.string()})),
   products: z.record(z.string(), z.object({
-    daily:z.array(z.number()), units:z.number(), ml:z.number(), after:z.number().nullable(), returned:z.number().nullable(),
+    daily:z.array(z.number()), units:z.number(), ml:z.number(), after:z.number().nullable(), after_base:z.number().nonnegative().optional(), after_ml_only:z.boolean().optional(),
     stars:z.number().nullable(), count:z.number(), partial:z.boolean(),
-    after_missing:z.array(z.string()).optional(), return_missing:z.array(z.string()).optional(),
-    refunded_return:z.boolean().optional(),
+    after_missing:z.array(z.string()).optional(),
     by_store:z.array(z.object({name:z.string(),platform:z.string(),units:z.number()})).optional(),
   })),
 }) });
@@ -224,24 +223,23 @@ function ChannelShare({m,missing}:{m?:Metrics["products"][string];missing:string
 function CardMetrics({m,path,store,days,loading}:{days:number;m?:Metrics["products"][string];path:string;store:string;loading:boolean}) {
   const max=Math.max(1,...(m?.daily??[]));
   const missing=loading?"…":"—";
-  const afterPath=path+"/performance?tab=after&days="+days+(store?"&store="+encodeURIComponent(store):"");
-  const afterGap=m?.after_missing?.length || m?.after===null;
-  const returnGap=m?.return_missing?.length || m?.returned===null;
-  const note=(stores?:string[])=> (stores?.join("、")||"部分店铺")+" 数据不完整，仅显示已记录数量。";
-  const afterNote=afterGap?note(m?.after_missing):"按订单去重，含投诉、退款和退货申请";
-  const returnNote=(returnGap?note(m?.return_missing):"")+
-    (m?.refunded_return?"含退款后关闭的订单，不用净销量计算退货率。":"ML 已签收或 Paris 已到仓");
+  const afterPath=path+"?view=returns&days="+days+(store?"&store="+encodeURIComponent(store):"");
+  const gap=!!m?.after_missing?.length;
+  const mark=gap&&m?.after!=null?"*":"";
+  const label=m?.after_ml_only?"ML ":"";
+  const rate=m?.after!=null&&m.after_base?(100*m.after/m.after_base).toFixed(2)+"%"+mark:missing;
+  const afterNote=(gap?m?.after_missing?.join("、")+" 数据不完整。":"")+
+    (m?.after_ml_only?"仅统计 ML。":"")+(m?.after_base?"已记录售后单 ÷ "+m.after_base+" 单，按店铺和订单去重。":"暂无可计算的订单。");
   return <div className="pl-figures" aria-busy={loading}>
     <Link to={path+"/performance"}><span>销量 <b>{m?m.units.toLocaleString():missing}</b></span>
       {m&&<svg width="42%" height="22" viewBox="0 0 100 26" preserveAspectRatio="none" role="img" aria-label="每日销量"><title>{m.daily.join(" · ")}</title>
       <polyline fill="none" stroke="#007764" strokeWidth="1.5" vectorEffect="non-scaling-stroke" points={m.daily.map((v,i)=>[i*100/Math.max(1,m.daily.length-1),24-v*22/max].join(",")).join(" ")}/></svg>}</Link>
     {!store&&<ChannelShare m={m} missing={missing}/>}
     <Link to={path+"/reviews"} title={m?.partial?"评分汇总不完整，仅显示可查看的明细数量":"ML 历史评价"}><span>ML 评价</span><strong>{m?.partial && m.count ? m.count+" 条明细" : m?.stars==null?missing:"★ "+m.stars.toFixed(2)+" ("+m.count+")"}{m?.partial?"*":""}</strong></Link>
-    <Link to={afterPath} title={afterNote}><span>售后订单</span>
-      <strong>{m?.after==null?missing:m.after+" 单"}{afterGap?"*":""}</strong></Link>
-    <Link to={afterPath} title={returnNote}><span>退回</span>
-      <strong>{m?.returned==null?missing:m.returned+" 件"}{returnGap?"*":
-        m?.units && m.returned!=null && !m.refunded_return?" · "+(100*m.returned/m.units).toFixed(1)+"%":""}</strong></Link>
+    <Link to={afterPath} title={afterNote}><span>{label}售后订单</span>
+      <strong>{m?.after==null?missing:m.after+" 单"}{mark}</strong></Link>
+    <Link to={afterPath} title={afterNote}><span>{label}售后率</span>
+      <strong>{rate}</strong></Link>
   </div>;
 }
 
@@ -642,7 +640,7 @@ export function ProductsListPage() {
             setStore(e.target.value); if(order===3&&metrics?.stores.find(s=>s.key===e.target.value)?.channel==="paris"){setOrder(0);setDescending(true);}setRouteValue({page:1});
           }}><option value="">全部店铺</option>{result?.data?.stores.map(s=><option key={s.key} value={s.key}>{s.name}</option>)}</select>
           <select aria-label="统计周期" value={days} onChange={e=>{setDays(Number(e.target.value));setRouteValue({page:1});}}><option value="7">近 7 天</option><option value="30">近 30 天</option></select>
-          {metrics?<details><summary>{metrics.partial?"部分数据不完整 · ":""}统计口径</summary><p>{metrics.start} 至 {metrics.end}，按智利下单日统计已同步成交。售后按店铺内订单去重，含 ML 投诉、退款和 Paris 退货申请，同单商品均计入。退回含退款后已签收的商品。* 表示数据不完整，仅列已知数量，— 表示暂无可靠数值。退回数据不完整或含退款后关闭的订单时不显示退货率。星级优先用 ML 官方汇总，共享评价去重，同分按评价数降序。缺失值排最后。</p></details>:result?.url===metricsUrl?<button onClick={()=>{setResult(undefined);setRetry(v=>v+1);}}>{order ? "暂按入库时间显示，重试读取经营数据" : "重试读取经营数据"}</button>:<span role="status">{waitingForSort ? `正在按${sorts[order]}排序…` : "正在汇总…"}</span>}
+          {metrics?<details><summary>{metrics.partial?"部分数据不完整 · ":""}统计口径</summary><p>{metrics.start} 至 {metrics.end}，按智利下单日统计已同步成交。售后率按有售后的订单数除以可统计订单数，同一店铺同一订单只计一次。缺少 Paris 数据时仅列 ML。* 表示数据不完整，— 表示暂无可靠数值。星级优先用 ML 官方汇总，共享评价去重，同分按评价数降序。缺失值排最后。</p></details>:result?.url===metricsUrl?<button onClick={()=>{setResult(undefined);setRetry(v=>v+1);}}>{order ? "暂按入库时间显示，重试读取经营数据" : "重试读取经营数据"}</button>:<span role="status">{waitingForSort ? `正在按${sorts[order]}排序…` : "正在汇总…"}</span>}
         </div>}
 
         <div className="pl-grid" ref={grid}>{pageProducts.map((product, index) => {

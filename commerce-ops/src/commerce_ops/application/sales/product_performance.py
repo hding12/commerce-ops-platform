@@ -92,6 +92,14 @@ def _sales(orders, listings, start, end, warnings, traffic):
                             continue
                     else:
                         matches = by_seller.get((account, seller), [])
+                        # A re-list may reuse a seller SKU. Only an exact Paris
+                        # parent and numeric variant suffix can disambiguate it.
+                        parent, _, suffix = (official or "").rpartition("-")
+                        if len(matches) > 1 and parent and suffix.isdecimal():
+                            matches = [m for m in matches if m["item"] == parent and not m.get("official_sku")]
+                            if not matches:
+                                warnings.add("Paris 订单变体与刊登不一致，已排除。")
+                                continue
                         if len(matches) == 1 and official and matches[0].get("official_sku"):
                             warnings.add("Paris 订单变体与刊登不一致，已排除。")
                             continue
@@ -109,13 +117,16 @@ def _sales(orders, listings, start, end, warnings, traffic):
                 if len(matches) != 1:
                     warnings.add("部分订单无法唯一匹配刊登，已排除。")
                     continue
-                if not cancelled and status not in ({"needs_action","in_transit","completed"} if paris else {"paid"}):
+                # A refund is evidence of an order even when it no longer
+                # contributes to the existing paid-only sales projection.
+                refund = not paris and status in {"partially_refunded", "refunded"}
+                if not cancelled and not refund and status not in ({"needs_action","in_transit","completed"} if paris else {"paid"}):
                     if paris:
                         warnings.add("Paris 状态未确认的订单未计入成交。")
                     continue
                 moment = datetime.fromisoformat(part["date_created"])
                 day = moment.astimezone(ZONE).date()
-                if not paris and not cancelled:
+                if not paris and not cancelled and not refund:
                     for delta in (-1, 0, 1):
                         window = windows.get((account, matches[0]["item"], day+timedelta(days=delta)))
                         if window and window[0] <= moment < window[1]:
@@ -130,9 +141,9 @@ def _sales(orders, listings, start, end, warnings, traffic):
                 if not paris and (line.get("currency_id") or order.get("currency_id")) != "CLP":
                     price = None
                 identity = {k:v for k,v in matches[0].items() if not k.startswith("visit_")}
-                yield dict(**identity, _sub=part.get("sub"), _line=line.get("item_id"), _sku=line.get("product_sku"), state=status, _oid=str(order["order_id"]), day=day.isoformat(), orders=[] if cancelled else [token],
-                           _ordered=quantity, cancelled=int(cancelled), units=0 if cancelled else quantity,
-                           revenue=0 if cancelled else _amount(price, quantity))
+                yield dict(**identity, _sub=part.get("sub"), _line=line.get("item_id"), _sku=line.get("product_sku"), state=status, _oid=str(order["order_id"]), day=day.isoformat(), after_order=token, orders=[] if cancelled or refund else [token],
+                           _ordered=quantity, cancelled=int(cancelled), units=0 if cancelled or refund else quantity,
+                           revenue=0 if cancelled or refund else _amount(price, quantity))
 
 
 def attach_returns(rows, account, cases, complete):
@@ -315,23 +326,7 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
             span = sample if len(dates)<=3 else f"{sample} 等 {len(dates)} 天"
             warnings.add(f"ML 广告 {span} {reason}，未按零值计算。")
     rows = list(_sales(orders, listings, start, end, warnings, traffic))
-    for account in selected:
-        if account["channel"] == "paris" and hasattr(sales,"feedback_snapshots"):
-            key = account["channel_account_key"]
-            snap = sales.feedback_snapshots(ctx,key,["returns"]).get("returns")
-            if snap and not snap["failed"] and snap["observed"] and now - datetime.fromisoformat(snap["observed"]) < timedelta(hours=2):
-                attach_paris_returns(rows,key,snap["data"])
-            elif any(r["account"]==key and r["units"] for r in rows):
-                reason = "退货数据尚未同步"
-                if snap and snap["failed"]:
-                    reason = "最近一次退货同步失败"
-                elif snap and snap["observed"]:
-                    reason = "退货数据已过期"
-                warnings.add(f"{key} {reason}，未按零值计算。")
-        if account["channel"] == "mercado_libre" and hasattr(sales, "performance_returns"):
-            key = account["channel_account_key"]
-            cases, complete = sales.performance_returns(ctx, key, {r["_oid"] for r in rows if r["account"] == key})
-            attach_returns(rows, key, cases, complete)
+    attach_aftersales(ctx, sales, selected, rows, now, warnings, start)
     updates = _insights(ctx, product, listings, rows, hero, finance, warnings, versions)
     for collection in (listings,rows):
         for entry in collection:
@@ -344,7 +339,7 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
 def attach_paris_returns(rows,key,items):
     groups = defaultdict(list)
     for row in rows:
-        if row["account"] == key and row["platform"] == "paris" and row["units"]:
+        if row["account"] == key and row["platform"] == "paris":
             row["returned"] = 0 if row["_sub"] and row["_line"] else None
             groups[row["_sub"]].append(row)
     for item in items:
@@ -364,6 +359,56 @@ def attach_paris_returns(rows,key,items):
             row["returned"] = None
         elif row["returned"] is not None:
             row["returned"] = 1
+
+
+def attach_aftersales(ctx, sales, accounts, rows, now, warnings, start):
+    """One order cohort for cards and drill-down. Never expose raw order ids."""
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row["account"]].append(row)
+    for account in accounts:
+        key = account["channel_account_key"]
+        lines = grouped[key]
+        if not lines:
+            continue
+        paris = account["channel"] == "paris"
+        requests, claims, refunds = set(), set(), set()
+        complete = False
+        unavailable = False
+        if paris:
+            snap = sales.feedback_snapshots(ctx, key, ["returns"]).get("returns")
+            unavailable = not (snap and snap["observed"])
+            if not unavailable:
+                complete = (not snap["failed"] and timedelta(0) <=
+                            now - datetime.fromisoformat(snap["observed"]) < timedelta(hours=2))
+                attach_paris_returns(lines, key, snap["data"])
+                requests = {(r["sub"], r["item"]) for r in snap["data"] if r["sub"] and r["item"]}
+            if not complete:
+                reason = "最近一次退货同步失败" if snap and snap["failed"] else (
+                    "退货数据已过期" if snap and snap["observed"] else "退货数据尚未同步")
+                warnings.add(f"{key} {reason}，未按零值计算。")
+        else:
+            ids = {r["_oid"] for r in lines}
+            cases, complete = sales.performance_returns(ctx, key, ids)
+            attach_returns(lines, key, cases, complete)
+            claims = {str(oid) for case in cases for oid in case["order_ids"]}
+            refunds = sales.catalog_refunds(ctx, key, ids)
+            if not complete:
+                warnings.add(f"{key} 售后同步未完成，仅统计已记录订单。")
+        stale = bool(_order_warning(account, start, now))
+        for row in lines:
+            oid = row["_oid"]
+            row["claim"] = oid in claims
+            row["refund"] = oid in refunds or row["state"] in ("partially_refunded", "refunded")
+            row["after"] = bool(row["claim"] or row["refund"] or row.get("returned")
+                                or (row["_sub"], row["_line"]) in requests)
+            if row["cancelled"] and not row["after"]:
+                row.pop("after_order")
+                continue
+            row["after_partial"] = not complete or stale
+            row["after_unavailable"] = unavailable
+            if paris and (not complete or row.get("returned") is None):
+                row["return_partial"] = True
 
 
 def product_reviews(ctx, product, *, sales, channels, media, external):

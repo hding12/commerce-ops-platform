@@ -1,40 +1,42 @@
 import type {ReactNode} from "react";
 import {colorName,partition,skuKey,styleKey,type Data,type Listing} from "./model";
-
 import {returnStats} from "./returnStats";
-export function AfterSales({data,scope,days,expanded,open,renderHero}:{renderHero:(list:Listing[])=>ReactNode;data:Data;scope:Listing[];days:string[];expanded:boolean;open:()=>void}){
+import "./performance.css";
+
+type Props={renderHero?:(list:Listing[])=>ReactNode;data:Data;scope:Listing[];days:string[];expanded:boolean;open?:()=>void};
+export function AfterSales({data,scope,days,expanded,open,renderHero}:Props){
   const keys=new Set(scope.map(skuKey)), dates=new Set(days);
-  const sales=data.rows.filter(r=>keys.has(skuKey(r))&&dates.has(r.day)&&(r.units>0||r.returned||r.return_partial));
+  const sales=data.rows.filter(r=>keys.has(skuKey(r))&&dates.has(r.day)&&r.after_order);
   const all=returnStats(sales);
+  const label=all.mlOnly?"ML ":"";
   if(!expanded)return <button className="pp-after-link" onClick={open}>
-    <strong>售后</strong><span>{all.partial?
-      (all.returned?"已确认退回 "+all.returned+" 件":"退货记录不完整"):
-      all.refunded?"已退回 "+all.returned+" 件 · 含退款关闭订单":
-      all.sold?"退回 "+all.returned+" 件 · 退货率 "+all.rate:"所选期间无销量"}</span><b>查看各店退货 ›</b></button>;
+    <strong>{label}售后</strong><span>{all.after==="—"?(sales.length?"记录待补齐":"暂无可统计订单"):
+      all.after+" 单 · 售后率 "+all.afterRate}</span><b>查看售后 ›</b></button>;
   const shops=partition(scope,l=>l.account);
   const groups=new Map(partition(scope,styleKey));
-  const styles=partition(sales,styleKey).sort((a,b)=>returnStats(b[1]).returned-returnStats(a[1]).returned);
-  function line(key:string,label:ReactNode,rows:Data["rows"]){
+  const styles=partition(sales,styleKey).sort((a,b)=>returnStats(b[1]).afterCount-returnStats(a[1]).afterCount);
+  function line(key:string,name:ReactNode,rows:Data["rows"]){
     const s=returnStats(rows);
-    return <tr key={key}><td>{label}</td><td>{s.sold}</td><td>{s.quantity}</td>
-      <td>{s.partial?"—":s.rate}</td>
-      <td>{s.partial?"部分记录待核实":s.refunded?"含退款关闭订单":s.sold?"已核实":"—"}</td></tr>;
+    return <tr key={key}><td>{name}</td><td>{s.base||(s.excluded?"未同步":0)}</td>
+      <td>{s.after}</td><td>{s.afterRate}</td><td>{s.returned}</td><td>{s.rate}</td>
+      <td>{s.quantity}</td><td>{s.claims}</td><td>{s.refunds}</td></tr>;
   }
-  const head=(label:string)=><thead><tr><th>{label}</th><th>售出件数</th><th>已退回件数</th><th>退货率</th><th>数据状态</th></tr></thead>;
+  const head=(name:string)=><thead><tr><th>{name}</th><th>统计订单</th><th>售后单</th><th>售后率</th>
+    <th>退货单</th><th>退货率</th><th>退回件数</th><th>ML 投诉单</th><th>ML 退款单</th></tr></thead>;
   return <section className="pp-after">
-    <h2>售后 · 退货情况</h2>
+    <h2>{label}售后概况</h2>
     <div className="pp-after-total">
-      <div>售出件数<b>{all.sold}</b></div>
-      <div>已退回件数<b>{all.quantity}</b></div>
-      <div>整体退货率<b>{all.partial?"—":all.rate}</b></div>
+      <div>统计订单<b>{all.base||(all.excluded?"—":0)}</b></div>
+      <div>售后单 / 售后率<b>{all.after} / {all.afterRate}</b></div>
+      <div>退货单 / 退货率<b>{all.returned} / {all.rate}</b></div>
     </div>
-    {all.partial&&<p>部分退货记录待核实，仅列已知件数。</p>}
+    {all.returnPartial&&<p>{all.excluded>0&&("Paris 有 "+all.excluded+" 单缺少退货数据，未计入汇总。")}* 仅计已记录数据，— 表示无法核实。</p>}
     <div className="pp-scroll"><table>{head("店铺")}<tbody>
       {shops.map(([key,ls])=>line(key,(ls[0]!.platform==="ml"?"ML":"Paris")+" · "+key,sales.filter(r=>r.account===key)))}
     </tbody></table></div>
-    <p>按下单日统计。退货率 = 已退回件数 ÷ 售出件数。ML 以卖家签收为准，Paris 以商品到仓为准。仅退款不计退货。含退款关闭订单的退回件数无法与净销量直接比较，不显示退货率。</p>
+    <p>按下单日统计。ML 统计投诉、退款和退回，Paris 统计退货申请和到仓。同一订单多次售后只算一次。退货只计 ML 已签收或 Paris 已到仓的订单。两项比率都除以统计订单数，含退款后关闭的订单，排除无售后的取消单。</p>
     {!!styles.length&&<><h2>按款式查看</h2><div className="pp-scroll"><table>{head("款式 / 颜色")}<tbody>
-      {styles.map(([key,ls])=>line(key,<span className="pp-after-style">{renderHero(groups.get(key)??[])}{colorName(ls[0]!)}</span>,ls))}
+      {styles.map(([key,ls])=>line(key,<span className="pp-after-style">{renderHero?.(groups.get(key)??[])}{colorName(ls[0]!)}</span>,ls))}
     </tbody></table></div></>}
   </section>;
 }

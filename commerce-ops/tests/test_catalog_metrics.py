@@ -41,7 +41,7 @@ def test_metrics_card(tmp_path):
             data=dict(incomplete=False,reviews=[dict(id="x",stars=5)]*2))))
     assert repo.catalog_refunds("a",{"1"}) == {"1"}
     assert catalog_metrics(ctx,sales,7)["products"] == {"p":dict(
-        daily=[0,0,0,0,0,3,0],units=3,ml=3,after=1,returned=0,stars=5,count=1,partial=False)}
+        daily=[0,0,0,0,0,3,0],units=3,ml=3,after_base=1,after_ml_only=False,after=1,returned=0,stars=5,count=1,partial=False)}
     legacy = dict(incomplete=True,reviews=[dict(id="x",stars=5)])
     sales.feedback_snapshots=lambda *a:dict(item=dict(observed=now.isoformat(),failed=False,data=legacy))
     card=catalog_metrics(ctx,sales,7)["products"]["p"]
@@ -143,5 +143,56 @@ def test_no_paris_order_does_not_hide_ml_and_partial_case_only_affects_its_produ
                                        item_rows=[dict(item_id="id",seller_sku="one",quantity=1)])]))
     cards=catalog_metrics(ctx,sales,7)["products"]
     assert cards["one"]["after"]==1 and cards["one"]["after_missing"]==["p"]
+    assert cards["one"]["after_base"] == 1 and cards["one"]["after_ml_only"]
     assert [(v["name"],v["units"]) for v in cards["one"]["by_store"]] == [("a",2),("p",1)]
     assert cards["two"]["returned"]==0
+
+def test_aftersales_order_cohort_excludes_unpaid_cancellations_not_refunds():
+    from commerce_ops.application.sales.product_performance import _sales, attach_aftersales
+    now = datetime.now(ZONE)
+    day = now.date()
+    sku = dict(item="item", platform="ml", seller="s", sku="s", variation=None)
+    accounts = [dict(channel_account_key=k, channel="mercado_libre", display_name=k,
+                     coverage=dict(status="complete",coverage_start="2020-01-01")) for k in ("a","b")]
+    def order(k, oid, status):
+        return dict(channel="mercado_libre", account_key=k, order_id=oid, date_created=now.isoformat(),
+                    status=status, item_rows=[dict(item_id="item", quantity=2)])
+    orders = [order("a", "1", "partially_refunded"), order("a", "2", "cancelled"),
+              order("a", "3", "cancelled"), order("b", "1", "paid")]
+    rows = list(_sales(orders, [dict(sku, account=k) for k in ("a","b")], day, day, set(), []))
+    case = dict(order_ids=["2"], returns=[dict(status="delivered", return_id="r",
+                orders=[dict(order_id="2",item_id="item",return_quantity=2)])])
+    sales = SimpleNamespace(performance_returns=lambda ctx,k,ids: ([case,case] if k=="a" else [],True),
+                            catalog_refunds=lambda ctx,k,ids: {"2"} if k=="a" else set())
+    attach_aftersales(None, sales, accounts, rows, now, set(), day)
+    assert len({r["after_order"] for r in rows if "after_order" in r}) == 3
+    assert [r["after"] for r in rows] == [True, True, False, False]
+    assert rows[0]["refund"] and rows[0]["orders"] == [] and not rows[0]["units"]
+    assert rows[1]["claim"] and rows[1]["refund"] and rows[1]["returned"] == 2
+    assert rows[3]["after_order"] == rows[3]["orders"][0] != rows[0]["after_order"]
+
+
+def test_paris_relisted_sku_needs_exact_parent_and_arrival_to_count_return():
+    from commerce_ops.application.sales.product_performance import _sales, attach_aftersales
+    now = datetime.now(ZONE)
+    day = now.date()
+    links = [dict(account="p", platform="paris", item=k, seller="s", sku="s",
+                  official_sku=None) for k in ("MK1","MK11")]
+    def rows_for(code):
+        part = dict(sub="sub", status="cancelled", date_created=now.isoformat(),
+                    item_rows=[dict(seller_sku="s", item_id="line", product_sku=code, quantity=1)])
+        order = dict(channel="paris", account_key="p", order_id="1", suborders=[part])
+        return list(_sales([order], links, day, day, set(), []))
+    assert not rows_for("MK111-1") and not rows_for("MK11-abc") and not rows_for(None)
+    rows = rows_for("MK11-1")
+    assert [r["item"] for r in rows] == ["MK11"]
+    account = dict(channel_account_key="p", channel="paris", display_name="p",
+                   coverage=dict(status="complete",coverage_start="2020-01-01"))
+    item = dict(sub="sub", item="line", arrival=False, sku="MK11-1", seller_sku="s")
+    sales = SimpleNamespace(feedback_snapshots=lambda *_: {"returns":dict(
+        observed=now.isoformat(),failed=False,data=[item,item])})
+    attach_aftersales(None, sales, [account], rows, now, set(), day)
+    assert rows[0]["after"] and rows[0]["returned"] == 0
+    item["arrival"] = True
+    attach_aftersales(None, sales, [account], rows, now, set(), day)
+    assert rows[0]["after"] and rows[0]["returned"] == 1

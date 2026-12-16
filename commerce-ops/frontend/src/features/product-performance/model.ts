@@ -11,7 +11,9 @@ const number = z.number().nullable();
 const daily = z.object({day:z.string(),account:z.string(),item:z.string()});
 export const schema = z.object({data:z.object({
   listings:z.array(listing), warnings:z.array(z.string()),
-  rows:z.array(listing.extend({day:z.string(),state:z.string().optional(),returned:number.optional(),return_partial:z.boolean().optional(),contribution:number.optional(),orders:z.array(z.string()),units:z.number(),revenue:number,cancelled:z.number()})),
+  rows:z.array(listing.extend({day:z.string(),state:z.string().optional(),
+    after_order:z.string().optional(),after:z.boolean().optional(),claim:z.boolean().optional(),refund:z.boolean().optional(),
+    after_partial:z.boolean().optional(),after_unavailable:z.boolean().optional(),returned:number.optional(),return_partial:z.boolean().optional(),contribution:number.optional(),orders:z.array(z.string()),units:z.number(),revenue:number,cancelled:z.number()})),
   traffic:z.array(daily.extend({visits:number,orders:z.array(z.string())})).default([]),
   samples:z.array(daily.extend({price:number,stock:number})).optional(),
   updates:z.array(daily.extend({version:z.string()})).optional(),

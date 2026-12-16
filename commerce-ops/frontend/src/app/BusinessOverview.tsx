@@ -1,7 +1,7 @@
 import {BusinessDetail} from "./BusinessDetail";
 import {titles,type View} from "./businessViews";
 import {useEffect,useState} from "react";
-import {Link} from "react-router-dom";
+import {Link,useSearchParams} from "react-router-dom";
 import {apiRequest} from "../shared/api/client";
 import {schema,shift,days,summarize,fmt,partition,styleKey,colorName,type Data} from "../features/product-performance/model";
 import {returnStats} from "../features/product-performance/returnStats";
@@ -11,7 +11,11 @@ type Reviews={reviews:{stars:number}[];partial:number;missing:number};
 const future=<span className="bo-star" title="待接入" aria-label="待接入">*</span>;
 export default function BusinessOverview({base,view}:{base:string;view?:View}){
  const insights=view==="profit"||view==="pricing";
- const [period,setPeriod]=useState(30);
+ const [params,setParams]=useSearchParams();
+ const [selected,setPeriod]=useState(30);
+ const requested=Number(params.get("days"));
+ const period=view==="returns"&&[7,30,90].includes(requested)?requested:selected;
+ const store=view==="returns"?params.get("store")||undefined:undefined;
  const [attempt,retry]=useState(0);
  const [result,setResult]=useState<{key:string;data:Data|null}>();
  const key=JSON.stringify([base,period,insights,attempt]);
@@ -33,6 +37,7 @@ export default function BusinessOverview({base,view}:{base:string;view?:View}){
     .then(r=>{if(!signal.aborted)setRatings(r.data)},()=>{if(!signal.aborted)setRatings(null)});
    return ()=>c.abort();
  },[base,attempt,overview]);
+ const afterPath="?view=returns&days="+period;
  const dates=days(first,last);
  const stats=data?.listings.length?summarize(data,data.listings,dates):null;
  const returns=data&&stats?returnStats(data.rows):null;
@@ -44,17 +49,17 @@ export default function BusinessOverview({base,view}:{base:string;view?:View}){
  const score=ratings?.reviews.length?(ratings.reviews.reduce((n,r)=>n+r.stars,0)/ratings.reviews.length).toFixed(2)+" ★ · "+ratings.reviews.length+" 条":ratings===undefined?"…":"—";
  const share=(n:number)=>stats?.units?(100*n/stats.units).toFixed(1)+"%":"—";
  return <main id="main" tabIndex={-1} className="bo">
- <header><h1>{view?titles[view]:"商品概况"}</h1><div>{[7,30,90].map(n=><button key={n} aria-pressed={period===n} onClick={()=>{if(n!==period){setPeriod(n)}}}>近{n}天</button>)}</div></header>
- <div className="bo-note">{first} 至 {last} · 智利时间 · CLP <span>* 待接入</span></div>
+ <header><h1>{view?titles[view]:"商品概况"}</h1><div>{[7,30,90].map(n=><button key={n} aria-pressed={period===n} onClick={()=>{if(n!==period){if(view==="returns"){const next=new URLSearchParams(params);next.set("days",String(n));setParams(next)}else setPeriod(n)}}}>近{n}天</button>)}</div></header>
+ <div className="bo-note">{first} 至 {last} · 智利时间 · CLP {view!=="returns"&&<span>{overview?"数字后 * 仅含已记录数据，单独 * 待接入":"* 待接入"}</span>}</div>
  {(data===null||(overview&&ratings===null))&&<p role="alert">{data===null?"经营数据":""}{(overview&&ratings===null)?" 评价":""}读取失败 <button onClick={()=>retry(attempt+1)}>重试</button></p>}
  {data?.warnings.length?<details><summary>部分数据不完整 · 查看范围</summary>{data.warnings.map(w=><p key={w}>{w}</p>)}</details>:null}
  {data&&!stats&&<p>尚无可统计的刊登</p>}
- {view?<BusinessDetail {...{view,base,data,first,last}}/>:<>
+ {view?<BusinessDetail {...{view,base,data,first,last,store}}/>:<>
  <section className="bo-kpi">{[
  ["销量",stats?fmt("units",stats.units)+" 件":empty,"performance"],
  ["销售额",stats?fmt("revenue",stats.revenue):empty,"performance"],
  ["ML 历史评价",score+(ratings?.missing||ratings?.partial?" · 部分":""),"reviews"],
- ["退货率",returns?returns.rate:empty,"?view=returns"]
+ [returns?.mlOnly?"ML 售后率":"售后率",returns?returns.afterRate:empty,afterPath]
  ].map(([label,value,path])=><Link key={label} to={base+(path?.startsWith("?")?"":"/")+path}>{label}<strong>{value}</strong></Link>)}</section>
  <div className="bo-pair"><section><h2>每日销量 <Link to={base+"/performance"}>查看表现 →</Link></h2>
  <div className="bo-bars">{stats?units.map((n,i)=><i key={i} title={dates[i]+" · "+n+" 件"} style={{height:(n/peak*100)+"%"}}/>):empty}</div>
@@ -67,7 +72,7 @@ export default function BusinessOverview({base,view}:{base:string;view?:View}){
  <div className="bo-pair">{[
  ["销售与生命周期","?view=life",["累计销量","环比增长","首次上架","最近成交"]],
  ["库存健康","inventory",["在售款式","缺货款式","暂停刊登"]],
- ["售后质量","?view=returns",[["退回件数",returns?.quantity??empty],"投诉订单","仅退款"]],
+ [returns?.mlOnly?"ML 售后质量":"售后质量",afterPath,[["售后单",returns?.after??empty],["退货单",returns?.returned??empty],["退货率",returns?.rate??empty]]],
  ["ML 流量与广告","performance",[
  ["访问量",stats?fmt("visits",stats.visits):empty],["销售转化率",stats?fmt("conversion",stats.conversion):empty],["广告 CTR",stats?fmt("ctr",stats.ctr):empty],"ACOS","广告成交占比"]],
  ["盈利能力","?view=profit",["单件利润","利润率","已结算利润"]],

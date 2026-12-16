@@ -4,18 +4,26 @@ import {returnStats} from "./returnStats";
 import type {Data} from "./model";
 
 describe("商品表现",()=>{
-  it("keeps incomplete returns out of the total rate",()=>{
-    const rows=[{units:297,returned:3},{units:152,returned:null}] as Data["rows"];
-    expect(returnStats(rows)).toMatchObject({sold:449,known:297,quantity:"已确认 3",rate:"待补齐"});
-    expect(returnStats(rows.slice(0,1)).rate).toBe("1.01%");
-    expect(returnStats([]).rate).toBe("无销量");
-    expect(returnStats(rows.slice(1)).quantity).toBe("—");
+  it("counts overlapping cases and multiple items once per order, including closed refunds",()=>{
+    const rows=[
+      {platform:"ml",after_order:"a",claim:true,refund:true,units:0,returned:2},
+      {platform:"ml",after_order:"a",claim:true,refund:true,units:0,returned:1},
+      {platform:"ml",after_order:"b",refund:true,returned:0},
+      {platform:"ml",after_order:"c",returned:0},
+      {platform:"ml",units:0,cancelled:1}
+    ] as Data["rows"];
+    expect(returnStats(rows)).toMatchObject({base:3,after:"2",claims:"1",refunds:"2",afterRate:"66.67%",returned:"1",quantity:"3",rate:"33.33%"});
+    expect(returnStats([]).rate).toBe("—");
   });
-  it("tracks refunded returns separately from net sales",()=>{
-    const rows=[{units:0,returned:2},{units:3,returned:0}] as Data["rows"];
-    expect(returnStats(rows)).toMatchObject({sold:3,returned:2,quantity:"2",rate:"—",refunded:true});
-    expect(returnStats([{units:0,returned:1,return_partial:true}] as Data["rows"]))
-      .toMatchObject({partial:true,quantity:"已确认 1",rate:"—"});
+  it("does not dilute observed rates with absent stores or turn missing returns into zero",()=>{
+    const rows=[
+      {platform:"ml",after_order:"a",claim:true,returned:1},
+      {platform:"ml",after_order:"b",returned:0},
+      {platform:"paris",after_order:"c",after_unavailable:true,after_partial:true}
+    ] as Data["rows"];
+    expect(returnStats(rows)).toMatchObject({base:2,mlOnly:true,excluded:1,after:"1*",afterRate:"50.00%*",rate:"50.00%*"});
+    expect(returnStats(rows.slice(2))).toMatchObject({after:"—",rate:"—",returned:"—"});
+    expect(returnStats([{...rows[1]!,return_partial:true}])).toMatchObject({rate:"—",afterRate:"0.00%"});
   });
   it("uses explicit pause evidence before quantity",()=>{
     const paused={listing_status:"paused",quantity:0};
