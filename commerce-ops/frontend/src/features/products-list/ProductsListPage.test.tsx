@@ -626,3 +626,29 @@ it.each(["admin", "viewer"])("starts authorized metrics without waiting for cata
     identity.remove();
   }
 });
+
+it("defaults to descending 30-day sales and allows switching back to newest", async () => {
+  const sales = document.createElement("meta");
+  sales.name = "app-sales-enabled";
+  sales.content = "1";
+  document.head.append(sales);
+  const stats = {daily:[], ml:0, after:0, returned:0, stars:null, count:0, partial:false};
+  const older = {...product, product_key:"p2", intake_created_at:"2026-09-01T00:00:00Z"};
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("/products/catalog")) return json({items:[product, older]});
+    if (url.endsWith("/catalog/classifications")) return json(tax().data);
+    if (url.endsWith("/catalog-publications")) return json(publications);
+    if (url.endsWith("catalog-metrics?days=30")) return json({partial:false, start:"2026-11-01", end:"2026-11-30", stores:[],
+      products:{p1:{...stats,units:2},p2:{...stats,units:9}}});
+    throw new Error(url);
+  }));
+  try {
+    renderPage();
+    await screen.findByText("统计口径");
+    expect(screen.getByRole("button",{name:/销量/})).toHaveAttribute("aria-pressed","true");
+    expect(document.querySelector(".pl-key")).toHaveTextContent("p2");
+    fireEvent.click(screen.getByRole("button",{name:/最新入库/}));
+    expect(document.querySelector(".pl-key")).toHaveTextContent("p1");
+  } finally { sales.remove(); }
+});

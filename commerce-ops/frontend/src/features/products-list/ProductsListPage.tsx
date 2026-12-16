@@ -315,7 +315,7 @@ export function ProductsListPage() {
 
   const activeProducts = useMemo(() => products.filter((product) => (product.status === "archived") === (route.view === "archived")), [products, route.view]);
   const itemByKey = useMemo(() => new Map((taxonomy?.items ?? []).map((item) => [item.product_key, item])), [taxonomy]);
-  const [order,setOrder] = useState(0);
+  const [order,setOrder] = useState(1);
   const [descending,setDescending] = useState(true);
   const [days,setDays] = useState(30);
   const [store,setStore] = useState("");
@@ -606,7 +606,7 @@ export function ProductsListPage() {
             setStore(e.target.value); if(order===3&&metrics?.stores.find(s=>s.key===e.target.value)?.channel==="paris"){setOrder(0);setDescending(true);}setRouteValue({page:1});
           }}><option value="">全部店铺</option>{result?.data?.stores.map(s=><option key={s.key} value={s.key}>{s.name}</option>)}</select>
           <select aria-label="统计周期" value={days} onChange={e=>{setDays(Number(e.target.value));setRouteValue({page:1});}}><option value="7">近 7 天</option><option value="30">近 30 天</option></select>
-          {metrics?<details><summary>{metrics.partial?"部分数据不完整 · ":""}统计口径</summary><p>{metrics.start} 至 {metrics.end}，按智利下单日统计已同步成交。售后按店铺内订单去重，含 ML 投诉、退款和 Paris 退货申请，同单商品均计入。退回仅计确认收货件数。星级按 ML 历史评价计算，同分按评价数降序。缺失值排最后。</p></details>:result?.url===metricsUrl?<button onClick={()=>{setResult(undefined);setRetry(v=>v+1);}}>重试读取经营数据</button>:<span>正在汇总…</span>}
+          {metrics?<details><summary>{metrics.partial?"部分数据不完整 · ":""}统计口径</summary><p>{metrics.start} 至 {metrics.end}，按智利下单日统计已同步成交。售后按店铺内订单去重，含 ML 投诉、退款和 Paris 退货申请，同单商品均计入。退回仅计确认收货件数。星级按 ML 历史评价计算，同分按评价数降序。缺失值排最后。</p></details>:result?.url===metricsUrl?<button onClick={()=>{setResult(undefined);setRetry(v=>v+1);}}>{order ? "暂按入库时间显示，重试读取经营数据" : "重试读取经营数据"}</button>:<span>正在汇总…</span>}
         </div>}
 
         <div className="pl-grid" ref={grid}>{pageProducts.map((product, index) => {
