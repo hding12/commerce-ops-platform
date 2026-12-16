@@ -21,7 +21,7 @@ def test_feedback_persist_reopen_failure_isolation_and_gate(tmp_path):
     calls=[]
     gate=NS(require_write_allowed_in_transaction=lambda ctx,op,c:calls.append(op))
     key='synthetic-feedback'
-    assert store.due(key,"2026",5)==[]
+    assert store.queue(key,"2026-01-01",5)[0]==[]
     store.save(None,gate,key,"MLC1","2026-11-01",{"reviews":[{"id":"a"}]})
     store.save(None,gate,key,"MLC1","2026-11-02",None)
     store.save(None,gate,key,"MLC1","2026-10-01",{})
@@ -79,10 +79,10 @@ def test_refresh_dispatch_and_read_from_store_only(monkeypatch):
     def fetch(*args,**kwargs):
         return dict(total=1,incomplete=False,catalog=True,reviews=[dict(id="1",stars=5)],next_offset=None)
     sales=NS(_write_gate=gate,_require_identity=lambda *args:None,_gateway=NS(fetch_reviews=fetch))
-    wb=NS(feedback=NS(read=lambda *args:{},due=lambda *args:["MLC1","MLC2"],save=save),_sales=sales,
+    wb=NS(feedback=NS(read=lambda *args:{},queue=lambda *args:(["MLC1","MLC2"],{}),save=save),_sales=sales,
           _accounts=NS(get_account=lambda k:NS(status=NS(value="enabled"),channel=NS(value=k))),
           _paris_label_reader=NS(fetch_returns=lambda *args:[]))
-    assert sync_feedback(ctx,wb,["mercado_libre"],["paris"])=={"saved":3,"failed":0}
+    assert sync_feedback(ctx,wb,["mercado_libre"],["paris"])=={"saved":3,"failed":0,"queue_at_start":{"mercado_libre":{}}}
     assert saved["paris","returns"]["data"]==[]
     wb.accounts=lambda ctx:[dict(channel_account_key="mercado_libre",channel="mercado_libre")]
     wb.feedback_snapshots=lambda ctx,k,items:{item:saved[k,item] for item in items}
@@ -92,3 +92,100 @@ def test_refresh_dispatch_and_read_from_store_only(monkeypatch):
     assert result["total"]==2 and len(result["reviews"])==1 and not result["missing"]
     with pytest.raises(perf.PermissionDeniedError):
         sync_feedback(web,wb,[],[])
+
+
+def test_retry_isolated_and_redacted():
+    from commerce_ops.application.sales.feedback import sync_feedback
+    from commerce_ops.application.contracts import ExecutionContext, Source, Capability
+    ctx = ExecutionContext("operator", Source.CLI, frozenset({Capability.ADMIN}))
+    writes = []
+    def fetch(account, item, *args, **kwargs):
+        if item == "MLC1":
+            raise RuntimeError("sensitive text")
+        return dict(total=0, incomplete=False, catalog=False, reviews=[], next_offset=None)
+    wb = NS(feedback=NS(read=lambda *args:{}, queue=lambda *a,**kw:(["MLC1","MLC2"],{}),
+                     save=lambda *a,**kw:writes.append((a[3],kw))),
+            _sales=NS(_write_gate=NS(require_write_allowed=lambda *a:None),
+                      _require_identity=lambda *a:None, _gateway=NS(fetch_reviews=fetch)),
+            _accounts=NS(get_account=lambda k:NS(status=NS(value="enabled"),channel=NS(value="mercado_libre"))))
+    report = sync_feedback(ctx,wb,["ml"],[])
+    assert report["saved"] == report["failed"] == 1
+    assert writes == [("MLC1", {"error_code":"unexpected"}),("MLC2",{})]
+    assert "sensitive" not in str(report)
+
+
+def test_feedback_upgrade_retry_lanes_and_pause(tmp_path, monkeypatch):
+    from commerce_ops.infrastructure.sqlite import migrations
+    db = SQLiteDatabase(tmp_path/"old.db")
+    real = migrations.MIGRATIONS
+    monkeypatch.setattr(migrations, "MIGRATIONS", real[:61])
+    db.migrate()
+    key = "synthetic-feedback"
+    SQLiteChannelAccountRepository(db).create(ChannelAccount(Channel.MERCADO_LIBRE,key,"Synthetic","fake-ref",
+        config_profile={"listing_type_id":"gold_special"}))
+    c = db.connect()
+    c.execute("INSERT INTO sales_feedback VALUES(?,?,?,?,?,?)",
+              (key,"MLC1","2026-01-01T00:00:00+00:00","2025-12-31","{}",1))
+    c.close()
+    monkeypatch.setattr(migrations, "MIGRATIONS", real)
+    assert db.migrate()[0] == 62
+    store = FeedbackStore(db)
+    row = store.read(key, ["MLC1"])["MLC1"]
+    assert row["failure_count"] == 1 and row["error_code"] == "legacy_unknown" and row["data"] == {}
+    connect = db.connect
+    def linked():
+        c = connect()
+        c.execute("CREATE TEMP TABLE channel_listings(channel_account_key,external_listing_id)")
+        c.executemany("INSERT INTO temp.channel_listings VALUES(?,?)",[(key,f"MLC{i}") for i in range(1,18)])
+        return c
+    monkeypatch.setattr(type(db),"connect",lambda self:linked())
+    gate = NS(require_write_allowed_in_transaction=lambda *a:None)
+    for i in range(2,6):
+        store.save(None,gate,key,f"MLC{i}","2026-01-01T00:00:00+00:00",None,error_code="http_500")
+    assert store.queue(key,"2026-01-01T00:04:00+00:00",12)[1]["retry_waiting"] == 5
+    batch, counts = store.queue(key,"2026-01-01T00:06:00+00:00",12)
+    assert counts == dict(refresh_due=12,retry_due=5,retry_waiting=0)
+    assert len(batch)==12 and batch[:3]==["MLC1","MLC2","MLC3"]
+    store.save(None,gate,key,"MLC1","2026-01-01T00:07:00+00:00",None,error_code="http_429",
+               retry_not_before="2026-01-01T01:00:00+00:00")
+    assert not store.queue(key,"2026-01-01T00:08:00+00:00",12)[0]
+    assert store.read(key,["MLC1"])["MLC1"]["failure_count"]==2
+    store.save(None,gate,key,"MLC1","2026-01-01T01:10:00+00:00",{"reviews":[]})
+    row=store.read(key,["MLC1"])["MLC1"]
+    assert not row["failed"] and row["failure_count"]==0 and row["error_code"] is None
+
+
+def test_feedback_pause():
+    from commerce_ops.application.sales.feedback import _pause_until
+    from datetime import datetime, timezone
+    now = datetime(2026,1,1,tzinfo=timezone.utc)
+    assert _pause_until(now,"900",0) == "2026-01-01T00:15:00+00:00"
+    assert _pause_until(now,"invalid",2) == "2026-01-01T00:20:00+00:00"
+
+
+def test_two_paris_failures_and_ml_rate_limit():
+    from commerce_ops.application.sales.feedback import sync_feedback
+    from commerce_ops.application.contracts import ExecutionContext, Source, Capability
+    ctx = ExecutionContext("operator", Source.CLI, frozenset({Capability.ADMIN}))
+    writes = []
+
+    def unavailable(*args):
+        raise ParisSalesReaderError("upstream_read_failed", 404)
+
+    def throttled(*args, **kwargs):
+        exc = RuntimeError("private")
+        exc.http_status, exc.retry_after = 429, "900"
+        raise exc
+
+    wb = NS(feedback=NS(read=lambda *a:{}, queue=lambda *a:(["MLC1","MLC2"],{}),
+                        save=lambda *a,**kw:writes.append((a[2],a[5],kw))),
+            _sales=NS(_write_gate=NS(require_write_allowed=lambda *a:None),
+                      _require_identity=lambda *a:None, _gateway=NS(fetch_reviews=throttled)),
+            _paris_label_reader=NS(fetch_returns=unavailable),
+            _accounts=NS(get_account=lambda k:NS(status=NS(value="enabled"),
+                         channel=NS(value="mercado_libre" if k=="ml" else "paris"))))
+    report = sync_feedback(ctx,wb,["ml"],["p1","p2"])
+    assert report["errors"] == {"p1":{"http_404":1},"p2":{"http_404":1},"ml":{"http_429":1}}
+    assert [key for key,data,_ in writes if data is None] == ["p1","p2","ml"]
+    assert writes[-1][2]["retry_not_before"]
+    assert report["saved"] == 0 and "private" not in str(report)

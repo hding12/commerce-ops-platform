@@ -74,7 +74,10 @@ class MercadoSalesTransport:
                 response_headers = {str(k).lower(): str(v) for k, v in response.headers.items()}
                 return _BinaryExchange(status, response_headers, body)
         except HTTPError as exc:
-            raise HttpFailure(int(exc.code), b"", method=method, endpoint=endpoint) from None
+            failure = HttpFailure(int(exc.code), b"", method=method, endpoint=endpoint)
+            if exc.code == 429 and exc.headers:
+                failure.retry_after = exc.headers.get("Retry-After")
+            raise failure from None
         except (TimeoutError, socket.timeout) as exc:
             raise TransportFailure("timeout", "request timed out", method=method, endpoint=endpoint) from exc
         except (ssl.SSLError, URLError, OSError) as exc:
@@ -691,7 +694,10 @@ class MercadoSalesReader:
                 raise MercadoSalesReaderError("invalid_label_pdf", http_status=status)
             return response
         except HttpFailure as exc:
-            raise MercadoSalesReaderError(_http_code(exc.status), http_status=exc.status) from None
+            failure = MercadoSalesReaderError(_http_code(exc.status), http_status=exc.status)
+            if exc.status == 429:
+                failure.retry_after = getattr(exc, "retry_after", None)
+            raise failure from None
         except (TransportFailure, TimeoutError, OSError):
             raise MercadoSalesReaderError("upstream_unavailable") from None
 

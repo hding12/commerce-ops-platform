@@ -29,6 +29,33 @@ def collect_reviews(reader, account, item, deadline):
     raise ValueError("review page limit")
 
 
+def _error_code(exc):
+    status = getattr(exc, "http_status", None) or getattr(exc, "status", None)
+    if type(status) is int and 400 <= status <= 599:
+        return f"http_{status}"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    code = getattr(exc, "code", None)
+    if code in ("upstream_unavailable", "invalid_reviews", "invalid_returns", "item_not_owned",
+                "seller_or_suborder_mismatch", "missing_return_evidence", "incomplete_returns",
+                "sync_budget_exhausted", "request_budget_exceeded", "upstream_read_failed"):
+        return code
+    return "invalid_response" if isinstance(exc, (ValueError, KeyError, TypeError)) else "unexpected"
+
+
+def _pause_until(now, retry_after, failures):
+    from email.utils import parsedate_to_datetime
+    delay = now + timedelta(minutes=5 * 2 ** min(failures, 5))
+    if retry_after:
+        try:
+            requested = (now + timedelta(seconds=int(retry_after)) if str(retry_after).isdigit()
+                         else parsedate_to_datetime(retry_after).astimezone(timezone.utc))
+            delay = max(delay, requested)
+        except (OverflowError, TypeError, ValueError):
+            pass
+    return delay.isoformat()
+
+
 def sync_feedback(ctx, workbench, keys, paris_keys):
     if ctx.source != Source.CLI or not ctx.has_capability(Capability.ADMIN) or ctx.actor.startswith("machine:"):
         raise PermissionDeniedError("Admin required")
@@ -52,7 +79,8 @@ def sync_feedback(ctx, workbench, keys, paris_keys):
                 continue
             resources = ["returns"]
         else:
-            resources = store.due(key,(now-timedelta(hours=12)).isoformat(),12)
+            resources, counts = store.queue(key, now.isoformat(), 12)
+            report.setdefault("queue_at_start", {})[key] = counts
         for item in resources:
             if monotonic()>=deadline:
                 return report
@@ -60,10 +88,21 @@ def sync_feedback(ctx, workbench, keys, paris_keys):
             try:
                 data = (workbench._paris_label_reader.fetch_returns(account,deadline)
                         if paris else collect_reviews(sales._gateway,account,item,deadline))
-            except Exception:
-                store.save(ctx,gate,key,item,started,None)
-                report["failed"]+=1
-                break
+            except Exception as exc:
+                code = _error_code(exc)
+                options = {"error_code": code}
+                if not paris and code in ("http_401", "http_403", "http_429"):
+                    prior = store.read(key, [item]).get(item, {})
+                    options["retry_not_before"] = _pause_until(
+                        datetime.now(timezone.utc), getattr(exc, "retry_after", None),
+                        prior.get("failure_count", 0))
+                store.save(ctx,gate,key,item,started,None,**options)
+                report["failed"] += 1
+                errors = report.setdefault("errors", {}).setdefault(key, {})
+                errors[code] = errors.get(code, 0) + 1
+                if code in ("http_401", "http_403", "http_429", "request_budget_exceeded", "sync_budget_exhausted"):
+                    break
+                continue
             store.save(ctx,gate,key,item,started,data)
             report["saved"]+=1
     return report
