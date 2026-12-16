@@ -13,3 +13,18 @@
 @media(max-width:1279px){.pl-grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media(max-width:1023px){.pl-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:600px){.pl-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+.pl-order,.pl-figures>*{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.pl-order{margin:0 0 14px;border-bottom:1px solid #dde4e2;font-size:14px}
+.pl-order button{background:none;border:0;border-bottom:3px solid transparent;padding:10px 5px;cursor:pointer;font:inherit}
+.pl-order button[aria-pressed=true]{color:#006b59;border-color:currentColor;font-weight:650}
+.pl-order button:disabled{cursor:default;color:#899392}
+.pl-order select{max-width:155px;border:1px solid #ccd6d3;background:white;border-radius:6px;padding:6px}
+.pl-order select:first-of-type{margin-left:auto}
+.pl-order summary{cursor:pointer}
+.pl-order details[open]{flex-basis:100%}
+.pl-figures{font-size:13px;border-block:1px solid #e5eae8;margin:8px 0;padding:6px 0}
+.pl-figures>*{justify-content:space-between;color:#475855;line-height:1.6;text-decoration:none;padding:2px 0}
+.pl-figures b{font-size:19px;color:#17342e}
+.pl-figures a:hover,.pl-figures a:last-child{color:#006b59;text-decoration:underline}
+@media(max-width:650px){.pl-order{gap:4px;font-size:13px;padding-bottom:6px}.pl-order select:first-of-type{margin-left:0}.pl-figures>*{gap:3px}}

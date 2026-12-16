@@ -96,6 +96,16 @@ class SalesWorkbenchService:
             raise PermissionDeniedError("Sales account access changed")
         return self._repo.paris_performance_skus(account_key, listing_keys)
 
+    def catalog_refunds(self, context, key, ids):
+        self._sales._require_account(context, key, "read")
+        return self._repo.catalog_refunds(key, ids)
+
+    def catalog_members(self, context, keys):
+        allowed = {a["channel_account_key"] for a in self._accounts_for(context)}
+        if not set(keys) <= allowed:
+            raise PermissionDeniedError("Sales account access changed")
+        return self._repo.catalog_members(keys, self._clock().astimezone(timezone.utc).isoformat(timespec="microseconds"))
+
     def performance_returns(self, context, key, order_ids):
         self._sales._require_account(context, key, "read")
         state = self._sales._store.get_aftersales_sync_state(key) or {}

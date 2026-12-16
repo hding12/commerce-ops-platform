@@ -375,6 +375,54 @@ class SQLiteSalesWorkbenchRepository:
                     result[identity] = None if identity in result else official
         return result
 
+    def catalog_refunds(self, key, ids):
+        conn = self._database.connect()
+        try:
+            return {str(r[0]) for r in conn.execute("""
+                SELECT order_id FROM sales_orders WHERE account_key=?
+                AND order_id IN (SELECT value FROM json_each(?))
+                AND (lower(status)='partially_refunded' OR EXISTS(
+                    SELECT 1 FROM json_each(payments_json) p
+                    WHERE lower(json_extract(p.value,'$.status'))='refunded'))""",
+                (key,json.dumps(sorted(ids))))}
+        finally:
+            conn.close()
+
+    def catalog_members(self, keys, as_of):
+
+        """Project only the fields required for authorized store sales attribution."""
+        conn = self._database.connect()
+        try:
+            return [dict(row) for row in conn.execute("""
+            WITH allowed AS (SELECT value FROM json_each(?)),
+            versions AS (
+              SELECT channel_account_key, listing_key, member_key, target_product_key,
+                     target_internal_sku, effective_at FROM existing_listing_binding_versions
+              UNION ALL
+              SELECT channel_account_key, listing_key, member_key, target_product_key,
+                     target_internal_sku, effective_at FROM existing_listing_binding_batch_versions
+            ), latest AS (
+              SELECT *,row_number() OVER (PARTITION BY channel_account_key,listing_key,member_key
+                                          ORDER BY effective_at DESC) AS seq
+              FROM versions WHERE effective_at<=?
+            )
+            SELECT l.channel_account_key AS account,l.listing_key AS link,
+                   l.external_listing_id AS item,coalesce(b.target_product_key,l.product_key) AS product,
+                   coalesce(b.target_internal_sku,m.internal_sku) AS sku,
+                   m.seller_sku AS seller,m.external_variant_id AS variation
+            FROM channel_listings l JOIN channel_listing_members m USING(channel_account_key,listing_key)
+            LEFT JOIN latest b ON b.channel_account_key=l.channel_account_key AND b.listing_key=l.listing_key
+                AND b.member_key=m.member_key AND b.seq=1
+            WHERE l.channel_account_key IN allowed AND l.external_listing_id IS NOT NULL
+            UNION ALL
+            SELECT a.channel_account_key,'external:'||a.association_id,a.external_listing_id,a.product_key,
+                   json_extract(j.value,'$.internal_sku'),NULL,json_extract(j.value,'$.external_variation_id')
+            FROM external_listing_associations a,json_each(a.mapping_json) j
+            WHERE a.channel_account_key IN allowed
+            """, (json.dumps(sorted(keys)), as_of))]
+        finally:
+            conn.close()
+
     def performance_returns(self, key, order_ids):
         conn = self._database.connect()
         try:

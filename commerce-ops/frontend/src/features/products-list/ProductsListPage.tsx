@@ -143,6 +143,32 @@ type DialogState = { productKey: string; channel: string; loadingList: boolean; 
 // Only a same-tab detail departure arms restoration for this history entry.
 let detailReturnPosition: { key: string; url: string; actor: string | null; x: number; y: number } | null = null;
 
+const metricSchema = z.object({ data: z.object({
+  partial: z.boolean(), start: z.string(), end: z.string(),
+  stores: z.array(z.object({key:z.string(), name:z.string(), channel:z.string()})),
+  products: z.record(z.string(), z.object({
+    daily:z.array(z.number()), units:z.number(), ml:z.number(), after:z.number().nullable(), returned:z.number().nullable(),
+    stars:z.number().nullable(), count:z.number(), partial:z.boolean(),
+  })),
+}) });
+type Metrics = z.infer<typeof metricSchema>["data"];
+const sorts = ["最新入库", "销量", "售后订单", "评价星级"];
+function CardMetrics({m, path, days, store}: {m:Metrics["products"][string]; path:string; days:number; store:string}) {
+  const max = Math.max(1,...m.daily);
+  return <div className="pl-figures">
+    <Link to={path+"/performance"}><span>近 {days} 天销量</span><b>{m.units.toLocaleString()} 件</b>
+      <svg width="100%" height="26" viewBox="0 0 160 26" preserveAspectRatio="none" role="img" aria-label="每日销量">
+        <title>{m.daily.join(" · ")}</title>
+        <polyline fill="none" stroke="#007764" strokeWidth="1.6" vectorEffect="non-scaling-stroke" points={m.daily.map((v,i)=>[i*160/(days-1),24-v*22/max].join(",")).join(" ")}/>
+      </svg></Link>
+    {!store && <div><span>ML {m.ml}</span><span>Paris {m.units-m.ml}</span></div>}
+    <Link to={path+"/reviews"}><span>ML 评价</span><strong>{m.stars===null?"—":"★ "+m.stars.toFixed(2)+" ("+m.count+")"}{m.partial?" · 部分":""}</strong></Link>
+    <Link to={path+"/performance"}><span>售后订单</span><strong>{m.after===null?"待同步":m.after+" 单"}</strong></Link>
+    <Link to={path+"/performance"}><span>退回</span><strong>{m.returned===null?"待同步":m.returned+" 件"+(m.units?" · "+(100*m.returned/m.units).toFixed(1)+"%":"")}</strong></Link>
+    <Link to={path+"/inventory"}>查看渠道库存 →</Link>
+  </div>;
+}
+
 export function ProductsListPage() {
   const location = useLocation();
   const navigate = useNavigate();
@@ -231,11 +257,40 @@ export function ProductsListPage() {
 
   const activeProducts = useMemo(() => products.filter((product) => (product.status === "archived") === (route.view === "archived")), [products, route.view]);
   const itemByKey = useMemo(() => new Map((taxonomy?.items ?? []).map((item) => [item.product_key, item])), [taxonomy]);
+  const [order,setOrder] = useState(0);
+  const [descending,setDescending] = useState(true);
+  const [days,setDays] = useState(30);
+  const [store,setStore] = useState("");
+  const [result,setResult] = useState<{url:string; data?:Metrics; denied?:boolean}>();
+  const [retry,setRetry] = useState(0);
+  const metricsUrl = "/api/v1/sales/workbench/catalog-metrics?days="+days+(store?"&store="+encodeURIComponent(store):"");
+  const metrics = result?.url===metricsUrl ? result.data : undefined;
+  const visible = route.view!=="archived" && products.length>0 && document.querySelector('meta[name="app-sales-enabled"]')?.getAttribute("content")==="1" && document.querySelector('meta[name="app-role"]')?.getAttribute("content")?.toLowerCase()!=="viewer";
+  useEffect(()=>{
+    if (!visible) return;
+    const controller = new AbortController();
+    apiRequest(metricsUrl,{schema:metricSchema, signal:controller.signal}).then(v=>{
+      if(!controller.signal.aborted) setResult({url:metricsUrl,data:v.data});
+    },e=>{if(!controller.signal.aborted)setResult({url:metricsUrl,denied:e instanceof ApiError && e.status===403});});
+    return ()=>controller.abort();
+  },[visible,metricsUrl,retry]);
+  const parisOnly = metrics?.stores.find(s=>s.key===store)?.channel==="paris";
+
   const shown = useMemo(() => {
     const needle = route.query.trim().toLocaleLowerCase();
-    return activeProducts.filter((product) => (!needle || `${product.product_key} ${product.name}`.toLocaleLowerCase().includes(needle))
+    const filtered = activeProducts.filter((product) => (!needle || `${product.product_key} ${product.name}`.toLocaleLowerCase().includes(needle))
       && (!route.category || (taxonomy ? categoryBelongs(itemByKey.get(product.product_key), route.category) : false)));
-  }, [activeProducts, itemByKey, route.category, route.query, taxonomy]);
+    if (!visible || !order || !metrics) return !visible || order || descending ? filtered : filtered.reverse();
+    const value = (p:Product) => {
+      const m = metrics.products[p.product_key];
+      return m ? [null,m.units,m.after,m.stars][order] : null;
+    };
+    return filtered.sort((a,b)=>{
+      const l=value(a), r=value(b);
+      if(l==null||r==null) return Number(l==null)-Number(r==null);
+      return (descending?r-l:l-r) || (order===3?(metrics.products[b.product_key]?.count??0)-(metrics.products[a.product_key]?.count??0):0);
+    });
+  }, [activeProducts, itemByKey, route.category, route.query, taxonomy, metrics,order,descending,visible]);
   const pageCount = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
   const currentPage = Math.min(route.page, pageCount);
   const pageStart = (currentPage - 1) * PAGE_SIZE;
@@ -432,7 +487,7 @@ export function ProductsListPage() {
   });
 
   return <main id="main" tabIndex={-1} className="products-list-page">
-    <header className="pl-header"><div><h1>{route.view === "archived" ? "历史商品" : "商品库"}</h1><p>按首次入库时间从新到旧排列</p></div><Link className="pl-button pl-quiet" to={route.view === "archived" ? "/products" : "/products?view=archived"}>{route.view === "archived" ? "返回商品库" : "历史商品"}</Link></header>
+    <header className="pl-header"><div><h1>{route.view === "archived" ? "历史商品" : "商品库"}</h1>{(!visible||(!order&&descending))&&<p>按首次入库时间从新到旧排列</p>}</div><Link className="pl-button pl-quiet" to={route.view === "archived" ? "/products" : "/products?view=archived"}>{route.view === "archived" ? "返回商品库" : "历史商品"}</Link></header>
     <section className="pl-tools" aria-label="商品搜索与分类操作">
       <label htmlFor="pl-search">搜索商品</label><input id="pl-search" type="search" value={route.query} placeholder="按名称或商品 key 搜索" onChange={(event) => setRouteValue({ query: event.currentTarget.value, page: 1 }, true)} />
       <span className="pl-count" role="status" aria-live="polite">{route.category && !taxonomyLoaded ? "正在读取分类筛选结果…" : `${shown.length} / ${activeProducts.length} 件商品`}</span>
@@ -458,10 +513,22 @@ export function ProductsListPage() {
         {!loading && !error && products.length === 0 && <section className="pl-empty"><h2>暂无商品</h2><p>请联系有商品入库权限的成员添加商品；如果你预期已有商品，请联系管理员核对当前账号范围。</p></section>}
         {!loading && !error && route.category && !taxonomyLoaded && <p className="pl-loading" role="status">正在读取分类，稍后显示筛选结果…</p>}
         {!loading && !error && products.length > 0 && shown.length === 0 && (!route.category || (taxonomyLoaded && Boolean(taxonomy) && !taxonomyError)) && <section className="pl-empty"><h2>没有匹配商品</h2><p>调整搜索词或分类条件后再试。</p></section>}
+        {visible && !result?.denied && <div className="pl-order">
+          {sorts.map((label,i)=><button type="button" key={label} disabled={i>0&&(!metrics||(i===3&&parisOnly))} aria-pressed={order===i} onClick={()=>{
+            setDescending(i!==order||!descending); setOrder(i); setRouteValue({page:1});
+          }}>{i===0&&order===0&&!descending?"最早入库":label}{order===i?(descending?" ↓":" ↑"):""}</button>)}
+          <select aria-label="经营店铺" value={store} disabled={!metrics} onChange={e=>{
+            setStore(e.target.value); if(order===3&&metrics?.stores.find(s=>s.key===e.target.value)?.channel==="paris"){setOrder(0);setDescending(true);}setRouteValue({page:1});
+          }}><option value="">全部店铺</option>{result?.data?.stores.map(s=><option key={s.key} value={s.key}>{s.name}</option>)}</select>
+          <select aria-label="统计周期" value={days} onChange={e=>{setDays(Number(e.target.value));setRouteValue({page:1});}}><option value="7">近 7 天</option><option value="30">近 30 天</option></select>
+          {metrics?<details><summary>{metrics.partial?"部分数据不完整 · ":""}统计口径</summary><p>{metrics.start} 至 {metrics.end}，按智利下单日统计已同步成交。售后按店铺内订单去重，含 ML 投诉、退款和 Paris 退货申请，同单商品均计入。退回仅计确认收货件数。星级按 ML 历史评价计算，同分按评价数降序。缺失值排最后。</p></details>:result?.url===metricsUrl?<button onClick={()=>{setResult(undefined);setRetry(v=>v+1);}}>重试读取经营数据</button>:<span>正在汇总…</span>}
+        </div>}
+
         <div className="pl-grid" ref={grid}>{pageProducts.map((product, index) => {
           const preview = index >= visibleCount;
           if (preview && (!product.thumbnail_sha256 || prefetchFailures.has(product.product_key))) return null;
           const classification = itemByKey.get(product.product_key);
+          const cardData = metrics?.products[product.product_key];
           const publication = publications[product.product_key];
           const imageUrl = product.thumbnail_sha256 ? `/api/v1/products/${encodeURIComponent(product.product_key)}/gallery/${encodeURIComponent(product.thumbnail_sha256)}?rendition=thumbnail${imageFailures[product.product_key] ? `&retry=${imageFailures[product.product_key]}` : ""}` : "";
           return <article className={preview ? undefined : "pl-card"} hidden={preview} key={product.product_key}>
@@ -474,6 +541,7 @@ export function ProductsListPage() {
                 }} /> : <span className={imageUrl ? "pl-cover-failure" : "pl-cover-empty"} role="img" aria-label={imageUrl ? "图片加载失败" : "无可用缩略图"}>{imageUrl ? <>图片加载失败 <button type="button" onClick={(event) => { event.preventDefault(); event.stopPropagation(); setImageFailures((old) => ({ ...old, [product.product_key]: Date.now() })); }}>手动重试</button></> : "无图"}</span>}
             </Link>
             {!preview && <div className="pl-card-body">{taxonomyLoaded && <p className="pl-type">{classification ? categoryLabel(classification.category_id, taxonomy?.categories ?? []) : productType(product.product_type_key)}</p>}<h2><Link onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`}>{product.name}</Link></h2><p className="pl-key">{product.product_key}</p>
+              {visible && cardData && <CardMetrics m={cardData} days={days} store={store} path={"/products/"+encodeURIComponent(product.product_key)}/>}
               <ul className="pl-stats"><li>款式 <strong>{product.style_count}</strong></li><li>活动 SKU <strong>{product.active_variant_count}</strong></li>{product.variant_count > product.active_variant_count && <li>历史 SKU <strong>{product.variant_count - product.active_variant_count}</strong></li>}</ul>
               <p className="pl-meta"><span className="pl-badge">{statusName[product.status] ?? `未知状态（${product.status}）`}</span><span>首次入库：{formatTime(product.intake_created_at)}</span></p>
               {classification && <p className="pl-source">{classification.classification_source === "manual" ? "人工分类" : classification.classification_source === "suggested" ? "系统建议 · 可人工调整" : "尚未分类"}{classification.needs_refinement ? " · 需要细化" : ""}</p>}

@@ -1,0 +1,75 @@
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+import pytest
+from commerce_ops.application.sales.catalog_metrics import catalog_metrics, ZONE
+from commerce_ops.application.contracts import Source
+from commerce_ops.application.contracts.errors import PermissionDeniedError, InvalidArgumentError
+from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
+from commerce_ops.infrastructure.sqlite.sales_workbench_repository import SQLiteSalesWorkbenchRepository
+
+
+def test_metrics_card(tmp_path):
+    db = SQLiteDatabase(tmp_path/"demo.sqlite")
+    c = db.connect()
+    c.executescript("""
+    CREATE TABLE channel_listings(channel_account_key,listing_key,product_key,external_listing_id);
+    CREATE TABLE channel_listing_members(channel_account_key,listing_key,member_key,internal_sku,seller_sku,external_variant_id);
+    CREATE TABLE existing_listing_binding_versions(channel_account_key,listing_key,member_key,target_product_key,target_internal_sku,effective_at);
+    CREATE TABLE existing_listing_binding_batch_versions AS SELECT * FROM existing_listing_binding_versions;
+    CREATE TABLE external_listing_associations(channel_account_key,association_id,external_listing_id,product_key,mapping_json);
+    CREATE TABLE sales_orders(account_key,order_id,status,payments_json);
+    INSERT INTO sales_orders VALUES('a','1','paid','[{"status":"refunded"}]');
+    INSERT INTO channel_listings VALUES('a','link','old','item'),('other','link','secret','item');
+    INSERT INTO channel_listing_members VALUES('a','link','member','sku','seller',NULL),('other','link','member','sku','seller',NULL);
+    INSERT INTO existing_listing_binding_versions VALUES('a','link','member','p','sku2','2020');
+    INSERT INTO existing_listing_binding_batch_versions VALUES('a','link','member','later','sku3','2099');
+    """)
+    c.close()
+    repo = SQLiteSalesWorkbenchRepository(db)
+    now = datetime.now(ZONE)
+    ctx = SimpleNamespace(source=Source.WEB, actor="editor")
+    order = dict(account_key="a",channel="mercado_libre",order_id="1",status="paid",
+                 date_created=(now-timedelta(days=2)).isoformat(),item_rows=[dict(item_id="item",quantity=3)])
+    sales = SimpleNamespace(
+        accounts=lambda ctx:[dict(channel_account_key="a",display_name="Demo",channel="mercado_libre",
+                                  coverage=dict(status="complete",coverage_start="2020-01-01"))],
+        catalog_members=lambda ctx,keys:repo.catalog_members(keys,now.isoformat()),
+        performance_orders=lambda *args:[order,dict(order,status="cancelled",order_id="2")],
+        catalog_refunds=lambda ctx,key,ids:repo.catalog_refunds(key,ids),
+        performance_returns=lambda *args:([{"order_ids":["1"]}]*2,True),
+        feedback_snapshots=lambda *args:dict(item=dict(observed=now.isoformat(),failed=False,
+            data=dict(incomplete=False,reviews=[dict(id="x",stars=5)]*2))))
+    assert repo.catalog_refunds("a",{"1"}) == {"1"}
+    assert catalog_metrics(ctx,sales,7)["products"] == {"p":dict(
+        daily=[0,0,0,0,0,3,0],units=3,ml=3,after=1,returned=0,stars=5,count=1,partial=False)}
+    sales.performance_returns=lambda *args:([],False)
+    assert catalog_metrics(ctx,sales,30)["products"]["p"]["after"] is None
+    with pytest.raises(PermissionDeniedError):
+        catalog_metrics(ctx,sales,30,"other")
+    with pytest.raises(InvalidArgumentError):
+        catalog_metrics(ctx,sales,60)
+    ctx.actor="machine:demo"
+    with pytest.raises(PermissionDeniedError):
+        catalog_metrics(ctx,sales,30)
+
+
+def test_assembled_metrics(tmp_path):
+    from test_product_catalog_web import _seeded_runtime
+    rt = _seeded_runtime(tmp_path)
+    from commerce_ops.cli.sales_composition import build_sales_service
+    from commerce_ops.cli.paris_sales_composition import build_sales_workbench
+    from commerce_ops.web import create_app, X_AUTHENTICATED_USER
+    from fastapi.testclient import TestClient
+    from test_product_catalog_web import _CSRF
+    deps = rt.web_dependencies(require_all_groups=False,csrf_secret=_CSRF,
+        allowed_hosts={"testserver"},trusted_proxy_hosts={"testclient"})
+    kwargs = deps.to_create_app_kwargs()
+    kwargs["sales_workbench"] = build_sales_workbench(rt,build_sales_service(rt))
+    app = create_app(**kwargs)
+    with TestClient(app,headers={X_AUTHENTICATED_USER:"bob"}) as client:
+        r = client.get("/api/v1/sales/workbench/catalog-metrics")
+        assert r.status_code == 200, r.text
+        assert r.json()["data"]["products"] == {}
+        assert client.get("/api/v1/sales/workbench/catalog-metrics?store=unknown").status_code == 403
+    with TestClient(app,headers={X_AUTHENTICATED_USER:"alice"}) as client:
+        assert client.get("/api/v1/sales/workbench/catalog-metrics").status_code == 403
