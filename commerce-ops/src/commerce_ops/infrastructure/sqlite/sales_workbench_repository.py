@@ -432,7 +432,7 @@ class SQLiteSalesWorkbenchRepository:
                   SELECT 1 FROM json_each(c.projection_json,'$.order_ids') ids
                   WHERE ids.value IN (SELECT value FROM json_each(?)))""",
                 (key, json.dumps(sorted(order_ids)))).fetchall()
-            return [json.loads(r[1]) for r in records], all(r[0]=="complete" for r in records)
+            return [dict(json.loads(payload), _partial=status != "complete") for status, payload in records]
         finally:
             conn.close()
 

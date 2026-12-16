@@ -9,7 +9,13 @@ describe("商品表现",()=>{
     expect(returnStats(rows)).toMatchObject({sold:449,known:297,quantity:"已确认 3",rate:"待补齐"});
     expect(returnStats(rows.slice(0,1)).rate).toBe("1.01%");
     expect(returnStats([]).rate).toBe("无销量");
-    expect(returnStats(rows.slice(1)).quantity).toBe("待同步");
+    expect(returnStats(rows.slice(1)).quantity).toBe("—");
+  });
+  it("tracks refunded returns separately from net sales",()=>{
+    const rows=[{units:0,returned:2},{units:3,returned:0}] as Data["rows"];
+    expect(returnStats(rows)).toMatchObject({sold:3,returned:2,quantity:"2",rate:"—",refunded:true});
+    expect(returnStats([{units:0,returned:1,return_partial:true}] as Data["rows"]))
+      .toMatchObject({partial:true,quantity:"已确认 1",rate:"—"});
   });
   it("uses explicit pause evidence before quantity",()=>{
     const paused={listing_status:"paused",quantity:0};

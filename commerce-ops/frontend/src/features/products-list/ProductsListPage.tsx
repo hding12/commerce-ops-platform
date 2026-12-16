@@ -150,6 +150,8 @@ const metricSchema = z.object({ data: z.object({
   products: z.record(z.string(), z.object({
     daily:z.array(z.number()), units:z.number(), ml:z.number(), after:z.number().nullable(), returned:z.number().nullable(),
     stars:z.number().nullable(), count:z.number(), partial:z.boolean(),
+    after_missing:z.array(z.string()).optional(), return_missing:z.array(z.string()).optional(),
+    refunded_return:z.boolean().optional(),
   })),
 }) });
 type Metrics = z.infer<typeof metricSchema>["data"];
@@ -201,17 +203,27 @@ function CatalogImage({src, ...props}: ImgHTMLAttributes<HTMLImageElement>) {
   return <img {...props} ref={ref} src={defer ? undefined : src} />;
 }
 
-function CardMetrics({m,path,store,loading}:{m?:Metrics["products"][string];path:string;store:string;loading:boolean}) {
+function CardMetrics({m,path,store,days,loading}:{days:number;m?:Metrics["products"][string];path:string;store:string;loading:boolean}) {
   const max=Math.max(1,...(m?.daily??[]));
   const missing=loading?"…":"—";
+  const afterPath=path+"/performance?tab=after&days="+days+(store?"&store="+encodeURIComponent(store):"");
+  const afterGap=m?.after_missing?.length || m?.after===null;
+  const returnGap=m?.return_missing?.length || m?.returned===null;
+  const note=(stores?:string[])=> (stores?.join("、")||"部分店铺")+" 数据不完整，仅显示已记录数量。";
+  const afterNote=afterGap?note(m?.after_missing):"按订单去重，含投诉、退款和退货申请";
+  const returnNote=(returnGap?note(m?.return_missing):"")+
+    (m?.refunded_return?"含退款后关闭的订单，不用净销量计算退货率。":"ML 已签收或 Paris 已到仓");
   return <div className="pl-figures" aria-busy={loading}>
     <Link to={path+"/performance"}><span>销量 <b>{m?m.units.toLocaleString():missing}</b></span>
       {m&&<svg width="42%" height="22" viewBox="0 0 100 26" preserveAspectRatio="none" role="img" aria-label="每日销量"><title>{m.daily.join(" · ")}</title>
       <polyline fill="none" stroke="#007764" strokeWidth="1.5" vectorEffect="non-scaling-stroke" points={m.daily.map((v,i)=>[i*100/Math.max(1,m.daily.length-1),24-v*22/max].join(",")).join(" ")}/></svg>}</Link>
     {!store&&<div><span>ML {m?.ml??missing}</span><span>Paris {m?m.units-m.ml:missing}</span></div>}
-    <Link to={path+"/reviews"} title={m?.partial?"仅含部分评价":"ML 历史评价"}><span>ML 评价</span><strong>{m?.stars==null?missing:"★ "+m.stars.toFixed(2)+" ("+m.count+")"}{m?.partial?"*":""}</strong></Link>
-    <Link to={path+"/performance"}><span>售后订单</span><strong>{!m?missing:m.after===null?"待同步":m.after+" 单"}</strong></Link>
-    <Link to={path+"/performance"}><span>退回</span><strong>{!m?missing:m.returned===null?"待同步":m.returned+" 件"+(m.units?" · "+(100*m.returned/m.units).toFixed(1)+"%":"")}</strong></Link>
+    <Link to={path+"/reviews"} title={m?.partial?"评分汇总不完整，仅显示可查看的明细数量":"ML 历史评价"}><span>ML 评价</span><strong>{m?.partial && m.count ? m.count+" 条明细" : m?.stars==null?missing:"★ "+m.stars.toFixed(2)+" ("+m.count+")"}{m?.partial?"*":""}</strong></Link>
+    <Link to={afterPath} title={afterNote}><span>售后订单</span>
+      <strong>{m?.after==null?missing:m.after+" 单"}{afterGap?"*":""}</strong></Link>
+    <Link to={afterPath} title={returnNote}><span>退回</span>
+      <strong>{m?.returned==null?missing:m.returned+" 件"}{returnGap?"*":
+        m?.units && m.returned!=null && !m.refunded_return?" · "+(100*m.returned/m.units).toFixed(1)+"%":""}</strong></Link>
   </div>;
 }
 
@@ -612,7 +624,7 @@ export function ProductsListPage() {
             setStore(e.target.value); if(order===3&&metrics?.stores.find(s=>s.key===e.target.value)?.channel==="paris"){setOrder(0);setDescending(true);}setRouteValue({page:1});
           }}><option value="">全部店铺</option>{result?.data?.stores.map(s=><option key={s.key} value={s.key}>{s.name}</option>)}</select>
           <select aria-label="统计周期" value={days} onChange={e=>{setDays(Number(e.target.value));setRouteValue({page:1});}}><option value="7">近 7 天</option><option value="30">近 30 天</option></select>
-          {metrics?<details><summary>{metrics.partial?"部分数据不完整 · ":""}统计口径</summary><p>{metrics.start} 至 {metrics.end}，按智利下单日统计已同步成交。售后按店铺内订单去重，含 ML 投诉、退款和 Paris 退货申请，同单商品均计入。退回仅计确认收货件数。星级按 ML 历史评价计算，同分按评价数降序。缺失值排最后。</p></details>:result?.url===metricsUrl?<button onClick={()=>{setResult(undefined);setRetry(v=>v+1);}}>{order ? "暂按入库时间显示，重试读取经营数据" : "重试读取经营数据"}</button>:<span role="status">{waitingForSort ? `正在按${sorts[order]}排序…` : "正在汇总…"}</span>}
+          {metrics?<details><summary>{metrics.partial?"部分数据不完整 · ":""}统计口径</summary><p>{metrics.start} 至 {metrics.end}，按智利下单日统计已同步成交。售后按店铺内订单去重，含 ML 投诉、退款和 Paris 退货申请，同单商品均计入。退回含退款后已签收的商品。* 表示数据不完整，仅列已知数量，— 表示暂无可靠数值。退回数据不完整或含退款后关闭的订单时不显示退货率。星级优先用 ML 官方汇总，共享评价去重，同分按评价数降序。缺失值排最后。</p></details>:result?.url===metricsUrl?<button onClick={()=>{setResult(undefined);setRetry(v=>v+1);}}>{order ? "暂按入库时间显示，重试读取经营数据" : "重试读取经营数据"}</button>:<span role="status">{waitingForSort ? `正在按${sorts[order]}排序…` : "正在汇总…"}</span>}
         </div>}
 
         <div className="pl-grid" ref={grid}>{pageProducts.map((product, index) => {
@@ -633,7 +645,7 @@ export function ProductsListPage() {
             </Link>
             {!preview && <div className="pl-card-body">
               <div className="pl-identity"><h2 aria-label={product.name}><Link className="pl-key" title={product.product_key} onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`}>{product.product_key}</Link></h2><CopyKey value={product.product_key}/></div>
-              {visible&&!result?.denied&&<CardMetrics m={cardData} store={store} loading={result?.url!==metricsUrl} path={"/products/"+encodeURIComponent(product.product_key)}/>}
+              {visible&&!result?.denied&&<CardMetrics days={days} m={cardData} store={store} loading={result?.url!==metricsUrl} path={"/products/"+encodeURIComponent(product.product_key)}/>}
               <div className="pl-brief" title={[classification ? categoryLabel(classification.category_id, taxonomy?.categories ?? []) : productType(product.product_type_key),statusName[product.status],formatTime(product.intake_created_at),"历史 SKU "+(product.variant_count-product.active_variant_count)].join(" · ")}><span>{product.style_count} 款 · {product.active_variant_count} SKU</span>{visible&&!result?.denied&&<Link to={"/products/"+encodeURIComponent(product.product_key)+"/inventory"}>库存</Link>}</div>
 
               <section className="pl-publication" aria-label="发布状态"><p>{publication ? publication.state === "published" ? "已发布" : publication.state === "uncertain" ? "发布结果待核实" : publication.pending_count ? `尚未发布 · 待发布 ${publication.pending_count}` : "尚未发布" : publicationError ? "发布信息暂不可用" : publicationLoaded ? "尚未发布" : "正在读取发布信息…"}</p>

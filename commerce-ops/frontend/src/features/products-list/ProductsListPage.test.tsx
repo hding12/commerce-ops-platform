@@ -642,7 +642,7 @@ it("defaults to descending 30-day sales and allows switching back to newest", as
     if (url.endsWith("/catalog/classifications")) return json(tax().data);
     if (url.endsWith("/catalog-publications")) return json(publications);
     if (url.endsWith("catalog-metrics?days=30")) { await delay; return json({partial:false, start:"2026-11-01", end:"2026-11-30", stores:[],
-      products:{p1:{...stats,units:2},p2:{...stats,units:9}}}); }
+      products:{p1:{...stats,units:2},p2:{...stats,units:9,after:8,returned:1,after_missing:["test"],return_missing:["test"]}}}); }
     throw new Error(url);
   }));
   try {
@@ -651,6 +651,8 @@ it("defaults to descending 30-day sales and allows switching back to newest", as
     expect(document.querySelector(".pl-key")).toBeNull();
     release();
     await screen.findByText("统计口径");
+    expect(screen.getByText("8 单*")).toBeVisible();
+    expect(screen.getByText("1 件*")).toBeVisible();
     expect(screen.getByRole("button",{name:/销量/})).toHaveAttribute("aria-pressed","true");
     expect(document.querySelector(".pl-key")).toHaveTextContent("p2");
     fireEvent.click(screen.getByRole("button",{name:/最新入库/}));

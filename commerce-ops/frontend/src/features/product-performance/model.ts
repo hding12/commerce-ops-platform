@@ -11,7 +11,7 @@ const number = z.number().nullable();
 const daily = z.object({day:z.string(),account:z.string(),item:z.string()});
 export const schema = z.object({data:z.object({
   listings:z.array(listing), warnings:z.array(z.string()),
-  rows:z.array(listing.extend({day:z.string(),state:z.string().optional(),returned:number.optional(),contribution:number.optional(),orders:z.array(z.string()),units:z.number(),revenue:number,cancelled:z.number()})),
+  rows:z.array(listing.extend({day:z.string(),state:z.string().optional(),returned:number.optional(),return_partial:z.boolean().optional(),contribution:number.optional(),orders:z.array(z.string()),units:z.number(),revenue:number,cancelled:z.number()})),
   traffic:z.array(daily.extend({visits:number,orders:z.array(z.string())})).default([]),
   samples:z.array(daily.extend({price:number,stock:number})).optional(),
   updates:z.array(daily.extend({version:z.string()})).optional(),
@@ -94,7 +94,7 @@ export function summarize(data:Data, scope:Listing[], dates:string[], cohort?:Se
   const paris=(state:string)=>total(sales.filter(r=>r.platform==="paris"&&r.state===state),r=>r.units);
   return {trafficCount:eligible.size,mlCount:active.size,
 
-    returned:total(sales.filter(r=>r.units>0),r=>r.returned??null),
+    returned:total(sales.filter(r=>r.units>0||r.returned||r.return_partial),r=>r.return_partial?null:r.returned??null),
     parisUnits:total(parisSales,r=>r.units),parisOrders:distinct(parisSales),parisRevenue:total(parisSales,r=>r.revenue),
     pending:paris("needs_action"),transit:paris("in_transit"),delivered:paris("completed"),revenue,units,orders:distinct(sales),cancelled:total(sales,r=>r.cancelled),
     visits,mlOrders,conversion:ratio(mlOrders,visits),impressions,clicks,ctr:ratio(clicks,impressions),

@@ -522,7 +522,20 @@ class MercadoSalesReader:
             reviews.append(dict(id=_safe_id(entry["id"]), date=date.isoformat(), stars=entry["rate"],
                                 title=str(entry.get("title") or ""), content=str(entry.get("content") or "")))
         cursor = offset + len(batch)
-        return dict(reviews=reviews, catalog=bool(catalog), total=total,
+        # ML exposes more ratings than it makes available as individual reviews.
+        levels = body.get("rating_levels")
+        average = body.get("rating_average")
+        rating = None
+        if isinstance(levels, Mapping) and total:
+            counts = [levels.get(key + "_star") for key in ("one","two","three","four","five")]
+            if (all(type(n) is int and n >= 0 for n in counts) and sum(counts) == total
+                    and type(average) in (int, float) and 1 <= average <= 5):
+                family = _scalar_id(raw.get("family_id"))
+                scope = ("catalog:" + _safe_id(catalog) if catalog else
+                         "family:" + family if family else "item:" + item)
+                rating = dict(scope=scope, total=total, average=average, levels=counts)
+        return dict(reviews=reviews, catalog=bool(catalog), total=total, rating=rating,
+                    pageable=available,
                     incomplete=available < total or len(reviews) != len(batch) or (not batch and cursor < available),
                     next_offset=cursor if batch and cursor < available else None)
 

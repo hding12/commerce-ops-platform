@@ -189,3 +189,37 @@ def test_two_paris_failures_and_ml_rate_limit():
     assert [key for key,data,_ in writes if data is None] == ["p1","p2","ml"]
     assert writes[-1][2]["retry_not_before"]
     assert report["saved"] == 0 and "private" not in str(report)
+
+
+def test_only_stars_no_public_details_keeps_full_rating():
+    from commerce_ops.infrastructure.sales.mercado_reader import MercadoSalesReader
+    from commerce_ops.application.sales.feedback import rating_summary
+
+    body = dict(paging=dict(total=1, total_pageable=0, offset=0), reviews=[],
+                rating_levels=dict(one_star=0,two_star=0,three_star=0,four_star=0,five_star=1),
+                rating_average=5)
+    def get(run,path,params=None):
+        if path.startswith("/items/"):
+            return dict(id="MLC1",seller_id=1,family_id=77)
+        return body
+
+    reader = NS(_validate_account=lambda a:None,_run=lambda a,**kw:{},_seller=lambda r:"1",_get_json=get)
+    reader.fetch_reviews = lambda *args,**kw:MercadoSalesReader.fetch_reviews(reader,*args,**kw)
+    data = collect_reviews(reader,None,"MLC1",float("inf"))
+    assert data["reviews"]==[] and data["rating"]["scope"]=="family:77"
+    assert rating_summary([dict(observed="now",data=data)]*2,[]) == dict(count=1,stars=5,levels=[0,0,0,0,1])
+    body["rating_levels"]["one_star"] = 2
+    assert collect_reviews(reader,None,"MLC1",float("inf"))["rating"] is None
+
+
+def test_recent_completed_sweep_survives_page_refresh():
+    from commerce_ops.application.sales.workbench import SalesWorkbenchService
+    from datetime import datetime,timezone,timedelta
+    now=datetime(2026,1,1,10,tzinfo=timezone.utc)
+    state={"status":"running","last_success_at":(now-timedelta(minutes=47)).isoformat()}
+    sales=NS(_store=NS(get_aftersales_sync_state=lambda key:state),_require_account=lambda *a:None)
+    wb=SalesWorkbenchService(accounts=None,sales_service=sales,clock=lambda:now,
+        repository=NS(performance_returns=lambda key,ids:[{"_partial":True,"order_ids":["a"]}]))
+    assert wb.performance_returns(None,"shop",{"a"})[1]
+    state["last_success_at"]=(now-timedelta(hours=3)).isoformat()
+    assert not wb.performance_returns(None,"shop",{"a"})[1]

@@ -183,3 +183,27 @@ def test_reviews_minimal_projection_and_owner():
     raw["seller_id"]=2
     with pytest.raises(MercadoSalesReaderError):
         MercadoSalesReader.fetch_reviews(fake,None,"MLC1",0)
+
+
+def test_delivered_refunds_split_by_order_and_isolate_partial():
+    from commerce_ops.application.sales.product_performance import attach_returns
+    rows = [dict(account="a", _oid=i, item="i", units=0 if i=="1" else 2,
+                 _ordered=2, platform="ml") for i in ("1","2","3","4")]
+    def case(i):
+        line = dict(order_id=i, item_id="i", return_quantity=1)
+        return dict(order_ids=[i], _partial=i=="2", returns=[dict(return_id="shared",status="delivered",orders=[line])])
+    attach_returns(rows,"a",[case("1"),case("2"),case("1"),dict(order_ids=["4"],_partial=True)],True)
+    assert [r["returned"] for r in rows] == [1,1,0,None]
+    assert rows[1]["return_partial"] and not rows[2].get("return_partial")
+
+
+def test_shared_rating_summary_uses_official_counts():
+    from commerce_ops.application.sales.feedback import rating_summary
+    reviews=[dict(id="x",stars=5)]
+    def snapshot(scope,levels,average):
+        return dict(observed="2026-12-01",failed=False,data=dict(reviews=reviews,incomplete=True,
+                    rating=dict(scope=scope,levels=levels,average=average,total=sum(levels))))
+    item=snapshot("family:1",[3,0,0,0,8],3.9)
+    assert rating_summary([item]*41,reviews)==dict(count=11,stars=3.9,levels=[3,0,0,0,8])
+    assert rating_summary([item,snapshot("family:2",[0,0,0,0,2],5)],reviews) is None
+    assert rating_summary([item,dict(observed="old",data=dict(reviews=reviews,incomplete=True))],reviews) is None

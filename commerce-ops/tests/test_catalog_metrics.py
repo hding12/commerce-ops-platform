@@ -42,8 +42,23 @@ def test_metrics_card(tmp_path):
     assert repo.catalog_refunds("a",{"1"}) == {"1"}
     assert catalog_metrics(ctx,sales,7)["products"] == {"p":dict(
         daily=[0,0,0,0,0,3,0],units=3,ml=3,after=1,returned=0,stars=5,count=1,partial=False)}
+    legacy = dict(incomplete=True,reviews=[dict(id="x",stars=5)])
+    sales.feedback_snapshots=lambda *a:dict(item=dict(observed=now.isoformat(),failed=False,data=legacy))
+    card=catalog_metrics(ctx,sales,7)["products"]["p"]
+    assert card["partial"] and card["stars"] is None and card["count"]==1
+    legacy["rating"]=dict(scope="family:123",average=3.9,total=11,levels=[3,0,0,0,8])
+    card=catalog_metrics(ctx,sales,7)["products"]["p"]
+    assert not card["partial"] and card["stars"]==3.9 and card["count"]==11
     sales.performance_returns=lambda *args:([],False)
-    assert catalog_metrics(ctx,sales,30)["products"]["p"]["after"] is None
+    card = catalog_metrics(ctx,sales,30)["products"]["p"]
+    assert card["after"] == 1 and card["after_missing"] == ["a"]
+    assert card["returned"] is None and card["return_missing"] == ["a"]
+    line = dict(order_id="2", item_id="item", return_quantity=1)
+    case = dict(order_ids=["2"], returns=[dict(return_id="r",status="delivered",orders=[line])])
+    sales.performance_returns=lambda *args:([case],True)
+    card = catalog_metrics(ctx,sales,30)["products"]["p"]
+    assert card["after"]==2 and card["returned"]==1 and card["refunded_return"]
+    assert card["units"] == 3
     with pytest.raises(PermissionDeniedError):
         catalog_metrics(ctx,sales,30,"other")
     with pytest.raises(InvalidArgumentError):
@@ -101,3 +116,31 @@ def test_metrics_reuse_requires_current_store_grants():
     with pytest.raises(PermissionDeniedError):
         read(store="a")
     assert len(calls) == 6
+
+
+def test_no_paris_order_does_not_hide_ml_and_partial_case_only_affects_its_product():
+    now = datetime.now(ZONE)
+    ctx = SimpleNamespace(source=Source.WEB, actor="editor")
+    accounts = [dict(channel_account_key=k,channel=ch,display_name=k,
+                     coverage=dict(status="complete",coverage_start="2020-01-01"))
+                for k,ch in [("a","mercado_libre"),("p","paris")]]
+    links = [dict(account=k,link="l"+k+item,product=item,item=item,sku=item,seller=item,variation=None)
+             for k in ("a","p") for item in ("one","two")]
+    orders = [dict(account_key="a",channel="mercado_libre",order_id=item,status="paid",
+                   date_created=(now-timedelta(days=1)).isoformat(),item_rows=[dict(item_id=item,quantity=2)])
+              for item in ("one","two")]
+    case = dict(order_ids=["one"],_partial=True,returns=[])
+    sales=SimpleNamespace(accounts=lambda ctx:accounts,catalog_members=lambda *a:links,
+            performance_orders=lambda *a:orders,catalog_refunds=lambda *a:set(),
+            paris_performance_skus=lambda *a:{},performance_returns=lambda *a:([case],True),
+            feedback_snapshots=lambda *a:{})
+    cards=catalog_metrics(ctx,sales,7)["products"]
+    assert cards["one"]["after"]==1 and cards["one"]["returned"] is None
+    assert cards["one"]["return_missing"]==["a"]
+    assert cards["two"]["after"]==cards["two"]["returned"]==0
+    orders.append(dict(account_key="p",channel="paris",order_id="x",
+                       suborders=[dict(status="completed",date_created=orders[0]["date_created"],
+                                       item_rows=[dict(item_id="id",seller_sku="one",quantity=1)])]))
+    cards=catalog_metrics(ctx,sales,7)["products"]
+    assert cards["one"]["after"]==1 and cards["one"]["after_missing"]==["p"]
+    assert cards["two"]["returned"]==0

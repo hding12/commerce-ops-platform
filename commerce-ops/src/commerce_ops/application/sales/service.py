@@ -333,6 +333,12 @@ class SalesService:
         now = self._now()
         cursor = self._store.get_aftersales_sync_state(account.channel_account_key) or {}
         offset = int(cursor.get("next_offset", 0)) if cursor.get("status") in {"running", "failed"} else 0
+        limited = cursor.get("last_error_code") == "upstream_rate_limited"
+        if limited and cursor.get("last_attempt_at"):
+            last = datetime.fromisoformat(cursor["last_attempt_at"].replace("Z", "+00:00"))
+            if now - last < timedelta(minutes=5):
+                return {"status": cursor["status"], "last_error_code": "upstream_rate_limited",
+                        "next_offset": offset, "claims_seen": 0}
         is_new_window = not cursor.get("window_started_at")
         state = {**cursor, "status": "running", "window_started_at": cursor.get("window_started_at") or _utc_text(now),
                  "next_offset": offset, "last_attempt_at": _utc_text(now), "last_error_code": None}
@@ -348,6 +354,7 @@ class SalesService:
             if offset < total and not claims:
                 raise InvalidStateError("Aftersales sync returned an empty page before the reported end", details={"reason": "incomplete_page"})
             hydrated = []
+            throttled = False
             for index, case in enumerate(claims):
                 if time.monotonic() >= deadline:
                     break
@@ -360,7 +367,8 @@ class SalesService:
                     except Exception as detail_error:
                         case["fetch_status"] = "failed"
                         case["last_error_code"] = _safe_error_code(detail_error)
-                if index < detail_limit and callable(fetch_returns):
+                        throttled = case["last_error_code"] == "upstream_rate_limited"
+                if not throttled and index < detail_limit and callable(fetch_returns):
                     if time.monotonic() >= deadline:
                         case["fetch_status"] = "partial"
                         case["last_error_code"] = "sync_budget_exhausted"
@@ -376,6 +384,7 @@ class SalesService:
                     except Exception as return_error:
                         case["fetch_status"] = "partial"
                         case["last_error_code"] = _safe_error_code(return_error)
+                        throttled = case["last_error_code"] == "upstream_rate_limited"
                 projection = case["projection"]
                 action = str(projection.get("action_responsible") or "").lower()
                 return_attention = any(str(ret.get("status", "")).lower() in {"pending", "in_process", "unknown"}
@@ -383,9 +392,15 @@ class SalesService:
                 case["needs_attention"] = (case.get("fetch_status") in {"failed", "partial"}
                                             and bool(case.get("last_error_code"))) or action == "seller" or return_attention
                 hydrated.append(case)
+                if throttled:
+                    break
             self._store.upsert_aftersales_cases(account.channel_account_key, hydrated, now,
                                                 context=context, write_gate=self._write_gate)
             next_offset = offset + len(hydrated)
+            # Retry this position once on the next tick. A persistent limit must
+            # not prevent the rest of the account from being visited.
+            if throttled and not (limited and len(hydrated) == 1):
+                next_offset -= 1
             all_claims_processed = len(hydrated) == len(claims)
             page_complete = state.get("window_complete", True) is True and response_complete
             round_finished = next_offset >= total
@@ -395,6 +410,8 @@ class SalesService:
                      "window_complete": page_complete,
                      "window_total": total, "last_success_at": _utc_text(now) if complete else cursor.get("last_success_at"),
                      "last_error_code": None if complete or not round_finished else "incomplete_search_response"}
+            if throttled:
+                state["last_error_code"] = "upstream_rate_limited"
             if round_finished:
                 # Every completed pass starts at page zero next time; absence never deletes a stored row.
                 state["window_started_at"] = None
@@ -1192,9 +1209,6 @@ def _merge_aftersales_returns(case: dict[str, Any], value: object) -> dict[str, 
         if not isinstance(entry, Mapping):
             raise InvalidStateError("Aftersales return is invalid", details={"reason": "invalid_aftersales_returns"})
         return_id = _clean_token(entry.get("return_id"), "return_id")
-        if return_id in seen_returns:
-            continue
-        seen_returns.add(return_id)
         orders = entry.get("orders", ())
         if not isinstance(orders, Sequence) or isinstance(orders, (str, bytes)):
             raise InvalidStateError("Aftersales return orders are invalid", details={"reason": "invalid_aftersales_returns"})
@@ -1209,6 +1223,12 @@ def _merge_aftersales_returns(case: dict[str, Any], value: object) -> dict[str, 
                                  "total_quantity": _validate_int(order.get("total_quantity"), "total_quantity", 0, 1_000_000),
                                  "return_quantity": _validate_int(order.get("return_quantity"), "return_quantity", 0, 1_000_000),
                                  "context_type": _safe_text(order.get("context_type")) or None})
+        # A single reverse shipment can cover several order lines.
+        signature = (return_id, tuple(sorted((line["order_id"], line["item_id"],
+                     line["variation_id"] or "", line["return_quantity"]) for line in clean_orders)))
+        if signature in seen_returns:
+            continue
+        seen_returns.add(signature)
         shipments = entry.get("shipments", ())
         if not isinstance(shipments, Sequence) or isinstance(shipments, (str, bytes)):
             raise InvalidStateError("Aftersales return shipments are invalid", details={"reason": "invalid_aftersales_returns"})

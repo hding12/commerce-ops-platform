@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo
 from commerce_ops.application.contracts import Capability, Source
 from commerce_ops.application.contracts.errors import InvalidArgumentError, PermissionDeniedError, InvalidStateError
 
+from .feedback import rating_summary
+
 ZONE = ZoneInfo("America/Santiago")
 
 
@@ -129,32 +131,44 @@ def _sales(orders, listings, start, end, warnings, traffic):
                     price = None
                 identity = {k:v for k,v in matches[0].items() if not k.startswith("visit_")}
                 yield dict(**identity, _sub=part.get("sub"), _line=line.get("item_id"), _sku=line.get("product_sku"), state=status, _oid=str(order["order_id"]), day=day.isoformat(), orders=[] if cancelled else [token],
-                           cancelled=int(cancelled), units=0 if cancelled else quantity,
+                           _ordered=quantity, cancelled=int(cancelled), units=0 if cancelled else quantity,
                            revenue=0 if cancelled else _amount(price, quantity))
 
 
 def attach_returns(rows, account, cases, complete):
+    """Match delivered lines even after refund cancellation. Never change net sales."""
     index = defaultdict(list)
+    partial = {str(oid) for case in cases if case.get("_partial") for oid in case["order_ids"]}
     for row in rows:
-        if row["account"] == account and row["platform"] == "ml" and row["units"]:
-            index[row["_oid"], row["item"]].append(row)
-            row["returned"] = 0 if complete else None
-    seen = set()
+        if row["account"] != account or row["platform"] != "ml":
+            continue
+        index[row["_oid"], row["item"]].append(row)
+        row["return_partial"] = not complete or row["_oid"] in partial
+        row["returned"] = None if row["return_partial"] else 0
+    seen, invalid = {}, set()
     for case in cases:
         for ret in case.get("returns", ()):
-            if ret["status"] != "delivered" or ret["return_id"] in seen:
+            if ret["status"] != "delivered":
                 continue
-            seen.add(ret["return_id"])
             for line in ret["orders"]:
-                matches = index.get((line["order_id"], line["item_id"]), [])
+                oid, item = str(line["order_id"]), str(line["item_id"])
+                matches = index.get((oid, item), [])
                 if line.get("variation_id") and any(m.get("variation") for m in matches):
                     matches = [m for m in matches if m["variation"] == line["variation_id"]]
-                for m in matches:
-                    if len(matches) != 1 or m["returned"] is None or not line["return_quantity"]:
-                        m["returned"] = None
+                for row in matches:
+                    # Several orders can travel in one return shipment.
+                    identity = (ret["return_id"], oid, item, row.get("variation"))
+                    qty = line["return_quantity"]
+                    if identity in seen and seen[identity] == qty:
+                        continue
+                    count = (row["returned"] or 0) + (qty or 0)
+                    if (identity in seen or len(matches) != 1 or not qty or id(row) in invalid
+                            or count > row.get("_ordered", row["units"])):
+                        invalid.add(id(row))
+                        row.update(returned=None, return_partial=True)
                     else:
-                        count = m["returned"] + line["return_quantity"]
-                        m["returned"] = count if count <= m["units"] else None
+                        row["returned"] = count
+                    seen[identity] = qty
 
 
 def _insights(ctx, product, listings, rows, hero, finance, warnings, versions):
@@ -321,7 +335,7 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
     updates = _insights(ctx, product, listings, rows, hero, finance, warnings, versions)
     for collection in (listings,rows):
         for entry in collection:
-            for field in ("link","_oid","_sub","_line","_sku","seller","variation","official_sku"):
+            for field in ("link","_ordered","_oid","_sub","_line","_sku","seller","variation","official_sku"):
                 entry.pop(field,None)
     return dict(listings=listings,rows=rows,ads=ads,traffic=traffic,samples=samples,
                 updates=updates,warnings=sorted(warnings))
@@ -361,13 +375,14 @@ def product_reviews(ctx, product, *, sales, channels, media, external):
     for listing in listings:
         if listing["platform"]=="ml" and listing["account"] in accounts:
             groups[listing["account"]].add(listing["item"])
-    reviews, dates = {}, []
+    reviews, dates, sources = {}, [], []
     missing = partial = total = 0
     for key,items in groups.items():
         total += len(items)
         snapshots = sales.feedback_snapshots(ctx,key,items)
         for item in sorted(items):
             snap = snapshots.get(item)
+            sources.append(snap)
             if not snap or not snap["observed"]:
                 missing += 1
                 continue
@@ -377,5 +392,6 @@ def product_reviews(ctx, product, *, sales, channels, media, external):
             for row in data["reviews"]:
                 if row["id"] not in reviews or reviews[row["id"]][0] < snap["observed"]:
                     reviews[row["id"]] = (snap["observed"],row)
+    details = [r for _, r in reviews.values()]
     return dict(total=total, missing=missing, partial=partial, oldest=min(dates,default=None),
-                reviews=[r for _,r in reviews.values()])
+                reviews=details, rating=rating_summary(sources, details))

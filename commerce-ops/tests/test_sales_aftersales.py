@@ -238,22 +238,10 @@ def test_aftersales_sync_budget_preserves_cursor_for_next_tick(repo, monkeypatch
     monotonic = [100.0]
     monkeypatch.setattr("commerce_ops.application.sales.service.time.monotonic", lambda: monotonic[0])
 
-    def summary(claim_id):
-        return {"account_key": "acct-1", "claim_id": claim_id, "resource": "order", "resource_id": "9",
-            "type": "claim", "status": "opened", "date_created": None,
-            "last_updated": "2026-10-09T11:00:00Z", "needs_attention": False,
-            "fetch_status": "partial", "last_error_code": None,
-            "projection": {"claim_id": claim_id, "resource": "order", "resource_id": "9",
-                "order_ids": ["9"], "type": "claim", "stage": None, "status": "opened",
-                "reason_id": None, "title": None, "description": None, "problem": None,
-                "date_created": None, "last_updated": "2026-10-09T11:00:00Z", "due_date": None,
-                "action_responsible": None, "urgent": False, "returns": [], "orders": []},
-            "_aftersales_snapshots": []}
-
     class SlowGateway(_UnusedGateway):
         def search_aftersales(self, account, *, offset, limit, deadline=None):
             claim_ids = ["91", "92", "93"][offset:offset + limit]
-            return {"items": [summary(claim_id) for claim_id in claim_ids],
+            return {"items": [_case_summary(claim_id) for claim_id in claim_ids],
                     "paging": {"total": 3, "offset": offset, "limit": limit}, "complete": True}
 
         def get_aftersales_detail(self, account, claim_id):
@@ -507,3 +495,58 @@ def test_return_fractional_or_invalid_quantity_is_rejected(quantity):
     reader, _ = _reader([_response({"id": 7}), _response(claim), _response(raw)])
     with pytest.raises(MercadoSalesReaderError, match="invalid aftersales returns response"):
         reader.fetch_aftersales_returns(_account(), "91")
+
+
+def _case_summary(claim_id):
+    return {"account_key": "acct-1", "claim_id": claim_id, "resource": "order", "resource_id": "9",
+        "type": "claim", "status": "opened", "date_created": None,
+        "last_updated": "2026-10-09T11:00:00Z", "needs_attention": False,
+        "fetch_status": "partial", "last_error_code": None,
+        "projection": {"claim_id": claim_id, "resource": "order", "resource_id": "9",
+            "order_ids": ["9"], "type": "claim", "stage": None, "status": "opened",
+            "reason_id": None, "title": None, "description": None, "problem": None,
+            "date_created": None, "last_updated": "2026-10-09T11:00:00Z", "due_date": None,
+            "action_responsible": None, "urgent": False, "returns": [], "orders": []},
+        "_aftersales_snapshots": []}
+
+
+def test_aftersales_throttle_stops_and_resumes(repo):
+    from datetime import timedelta
+    _, store = repo
+    now = [datetime(2026, 10, 9, tzinfo=timezone.utc)]
+    calls = []
+
+    class Gateway(_UnusedGateway):
+        def search_aftersales(self, account, *, offset, limit, deadline=None):
+            ids = ["91", "92"][offset:]
+            return {"items": [_case_summary(i) for i in ids],
+                    "paging": {"total": 2, "offset": offset}, "complete": True}
+
+        def get_aftersales_detail(self, account, claim_id):
+            calls.append(claim_id)
+            error = RuntimeError()
+            error.code = "upstream_rate_limited"
+            raise error
+
+        def fetch_aftersales_returns(self, *args, **kwargs):
+            calls.append("unexpected")
+
+    service = _sales_service(store, gateway=Gateway(), clock=lambda:now[0])
+    def step():
+        return service.sync_aftersales_account(_context(), "acct-1")
+    assert step()["next_offset"] == 0
+    assert step()["claims_seen"] == 0
+    now[0] += timedelta(minutes=5)
+    assert step()["next_offset"] == 1
+    assert calls == ["91", "91"]
+
+
+def test_shared_reverse_shipment_keeps_distinct_order_lines():
+    from commerce_ops.application.sales.service import _merge_aftersales_returns
+    case = _case_summary("91")
+    def shipment(order):
+        return dict(return_id="r",status="delivered", orders=[dict(
+            order_id=order,item_id="x",total_quantity=1,return_quantity=1)])
+    result = _merge_aftersales_returns(case, dict(complete=True,snapshots=[],
+        returns=[shipment("9"),shipment("10"),shipment("9")]))
+    assert [r["orders"][0]["order_id"] for r in result["projection"]["returns"]] == ["9", "10"]

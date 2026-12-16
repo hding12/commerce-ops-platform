@@ -4,6 +4,7 @@ from threading import Lock
 from time import monotonic
 from datetime import datetime, timedelta
 
+from .feedback import rating_summary
 from .product_performance import ZONE, _sales, _order_warning, attach_returns, attach_paris_returns
 from commerce_ops.application.contracts import Source
 from commerce_ops.application.contracts.errors import PermissionDeniedError, InvalidArgumentError
@@ -56,6 +57,7 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
     groups = defaultdict(list)
     products = defaultdict(set)
     reviews = defaultdict(dict)
+    sources = defaultdict(list)
     incomplete = set()
     for listing in listings:
         key = listing["account"]
@@ -71,6 +73,7 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
         snapshots = sales.feedback_snapshots(ctx,key,{l["item"] for l in links})
         for product, item in {(l["product"],l["item"]) for l in links}:
             snap = snapshots.get(item)
+            sources[product].append(snap)
             if not snap or not snap["observed"] or snap["failed"] or snap["data"]["incomplete"]:
                 incomplete.add(product)
                 if not snap or not snap["observed"]:
@@ -78,7 +81,7 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
             for review in snap["data"]["reviews"]:
                 prior = reviews[product].get(review["id"])
                 if not prior or prior[0] < snap["observed"]:
-                    reviews[product][review["id"]] = (snap["observed"], review["stars"])
+                    reviews[product][review["id"]] = (snap["observed"], review)
     warnings = set()
     orders = sales.performance_orders(ctx,list(selected.values()),listings,start-timedelta(days=1),end+timedelta(days=1)) if groups else []
     rows = list(_sales(orders,listings,start,end,warnings,[]))
@@ -105,20 +108,36 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
     for r in rows:
         by_product[r["product"]].append(r)
     result = {}
-    for product, keys in products.items():
+    for product in products:
         lines = by_product[product]
-        ratings = [v[1] for v in reviews[product].values()]
-        unknown = bool(keys & missing) or any(r["units"] and r.get("returned") is None for r in lines)
+        details = [v[1] for v in reviews[product].values()]
+        summary = rating_summary(sources[product], details)
+        ratings = [r["stars"] for r in details]
+        detail_average = (round(sum(ratings)/len(ratings), 2)
+                          if ratings and product not in incomplete else None)
+        # Only actual order lines can be affected by a missing account feed.
+        unavailable = {r["account"] for r in lines if r["account"] in missing}
+        uncertain = {r["account"] for r in lines if r.get("return_partial")
+                     or (r["units"] and r.get("returned") is None)}
+        returned = sum(r.get("returned") or 0 for r in lines)
         after = {(r["account"],r["_oid"]) for r in lines if r["_oid"] in affected[r["account"]] or r.get("returned")}
         daily = [0]*days
         for row in lines:
             daily[(datetime.fromisoformat(row["day"]).date()-start).days] += row["units"]
         result[product] = dict(daily=daily,units=sum(r["units"] for r in lines),
             ml=sum(r["units"] for r in lines if r["platform"]=="ml"),
-            after=None if unknown else len(after),
-            returned=None if unknown else sum(r.get("returned") or 0 for r in lines),
-            stars=round(sum(ratings)/len(ratings),2) if ratings else None,
-            count=len(ratings), partial=product in incomplete)
+            after=len(after) if after or not unavailable else None,
+            returned=returned if returned or not (uncertain or unavailable) else None,
+            stars=summary["stars"] if summary else detail_average,
+            count=summary["count"] if summary else len(ratings),
+            partial=product in incomplete and summary is None)
+        card = result[product]
+        if unavailable:
+            card["after_missing"] = sorted(unavailable)
+        if uncertain or unavailable:
+            card["return_missing"] = sorted(uncertain | unavailable)
+        if any(r.get("returned") and not r["units"] for r in lines):
+            card["refunded_return"] = True
     return dict(products=result, stores=[dict(key=k,name=a["display_name"],channel=a["channel"]) for k,a in accounts.items()],
                 partial=bool(warnings) or any(_order_warning(a,start,now) for a in selected.values()),
                 start=str(start), end=str(end))

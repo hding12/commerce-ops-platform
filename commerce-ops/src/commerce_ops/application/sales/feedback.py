@@ -17,6 +17,11 @@ def collect_reviews(reader, account, item, deadline):
         page = reader.fetch_reviews(account, item, offset, deadline=deadline)
         if total is not None and total != page["total"]:
             raise ValueError("review count changed")
+        if offset == 0:
+            rating = page.get("rating")
+            pageable = page.get("pageable", page["total"])
+        elif rating != page.get("rating") or pageable != page.get("pageable",page["total"]):
+            raise ValueError("review summary changed")
         total = page["total"]
         incomplete |= page["incomplete"]
         for row in page["reviews"]:
@@ -24,7 +29,8 @@ def collect_reviews(reader, account, item, deadline):
                 raise ValueError("review page overlap")
             rows[row["id"]] = dict(row, catalog=page["catalog"])
         if page["next_offset"] is None:
-            return dict(reviews=list(rows.values()), incomplete=incomplete or len(rows)!=total)
+            return dict(reviews=list(rows.values()), incomplete=incomplete or len(rows)!=total,
+                        rating=rating, pageable=pageable, total=total)
         offset = page["next_offset"]
     raise ValueError("review page limit")
 
@@ -106,3 +112,33 @@ def sync_feedback(ctx, workbench, keys, paris_keys):
             store.save(ctx,gate,key,item,started,data)
             report["saved"]+=1
     return report
+
+def rating_summary(snapshots, reviews):
+    """Count one consistent distribution per ML catalog/family. Never sum overlapping sets."""
+    groups, owners = {}, {}
+    for snap in snapshots:
+        if not snap or not snap.get("observed") or snap.get("failed"):
+            return None
+        data = snap["data"]
+        rating = data.get("rating")
+        if not rating:
+            if data["reviews"] or data["incomplete"]:
+                return None
+            continue
+        scope = rating["scope"]
+        if groups.setdefault(scope, rating) != rating:
+            return None
+        for row in data["reviews"]:
+            if owners.setdefault(row["id"], scope) != scope:
+                return None
+    if not groups:
+        return None
+    levels = [sum(g["levels"][i] for g in groups.values()) for i in range(5)]
+    if sum(levels) < len(reviews):
+        return None
+    for i, n in enumerate(levels, 1):
+        if sum(row["stars"] == i for row in reviews) > n:
+            return None
+    stars = (next(iter(groups.values()))["average"] if len(groups) == 1
+             else round(sum(i*n for i,n in enumerate(levels,1))/sum(levels),2))
+    return dict(count=sum(levels), stars=stars, levels=levels)

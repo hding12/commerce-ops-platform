@@ -109,8 +109,15 @@ class SalesWorkbenchService:
     def performance_returns(self, context, key, order_ids):
         self._sales._require_account(context, key, "read")
         state = self._sales._store.get_aftersales_sync_state(key) or {}
-        cases, complete = self._repo.performance_returns(key, order_ids)
-        return cases, complete and state.get("status") == "complete"
+        cases = self._repo.performance_returns(key, order_ids)
+        # A page currently refreshing does not invalidate a recent completed pass.
+        try:
+            last = datetime.fromisoformat(state["last_success_at"].replace("Z", "+00:00"))
+            covered = (state.get("status") in {"complete", "running"}
+                       and timedelta(0) <= self._clock() - last <= timedelta(hours=2))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            covered = False
+        return cases, covered
 
     def feedback_snapshots(self, context, key, resources):
         if context.source.value not in ("web","cli") or context.actor.startswith("machine:"):
