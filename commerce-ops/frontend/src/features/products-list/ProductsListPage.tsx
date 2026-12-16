@@ -289,15 +289,16 @@ export function ProductsListPage() {
   const [retry,setRetry] = useState(0);
   const metricsUrl = "/api/v1/sales/workbench/catalog-metrics?days="+days+(store?"&store="+encodeURIComponent(store):"");
   const metrics = result?.url===metricsUrl ? result.data : undefined;
-  const visible = route.view!=="archived" && products.length>0 && document.querySelector('meta[name="app-sales-enabled"]')?.getAttribute("content")==="1" && document.querySelector('meta[name="app-role"]')?.getAttribute("content")?.toLowerCase()!=="viewer";
+  const metricsEnabled = route.view!=="archived" && document.querySelector('meta[name="app-sales-enabled"]')?.getAttribute("content")==="1" && document.querySelector('meta[name="app-role"]')?.getAttribute("content")?.toLowerCase()!=="viewer";
+  const visible = metricsEnabled && products.length > 0;
   useEffect(()=>{
-    if (!visible) return;
+    if (!metricsEnabled) return;
     const controller = new AbortController();
     apiRequest(metricsUrl,{schema:metricSchema, signal:controller.signal}).then(v=>{
       if(!controller.signal.aborted) setResult({url:metricsUrl,data:v.data});
     },e=>{if(!controller.signal.aborted)setResult({url:metricsUrl,denied:e instanceof ApiError && e.status===403});});
     return ()=>controller.abort();
-  },[visible,metricsUrl,retry]);
+  },[metricsEnabled,metricsUrl,retry]);
   const parisOnly = metrics?.stores.find(s=>s.key===store)?.channel==="paris";
 
   const shown = useMemo(() => {

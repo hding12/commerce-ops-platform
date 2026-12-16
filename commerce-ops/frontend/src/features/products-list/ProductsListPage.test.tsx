@@ -595,3 +595,24 @@ describe("ProductsListPage", () => {
     expect(screen.getByRole("heading", { name: "商品库" })).toBeInTheDocument();
   });
 });
+
+it.each(["admin", "viewer"])("starts authorized metrics without waiting for catalog (%s)", (role) => {
+  const sales = document.createElement("meta");
+  sales.name = "app-sales-enabled";
+  sales.content = "1";
+  const identity = document.createElement("meta");
+  identity.name = "app-role";
+  identity.content = role;
+  document.head.append(sales, identity);
+  const fetcher = vi.fn<(url: string) => Promise<Response>>(() => new Promise<Response>(() => {}));
+  vi.stubGlobal("fetch", fetcher);
+  try {
+    renderPage();
+    const urls = fetcher.mock.calls.map(([url]) => String(url));
+    expect(urls.some(url => url.endsWith("/products/catalog"))).toBe(true);
+    expect(urls.filter(url => url.includes("catalog-metrics"))).toHaveLength(role === "viewer" ? 0 : 1);
+  } finally {
+    sales.remove();
+    identity.remove();
+  }
+});

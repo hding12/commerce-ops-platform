@@ -9,7 +9,7 @@ import { WorkspaceHome } from "./WorkspaceHome";
 const ChannelPlanResultPage = lazy(() => import("../features/channel-plans/ChannelPlanResultPage").then((module) => ({ default: module.ChannelPlanResultPage })));
 const ProductProfilePage = lazy(() => import("../features/product-profile/ProductProfilePage").then((module) => ({ default: module.ProductProfilePage })));
 const ProductSizeMeasurementsSection = lazy(() => import("../features/product-size-measurements/ProductSizeMeasurementsSection").then((module) => ({ default: module.ProductSizeMeasurementsSection })));
-const ProductsListPage = lazy(() => import("../features/products-list/ProductsListPage").then((module) => ({ default: module.ProductsListPage })));
+import { ProductsListPage } from "../features/products-list/ProductsListPage";
 const PublishDraftPage = lazy(() => import("../features/publish-draft/PublishDraftPage").then((module) => ({ default: module.PublishDraftPage })));
 
 const FinancePage = lazy(() => import("../features/finance/FinancePage").then((module) => ({ default: module.FinancePage })));
