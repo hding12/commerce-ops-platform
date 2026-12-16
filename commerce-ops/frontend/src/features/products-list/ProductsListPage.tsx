@@ -8,6 +8,7 @@ import {
   validateCategoryResult, validateClassificationResult, validateTaxonomy,
   type Category, type Product, type ProductListings, type PublicationSummary, type Taxonomy,
 } from "./productsListDomain";
+import { ratingText } from "../product-performance/reviewRating";
 import "./productsList.css";
 
 const CATALOG_API = "/api/v1/products/catalog";
@@ -235,7 +236,8 @@ function CardMetrics({m,path,store,days,loading}:{days:number;m?:Metrics["produc
       {m&&<svg width="42%" height="22" viewBox="0 0 100 26" preserveAspectRatio="none" role="img" aria-label="每日销量"><title>{m.daily.join(" · ")}</title>
       <polyline fill="none" stroke="#007764" strokeWidth="1.5" vectorEffect="non-scaling-stroke" points={m.daily.map((v,i)=>[i*100/Math.max(1,m.daily.length-1),24-v*22/max].join(",")).join(" ")}/></svg>}</Link>
     {!store&&<ChannelShare m={m} missing={missing}/>}
-    <Link to={path+"/reviews"} title={m?.partial?"评分汇总不完整，仅显示可查看的明细数量":"ML 历史评价"}><span>ML 评价</span><strong>{m?.partial && m.count ? m.count+" 条明细" : m?.stars==null?missing:"★ "+m.stars.toFixed(2)+" ("+m.count+")"}{m?.partial?"*":""}</strong></Link>
+    <Link to={path+"/reviews"} title={m?.partial?"评分总数尚未核实，查看评价详情":"ML 历史评分"}>
+      <span>ML 评价</span><strong>{m?ratingText(m.stars,m.count,m.partial):missing}</strong></Link>
     <Link to={afterPath} title={afterNote}><span>{label}售后订单</span>
       <strong>{m?.after==null?missing:m.after+" 单"}{mark}</strong></Link>
     <Link to={afterPath} title={afterNote}><span>{label}售后率</span>

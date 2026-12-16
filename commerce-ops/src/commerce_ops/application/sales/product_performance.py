@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from commerce_ops.application.contracts import Capability, Source
 from commerce_ops.application.contracts.errors import InvalidArgumentError, PermissionDeniedError, InvalidStateError
 
-from .feedback import rating_summary
+from .feedback import review_rollup
 
 ZONE = ZoneInfo("America/Santiago")
 
@@ -420,23 +420,8 @@ def product_reviews(ctx, product, *, sales, channels, media, external):
     for listing in listings:
         if listing["platform"]=="ml" and listing["account"] in accounts:
             groups[listing["account"]].add(listing["item"])
-    reviews, dates, sources = {}, [], []
-    missing = partial = total = 0
-    for key,items in groups.items():
-        total += len(items)
-        snapshots = sales.feedback_snapshots(ctx,key,items)
-        for item in sorted(items):
-            snap = snapshots.get(item)
-            sources.append(snap)
-            if not snap or not snap["observed"]:
-                missing += 1
-                continue
-            dates.append(snap["observed"])
-            data = snap["data"]
-            partial += int(snap["failed"] or data["incomplete"])
-            for row in data["reviews"]:
-                if row["id"] not in reviews or reviews[row["id"]][0] < snap["observed"]:
-                    reviews[row["id"]] = (snap["observed"],row)
-    details = [r for _, r in reviews.values()]
-    return dict(total=total, missing=missing, partial=partial, oldest=min(dates,default=None),
-                reviews=details, rating=rating_summary(sources, details))
+    sources = []
+    for key, items in groups.items():
+        snapshots = sales.feedback_snapshots(ctx, key, items)
+        sources.extend(snapshots.get(item) for item in sorted(items))
+    return review_rollup(sources)

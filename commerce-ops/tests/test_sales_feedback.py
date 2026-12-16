@@ -162,6 +162,18 @@ def test_feedback_upgrade_retry_lanes_and_pause(tmp_path, monkeypatch):
     assert [i for i in batch if i in ("MLC6","MLC7","MLC8")] == ["MLC6","MLC8","MLC7"]
     store.save(None,gate,key,"MLC6",stamp.replace("11:00","12:00"),dict(incomplete=True,pageable=1,reviews=[]))
     assert "MLC6" not in store.queue(key,stamp,12)[0]
+    # Both complete and incomplete old detail sets need an official distribution.
+    stamp = "2026-01-01T01:13:00+00:00"
+    for i, hint in ((9,"c"),(10,"c"),(11,"d")):
+        store.save(None,gate,key,f"MLC{i}",stamp,dict(incomplete=False,reviews=[dict(id=hint)]))
+    store.save(None,gate,key,"MLC12",stamp,dict(incomplete=False,reviews=[]))
+    store.save(None,gate,key,"MLC13",stamp,dict(incomplete=False,pageable=1,
+               reviews=[dict(id="a")],rating=dict(scope="family:one")))
+    batch, _ = store.queue(key,stamp,12)
+    assert "MLC12" not in batch and "MLC13" not in batch
+    first, second = sorted(batch.index(i) for i in ("MLC9","MLC10"))
+    assert max(first, batch.index("MLC11")) < second
+    assert batch.index("MLC11") < batch.index("MLC7")
 
 
 def test_feedback_pause():

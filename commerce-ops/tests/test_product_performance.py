@@ -212,3 +212,44 @@ def test_shared_rating_summary_uses_official_counts():
     assert rating_summary([old,snapshot("item:1",[0,0,0,0,1],5)],reviews) is None
     for other in ([], [dict(id="y",stars=5)], [dict(id="x",stars=4)]):
         assert rating_summary([item,dict(old,data=dict(reviews=other,incomplete=True))],reviews) is None
+
+
+def test_two_pools_reuse_exact_old_sets_regardless_of_detail_completeness():
+    from commerce_ops.application.sales.feedback import rating_summary
+    a = [dict(id=f"a{i}", stars=5) for i in range(3)]
+    b = [dict(id="b1",stars=2), dict(id="b2",stars=5)]
+    def snap(rows, incomplete, scope=None, levels=None):
+        d = dict(reviews=rows,incomplete=incomplete)
+        if scope:
+            d.update(pageable=len(rows), rating=dict(scope=scope, levels=levels, total=sum(levels),
+                     average=sum(i*v for i,v in enumerate(levels,1))/sum(levels)))
+        return dict(observed="now",failed=False,data=d)
+    fresh = [snap(a,True,"family:a",[0,0,0,1,3]),snap(b,False,"catalog:b",[0,1,0,0,1])]
+    old = [snap(a,True)]*4 + [snap(b[::-1],False)]*7
+    assert rating_summary(old+fresh,a+b) == dict(stars=4.33,count=6,levels=[0,1,0,1,4])
+    assert rating_summary(fresh+old,a+b) == rating_summary(old+fresh,a+b)
+    assert rating_summary(old+fresh[:1],a+b) is None
+    assert rating_summary(fresh+[snap(b[:1],False)],a+b) is None
+    assert rating_summary(fresh+[dict(old[0],failed=True)],a+b) is None
+    assert rating_summary(fresh+[snap([],True)],a+b) is None
+
+
+def test_rating_rollup_uses_detail_mean_only_without_gaps_or_conflicts():
+    from commerce_ops.application.sales.feedback import review_rollup
+    review=dict(id="r",stars=4)
+    old=dict(observed="a",data=dict(incomplete=False,reviews=[review]))
+    complete=review_rollup([old,old])
+    assert complete["rating"] == dict(count=1,stars=4,levels=[0,0,0,1,0])
+    assert complete["rating_basis"] == "details" and not complete["rating_pending"]
+    assert not review_rollup([])["rating_pending"]
+    assert review_rollup([old,None])["rating_pending"]
+    def snapshot(scope, levels):
+        return dict(observed="b", data=dict(incomplete=False,reviews=[review],pageable=1,
+                    rating=dict(scope=scope, levels=levels, total=sum(levels), average=4)))
+    fresh=snapshot("family:a",[0,0,0,1,0])
+    assert review_rollup([old,fresh])["rating_basis"] == "official"
+    for bad in [dict(old,failed=True), snapshot("family:b",[0,0,0,1,0]),
+                snapshot("family:a",[0,0,0,2,0]),dict(old,data=dict(incomplete=True,reviews=[]))]:
+        result=review_rollup([fresh,bad])
+        assert result["rating_pending"] and result["rating"] is None
+        assert result["reviews"]==[review]

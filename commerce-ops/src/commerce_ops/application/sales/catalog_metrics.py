@@ -4,7 +4,7 @@ from threading import Lock
 from time import monotonic
 from datetime import datetime, timedelta
 
-from .feedback import rating_summary
+from .feedback import review_rollup
 from .product_performance import ZONE, _sales, _order_warning, attach_aftersales
 from commerce_ops.application.contracts import Source
 from commerce_ops.application.contracts.errors import PermissionDeniedError, InvalidArgumentError
@@ -56,9 +56,7 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
     listings = sales.catalog_members(ctx, selected)
     groups = defaultdict(list)
     products = defaultdict(set)
-    reviews = defaultdict(dict)
     sources = defaultdict(list)
-    incomplete = set()
     for listing in listings:
         key = listing["account"]
         listing["platform"] = "paris" if selected[key]["channel"] == "paris" else "ml"
@@ -72,16 +70,7 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
             continue
         snapshots = sales.feedback_snapshots(ctx,key,{l["item"] for l in links})
         for product, item in {(l["product"],l["item"]) for l in links}:
-            snap = snapshots.get(item)
-            sources[product].append(snap)
-            if not snap or not snap["observed"] or snap["failed"] or snap["data"]["incomplete"]:
-                incomplete.add(product)
-                if not snap or not snap["observed"]:
-                    continue
-            for review in snap["data"]["reviews"]:
-                prior = reviews[product].get(review["id"])
-                if not prior or prior[0] < snap["observed"]:
-                    reviews[product][review["id"]] = (snap["observed"], review)
+            sources[product].append(snapshots.get(item))
     warnings = set()
     orders = sales.performance_orders(ctx,list(selected.values()),listings,start-timedelta(days=1),end+timedelta(days=1)) if groups else []
     rows = list(_sales(orders,listings,start,end,warnings,[]))
@@ -92,11 +81,8 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
     result = {}
     for product in products:
         lines = by_product[product]
-        details = [v[1] for v in reviews[product].values()]
-        summary = rating_summary(sources[product], details)
-        ratings = [r["stars"] for r in details]
-        detail_average = (round(sum(ratings)/len(ratings), 2)
-                          if ratings and product not in incomplete else None)
+        rollup = review_rollup(sources[product])
+        summary = rollup["rating"]
         # Only actual order lines can be affected by a missing account feed.
         eligible = [r for r in lines if r.get("after_order")]
         unavailable = {r["account"] for r in eligible if r["after_partial"]}
@@ -116,9 +102,9 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
             after_base=order_count, after_ml_only=bool(covered and len(covered) < len(eligible)),
             after=len(after) if after or not unavailable else None,
             returned=returned if returned or not (uncertain or unavailable) else None,
-            stars=summary["stars"] if summary else detail_average,
-            count=summary["count"] if summary else len(ratings),
-            partial=product in incomplete and summary is None)
+            stars=summary["stars"] if summary else None,
+            count=summary["count"] if summary else len(rollup["reviews"]),
+            partial=rollup["rating_pending"])
         card = result[product]
         if len(selected) > 1:
             card["by_store"] = [dict(name=selected[k]["display_name"],

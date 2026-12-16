@@ -27,8 +27,11 @@ class FeedbackStore:
                     SELECT external_listing_id FROM channel_listings WHERE channel_account_key=?
                     UNION SELECT external_listing_id FROM external_listing_associations WHERE channel_account_key=?)
                 SELECT item, failed,
-                    CASE WHEN failed=0 AND json_extract(snapshot,'$.incomplete')=1
-                         AND json_type(snapshot,'$.pageable') IS NULL THEN 1 ELSE 0 END AS legacy,
+                    CASE WHEN failed=0 AND json_type(snapshot,'$.pageable') IS NULL
+                         AND json_extract(snapshot,'$.rating.scope') IS NULL
+                         AND (json_extract(snapshot,'$.incomplete')=1 OR json_array_length(snapshot,'$.reviews')>0)
+                         THEN 1 ELSE 0 END AS legacy,
+                    CASE WHEN failed=0 THEN json_extract(snapshot,'$.rating.scope') END,
                     json_extract(snapshot,'$.reviews[0].id'),
                     attempted_at IS NULL OR
                     julianday(?) >= julianday(attempted_at) + CASE
@@ -36,12 +39,16 @@ class FeedbackStore:
                       WHEN last_error_code IN ('http_401','http_403','http_429') THEN 60
                       ELSE 5 * (1 << min(4,max(0,failure_count-1))) END / 1440.0
                 FROM links LEFT JOIN sales_feedback f ON f.account_key=? AND f.resource=item
-                WHERE item GLOB 'MLC[0-9]*' ORDER BY attempted_at,item""", (key,key,now,key))
+                WHERE item GLOB 'MLC[0-9]*' ORDER BY attempted_at,item""", (key,key,now,key)).fetchall()
             normal, retries, waiting = [], [], 0
             # Give each distinct review pool a turn before revisiting its siblings.
             # The first ID is only a scheduling hint, never proof of membership.
-            first, siblings, pools = [], [], set()
-            for item, failed, legacy, hint, ready in rows:
+            # Preserve this priority across batches: a pool sampled last round
+            # should not use the next round's first slot again.
+            pools = {hint for _, _, _, scope, hint, _ in rows
+                     if hint and scope and scope.startswith(("catalog:", "family:"))}
+            first, siblings = [], []
+            for item, failed, legacy, _, hint, ready in rows:
                 if legacy:
                     (siblings if hint and hint in pools else first).append(item)
                     pools.add(hint)

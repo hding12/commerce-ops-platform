@@ -196,3 +196,36 @@ def test_paris_relisted_sku_needs_exact_parent_and_arrival_to_count_return():
     item["arrival"] = True
     attach_aftersales(None, sales, [account], rows, now, set(), day)
     assert rows[0]["after"] and rows[0]["returned"] == 1
+
+
+def test_legacy_and_current_family_siblings_card_and_detail_agree(monkeypatch):
+    from commerce_ops.application.sales import product_performance as perf
+    ctx = SimpleNamespace(source=Source.WEB,actor="operator")
+    accounts = [dict(channel_account_key="demo", display_name="Demo",channel="mercado_libre")]
+    listings = [dict(product="p", account="demo",platform="ml",item=i, sku=i, seller=i)
+                for i in ("a1","a2","b1","b2")]
+    def source(review, incomplete, rating=None):
+        data=dict(reviews=[review],incomplete=incomplete)
+        if rating:
+            data.update(rating=rating, pageable=1)
+        return dict(observed="2026-01-01",failed=False,data=data)
+    one, two = dict(id="one",stars=2), dict(id="two",stars=5)
+    observations = dict(
+        a1=source(one,False),a2=source(one,False,dict(scope="family:a",average=2,levels=[0,1,0,0,0],total=1)),
+        b1=source(two,True),b2=source(two,True,dict(scope="family:b",average=5,levels=[0,0,0,0,3],total=3)))
+    sales=SimpleNamespace(
+        accounts=lambda ctx:[dict(accounts[0],coverage=dict(status="complete",coverage_start="2020-01-01"))],
+        catalog_members=lambda *a:listings,performance_orders=lambda *a:[],
+        feedback_snapshots=lambda ctx,k,items:{i:observations[i] for i in items})
+    monkeypatch.setattr(perf,"_catalog",lambda *a:listings)
+    def read():
+        return (catalog_metrics(ctx,sales,7)["products"]["p"],
+                perf.product_reviews(ctx,"p",sales=sales,channels=None,media=None,external=None))
+    card, detail=read()
+    assert card["stars"]==detail["rating"]["stars"]==4.25
+    assert card["count"]==detail["rating"]["count"]==4 and len(detail["reviews"])==2
+    assert not card["partial"] and not detail["rating_pending"]
+    observations["b2"]["failed"]=True
+    card, detail=read()
+    assert card["partial"] and detail["rating_pending"]
+    assert card["stars"] is detail["rating"] is None and len(detail["reviews"])==2

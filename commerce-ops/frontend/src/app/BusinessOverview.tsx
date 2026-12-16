@@ -7,7 +7,7 @@ import {schema,shift,days,summarize,fmt,partition,styleKey,colorName,type Data} 
 import {returnStats} from "../features/product-performance/returnStats";
 import "./businessOverview.css";
 
-type Reviews={reviews:{stars:number}[];partial:number;missing:number};
+import {pendingRating,ratingText,type ReviewSummary} from "../features/product-performance/reviewRating";
 const future=<span className="bo-star" title="待接入" aria-label="待接入">*</span>;
 export default function BusinessOverview({base,view}:{base:string;view?:View}){
  const insights=view==="profit"||view==="pricing";
@@ -21,7 +21,7 @@ export default function BusinessOverview({base,view}:{base:string;view?:View}){
  const key=JSON.stringify([base,period,insights,attempt]);
  const data=result?.key===key?result.data:undefined;
  const overview=!view;
- const [ratings,setRatings]=useState<Reviews|null>();
+ const [ratings,setRatings]=useState<ReviewSummary|null>();
  const end=new Intl.DateTimeFormat("sv-SE",{timeZone:"America/Santiago"}).format();
  const last=shift(end,-1),first=shift(end,-period);
  useEffect(()=>{
@@ -33,7 +33,7 @@ export default function BusinessOverview({base,view}:{base:string;view?:View}){
  useEffect(()=>{
    const c=new AbortController(),signal=c.signal;
    if(!overview)return;
-   apiRequest<{data:Reviews}>("/api/v1"+base+"/reviews",{signal})
+   apiRequest<{data:ReviewSummary}>("/api/v1"+base+"/reviews",{signal})
     .then(r=>{if(!signal.aborted)setRatings(r.data)},()=>{if(!signal.aborted)setRatings(null)});
    return ()=>c.abort();
  },[base,attempt,overview]);
@@ -46,7 +46,7 @@ export default function BusinessOverview({base,view}:{base:string;view?:View}){
  const peak=Math.max(1,...units);
  const shops=data?[...partition(data.listings,l=>l.account)].map(([name,scope])=>({name,...summarize(data,scope,dates)})).sort((a,b)=>b.units-a.units):[];
  const styles=data?[...partition(data.rows,styleKey)].map(([key,rows])=>({key,name:colorName(rows[0]!),units:rows.reduce((n,r)=>n+r.units,0)})).filter(r=>r.units).sort((a,b)=>b.units-a.units):[];
- const score=ratings?.reviews.length?(ratings.reviews.reduce((n,r)=>n+r.stars,0)/ratings.reviews.length).toFixed(2)+" ★ · "+ratings.reviews.length+" 条":ratings===undefined?"…":"—";
+ const score=ratings?ratingText(ratings.rating?.stars,ratings.rating?.count??0,pendingRating(ratings)):empty;
  const share=(n:number)=>stats?.units?(100*n/stats.units).toFixed(1)+"%":"—";
  return <main id="main" tabIndex={-1} className="bo">
  <header><h1>{view?titles[view]:"商品概况"}</h1><div>{[7,30,90].map(n=><button key={n} aria-pressed={period===n} onClick={()=>{if(n!==period){if(view==="returns"){const next=new URLSearchParams(params);next.set("days",String(n));setParams(next)}else setPeriod(n)}}}>近{n}天</button>)}</div></header>
@@ -58,7 +58,7 @@ export default function BusinessOverview({base,view}:{base:string;view?:View}){
  <section className="bo-kpi">{[
  ["销量",stats?fmt("units",stats.units)+" 件":empty,"performance"],
  ["销售额",stats?fmt("revenue",stats.revenue):empty,"performance"],
- ["ML 历史评价",score+(ratings?.missing||ratings?.partial?" · 部分":""),"reviews"],
+ ["ML 历史评价",score,"reviews"],
  [returns?.mlOnly?"ML 售后率":"售后率",returns?returns.afterRate:empty,afterPath]
  ].map(([label,value,path])=><Link key={label} to={base+(path?.startsWith("?")?"":"/")+path}>{label}<strong>{value}</strong></Link>)}</section>
  <div className="bo-pair"><section><h2>每日销量 <Link to={base+"/performance"}>查看表现 →</Link></h2>

@@ -117,6 +117,7 @@ def rating_summary(snapshots, reviews):
     """Count one consistent distribution per ML catalog/family. Never sum overlapping sets."""
     groups, owners = {}, {}
     shared, legacy = set(), set()
+    group_rows = {}
     for snap in snapshots:
         if not snap or not snap.get("observed") or snap.get("failed"):
             return None
@@ -124,7 +125,9 @@ def rating_summary(snapshots, reviews):
         rating = data.get("rating")
         fingerprint = frozenset((row["id"], row["stars"]) for row in data["reviews"])
         if not rating:
-            if fingerprint and "pageable" not in data and data["incomplete"]:
+            # Legacy completeness describes the detail list, not the presence
+            # of an official distribution. Match the entire set, never a prefix.
+            if fingerprint and "pageable" not in data:
                 legacy.add(fingerprint)
                 continue
             if data["reviews"] or data["incomplete"]:
@@ -135,11 +138,22 @@ def rating_summary(snapshots, reviews):
             shared.add(fingerprint)
         if groups.setdefault(scope, rating) != rating:
             return None
+        observed = group_rows.setdefault(scope, {})
         for row in data["reviews"]:
             if owners.setdefault(row["id"], scope) != scope:
                 return None
+            if observed.setdefault(row["id"], row["stars"]) != row["stars"]:
+                return None
     if not groups or not legacy.issubset(shared):
         return None
+    # A conflicting distribution on one family must not be masked by
+    # extra ratings with the same star value on a different family.
+    for scope, rows in group_rows.items():
+        counts = [0] * 5
+        for star in rows.values():
+            counts[star-1] += 1
+        if any(n > bound for n, bound in zip(counts, groups[scope]["levels"])):
+            return None
     levels = [sum(g["levels"][i] for g in groups.values()) for i in range(5)]
     if sum(levels) < len(reviews):
         return None
@@ -149,3 +163,37 @@ def rating_summary(snapshots, reviews):
     stars = (next(iter(groups.values()))["average"] if len(groups) == 1
              else round(sum(i*n for i,n in enumerate(levels,1))/sum(levels),2))
     return dict(count=sum(levels), stars=stars, levels=levels)
+
+
+def review_rollup(snapshots):
+    """Shared card/detail projection. Only use a detail mean for a fully known set."""
+    latest = {}
+    missing = partial = 0
+    dates = []
+    has_distribution = False
+    for snap in snapshots:
+        if not snap or not snap.get("observed"):
+            missing += 1
+            continue
+        observed = snap["observed"]
+        dates.append(observed)
+        data = snap["data"]
+        partial += int(bool(snap.get("failed") or data["incomplete"]))
+        has_distribution |= bool(data.get("rating"))
+        for row in data["reviews"]:
+            if row["id"] not in latest or latest[row["id"]][0] < observed:
+                latest[row["id"]] = (observed, row)
+    details = [row for _, row in latest.values()]
+    rating = rating_summary(snapshots, details)
+    basis = "official" if rating else None
+    if details and not (has_distribution or missing or partial):
+        levels = [0] * 5
+        for row in details:
+            levels[row["stars"]-1] += 1
+        rating = dict(count=len(details), levels=levels,
+                      stars=round(sum(r["stars"] for r in details)/len(details), 2))
+        basis = "details"
+    pending = rating is None and bool(missing or partial or has_distribution)
+    return dict(total=len(snapshots), missing=missing, partial=partial,
+                oldest=min(dates, default=None), reviews=details, rating=rating,
+                rating_basis=basis, rating_pending=pending)
