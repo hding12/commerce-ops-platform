@@ -48,3 +48,7 @@
 .pl-card .pl-publication-channel{margin:0;padding:3px 6px;white-space:nowrap;font-size:12px}
 .products-list-page .pl-header,.products-list-page .pl-tools,.products-list-page .pl-order{margin-bottom:8px}
 .products-list-page .pl-tools{padding:7px}
+.pl-card .pl-figures>.pl-share{display:grid;grid-template-columns:1fr auto;grid-template-rows:16px 4px;gap:2px;height:26px;align-content:start;font-variant-numeric:tabular-nums;cursor:help}
+.pl-share-track{grid-column:1/-1;display:flex;height:4px;background:#e4eae8;border-radius:4px;overflow:hidden}
+.pl-share-track>span:first-child{background:#e9b942}
+.pl-share-track>span:last-child{background:#428bc9}

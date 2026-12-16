@@ -152,6 +152,7 @@ const metricSchema = z.object({ data: z.object({
     stars:z.number().nullable(), count:z.number(), partial:z.boolean(),
     after_missing:z.array(z.string()).optional(), return_missing:z.array(z.string()).optional(),
     refunded_return:z.boolean().optional(),
+    by_store:z.array(z.object({name:z.string(),platform:z.string(),units:z.number()})).optional(),
   })),
 }) });
 type Metrics = z.infer<typeof metricSchema>["data"];
@@ -203,6 +204,23 @@ function CatalogImage({src, ...props}: ImgHTMLAttributes<HTMLImageElement>) {
   return <img {...props} ref={ref} src={defer ? undefined : src} />;
 }
 
+function ChannelShare({m,missing}:{m?:Metrics["products"][string];missing:string}) {
+  const total=m?.units??0;
+  const ml=m?.ml??0;
+  const share=total?100*ml/total:0;
+  const percent=(n:number)=>total?(100*n/total).toFixed(1)+"%":"—";
+  const summary=!m?"暂无销量数据":!total?"所选期间无销量":
+    "ML "+ml+" 件 · "+percent(ml)+"，Paris "+(total-ml)+" 件 · "+percent(total-ml);
+  const tip=[summary,...(m?.by_store??[]).map(s=>
+    s.platform+" · "+s.name+"   "+s.units+" 件 · "+percent(s.units))].join("\n");
+  return <div className="pl-share" role="img" aria-label={tip.replaceAll("\n","，")} title={tip}>
+    <span>ML {m?ml:missing}</span><span>Paris {m?total-ml:missing}</span>
+    <span className="pl-share-track">{total>0&&<>
+      <span style={{width:share+"%"}}/><span style={{width:(100-share)+"%"}}/>
+    </>}</span>
+  </div>;
+}
+
 function CardMetrics({m,path,store,days,loading}:{days:number;m?:Metrics["products"][string];path:string;store:string;loading:boolean}) {
   const max=Math.max(1,...(m?.daily??[]));
   const missing=loading?"…":"—";
@@ -217,7 +235,7 @@ function CardMetrics({m,path,store,days,loading}:{days:number;m?:Metrics["produc
     <Link to={path+"/performance"}><span>销量 <b>{m?m.units.toLocaleString():missing}</b></span>
       {m&&<svg width="42%" height="22" viewBox="0 0 100 26" preserveAspectRatio="none" role="img" aria-label="每日销量"><title>{m.daily.join(" · ")}</title>
       <polyline fill="none" stroke="#007764" strokeWidth="1.5" vectorEffect="non-scaling-stroke" points={m.daily.map((v,i)=>[i*100/Math.max(1,m.daily.length-1),24-v*22/max].join(",")).join(" ")}/></svg>}</Link>
-    {!store&&<div><span>ML {m?.ml??missing}</span><span>Paris {m?m.units-m.ml:missing}</span></div>}
+    {!store&&<ChannelShare m={m} missing={missing}/>}
     <Link to={path+"/reviews"} title={m?.partial?"评分汇总不完整，仅显示可查看的明细数量":"ML 历史评价"}><span>ML 评价</span><strong>{m?.partial && m.count ? m.count+" 条明细" : m?.stars==null?missing:"★ "+m.stars.toFixed(2)+" ("+m.count+")"}{m?.partial?"*":""}</strong></Link>
     <Link to={afterPath} title={afterNote}><span>售后订单</span>
       <strong>{m?.after==null?missing:m.after+" 单"}{afterGap?"*":""}</strong></Link>

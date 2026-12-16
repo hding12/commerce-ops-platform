@@ -143,4 +143,5 @@ def test_no_paris_order_does_not_hide_ml_and_partial_case_only_affects_its_produ
                                        item_rows=[dict(item_id="id",seller_sku="one",quantity=1)])]))
     cards=catalog_metrics(ctx,sales,7)["products"]
     assert cards["one"]["after"]==1 and cards["one"]["after_missing"]==["p"]
+    assert [(v["name"],v["units"]) for v in cards["one"]["by_store"]] == [("a",2),("p",1)]
     assert cards["two"]["returned"]==0

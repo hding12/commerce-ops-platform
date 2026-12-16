@@ -122,7 +122,9 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
         returned = sum(r.get("returned") or 0 for r in lines)
         after = {(r["account"],r["_oid"]) for r in lines if r["_oid"] in affected[r["account"]] or r.get("returned")}
         daily = [0]*days
+        by_store = defaultdict(int)
         for row in lines:
+            by_store[row["account"]] += row["units"]
             daily[(datetime.fromisoformat(row["day"]).date()-start).days] += row["units"]
         result[product] = dict(daily=daily,units=sum(r["units"] for r in lines),
             ml=sum(r["units"] for r in lines if r["platform"]=="ml"),
@@ -132,6 +134,10 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
             count=summary["count"] if summary else len(ratings),
             partial=product in incomplete and summary is None)
         card = result[product]
+        if len(selected) > 1:
+            card["by_store"] = [dict(name=selected[k]["display_name"],
+                platform="Paris" if selected[k]["channel"]=="paris" else "ML", units=by_store[k])
+                for k in sorted(products[product], key=lambda k:(selected[k]["channel"],-by_store[k],k))]
         if unavailable:
             card["after_missing"] = sorted(unavailable)
         if uncertain or unavailable:
