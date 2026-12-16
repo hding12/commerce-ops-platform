@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Link, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { ProductsListPage } from "./ProductsListPage";
@@ -403,6 +403,42 @@ describe("ProductsListPage", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("分类服务暂不可用");
     expect(screen.queryByRole("checkbox", { name: "选择商品" })).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Alfombra" })).toBeInTheDocument();
+  });
+
+  it("prioritises the first row and reuses prefetched images without exposing hidden cards", async () => {
+    setActor("editor-1");
+    const rows = Array.from({ length: 36 }, (_, index) => ({ ...product, thumbnail_sha256: "image", product_key: `p${String(index).padStart(2, "0")}`, name: `Product ${index}` }));
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/products/catalog")) return Promise.resolve(json({ items: rows }));
+      if (url.endsWith("/catalog/classifications")) return Promise.resolve(json({ ...tax().data, items: rows.map((row) => ({ ...tax().data.items[0], product_key: row.product_key })) }));
+      if (url.endsWith("/catalog-publications")) return Promise.resolve(json({ products: {} }));
+      throw new Error(`Unexpected API ${url}`);
+    }));
+    renderPage();
+    expect(await screen.findByRole("heading", { name: "Product 0" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Product 25" })).not.toBeInTheDocument();
+    const first = screen.getAllByRole("img");
+    expect(first).toHaveLength(24);
+    expect(first.slice(0, 5).every(img => img.getAttribute("fetchpriority") === "high")).toBe(true);
+    expect(first[23]).toHaveAttribute("loading", "eager");
+    first.forEach(img => fireEvent.load(img));
+    const next = await waitFor(() => {
+      const image = document.querySelector('img[alt="Product 24"]');
+      expect(image).toBeInTheDocument();
+      return image;
+    });
+    expect(next).not.toBeVisible();
+    expect(document.querySelector('img[alt="Product 29"]')).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    expect(screen.getByRole("img", { name: "Product 24" })).toBe(next);
+    expect(screen.getAllByRole("img")).toHaveLength(12);
+    expect(first[0]).not.toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "上一页" }));
+    expect(screen.getByRole("img", { name: "Product 0" })).toBe(first[0]);
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    expect(screen.getByRole("heading", { name: "Product 25" })).toBeInTheDocument();
+    expect(routerSearch().get("page")).toBe("2");
   });
 
   it("keeps pagination in the URL and changes the visible slice", async () => {

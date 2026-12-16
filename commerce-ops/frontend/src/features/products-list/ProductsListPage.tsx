@@ -15,6 +15,7 @@ const TAXONOMY_API = "/api/v1/catalog/classifications";
 const CATEGORY_API = "/api/v1/catalog/categories";
 const PENDING_KEY = "commerce-ops.catalog-classification.pending.v1";
 const PAGE_SIZE = 24;
+const FIRST_ROW = 5;
 type Pending = { actor: string; endpoint: string; action: "classify" | "category"; bodyText: string; key: string };
 type RouteState = { query: string; category: string; page: number; view: "active" | "archived" };
 
@@ -237,7 +238,31 @@ export function ProductsListPage() {
   }, [activeProducts, itemByKey, route.category, route.query, taxonomy]);
   const pageCount = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
   const currentPage = Math.min(route.page, pageCount);
-  const pageProducts = shown.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
+  const pageStart = (currentPage - 1) * PAGE_SIZE;
+  const grid = useRef<HTMLDivElement>(null);
+  const pageTurn = useRef(false);
+  const [prefetchFor, setPrefetchFor] = useState("");
+  const [prefetchFailures, setPrefetchFailures] = useState<Set<string>>(() => new Set());
+  const saveData = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData;
+  useEffect(() => {
+    if (saveData || currentPage >= pageCount || loading || error) return;
+    const timer = window.setTimeout(() => setPrefetchFor(location.key), 400);
+    return () => window.clearTimeout(timer);
+  }, [currentPage, pageCount, location.key, loading, error, saveData]);
+  // The gallery sends no-store. Keep the actual keyed image mounted across page turns.
+  const lookahead = !saveData && prefetchFor === location.key ? FIRST_ROW : 0;
+  const pageProducts = shown.slice(pageStart, pageStart + PAGE_SIZE + lookahead);
+  const visibleCount = Math.min(PAGE_SIZE, pageProducts.length);
+  if (!saveData && pageStart > 0) {
+    // Retain the previous first row when paging forward, including its decoded images.
+    pageProducts.push(...shown.slice(pageStart - PAGE_SIZE, pageStart - PAGE_SIZE + FIRST_ROW));
+  }
+  useLayoutEffect(() => {
+    if (pageTurn.current) {
+      pageTurn.current = false;
+      grid.current?.scrollIntoView?.({ block: "start", behavior: "instant" });
+    }
+  }, [currentPage]);
   const writeLocked = !actorKey || Boolean(pending) || pendingInvalid || busy;
   const counts = useMemo(() => {
     const result = new Map<string, number>();
@@ -246,6 +271,7 @@ export function ProductsListPage() {
   }, [activeProducts, itemByKey, taxonomy]);
 
   const setRouteValue = (patch: Partial<RouteState>, replace = false) => {
+    pageTurn.current = patch.page !== undefined && !("query" in patch || "category" in patch || "view" in patch) && patch.page !== currentPage;
     const next = { ...route, ...patch };
     navigate({ pathname: location.pathname, search: routeSearch(location.search, next), hash: location.hash }, { replace });
     setSelected([]);
@@ -257,11 +283,15 @@ export function ProductsListPage() {
     }
     return map;
   }, [taxonomy]);
-  useEffect(() => {
-    const selectedPath = route.category && route.category !== "__unclassified__" ? categoryPathIds(route.category, taxonomy?.categories ?? []) : [];
-    if (!selectedPath.length) return;
-    setExpandedCategories((current) => new Set([...current, ...selectedPath]));
-  }, [route.category, taxonomy]);
+  const selectedPath = useMemo(() => route.category && route.category !== "__unclassified__"
+    ? categoryPathIds(route.category, taxonomy?.categories ?? []) : [], [route.category, taxonomy?.categories]);
+  const [previousPath, setPreviousPath] = useState(selectedPath);
+  if (previousPath !== selectedPath) {
+    setPreviousPath(selectedPath);
+    if (selectedPath.some(id => !expandedCategories.has(id))) {
+      setExpandedCategories(new Set([...expandedCategories, ...selectedPath]));
+    }
+  }
   const flatCategories = useMemo(() => { const out: Category[] = []; const visit = (parent: string | null) => { for (const row of treeChildren.get(parent) ?? []) { out.push(row); visit(row.category_id); } }; visit(null); return out; }, [treeChildren]);
 
   const submitFrozen = async (request: Pending, classificationUpdates?: ReturnType<typeof classificationBody>["updates"]) => {
@@ -428,22 +458,28 @@ export function ProductsListPage() {
         {!loading && !error && products.length === 0 && <section className="pl-empty"><h2>暂无商品</h2><p>请联系有商品入库权限的成员添加商品；如果你预期已有商品，请联系管理员核对当前账号范围。</p></section>}
         {!loading && !error && route.category && !taxonomyLoaded && <p className="pl-loading" role="status">正在读取分类，稍后显示筛选结果…</p>}
         {!loading && !error && products.length > 0 && shown.length === 0 && (!route.category || (taxonomyLoaded && Boolean(taxonomy) && !taxonomyError)) && <section className="pl-empty"><h2>没有匹配商品</h2><p>调整搜索词或分类条件后再试。</p></section>}
-        <div className="pl-grid">{pageProducts.map((product, index) => {
+        <div className="pl-grid" ref={grid}>{pageProducts.map((product, index) => {
+          const preview = index >= visibleCount;
+          if (preview && (!product.thumbnail_sha256 || prefetchFailures.has(product.product_key))) return null;
           const classification = itemByKey.get(product.product_key);
           const publication = publications[product.product_key];
           const imageUrl = product.thumbnail_sha256 ? `/api/v1/products/${encodeURIComponent(product.product_key)}/gallery/${encodeURIComponent(product.thumbnail_sha256)}?rendition=thumbnail${imageFailures[product.product_key] ? `&retry=${imageFailures[product.product_key]}` : ""}` : "";
-          return <article className="pl-card" key={product.product_key}>
-            {taxonomy?.can_write && <label className="pl-select"><input type="checkbox" checked={selected.includes(product.product_key)} disabled={!actorKey || !taxonomy || !classification || busy || Boolean(pending) || pendingInvalid} onChange={(event) => setSelected((old) => event.target.checked ? [...old, product.product_key] : old.filter((key) => key !== product.product_key))} /><span>选择商品</span></label>}
+          return <article className={preview ? undefined : "pl-card"} hidden={preview} key={product.product_key}>
+            {!preview && taxonomy?.can_write && <label className="pl-select"><input type="checkbox" checked={selected.includes(product.product_key)} disabled={!actorKey || !taxonomy || !classification || busy || Boolean(pending) || pendingInvalid} onChange={(event) => setSelected((old) => event.target.checked ? [...old, product.product_key] : old.filter((key) => key !== product.product_key))} /><span>选择商品</span></label>}
             <Link className="pl-cover" onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`} aria-label={`打开商品：${product.name}`}>
-              {imageUrl && imageFailures[product.product_key] !== -1 ? <img src={imageUrl} alt={product.name} width={240} height={240} loading={index === 0 ? "eager" : "lazy"} fetchPriority={index === 0 ? "high" : "auto"} decoding="async" onError={() => setImageFailures((old) => ({ ...old, [product.product_key]: -1 }))} /> : <span className={imageUrl ? "pl-cover-failure" : "pl-cover-empty"} role="img" aria-label={imageUrl ? "图片加载失败" : "无可用缩略图"}>{imageUrl ? <>图片加载失败 <button type="button" onClick={(event) => { event.preventDefault(); event.stopPropagation(); setImageFailures((old) => ({ ...old, [product.product_key]: Date.now() })); }}>手动重试</button></> : "无图"}</span>}
+              {imageUrl && imageFailures[product.product_key] !== -1 ? <img src={imageUrl} alt={product.name} width={240} height={240} loading={saveData && index >= FIRST_ROW ? "lazy" : "eager"} fetchPriority={index < FIRST_ROW ? "high" : preview ? "low" : "auto"} decoding="async"
+                onError={() => {
+                  if (preview) setPrefetchFailures(old => new Set(old).add(product.product_key));
+                  else setImageFailures(old => ({ ...old, [product.product_key]: -1 }));
+                }} /> : <span className={imageUrl ? "pl-cover-failure" : "pl-cover-empty"} role="img" aria-label={imageUrl ? "图片加载失败" : "无可用缩略图"}>{imageUrl ? <>图片加载失败 <button type="button" onClick={(event) => { event.preventDefault(); event.stopPropagation(); setImageFailures((old) => ({ ...old, [product.product_key]: Date.now() })); }}>手动重试</button></> : "无图"}</span>}
             </Link>
-            <div className="pl-card-body">{taxonomyLoaded && <p className="pl-type">{classification ? categoryLabel(classification.category_id, taxonomy?.categories ?? []) : productType(product.product_type_key)}</p>}<h2><Link onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`}>{product.name}</Link></h2><p className="pl-key">{product.product_key}</p>
+            {!preview && <div className="pl-card-body">{taxonomyLoaded && <p className="pl-type">{classification ? categoryLabel(classification.category_id, taxonomy?.categories ?? []) : productType(product.product_type_key)}</p>}<h2><Link onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`}>{product.name}</Link></h2><p className="pl-key">{product.product_key}</p>
               <ul className="pl-stats"><li>款式 <strong>{product.style_count}</strong></li><li>活动 SKU <strong>{product.active_variant_count}</strong></li>{product.variant_count > product.active_variant_count && <li>历史 SKU <strong>{product.variant_count - product.active_variant_count}</strong></li>}</ul>
               <p className="pl-meta"><span className="pl-badge">{statusName[product.status] ?? `未知状态（${product.status}）`}</span><span>首次入库：{formatTime(product.intake_created_at)}</span></p>
               {classification && <p className="pl-source">{classification.classification_source === "manual" ? "人工分类" : classification.classification_source === "suggested" ? "系统建议 · 可人工调整" : "尚未分类"}{classification.needs_refinement ? " · 需要细化" : ""}</p>}
               <section className="pl-publication" aria-label="发布状态"><p>{publication ? publication.state === "published" ? "已发布" : publication.state === "uncertain" ? "发布结果待核实" : publication.pending_count ? `尚未发布 · 待发布 ${publication.pending_count}` : "尚未发布" : publicationError ? "发布信息暂不可用" : publicationLoaded ? "尚未发布" : "正在读取发布信息…"}</p>
                 {publication?.channels.map((channel) => { const names = channel.accounts.map((account) => account.display_name || account.channel_account_key); const label = names.slice(0, 2).join("、") + (names.length > 2 ? ` +${names.length - 2}账号` : ""); return <button key={channel.channel} type="button" className="pl-publication-channel" title={channel.accounts.map((account) => `${account.display_name}（${account.channel_account_key}）`).join("、")} aria-label={`查看${channelName[channel.channel] ?? channel.channel}发布信息`} onClick={(event) => openPublication(product.product_key, channel.channel, event.currentTarget)}>{channelName[channel.channel] ?? channel.channel}{label ? ` · ${label}` : ""}</button>; })}</section>
-            </div>
+            </div>}
           </article>;
         })}</div>
         {shown.length > PAGE_SIZE && <nav className="pl-pagination" aria-label="商品列表分页"><button className="pl-button pl-quiet" disabled={currentPage <= 1} onClick={() => setRouteValue({ page: currentPage - 1 })}>上一页</button><span>第 {currentPage} / {pageCount} 页</span><button className="pl-button pl-quiet" disabled={currentPage >= pageCount} onClick={() => setRouteValue({ page: currentPage + 1 })}>下一页</button></nav>}
