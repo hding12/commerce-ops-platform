@@ -1,5 +1,7 @@
 """Product cards use local, authorized projections only."""
 from collections import defaultdict
+from threading import Lock
+from time import monotonic
 from datetime import datetime, timedelta
 
 from .product_performance import ZONE, _sales, _order_warning, attach_returns, attach_paris_returns
@@ -7,7 +9,29 @@ from commerce_ops.application.contracts import Source
 from commerce_ops.application.contracts.errors import PermissionDeniedError, InvalidArgumentError
 
 
-def catalog_metrics(ctx, sales, days, store=None):
+class CatalogMetricsCache:
+    """One web application, at most eight aggregates. Never cache authorization."""
+    def __init__(self, clock=monotonic):
+        self.clock = clock
+        self.entries = {}
+        self.lock = Lock()
+
+    def get_or_compute(self, key, compute):
+        with self.lock:
+            now = self.clock()
+            self.entries = {k: v for k, v in self.entries.items() if v[0] > now}
+            if key in self.entries:
+                return self.entries[key][1]
+        # Do not hold the lock across database reads or cache failed aggregations.
+        result = compute()
+        with self.lock:
+            if len(self.entries) >= 8:
+                self.entries.pop(next(iter(self.entries)))
+            self.entries[key] = (now + 60, result)
+        return result
+
+
+def catalog_metrics(ctx, sales, days, store=None, *, cache=None):
     if ctx.source != Source.WEB or ctx.actor.startswith("machine:"):
         raise PermissionDeniedError("Interactive access required")
     if days not in (7, 30):
@@ -18,6 +42,16 @@ def catalog_metrics(ctx, sales, days, store=None):
     if store and store not in accounts:
         raise PermissionDeniedError("Sales account access changed")
     selected = {store: accounts[store]} if store else accounts
+    def compute():
+        return _aggregate(ctx, sales, days, now, start, end, accounts, selected)
+    if cache is None:
+        return compute()
+    scope = tuple((k, a["channel"], a["display_name"]) for k, a in accounts.items())
+    key = (ctx.actor, getattr(ctx, "capabilities", None), scope, store, days, end)
+    return cache.get_or_compute(key, compute)
+
+
+def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
     listings = sales.catalog_members(ctx, selected)
     groups = defaultdict(list)
     products = defaultdict(set)

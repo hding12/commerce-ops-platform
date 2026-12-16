@@ -73,3 +73,31 @@ def test_assembled_metrics(tmp_path):
         assert client.get("/api/v1/sales/workbench/catalog-metrics?store=unknown").status_code == 403
     with TestClient(app,headers={X_AUTHENTICATED_USER:"alice"}) as client:
         assert client.get("/api/v1/sales/workbench/catalog-metrics").status_code == 403
+
+
+def test_metrics_reuse_requires_current_store_grants():
+    from commerce_ops.application.sales.catalog_metrics import CatalogMetricsCache
+    clock = [0]
+    cache = CatalogMetricsCache(clock=lambda: clock[0])
+    ctx = SimpleNamespace(source=Source.WEB, actor="operator")
+    allowed = [dict(channel_account_key="a", display_name="A", channel="paris", coverage=dict(status="complete",coverage_start="2020-01-01"))]
+    calls = []
+    sales = SimpleNamespace(accounts=lambda _: allowed,
+                            catalog_members=lambda _, keys: calls.append(tuple(keys)) or [])
+    def read(days=30, store=None):
+        return catalog_metrics(ctx, sales, days, store, cache=cache)
+    assert read() == read()
+    assert len(calls) == 1
+    read(7)
+    read(store="a")
+    ctx.actor = "second"
+    read()
+    assert len(calls) == 4
+    clock[0] = 61
+    read()
+    assert len(calls) == 5
+    allowed.clear()
+    assert read()["stores"] == []
+    with pytest.raises(PermissionDeniedError):
+        read(store="a")
+    assert len(calls) == 6
