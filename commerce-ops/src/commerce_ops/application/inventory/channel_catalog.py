@@ -64,6 +64,9 @@ class ChannelInventoryCatalogService:
             listings = tuple(row for row in listings if row.channel_account_key == account_key and (
                 row.product_key == product_key or any(
                     (row.product_key, row.listing_key, m.member_key) in bindings for m in row.members)))
+        # Canceled plans can leave active local rows without a channel target.
+        listings = tuple(row for row in listings
+                         if isinstance(row.external_listing_id, str) and row.external_listing_id.strip())
         sales_allowed, coverage = self._sales_access(context, account_key) if product_key is None else (False, None)
         now = self._clock()
         if not isinstance(now, datetime) or now.tzinfo is None:

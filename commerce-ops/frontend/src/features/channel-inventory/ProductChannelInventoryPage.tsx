@@ -301,7 +301,7 @@ export function ProductChannelInventoryPage({ productKey }: { productKey: string
             const catalog = await catalogs.get(key)!;
             if (obj(catalog.account).channel_account_key !== key) throw new Error("店铺目录身份不匹配");
             // Catalog is local. Only this product's exact links may reach channel reads.
-            const rows = arr(catalog.rows).filter(r => r.product_key === productKey) as CatalogRow[];
+            const rows = arr(catalog.rows).filter(r => typeof r.external_listing_id === "string" && r.external_listing_id.trim() && r.product_key === productKey) as CatalogRow[];
             const allTargets = makeReadTargets(rows);
             const targets = allTargets.filter(t=>include(key,t.item_id));
             const placeholders: Record<string, Cell> = {};

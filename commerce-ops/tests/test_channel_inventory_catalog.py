@@ -97,6 +97,16 @@ def test_sales_dates_follow_chile_day_and_packaging_is_confirmed_only():
     assert result["rows"][0]["packaging_name"] == "3 件套"
 
 
+def test_inventory_ignores_unassigned_rows_even_when_active():
+    rows = [_listing("l1", "a", _member(), external=None),
+            _listing("l2", "a", _member(), external="  "),
+            _listing("l3", "a", _member())]
+    service, _ = _service(listings={"a": rows})
+    for key in (None, rows[0].product_key):
+        result = service.catalog(ExecutionContext("editor", Source.WEB), "a", product_key=key)
+        assert [r["row_key"] for r in result["rows"]] == ["l3:m1"]
+
+
 def test_catalog_keeps_account_scope_and_only_uses_confirmed_listing_rows():
     listing_a = _listing("l1", "a", _member())
     listing_b = _listing("l2", "b", _member("m2", variant="v2"))
