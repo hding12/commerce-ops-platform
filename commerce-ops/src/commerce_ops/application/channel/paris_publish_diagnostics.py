@@ -148,8 +148,12 @@ class ParisPublishDiagnosticsService:
         submissions = [summary for item in self._store.list_submissions_for_plan(plan.plan_id)
                        if (summary := _submission_summary(item, account_key=plan.channel_account_key, plan_id=plan.plan_id)) is not None]
         observed = []
+        batch = getattr(self._gateway, "search_products_by_seller_skus", None)
+        results = batch(account, tuple(targets)) if callable(batch) else {
+            sku: self._gateway.search_products_by_seller_sku(account, sku) for sku in targets
+        }
         for seller_sku in targets:
-            result = self._gateway.search_products_by_seller_sku(account, seller_sku)
+            result = results.get(seller_sku) if isinstance(results, Mapping) else None
             if not isinstance(result, Mapping):
                 raise InvalidStateError("the Paris diagnostic gateway returned an invalid result", details={"field": "gateway", "reason": "invalid_result"})
             products = result.get("products")

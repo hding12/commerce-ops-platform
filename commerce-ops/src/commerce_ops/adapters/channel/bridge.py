@@ -643,6 +643,9 @@ class ChannelAdapterBridge:
     def read_listing(self, account: ChannelAccount, listing: ChannelListing) -> ListingStatusResult:
         return self._run("read_listing", account, listing)
 
+    def search_products_by_seller_skus(self, account: ChannelAccount, seller_skus: tuple[str, ...]):
+        return self._adapter.search_products_by_seller_skus(seller_skus)
+
     def search_products_by_seller_sku(self, account: ChannelAccount, seller_sku: str):
         """Paris diagnostics-only GET passthrough; result is a sanitized mapping."""
         return self._adapter.search_products_by_seller_sku(seller_sku)

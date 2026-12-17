@@ -20,7 +20,7 @@ def _ok(body):
     return ApiResult(success=True, status_code=200, data=body)
 
 
-def test_ref_id_search_checks_parent_and_variant_and_reports_pagination_complete():
+def test_catalog_search_checks_parent_and_variant_and_reports_pagination_complete():
     public = _Public([
         _ok({"total": 2, "offset": 0, "limit": 1, "results": [
             {"id": "p1", "sellerSku": "PARENT-1", "name": "Name", "variants": []},
@@ -33,8 +33,7 @@ def test_ref_id_search_checks_parent_and_variant_and_reports_pagination_complete
         ]}),
     ])
     result = ParisV2Adapter(ParisSession(public=public)).search_products_by_seller_sku("TARGET-2")
-    assert [call["typeFilter"] for call in public.calls] == ["REF_ID", "REF_ID"]
-    assert [call["identifier"] for call in public.calls] == ["TARGET-2", "TARGET-2"]
+    assert public.calls == [{"limit": "100", "offset": "0"}, {"limit": "1", "offset": "1"}]
     assert result["query_complete"] is True
     assert result["products"] == [{
         "id": "p2", "sellerSku": "PARENT-2", "matched_parent_sku": False,
@@ -169,3 +168,27 @@ def test_sku_keyed_configuration_wording_does_not_mark_group_failure():
         assert "configuration_scope" not in exc.details
     else:
         raise AssertionError("expected categorized Paris failure")
+
+
+def test_batch_scan_reuses_pages_and_only_returns_exact_matches():
+    public = _Public([_ok({"total": 1, "offset": 0, "limit": 100, "results": [
+        {"id": "p", "sellerSku": "parent", "variants": [
+            {"skuSeller": "one"}, {"skuSeller": "one-other"}, {"skuSeller": "two"}]},
+    ]})])
+    found = ParisV2Adapter(ParisSession(public=public)).search_products_by_seller_skus(
+        ("parent", "one", "two", "missing"))
+    assert len(public.calls) == 1
+    assert found["parent"]["products"][0]["matched_parent_sku"]
+    for sku in ("one", "two"):
+        assert found[sku]["products"][0]["matched_variants"] == [{"skuSeller": sku}]
+    assert found["missing"]["query_complete"] and not found["missing"]["products"]
+
+
+def test_duplicate_page_or_incomplete_page_never_proves_coverage():
+    row = {"id": "p", "sellerSku": "P", "variants": []}
+    for tail in ([row], [], [{"id": "p2"}]):
+        public = _Public([_ok({"total": 2, "limit": 1, "offset": i, "results": rows})
+                          for i, rows in enumerate(([row], tail))])
+        result = ParisV2Adapter(ParisSession(public=public)).search_products_by_seller_sku("P")
+        assert not result["query_complete"]
+        assert len(result["products"]) == 1
