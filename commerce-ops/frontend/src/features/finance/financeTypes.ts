@@ -84,6 +84,37 @@ export const releaseOrderPageSchema = z.object({
 });
 export type ReleaseFilter = "all" | z.infer<typeof releaseStatusSchema>;
 export const overviewSchema = z.object({
+  monthly_bills: z
+    .array(
+      z.object({
+        account_key: z.string(),
+        month: z.string(),
+        state: z.enum(["missing", "incomplete", "mismatch", "settled", "open"]),
+        match: z.enum([
+          "unavailable",
+          "not_needed",
+          "amount_date",
+          "ambiguous",
+          "unmatched",
+        ]),
+        date_from: money,
+        date_to: money,
+        expiration_date: money,
+        checked_at: money,
+        payment_date: money,
+        total_amount: money,
+        total_perception: money,
+        operation_discount: money,
+        total_credit_note: money,
+        total_payment: money,
+        total_collected: money,
+        total_debt: money,
+        difference: money,
+        due: money,
+        ledger_amount: money,
+      }),
+    )
+    .optional(),
   period: z.string(),
   mode: z.enum(["month", "year"]),
   currency: z.literal("CLP"),

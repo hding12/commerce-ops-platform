@@ -21,6 +21,7 @@ def report_intervals(month, now):
 
 
 def reconcile_cash(orders, reports, *, settlements=None, pack_evidence=None):
+    from .monthly import payment_debits
     targets={str(o['order_id']):o for o in orders}
     payment_orders=defaultdict(set)
     for oid,order in targets.items():
@@ -52,7 +53,7 @@ def reconcile_cash(orders, reports, *, settlements=None, pack_evidence=None):
             missing.append(oid)
     complete=bool(reports) and all('movements' in r for r in reports) and ambiguous==0 and not missing
     return {'complete':complete,'as_of':min((r['metadata'].get('end_date','') for r in reports),default=None) if not complete else max(r['metadata']['end_date'] for r in reports),
-        'reports':[r['metadata'] for r in reports], 'orders':dict(ledger),
+        'payment_debits':payment_debits(reports), 'reports':[r['metadata'] for r in reports], 'orders':dict(ledger),
         'reconciled_groups':groups, 'settlement_reports':[r['metadata'] for r in settlements or []],
         'unassigned_movements':unassigned,'ambiguous_movements':ambiguous,'missing_cash_order_ids':missing,
         'reason':'cash_order_unmatched' if missing else 'cash_report_pending' if not complete else None}
@@ -63,6 +64,28 @@ class FinanceCashCollector:
         self._reports,self._decoder,self._clock=reports,decoder,clock
         self._wait,self._sleep,self._timer=wait_seconds,sleeper,timer
         self._settlement_reports,self._settlement_decoder,self._pack_reader=settlement_reports,settlement_decoder,pack_reader
+    def existing_bill_debits(self, context, account, metadata, bill):
+        from .monthly import payment_debits
+        end, expiry = bill["date_to"], bill["expiration_date"]
+        if not end or not expiry or expiry < end:
+            return None
+        reports = []
+        zone = ZoneInfo("America/Santiago")
+        for m in metadata:
+            def local(key):
+                return datetime.fromisoformat(m[key].replace("Z", "+00:00")).astimezone(zone).date().isoformat()
+            if local("end_date") < end or local("begin_date") > expiry:
+                continue
+            if m.get("resource_type") == "report":
+                data = self._reports.read_generated(context, account_key=account, report=m, decoder=self._decoder)
+            else:
+                data, = self._reports.read(context, account_key=account, task_ids=[m["id"]], decoder=self._decoder)
+            if any(data["metadata"][k] != m[k] for k in ("begin_date", "end_date")):
+                raise ValueError("report_interval_mismatch")
+            if "movements" in data:
+                reports.append(data)
+        return payment_debits(reports) if reports else None
+
     def collect(self,context,*,account_key,month,orders):
         intervals=report_intervals(month,self._clock())
         if not intervals:return {'complete':False,'as_of':None,'orders':{},'reports':[],'unassigned_movements':0,'ambiguous_movements':0}

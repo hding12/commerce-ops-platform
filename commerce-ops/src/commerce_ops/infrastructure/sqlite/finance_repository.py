@@ -160,22 +160,32 @@ class SQLiteFinanceRepository:
             return result
         finally:c.close()
 
-    def replace_local_cost_snapshot(self,*,context,job_id,account_key,month,expected_payload,payload,now,write_gate):
+    def replace_local_cost_snapshot(self, **kwargs):
+        return self._replace_snapshot(billing=False, **kwargs)
+
+    def replace_monthly_bill_snapshot(self, **kwargs):
+        return self._replace_snapshot(billing=True, **kwargs)
+
+    def _replace_snapshot(self,*,billing,context,job_id,account_key,month,expected_payload,payload,now,write_gate):
         if not isinstance(payload,dict) or payload.get("account_key")!=account_key or payload.get("month")!=month or not payload.get("complete"):
             raise InvalidArgumentError("Finance snapshot identity is invalid")
-        immutable=lambda d: {k:v for k,v in d.items() if k not in {"cost_facts","local_cost_refresh"}}
+        allowed = {"monthly_bill"} if billing else {"cost_facts","local_cost_refresh"}
+        immutable=lambda d: {k:v for k,v in d.items() if k not in allowed}
         if immutable(payload)!=immutable(expected_payload):
-            raise InvalidArgumentError("Local refresh may only change cost evidence")
+            raise InvalidArgumentError("Unexpected snapshot field change")
         raw=self._json(payload); fp=hashlib.sha256(raw.encode()).hexdigest(); stamp=_stamp(now); c=self._database.connect()
         try:
             with self._database.transaction(c):
                 self._gate(write_gate,context,c)
-                job=c.execute("SELECT status,actor,lease_until,account_keys_json,months_json FROM finance_sync_jobs WHERE job_id=?",(job_id,)).fetchone()
+                job=c.execute("SELECT status,actor,idempotency_key,lease_until,account_keys_json,months_json FROM finance_sync_jobs WHERE job_id=?",(job_id,)).fetchone()
                 current=c.execute("SELECT s.snapshot_id,s.payload_json,s.fetched_at FROM finance_month_current p JOIN finance_month_snapshots s USING(snapshot_id) WHERE p.account_key=? AND p.month=?",(account_key,month)).fetchone()
-                if not job or job["actor"]!=context.actor or job["status"]!="running" or job["lease_until"]<=stamp or account_key not in json.loads(job["account_keys_json"]) or month not in json.loads(job["months_json"]) or not current or json.loads(current["payload_json"])!=expected_payload:
+                if not job or job["idempotency_key"].startswith("monthly-bill:") != billing or job["actor"]!=context.actor or job["status"]!="running" or job["lease_until"]<=stamp or account_key not in json.loads(job["account_keys_json"]) or month not in json.loads(job["months_json"]) or not current or json.loads(current["payload_json"])!=expected_payload:
                     raise ConflictError("Finance snapshot changed during local refresh")
                 sid=str(uuid.uuid4()); c.execute("INSERT INTO finance_month_snapshots VALUES(?,?,?,?,?,?,?,?,?)",(sid,job_id,account_key,month,raw,fp,1,current["fetched_at"],stamp))
-                cur=c.execute("UPDATE finance_month_current SET snapshot_id=?,last_attempt_at=?,last_attempt_complete=1 WHERE account_key=? AND month=? AND snapshot_id=?",(sid,stamp,account_key,month,current["snapshot_id"]))
+                if billing:
+                    cur=c.execute("UPDATE finance_month_current SET snapshot_id=? WHERE account_key=? AND month=? AND snapshot_id=?",(sid,account_key,month,current["snapshot_id"]))
+                else:
+                    cur=c.execute("UPDATE finance_month_current SET snapshot_id=?,last_attempt_at=?,last_attempt_complete=1 WHERE account_key=? AND month=? AND snapshot_id=?",(sid,stamp,account_key,month,current["snapshot_id"]))
                 if cur.rowcount!=1: raise ConflictError("Finance snapshot changed during local refresh")
-                self._audit_event(c,context,"finance.local_costs.refreshed",job_id,now,{"account_key":account_key,"month":month,"fingerprint":fp})
+                self._audit_event(c,context,"finance.monthly_bill.refreshed" if billing else "finance.local_costs.refreshed",job_id,now,{"account_key":account_key,"month":month,"fingerprint":fp})
         finally:c.close()

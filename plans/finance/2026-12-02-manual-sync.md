@@ -86,3 +86,11 @@
 ```
 
 中断后先检查数据库版本与备份报告，不自动重跑；已经57则工具拒绝再次执行。旧运行时写授权不改写，仍经原 enable-writes 按候选真实绑定授权。财务业务同步须用户另指定测试月份，发布不自动同步。
+
+### 2026-12-18 月度结算补充
+
+从「财务 → 资金与账单」查看各店铺各账期的结清状态。全量手动同步同时保存 ML BILL 摘要。已有完整月快照时，管理员可选一个店铺和月份，点击「仅更新结算」（POST /api/v1/finance/refresh-bill，沿用同步请求、权限、幂等、维护与审计）。只读取该期 BILL 和已有相关释放报表，不生成报表、不付款、不刷新订单或成本。旧快照无摘要时显示待同步。
+
+按渠道原符号计算，账单总额加交易扣款、贷项抵扣和付款应等于欠款，同时用账单总额加收款合计复核。单列 total_perception，不据此推算 IVA。结算不再抵减订单利润。平台账期与自然月分别显示。按智利日期，在账期结束至到期日间寻找唯一等额 payment 扣款，仅作旁证。缺流水、多笔同额、拆分或逾期付款均不自动认定凭证匹配。
+
+参考 [ML 账单](https://vendedores.mercadolibre.cl/nota/descubre-todo-acerca-de-tus-facturas?suScope=prod) 和 [费用明细](https://vendedores.mercadolibre.cl/aprender/nota/como-revisar-el-detalle-de-mis-cargos?guideKeyId=GE19)。字段与符号依据既有接口实测，尚未核实可跨报表关联的付款编号。

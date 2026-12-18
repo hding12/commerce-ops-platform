@@ -44,6 +44,7 @@ class MercadoFinanceReader:
     def fetch_month(self, account: object, month: str) -> dict[str, Any]:
         run, seller, orders = self._read_orders(account, month)
 
+        monthly_bill = None
         summaries: dict[str, dict[str, Any]] = {}
         summary_periods: dict[str, dict[str, str | None]] = {}
         document_charges: dict[str, dict[str, dict[str, Any]]] = {}
@@ -53,6 +54,9 @@ class MercadoFinanceReader:
             summary = self._get(run, f"/billing/integration/periods/key/{month}-01/summary/details", {"group": "ML", "document_type": doc_type})
             if not isinstance(summary, Mapping): raise MercadoFinanceReaderError("invalid_billing_summary")
             period, period_issues = self._billing_period(summary, month)
+            if doc_type == "BILL":
+                from commerce_ops.application.finance.monthly import extract
+                monthly_bill = extract(summary, month, self._clock().isoformat())
             summary_periods[doc_type] = period
             issues.extend({**issue, "document_type": doc_type} for issue in period_issues)
             includes = summary.get("bill_includes")
@@ -98,7 +102,7 @@ class MercadoFinanceReader:
         result = {"account_key": account.channel_account_key, "month": month, "currency": "CLP",
             "orders": sorted(orders.values(), key=lambda o: o["order_id"]), "charges": sorted(charges.values(), key=lambda c: c["detail_id"]),
             "summary": {"charges": self._money(sums.get("charges")), "bonuses": self._money(sums.get("bonuses")), "total": self._money(sums.get("total"))},
-            "document_summaries": summaries, "document_periods": summary_periods, "billing_period":billing_period, "source_issues": issues, "complete": True, "fetched_at": self._clock().isoformat()}
+            "monthly_bill": monthly_bill, "document_summaries": summaries, "document_periods": summary_periods, "billing_period":billing_period, "source_issues": issues, "complete": True, "fetched_at": self._clock().isoformat()}
         self._check_summary(result)
         return result
 
@@ -148,9 +152,9 @@ class MercadoFinanceReader:
         self._check_summary(doc_result)
         return doc_charges
 
-    def _read_orders(self, account, month):
+    def _verified_session(self, account, month):
         self._validate_account(account)
-        start, end = self._month_window(month)
+        self._month_window(month)
         ref = account.credential_ref
         try:
             token = self._tokens.token_for(ref)
@@ -166,6 +170,21 @@ class MercadoFinanceReader:
         if seller is None or (expected_owner is not None and seller != expected_owner):
             raise MercadoFinanceReaderError("account_owner_mismatch")
 
+        return run, seller
+
+    def fetch_monthly_bill(self, account, month):
+        from commerce_ops.application.finance.monthly import extract
+        run, _ = self._verified_session(account, month)
+        summary = self._get(run, f"/billing/integration/periods/key/{month}-01/summary/details",
+                            {"group": "ML", "document_type": "BILL"})
+        if not isinstance(summary, Mapping):
+            raise MercadoFinanceReaderError("invalid_billing_summary")
+        self._billing_period(summary, month)
+        return extract(summary, month, self._clock().isoformat())
+
+    def _read_orders(self, account, month):
+        run, seller = self._verified_session(account, month)
+        start, end = self._month_window(month)
         orders: dict[str, dict[str, Any]] = {}
         offset, total = 0, None
         for _ in range(_MAX_PAGES):

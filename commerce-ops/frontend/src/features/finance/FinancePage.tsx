@@ -334,7 +334,7 @@ export function FinancePage() {
     };
   }, [job, loadOverview, syncing]);
 
-  const startSync = async (local = false) => {
+  const startSync = async (local: boolean | "bill" = false) => {
     if (!canSync || syncing || uncertain) return;
     const requestScope = scope;
     const idempotencyKey = secureMutationKey();
@@ -342,7 +342,11 @@ export function FinancePage() {
     setSyncMessage("");
     try {
       const result = await apiRequest(
-        local ? "/api/v1/finance/refresh-costs" : "/api/v1/finance/sync",
+        local === "bill"
+          ? "/api/v1/finance/refresh-bill"
+          : local
+            ? "/api/v1/finance/refresh-costs"
+            : "/api/v1/finance/sync",
         {
           method: "POST",
           body: {
@@ -639,6 +643,32 @@ export function FinancePage() {
               )}
               {(section === "资金与账单" || !scopedOverview.business) && (
                 <>
+                  {scopedOverview.monthly_bills?.length ? (
+                    <section aria-label="月度结算">
+                      <div className="finance-controls">
+                        <h3>月度结算</h3>
+                        {canSync && mode === "month" && !!accountOrOnly && (
+                          <button
+                            type="button"
+                            disabled={syncing || uncertain}
+                            onClick={() => void startSync("bill")}
+                          >
+                            仅更新结算
+                          </button>
+                        )}
+                      </div>
+                      {scopedOverview.monthly_bills.map((b) => (
+                        <MonthlyBill
+                          key={b.account_key + b.month}
+                          bill={b}
+                          expanded={mode === "month" && !!accountOrOnly}
+                        />
+                      ))}
+                      <p>
+                        账单付款用于结清已计费用，不再从订单收益中扣除。代征金额单列，不代表全部税款。
+                      </p>
+                    </section>
+                  ) : null}
                   {scopedOverview.cash && (
                     <FinanceCashSummary cash={scopedOverview.cash} />
                   )}
@@ -945,4 +975,98 @@ function monthStatus(status: string) {
     missing: "缺少数据",
   };
   return labels[status] ?? "状态未知";
+}
+
+function MonthlyBill({
+  bill: b,
+  expanded,
+}: {
+  bill: NonNullable<Overview["monthly_bills"]>[number];
+  expanded: boolean;
+}) {
+  const status = {
+    missing: "待同步",
+    incomplete: "字段不全",
+    mismatch: "账单不平",
+    open: "尚未结清",
+    settled: "已结清",
+  };
+  const proof = {
+    unavailable: "缺少可核对的流水或账期",
+    not_needed: "本期无单独付款",
+    amount_date: "金额与日期吻合，交易编号未核实",
+    ambiguous: "存在多笔同额扣款，需核对",
+    unmatched: "已读取的流水中未找到同额扣款",
+  };
+  return (
+    <details
+      open={expanded}
+      style={{ paddingBlock: 12, borderBottom: "1px solid #ddd" }}
+    >
+      <summary style={{ cursor: "pointer" }}>
+        {b.month} · {b.account_key} · <strong>{status[b.state]}</strong>
+         · 剩余应付 {money(b.total_debt)}
+      </summary>
+      {b.state === "missing" ? (
+        <p>此快照尚无月账单，请按店铺和月份更新结算。</p>
+      ) : (
+        <>
+          <p>
+            账期 {b.date_from ?? "未知"} 至 {b.date_to ?? "未知"} · 到期日{" "}
+            {b.expiration_date ?? "未知"} · 更新于{" "}
+            {b.checked_at?.slice(0, 10) ?? "未知"}
+          </p>
+          <dl
+            style={{
+              display: "grid",
+              gridTemplateColumns: "1fr auto",
+              gap: 8,
+              maxWidth: 560,
+              fontVariantNumeric: "tabular-nums",
+            }}
+          >
+            {(
+              [
+                ["账单总额", b.total_amount],
+                ["交易时已扣", b.operation_discount],
+                ["贷项抵扣", b.total_credit_note],
+                ["抵扣后应付", b.due],
+                ["平台记录付款", b.total_payment],
+                ["剩余应付", b.total_debt],
+                ["代征金额（参考）", b.total_perception],
+              ] as const
+            ).map(([label, v]) => (
+              <div key={label} style={{ display: "contents" }}>
+                <dt>{label}</dt>
+                <dd
+                  style={{
+                    textAlign: "right",
+                    margin: 0,
+                    fontWeight: label.includes("应付") ? 700 : 400,
+                  }}
+                >
+                  {money(v)}
+                </dd>
+              </div>
+            ))}
+          </dl>
+          {b.state === "mismatch" && (
+            <p role="alert">
+              请核对收款合计 {money(b.total_collected)}
+              、各项符号与余额。分项计算差额 {money(b.difference)}
+            </p>
+          )}
+          <p>
+            <strong>资金流水</strong> ·
+            {b.payment_date && (
+              <>
+                {b.payment_date} 扣款 {money(b.ledger_amount)} ·{" "}
+              </>
+            )}
+            {proof[b.match]}
+          </p>
+        </>
+      )}
+    </details>
+  );
 }

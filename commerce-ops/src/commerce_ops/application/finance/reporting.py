@@ -292,12 +292,15 @@ def overview(snapshots, *, period, months, account_keys):
     unknown = release_statuses.count("unknown")
     release_checks = [row.get("checked_at") for row in release_rows if isinstance(row.get("checked_at"), str)]
     wanted = {(account, month) for account in account_keys for month in months}
+    from .monthly import project
+    settlements = []
     billing_periods = []
     for snapshot in snapshots:
         account, month = snapshot.get("account_key"), snapshot.get("month")
         if (account, month) not in wanted:
             continue
         payload = snapshot.get("payload", {})
+        settlements.append(project(account, month, payload))
         periods = payload.get("document_periods")
         if isinstance(periods, Mapping):
             for document_type in ("BILL", "CREDIT_NOTE"):
@@ -327,6 +330,7 @@ def overview(snapshots, *, period, months, account_keys):
             "expenses": [_category(k, result["values"][k], result["known"][k], result["income"]) for k in EXPENSES],
             "months": monthly, "quality": {"order_count": len(result["orders"]), "issues": result["issues"]},
             "cancel_loss": text(result["cancel"]), "billing_periods": billing_periods,
+            "monthly_bills": sorted(settlements, key=lambda r: (r["month"], r["account_key"]), reverse=True),
             "business": _business(result["orders"]),
             "cash": summarize_cash(snapshots, account_keys, months, result["orders"]),
             "release_progress": {"total": len(release_statuses), "released": released, "pending": pending,

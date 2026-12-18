@@ -23,6 +23,7 @@ _SANTIAGO = ZoneInfo("America/Santiago")
 
 
 class FinanceGateway(Protocol):
+    def fetch_monthly_bill(self, account: object, month: str) -> dict[str, Any] | None: ...
     def fetch_month(self, account: object, month: str) -> dict[str, Any]: ...
 
 
@@ -158,7 +159,7 @@ class FinanceService:
             raise InvalidStateError("No enabled ML account", details={"reason": "finance_no_accounts"})
         if not isinstance(idempotency_key, str) or not _KEY.fullmatch(idempotency_key):
             raise InvalidArgumentError("Finance request identity is invalid", details={"reason": "invalid_idempotency_key"})
-        if idempotency_key.startswith("local-cost:"):
+        if idempotency_key.startswith(("local-cost:", "monthly-bill:")):
             raise InvalidArgumentError("Finance request identity is reserved", details={"reason": "invalid_idempotency_key"})
         if context.idempotency_key is not None and context.idempotency_key != idempotency_key:
             raise InvalidArgumentError("Finance request identities differ", details={"reason": "idempotency_key_mismatch"})
@@ -188,7 +189,7 @@ class FinanceService:
         self._identity(context, sync=True)
         self.job(context, job_id)  # Account authorization before any external read.
         candidate = self._store.get_job(job_id)
-        if candidate and str(candidate.get("idempotency_key", "")).startswith("local-cost:"):
+        if candidate and str(candidate.get("idempotency_key", "")).startswith(("local-cost:", "monthly-bill:")):
             raise InvalidStateError("Local cost jobs cannot run remote synchronization", details={"reason": "finance_job_mode_mismatch"})
         self._gate.require_write_allowed(context, "finance.sync")
         if not self._store.claim_job(context=context, job_id=job_id, now=self._clock(), write_gate=self._gate):
@@ -254,20 +255,29 @@ class FinanceService:
     def refresh_local_costs(self, context: ExecutionContext, period: str, idempotency_key: str,
                             account_key: str | None = None) -> dict[str, Any]:
         """Recalculate saved finance snapshots from local cost evidence only."""
+        return self._refresh_snapshot(context, period, idempotency_key, account_key, billing=False)
+
+    def refresh_monthly_bill(self, context: ExecutionContext, period: str, idempotency_key: str,
+                            account_key: str | None = None) -> dict[str, Any]:
+        return self._refresh_snapshot(context, period, idempotency_key, account_key, billing=True)
+
+    def _refresh_snapshot(self, context, period, idempotency_key, account_key, *, billing):
         self._identity(context, sync=True)
         keys, months = self._account_keys(context, account_key), self._period(period)
+        if billing and (len(keys) != 1 or len(months) != 1):
+            raise InvalidStateError("Select one account and month", details={"reason": "finance_bill_scope"})
         if not keys:
             raise InvalidStateError("No enabled ML account", details={"reason": "finance_no_accounts"})
         if not isinstance(idempotency_key, str) or not _KEY.fullmatch(idempotency_key):
             raise InvalidArgumentError("Finance request identity is invalid", details={"reason": "invalid_idempotency_key"})
-        if idempotency_key.startswith("local-cost:"):
+        if idempotency_key.startswith(("local-cost:", "monthly-bill:")):
             raise InvalidArgumentError("Finance request identity is reserved", details={"reason": "invalid_idempotency_key"})
         if context.idempotency_key is not None and context.idempotency_key != idempotency_key:
             raise InvalidArgumentError("Finance request identities differ", details={"reason": "idempotency_key_mismatch"})
         self._gate.require_write_allowed(context, "finance.sync")
         # Separate idempotency namespace from remote sync requests.
         job = self._store.create_job(context=context, account_keys=keys, period=period, months=months,
-                                     idempotency_key="local-cost:" + idempotency_key, now=self._clock(), write_gate=self._gate)
+                                     idempotency_key=("monthly-bill:" if billing else "local-cost:") + idempotency_key, now=self._clock(), write_gate=self._gate)
         if job.get("replayed") or not self._store.claim_job(context=context, job_id=job["job_id"], now=self._clock(), write_gate=self._gate):
             return _public_job(job, self._clock())
         completed = 0
@@ -281,20 +291,33 @@ class FinanceService:
                 for month in months:
                     self._gate.require_write_allowed(context, "finance.sync")
                     payload = by_key[(key, month)]["payload"]
-                    facts = self._store.local_cost_facts(key, [str(o["order_id"]) for o in payload.get("orders", [])])
-                    facts = self._store.association_cost_facts(key, payload.get("orders", []), facts)
-                    if self._purchase_costs is not None:
-                        facts = resolve_historical_costs(facts, payload.get("orders", []), self._purchase_costs)
-                    previous = payload.get("cost_facts", [])
-                    known = {(str(f.get("order_id")), str(f.get("item_id")), str(f.get("variation_id") or "")): f
-                             for f in previous if f.get("cost_status") == "known"}
-                    recalculated = {(str(f.get("order_id")), str(f.get("item_id")), str(f.get("variation_id") or "")): f for f in facts}
-                    facts = [known.get(identity, recalculated.get(identity, old))
-                             for identity, old in {**{(str(f.get("order_id")), str(f.get("item_id")), str(f.get("variation_id") or "")): f for f in facts}, **known}.items()]
-                    update = dict(payload)
-                    update["cost_facts"] = facts
-                    update["local_cost_refresh"] = {"refreshed_at": self._clock().isoformat(), "source": "local_records"}
-                    self._store.replace_local_cost_snapshot(context=context, job_id=job["job_id"], account_key=key,
+                    if billing:
+                        from .monthly import project
+                        bill = self._gateway.fetch_monthly_bill(self._accounts.get_account(key), month)
+                        row = project(key, month, {"monthly_bill": bill})
+                        if row["state"] in ("missing", "incomplete") or not row["date_to"] or not row["date_from"]:
+                            raise InvalidStateError("Incomplete monthly bill", details={"reason": "finance_bill_incomplete"})
+                        reports = (payload.get("cash") or {}).get("reports", [])
+                        if self._cash_source and reports and row["match"] != "not_needed":
+                            bill["debits"] = self._cash_source.existing_bill_debits(context, key, reports, bill)
+                        update = dict(payload, monthly_bill=bill)
+                        replace = self._store.replace_monthly_bill_snapshot
+                    else:
+                        replace = self._store.replace_local_cost_snapshot
+                        facts = self._store.local_cost_facts(key, [str(o["order_id"]) for o in payload.get("orders", [])])
+                        facts = self._store.association_cost_facts(key, payload.get("orders", []), facts)
+                        if self._purchase_costs is not None:
+                            facts = resolve_historical_costs(facts, payload.get("orders", []), self._purchase_costs)
+                        previous = payload.get("cost_facts", [])
+                        known = {(str(f.get("order_id")), str(f.get("item_id")), str(f.get("variation_id") or "")): f
+                                 for f in previous if f.get("cost_status") == "known"}
+                        recalculated = {(str(f.get("order_id")), str(f.get("item_id")), str(f.get("variation_id") or "")): f for f in facts}
+                        facts = [known.get(identity, recalculated.get(identity, old))
+                                 for identity, old in {**{(str(f.get("order_id")), str(f.get("item_id")), str(f.get("variation_id") or "")): f for f in facts}, **known}.items()]
+                        update = dict(payload)
+                        update["cost_facts"] = facts
+                        update["local_cost_refresh"] = {"refreshed_at": self._clock().isoformat(), "source": "local_records"}
+                    replace(context=context, job_id=job["job_id"], account_key=key,
                         month=month, expected_payload=payload, payload=update, now=self._clock(), write_gate=self._gate)
                     completed += 1
                     self._store.progress_job(context=context, job_id=job["job_id"], completed_months=completed,
