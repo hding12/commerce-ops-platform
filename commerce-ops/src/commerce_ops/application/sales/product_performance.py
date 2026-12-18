@@ -9,6 +9,7 @@ from commerce_ops.application.contracts import Capability, Source
 from commerce_ops.application.contracts.errors import InvalidArgumentError, PermissionDeniedError, InvalidStateError
 
 from .feedback import review_rollup
+from .return_attribution import historical, digest
 
 ZONE = ZoneInfo("America/Santiago")
 
@@ -74,6 +75,8 @@ def _sales(orders, listings, start, end, warnings, traffic):
         by_item[listing["account"], listing["item"]].append(listing)
         if listing.get("official_sku"):
             by_official[listing["account"], listing["official_sku"]].append(listing)
+        if "_history" in listing:
+            continue
         for code in {listing["sku"], listing["seller"]} - {None}:
             by_seller[listing["account"], code].append(listing)
     for order in orders:
@@ -88,6 +91,11 @@ def _sales(orders, listings, start, end, warnings, traffic):
                 if paris:
                     official = line.get("product_sku")
                     matches = by_official.get((account, official), [])
+                    if matches and any("_history" in m for m in matches):
+                        matches = [m for m in matches if "_history" not in m or
+                                   (seller == m["seller"] and digest([part.get("sub"),line.get("item_id")]) in m["_history"])]
+                        if not matches:
+                            continue
                     if matches:
                         if seller and len(matches) == 1 and seller not in (matches[0]["seller"], matches[0]["sku"]):
                             warnings.add("Paris 订单变体与卖家 SKU 不一致，已排除。")
@@ -143,7 +151,7 @@ def _sales(orders, listings, start, end, warnings, traffic):
                 price = line.get("price_after_discounts") if paris else line.get("unit_price")
                 if not paris and (line.get("currency_id") or order.get("currency_id")) != "CLP":
                     price = None
-                identity = {k:v for k,v in matches[0].items() if not k.startswith("visit_")}
+                identity = {k:v for k,v in matches[0].items() if k != "_history" and not k.startswith("visit_")}
                 yield dict(**identity, cancel_detail=order.get("cancel_detail") or {},
                            shipment_status=order.get("shipment_status"), _sub=part.get("sub"), _line=line.get("item_id"), _sku=line.get("product_sku"), state=status, _oid=str(order["order_id"]), day=day.isoformat(), after_order=token, orders=[] if cancelled or refund else [token],
                            _ordered=quantity, cancelled=int(cancelled), units=0 if cancelled or refund else quantity,
@@ -277,6 +285,7 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
         else:
             warnings.add("尚未成功同步订单的店铺不参与汇总。")
     listings = _catalog(ctx, product, channels, media, external, accounts)
+    listings.extend(historical(ctx,sales,accounts,listings,product))
     selected = [v for k,v in accounts.items() if any(l["account"] == k for l in listings)]
     now = datetime.now(ZONE)
     for a in selected:
@@ -307,7 +316,8 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
             identities = sales.paris_performance_skus(ctx, key, {l["link"] for l in scoped})
             for listing in scoped:
                 identity = (listing["link"], listing["item"], listing["variation"], listing["seller"])
-                listing["official_sku"] = identities.get(identity)
+                if "_history" not in listing:
+                    listing["official_sku"] = identities.get(identity)
     orders = sales.performance_orders(ctx, selected, listings, start-timedelta(days=1), end+timedelta(days=1)) if selected else []
     expected = {(l["account"],l["item"]):max(start,date.fromisoformat(l["started"]) if l["started"] else start)
                 for l in listings if l["platform"]=="ml"}
@@ -338,7 +348,7 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
     updates = _insights(ctx, product, listings, rows, hero, finance, warnings, versions)
     for collection in (listings,rows):
         for entry in collection:
-            for field in ("link","_ordered","_oid","_sub","_line","_sku","seller","variation","official_sku"):
+            for field in ("_history","link","_ordered","_oid","_sub","_line","_sku","seller","variation","official_sku"):
                 entry.pop(field,None)
     return dict(listings=listings,rows=rows,ads=ads,traffic=traffic,samples=samples,
                 updates=updates,warnings=sorted(warnings))

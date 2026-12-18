@@ -53,7 +53,9 @@ def catalog_metrics(ctx, sales, days, store=None, *, cache=None):
 
 
 def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
-    listings = sales.catalog_members(ctx, selected)
+    from .return_attribution import historical
+    listings = list(sales.catalog_members(ctx, selected))
+    listings.extend(historical(ctx,sales,selected,listings))
     groups = defaultdict(list)
     products = defaultdict(set)
     sources = defaultdict(list)
@@ -66,7 +68,8 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
         if links[0]["platform"] == "paris":
             ids = sales.paris_performance_skus(ctx, key, {l["link"] for l in links})
             for l in links:
-                l["official_sku"] = ids.get((l["link"],l["item"],l["variation"],l["seller"]))
+                if "_history" not in l:
+                    l["official_sku"] = ids.get((l["link"],l["item"],l["variation"],l["seller"]))
             continue
         snapshots = sales.feedback_snapshots(ctx,key,{l["item"] for l in links})
         for product, item in {(l["product"],l["item"]) for l in links}:
