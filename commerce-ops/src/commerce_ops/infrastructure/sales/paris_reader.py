@@ -144,6 +144,46 @@ class ParisSalesReader:
             raise ParisSalesReaderError("invalid_label_response") from None
         return archive
 
+    def fetch_return_links(self, account, deadline):
+        """Fallback for unavailable returns route. No arrival or reason inferred."""
+        seller = self._seller(account)
+        if not isinstance(seller, str) or not _SELLER.fullmatch(seller):
+            raise ParisSalesReaderError("invalid_seller")
+        from time import monotonic
+        seen, lines, total = set(), [], None
+        for _ in range(100):
+            if monotonic() >= deadline:
+                raise ParisSalesReaderError("sync_budget_exhausted")
+            params = {"sellerId": seller, "limit": 50, "offset": len(seen)}
+            page = self._request_json(account, _ROOT + "/v3/sub-orders?" + urlencode(params))
+            count, batch = page.get("count"), page.get("data")
+            if type(count) is not int or count < 0 or total not in (None, count) or not isinstance(batch, list):
+                raise ParisSalesReaderError("invalid_returns")
+            total = count
+            for record in batch:
+                sub = _id(record.get("subOrderNumber"))
+                if not sub or sub in seen or record.get("sellerId", seller) != seller or not record.get("items"):
+                    raise ParisSalesReaderError("seller_or_suborder_mismatch")
+                seen.add(sub)
+                ids = set()
+                for item in record["items"]:
+                    line = _id(item.get("id"))
+                    if (not line or line in ids or item.get("sellerId") != seller
+                            or _id(item.get("subOrderNumber", sub)) != sub):
+                        raise ParisSalesReaderError("seller_or_suborder_mismatch")
+                    ids.add(line)
+                    if "returnId" not in item:
+                        raise ParisSalesReaderError("missing_return_evidence")
+                    rid = item["returnId"]
+                    if rid is not None and (not _id(rid) or str(rid) == "0"):
+                        raise ParisSalesReaderError("invalid_returns")
+                    lines.append(dict(sub=sub, item=line, linked=rid is not None))
+            if len(seen) == total:
+                return lines
+            if not batch or len(seen) > total:
+                break
+        raise ParisSalesReaderError("incomplete_returns")
+
     def fetch_returns(self, account, deadline):
         """Paris OpenAPI 1.0.11 ReturnItemDto.arrivalDate = arrival at warehouse."""
         from time import monotonic

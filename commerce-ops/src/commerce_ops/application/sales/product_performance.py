@@ -147,10 +147,14 @@ def _sales(orders, listings, start, end, warnings, traffic):
                            revenue=0 if cancelled or refund else _amount(price, quantity))
 
 
+def _returns_pending(case):
+    return bool(case.get("_partial") and not case.get("sync_stages", {}).get("returns", {}).get("ok"))
+
+
 def attach_returns(rows, account, cases, complete):
     """Match delivered lines even after refund cancellation. Never change net sales."""
     index = defaultdict(list)
-    partial = {str(oid) for case in cases if case.get("_partial") for oid in case["order_ids"]}
+    partial = {str(oid) for case in cases if _returns_pending(case) for oid in case["order_ids"]}
     for row in rows:
         if row["account"] != account or row["platform"] != "ml":
             continue
@@ -405,7 +409,10 @@ def attach_aftersales(ctx, sales, accounts, rows, now, warnings, start):
         complete = False
         unavailable = False
         if paris:
-            snap = sales.feedback_snapshots(ctx, key, ["returns"]).get("returns")
+            snapshots = sales.feedback_snapshots(ctx, key, ["returns", "return_links"])
+            snap = snapshots.get("returns")
+            fallback = snapshots.get("return_links")
+            order_lines = None
             unavailable = not (snap and snap["observed"])
             if not unavailable:
                 complete = (not snap["failed"] and timedelta(0) <=
@@ -418,6 +425,18 @@ def attach_aftersales(ctx, sales, accounts, rows, now, warnings, start):
                 reason = "最近一次退货同步失败" if snap and snap["failed"] else (
                     "退货数据已过期" if snap and snap["observed"] else "退货数据尚未同步")
                 issue = "退货接口不可用（404）" if snap and snap.get("error_code") == "http_404" else reason
+                if fallback and fallback.get("observed") and (
+                        not snap or not snap.get("observed") or fallback["observed"] > snap["observed"]):
+                    order_lines = {(i["sub"], i["item"]) for i in fallback["data"]}
+                    for item in fallback["data"]:
+                        identity = (item["sub"], item["item"])
+                        if item["linked"] and identity not in requests:
+                            requests.add(identity)
+                            paris_events[identity].append({"arrival": None})
+                    issue = "已从订单识别退货记录，寄回、到仓及原因未核实"
+                    if fallback["failed"] or not timedelta(0) <= now - datetime.fromisoformat(
+                            fallback["observed"]) < timedelta(hours=2):
+                        issue += "，订单退货记录待刷新"
                 warnings.add(f"{key} {issue}，未按零值计算。")
         else:
             ids = {r["_oid"] for r in lines}
@@ -465,14 +484,15 @@ def attach_aftersales(ctx, sales, accounts, rows, now, warnings, start):
                                           or str(o["variation_id"]) == row["variation"])
                                      for o in t.get("orders", ()))}
                     events.append(dict(reason=c.get("reason_id"), status=c.get("status"),
-                                       partial=bool(c.get("_partial")), logistics=sorted(x for x in states if x)))
+                                       partial=_returns_pending(c), logistics=sorted(x for x in states if x)))
                 if paris:
                     for event in paris_events[row["_sub"],row["_line"]]:
                         events.append(dict(reason=event.get("reason"), status=event.get("status"),
                                            partial=False, logistics=["arrived" if event["arrival"] else "requested"]))
                 row["after_events"] = events
             row["after_partial"] = not complete or stale
-            row["after_unavailable"] = unavailable
+            row["after_unavailable"] = unavailable and (
+                order_lines is None or (row["_sub"], row["_line"]) not in order_lines)
             if paris and (not complete or row.get("returned") is None):
                 row["return_partial"] = True
 

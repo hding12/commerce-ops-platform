@@ -251,3 +251,29 @@ def test_recent_completed_sweep_survives_page_refresh():
     assert wb.performance_returns(None,"shop",{"a"})[1]
     state["last_success_at"]=(now-timedelta(hours=3)).isoformat()
     assert not wb.performance_returns(None,"shop",{"a"})[1]
+
+
+def test_paris_order_links_only_prove_request():
+    from datetime import datetime, timezone
+    from commerce_ops.application.sales.product_performance import attach_aftersales
+    line = dict(id="line", sellerId="seller-synthetic", returnId="r", subOrderNumber="s")
+    data = {"count":1, "data":[dict(subOrderNumber="s", customerName="PRIVATE", items=[line])]}
+    def request(method, url, **kw):
+        assert method == "GET" and "/v3/sub-orders?" in url
+        return NS(status=200, body_bytes=json.dumps(data).encode())
+    gateway = ParisSalesReader(NS(token_for=lambda a:"synthetic"), lambda a:"seller-synthetic", NS(request=request))
+    links = gateway.fetch_return_links(None, float("inf"))
+    assert links == [dict(sub="s", item="line", linked=True)]
+    now = datetime.now(timezone.utc)
+    sales = NS(feedback_snapshots=lambda *a:dict(returns=dict(observed=None,failed=True,error_code="http_404"),
+               return_links=dict(observed=now.isoformat(),failed=False,data=links)))
+    row = dict(account="p", platform="paris", _line="line", _sub="s", _oid="order", state="paid",
+               cancelled=False, after_order="token", returned=None)
+    rows = [row, dict(row, _line="other", after_order="other")]
+    attach_aftersales(None, sales, [dict(channel="paris",channel_account_key="p",display_name="test",coverage={"status":"pending"})], rows, now, set(), now.date())
+    assert row["after"] and not row["after_unavailable"] and row["return_partial"]
+    assert row["returned"] is None and row["after_events"][0]["logistics"] == ["requested"]
+    assert rows[1]["after_unavailable"]
+    line["sellerId"] = "other"
+    with pytest.raises(ParisSalesReaderError):
+        gateway.fetch_return_links(None, float("inf"))

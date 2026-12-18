@@ -9,6 +9,8 @@ never contain response bodies or buyer/contact data.
 from __future__ import annotations
 
 import json
+import logging
+from time import sleep
 import re
 import socket
 import ssl
@@ -676,7 +678,32 @@ class MercadoSalesReader:
     def _get_json_with_status(self, run: dict[str, Any], path: str,
                               params: Mapping[str, Any] | None = None) -> tuple[Any, int]:
         url = _ROOT + path + ("?" + urlencode(params) if params else "")
-        response = self._request(self._transport, run, url)
+        if path.startswith("/post-purchase/"):
+            endpoint = path.rsplit("/", 1)[-1]
+            if endpoint not in ("search", "detail", "returns"):
+                endpoint = "claim"
+            delay = run.get("next_claim_call", 0) - monotonic()
+            if delay > 0:
+                if monotonic() + delay >= run["deadline"]:
+                    raise MercadoSalesReaderError("sync_budget_exhausted")
+                sleep(delay)
+            started = monotonic()
+            run["next_claim_call"] = started + 1.0
+            status = None
+            try:
+                response = self._request(self._transport, run, url)
+                status = response.status
+            except MercadoSalesReaderError as exc:
+                status = exc.http_status
+                exc.aftersales_endpoint = endpoint
+                raise
+            finally:
+                logging.getLogger(__name__).log(
+                    logging.WARNING if status == 429 else logging.INFO,
+                    "ml_aftersales endpoint=%s status=%s elapsed_ms=%d",
+                    endpoint, status, int((monotonic()-started)*1000))
+        else:
+            response = self._request(self._transport, run, url)
         if getattr(response, "status", None) == 204 and path.endswith("/shipments"):
             return None, 204
         if getattr(response, "status", None) not in (200, 206):

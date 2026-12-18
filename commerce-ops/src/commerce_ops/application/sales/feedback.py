@@ -106,6 +106,15 @@ def sync_feedback(ctx, workbench, keys, paris_keys):
                 report["failed"] += 1
                 errors = report.setdefault("errors", {}).setdefault(key, {})
                 errors[code] = errors.get(code, 0) + 1
+                if paris and code == "http_404" and hasattr(workbench._paris_label_reader, "fetch_return_links"):
+                    try:
+                        links = workbench._paris_label_reader.fetch_return_links(account, deadline)
+                    except Exception as fallback_error:
+                        store.save(ctx, gate, key, "return_links", started, None,
+                                   error_code=_error_code(fallback_error))
+                    else:
+                        store.save(ctx, gate, key, "return_links", started, links)
+                        report.setdefault("return_links", {})[key] = sum(line["linked"] for line in links)
                 if code in ("http_401", "http_403", "http_429", "request_budget_exceeded", "sync_budget_exhausted"):
                     break
                 continue
