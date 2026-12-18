@@ -426,6 +426,11 @@ function PurchaseCost({productKey,actor,role}:{productKey:string;actor:string;ro
         <footer>
           {editor?<button onClick={()=>close(true)}>返回修改</button>:
             <button disabled={loading||busy} onClick={()=>void read(true)}>刷新成本核对</button>}
+          {!busy && !editor && !draft.invalid && draft.refreshed && !error && !loading &&
+            draft.items.some(i=>i.status==="failed") && !draft.items.some(i=>i.status==="unknown") &&
+            <button onClick={()=>{
+              sessionStorage.removeItem(storageKey);setDraft(null);setMinimized(true);setSaveError("");
+            }}>结束本次录入，保留已保存项</button>}
           <button className="pcost-primary" disabled={!canSave} onClick={()=>void submit()}>
             {busy?"保存中…":editor?"确认保存":"恢复未完成项"}</button>
         </footer>
