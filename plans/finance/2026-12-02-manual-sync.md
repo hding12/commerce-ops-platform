@@ -100,3 +100,9 @@
 已核实订单贡献与全店收益分开。完整的订单净流水减已确认商品成本、账期广告和主页净费，得到全部回收场景；再减待核实的原始商品成本，得到全部损失场景。两者仅表示回收情况的影响。流水、商品关联或原始成本缺失时不估算。佣金、运费、已扣 IVA 和月度还款不再重复计入。销售按下单日、公共费用按账期，结果不代表自然月结账。
 
 按 [ML 官方对账说明](https://developers.mercadolibre.com.ar/es_ar/administra-proyectos-aplicaciones/buenas-practicas-para-el-consumo-de-las-apis-de-reportes-de-facturacion)，手动同步和仅更新结算经已认证账号读取 documents 与 legal_document。只解析对应店铺与账期的智利 CLP 发票、电子小票和贷项 XML，核对净额、免税额、IVA 与合计后保存汇总，不保存票据正文。缺件或不平显示待核对，不按税率推算，不判断进项抵扣资格。仅更新结算后台执行，沿用原有任务进度查询。
+
+### 资金流水独立补采与合单核对
+
+允许通过 FinanceService.refresh_monthly_cash 单独补采已有月份的资金流水，沿用权限、任务和审计检查，按原快照版本条件保存。保持订单、成本和账单不变，已有核实结果不得退化。合单分批读取并检查覆盖范围，多付款按付款标识归集，共享运费只归属有证据的订单一次。付款归属、金额或流水不能闭合时保留待核对。账单文档读取遇到空响应体的 400 仅重试一次，缺失税额不得按零入账。
+
+参考 [Mercado Pago 资金释放报告](https://www.mercadopago.cl/developers/es/docs/reports/released-money/introduction)（2026-12-18）。订单净到账与账单归集周期分别展示，已在到账中扣除的费用不再重复扣减。

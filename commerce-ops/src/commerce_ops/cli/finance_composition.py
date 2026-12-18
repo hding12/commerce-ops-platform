@@ -48,6 +48,10 @@ def build_finance_service(runtime, *, sales_service=None, credential_resolver=No
     def pack_reader(context,account_key,pack_ids):
         service._identity(context,sync=True);service._account_keys(context,account_key)
         return gateway.read_pack_members(runtime.channel_store.get_account(account_key),pack_ids)
+    def fee_reader(context, account_key, ids):
+        service._identity(context,sync=True)
+        service._account_keys(context,account_key)
+        return gateway.read_order_fees(runtime.channel_store.get_account(account_key),ids)
     service._cash_source=FinanceCashCollector(reports,parse_report,service._clock,wait_seconds=300,
-        settlement_reports=settlements,settlement_decoder=parse_settlement,pack_reader=pack_reader)
+        settlement_reports=settlements,settlement_decoder=parse_settlement,pack_reader=pack_reader,fee_reader=fee_reader)
     return service

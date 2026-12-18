@@ -159,7 +159,7 @@ class FinanceService:
             raise InvalidStateError("No enabled ML account", details={"reason": "finance_no_accounts"})
         if not isinstance(idempotency_key, str) or not _KEY.fullmatch(idempotency_key):
             raise InvalidArgumentError("Finance request identity is invalid", details={"reason": "invalid_idempotency_key"})
-        if idempotency_key.startswith(("local-cost:", "monthly-bill:")):
+        if idempotency_key.startswith(("local-cost:", "monthly-bill:", "monthly-cash:")):
             raise InvalidArgumentError("Finance request identity is reserved", details={"reason": "invalid_idempotency_key"})
         if context.idempotency_key is not None and context.idempotency_key != idempotency_key:
             raise InvalidArgumentError("Finance request identities differ", details={"reason": "idempotency_key_mismatch"})
@@ -189,7 +189,7 @@ class FinanceService:
         self._identity(context, sync=True)
         self.job(context, job_id)  # Account authorization before any external read.
         candidate = self._store.get_job(job_id)
-        if candidate and str(candidate.get("idempotency_key", "")).startswith(("local-cost:", "monthly-bill:")):
+        if candidate and str(candidate.get("idempotency_key", "")).startswith(("local-cost:", "monthly-bill:", "monthly-cash:")):
             raise InvalidStateError("Local cost jobs cannot run remote synchronization", details={"reason": "finance_job_mode_mismatch"})
         self._gate.require_write_allowed(context, "finance.sync")
         if not self._store.claim_job(context=context, job_id=job_id, now=self._clock(), write_gate=self._gate):
@@ -225,6 +225,14 @@ class FinanceService:
                                 last_error = _safe_error(cash_error)
                             if not payload["cash"].get("complete"):
                                 incomplete, last_error = True, last_error or payload["cash"].get("reason") or "cash_report_pending"
+                        if "monthly_bill" in payload and not (payload.get("monthly_bill") or {}).get("tax"):
+                            incomplete, last_error = True, last_error or "fiscal_evidence_unavailable"
+                        previous = self._store.load_months([account_key], [month])
+                        if previous:
+                            old = previous[0]["payload"]
+                            if ((old.get("cash") or {}).get("complete") and not (payload.get("cash") or {}).get("complete")
+                                    or (old.get("monthly_bill") or {}).get("tax") and not (payload.get("monthly_bill") or {}).get("tax")):
+                                payload["complete"] = False
                         self._store.save_month(context=context, job_id=job_id, account_key=account_key,
                                                month=month, payload=payload, now=self._clock(), write_gate=self._gate)
                         saved += 1
@@ -261,29 +269,33 @@ class FinanceService:
                             account_key: str | None = None, *, schedule=None) -> dict[str, Any]:
         return self._refresh_snapshot(context, period, idempotency_key, account_key, billing=True, schedule=schedule)
 
-    def _refresh_snapshot(self, context, period, idempotency_key, account_key, *, billing, schedule=None):
+    def refresh_monthly_cash(self, context, period, idempotency_key, account_key):
+        return self._refresh_snapshot(context, period, idempotency_key, account_key,
+                                      billing=False, cash_only=True)
+
+    def _refresh_snapshot(self, context, period, idempotency_key, account_key, *, billing, schedule=None, cash_only=False):
         self._identity(context, sync=True)
         keys, months = self._account_keys(context, account_key), self._period(period)
-        if billing and (len(keys) != 1 or len(months) != 1):
+        if (cash_only or billing) and (len(keys) != 1 or len(months) != 1):
             raise InvalidStateError("Select one account and month", details={"reason": "finance_bill_scope"})
         if not keys:
             raise InvalidStateError("No enabled ML account", details={"reason": "finance_no_accounts"})
         if not isinstance(idempotency_key, str) or not _KEY.fullmatch(idempotency_key):
             raise InvalidArgumentError("Finance request identity is invalid", details={"reason": "invalid_idempotency_key"})
-        if idempotency_key.startswith(("local-cost:", "monthly-bill:")):
+        if idempotency_key.startswith(("local-cost:", "monthly-bill:", "monthly-cash:")):
             raise InvalidArgumentError("Finance request identity is reserved", details={"reason": "invalid_idempotency_key"})
         if context.idempotency_key is not None and context.idempotency_key != idempotency_key:
             raise InvalidArgumentError("Finance request identities differ", details={"reason": "idempotency_key_mismatch"})
         self._gate.require_write_allowed(context, "finance.sync")
         # Separate idempotency namespace from remote sync requests.
         job = self._store.create_job(context=context, account_keys=keys, period=period, months=months,
-                                     idempotency_key=("monthly-bill:" if billing else "local-cost:") + idempotency_key, now=self._clock(), write_gate=self._gate)
+                                     idempotency_key=("monthly-cash:" if cash_only else "monthly-bill:" if billing else "local-cost:") + idempotency_key, now=self._clock(), write_gate=self._gate)
         if schedule and not job.get("replayed"):
-            schedule(self._apply_snapshot, context, keys, months, job, billing)
+            schedule(self._apply_snapshot, context, keys, months, job, billing, cash_only)
             return _public_job(job, self._clock())
-        return self._apply_snapshot(context, keys, months, job, billing)
+        return self._apply_snapshot(context, keys, months, job, billing, cash_only)
 
-    def _apply_snapshot(self, context, keys, months, job, billing):
+    def _apply_snapshot(self, context, keys, months, job, billing, cash_only):
         self._identity(context, sync=True)
         if not set(keys) <= set(self._account_keys(context, None)):
             raise InvalidStateError("Finance account changed")
@@ -300,13 +312,20 @@ class FinanceService:
                 for month in months:
                     self._gate.require_write_allowed(context, "finance.sync")
                     payload = by_key[(key, month)]["payload"]
-                    if billing:
+                    if cash_only:
+                        cash = self._cash_source.collect(context, account_key=key, month=month, orders=payload["orders"])
+                        previous_cash = payload.get("cash") or {}
+                        if not cash.get("complete") or (cash.get("as_of") or "") < (previous_cash.get("as_of") or ""):
+                            raise InvalidStateError("Incomplete cash evidence", details={"reason":"cash_incomplete"})
+                        update = dict(payload, cash=cash)
+                        replace = self._store.replace_cash_snapshot
+                    elif billing:
                         from .monthly import project
                         bill = self._gateway.fetch_monthly_bill(self._accounts.get_account(key), month)
                         row = project(key, month, {"monthly_bill": bill})
                         if row["state"] in ("missing", "incomplete") or not row["date_to"] or not row["date_from"]:
                             raise InvalidStateError("Incomplete monthly bill", details={"reason": "finance_bill_incomplete"})
-                        if (payload.get("monthly_bill") or {}).get("tax") and not bill.get("tax"):
+                        if not bill.get("tax") and ("tax" in bill or (payload.get("monthly_bill") or {}).get("tax")):
                             raise InvalidStateError("Fiscal evidence unavailable")
                         reports = (payload.get("cash") or {}).get("reports", [])
                         if self._cash_source and reports and row["match"] != "not_needed":

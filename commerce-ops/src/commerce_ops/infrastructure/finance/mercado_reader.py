@@ -154,9 +154,9 @@ class MercadoFinanceReader:
         self._check_summary(doc_result)
         return doc_charges
 
-    def _verified_session(self, account, month):
+    def _verified_session(self, account, month=None):
         self._validate_account(account)
-        self._month_window(month)
+        if month is not None: self._month_window(month)
         ref = account.credential_ref
         try:
             token = self._tokens.token_for(ref)
@@ -236,6 +236,22 @@ class MercadoFinanceReader:
         else: raise MercadoFinanceReaderError("order_page_limit_exceeded")
 
         return run, seller, orders
+
+    def read_order_fees(self, account, ids):
+        run,seller=self._verified_session(account)
+        result={}
+        for start in range(0,len(ids),60):
+            batch=ids[start:start+60]
+            if not all(i.isdigit() for i in batch):
+                raise MercadoFinanceReaderError("invalid_order")
+            page=self._get(run,"/billing/integration/group/ML/order/details",
+                           {"order_ids":",".join(batch),"seller_id":seller})
+            for row in page["results"]:
+                oid=str(row["order_id"])
+                if oid not in batch: continue
+                if oid in result: raise MercadoFinanceReaderError("duplicate_order_fees")
+                result[oid]=[self._charge(x,"BILL") for x in row["details"]]
+        return result
 
     def read_pack_members(self, account, pack_ids):
         self._validate_account(account)
@@ -373,6 +389,13 @@ class MercadoFinanceReader:
                 response = self._transport.request("GET", url, headers={"Authorization": f"Bearer {run['token']}", "Accept": "application/json"}, body_bytes=None, timeout_seconds=min(45.0, _MAX_SECONDS - elapsed))
                 break
             except HttpFailure as exc:
+                # Empty 400 on a valid period GET can be transient. Preserve
+                # ordinary validation failures and the global pacing budget.
+                if (retry == 0 and exc.status == 400 and not exc.body_bytes
+                        and path.startswith("/billing/integration/periods/key/")
+                        and path.endswith(("/summary/details", "/documents"))
+                        and (params or {}).get("document_type") in ("BILL", "CREDIT_NOTE")):
+                    continue
                 if exc.status == 429 and retry < 2:
                     delay = 2.0 * (retry + 1)
                     remaining = _MAX_SECONDS - (self._monotonic() - run["started"])
@@ -522,7 +545,7 @@ class MercadoFinanceReader:
         if not did or kind not in ("CHARGE","BONUS") or amount is None or Decimal(amount) < 0 or currency_info.get("currency_id") != "CLP": raise MercadoFinanceReaderError("invalid_billing_row")
         signed=Decimal(amount) * (1 if kind=="CHARGE" else -1)
         subtype=_text(info.get("detail_sub_type"))
-        categories={"CXD":"shipping","BXD":"shipping","CV":"commission","BV":"commission","PADS":"ads"}
+        categories={"CXD":"shipping","BXD":"shipping","CV":"commission","BV":"commission","PADS":"ads","CESM":"other","BESM":"other","CDSD":"other"}
         typ=categories.get(subtype.upper(),"unclassified") if subtype else "unclassified"
         sales=row.get("sales_info") if isinstance(row.get("sales_info"),list) else []
         issues = ([{"code":"unknown_charge_subtype","message":"账单费用类型待核查: " + (subtype or "(empty)"),"count":1}] if typ == "unclassified" else [])
