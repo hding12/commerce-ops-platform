@@ -46,7 +46,9 @@ def _catalog(ctx, product, channels, media, external, accounts):
                 since=(accounts[key].get("coverage",{}).get("coverage_start") or "")[:10] or None,
                 **variants[sku], sku=sku, account=key, item=item,
                 platform="paris" if listing["channel"] == "paris" else "ml",
-                seller=member.get("seller_sku") or member.get("effective_seller_sku") or member.get("internal_sku"),
+                seller=member.get("seller_sku") or (
+                    override.get("source_internal_sku") if override and listing["channel"] == "paris" else None
+                ) or member.get("effective_seller_sku") or member.get("internal_sku"),
                 variation=member.get("external_variant_id"), family=None)
     return list(index.values())
 
@@ -119,7 +121,8 @@ def _sales(orders, listings, start, end, warnings, traffic):
                     continue
                 # A refund is evidence of an order even when it no longer
                 # contributes to the existing paid-only sales projection.
-                refund = not paris and status in {"partially_refunded", "refunded"}
+                refund = (paris and status == "returned_to_seller") or (
+                    not paris and status in {"partially_refunded", "refunded"})
                 if not cancelled and not refund and status not in ({"needs_action","in_transit","completed"} if paris else {"paid"}):
                     if paris:
                         warnings.add("Paris 状态未确认的订单未计入成交。")
@@ -457,6 +460,10 @@ def attach_aftersales(ctx, sales, accounts, rows, now, warnings, start):
         stale = bool(_order_warning(account, start, now))
         for row in lines:
             oid = row["_oid"]
+            # Reverse logistics alone cannot establish a buyer return or receipt.
+            if paris and row["state"] == "returned_to_seller" and (row["_sub"], row["_line"]) not in requests:
+                row.pop("after_order", None)
+                continue
             row["claim"] = oid in claims
             row["refund"] = oid in refunds or row["state"] in ("partially_refunded", "refunded")
             row["after"] = bool(row["claim"] or row["refund"] or row.get("returned")
@@ -494,6 +501,7 @@ def attach_aftersales(ctx, sales, accounts, rows, now, warnings, start):
             row["after_unavailable"] = unavailable and (
                 order_lines is None or (row["_sub"], row["_line"]) not in order_lines)
             if paris and (not complete or row.get("returned") is None):
+                row.setdefault("returned", None)
                 row["return_partial"] = True
 
 

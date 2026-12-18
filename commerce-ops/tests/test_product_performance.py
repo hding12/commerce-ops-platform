@@ -289,3 +289,34 @@ def test_incident_attribution_precedes_refund_executor():
     assert classify("buyer","seller") == "unknown"
     assert classify("","") == "unknown"
     assert classify("","meli") == "unknown"
+
+
+def test_paris_seller_return_is_not_new_sales_and_requires_link(tmp_path):
+    from datetime import datetime, timezone
+    from commerce_ops.application.sales.product_performance import attach_aftersales
+    db = SQLiteDatabase(tmp_path/"sales.db")
+    conn = db.connect()
+    try:
+        conn.executescript("""
+        CREATE TABLE paris_sales_suborders(account_key,origin_order_number,status_category,created_at,
+            items_json,suborder_number,status_mapping,status_label);
+        INSERT INTO paris_sales_suborders VALUES('p','order','unknown','2026-01-04T14:00:00Z',
+            '[{"sku":"old","item_id":"line","quantity":1,"price_after_discounts":99}]',
+            'sub','legacy_v1','returned_to_seller');
+        """)
+    finally:
+        conn.close()
+    accounts = [dict(channel_account_key="p", channel="paris",display_name="Test",coverage={"status":"pending"})]
+    listings = [dict(account="p", platform="paris",item="item",sku="merged",seller="old")]
+    batch = SQLiteSalesWorkbenchRepository(db).performance_orders(accounts,listings,DAY,DAY)
+    now = datetime.now(timezone.utc)
+    for linked in (True,False):
+        rows = list(_sales(batch,listings,DAY,DAY,set(),[]))
+        assert len(rows)==1 and rows[0]["sku"]=="merged"
+        assert rows[0]["units"]==rows[0]["revenue"]==0 and not rows[0]["orders"]
+        sales = SimpleNamespace(feedback_snapshots=lambda *a:dict(return_links=dict(
+            observed=now.isoformat(),failed=False,data=[dict(sub="sub",item="line",linked=linked)])))
+        attach_aftersales(None,sales,accounts,rows,now,set(),DAY)
+        assert bool(rows[0].get("after_order")) == linked
+        if linked:
+            assert rows[0]["after"] and rows[0]["returned"] is None

@@ -410,7 +410,7 @@ class SQLiteSalesWorkbenchRepository:
             SELECT l.channel_account_key AS account,l.listing_key AS link,
                    l.external_listing_id AS item,coalesce(b.target_product_key,l.product_key) AS product,
                    coalesce(b.target_internal_sku,m.internal_sku) AS sku,
-                   m.seller_sku AS seller,m.external_variant_id AS variation
+                   coalesce(nullif(m.seller_sku,''),m.internal_sku) AS seller,m.external_variant_id AS variation
             FROM channel_listings l JOIN channel_listing_members m USING(channel_account_key,listing_key)
             LEFT JOIN latest b ON b.channel_account_key=l.channel_account_key AND b.listing_key=l.listing_key
                 AND b.member_key=m.member_key AND b.seq=1
@@ -457,6 +457,8 @@ class SQLiteSalesWorkbenchRepository:
                     official = {l["official_sku"] for l in listings if l["account"] == key and l.get("official_sku")}
                     params += (json.dumps(sorted(official)),)
                     status = self._paris_category_sql(self._columns(conn, "paris_sales_suborders"))
+                    if {"status_mapping", "status_label"}.issubset(self._columns(conn, "paris_sales_suborders")):
+                        status = f"CASE WHEN status_mapping='legacy_v1' AND status_label='returned_to_seller' THEN 'returned_to_seller' ELSE {status} END"
                     sql = f"""SELECT origin_order_number,{status},paris_order_datetime(created_at),items_json,suborder_number
                          FROM paris_sales_suborders WHERE account_key=?
                          AND julianday(paris_order_datetime(created_at))>=julianday(?)
