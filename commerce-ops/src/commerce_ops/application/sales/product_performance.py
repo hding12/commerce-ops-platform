@@ -373,6 +373,9 @@ def attach_aftersales(ctx, sales, accounts, rows, now, warnings, start):
             continue
         paris = account["channel"] == "paris"
         requests, claims, refunds = set(), set(), set()
+        by_order = defaultdict(list)
+        issue = None
+        paris_events = defaultdict(list)
         complete = False
         unavailable = False
         if paris:
@@ -382,19 +385,30 @@ def attach_aftersales(ctx, sales, accounts, rows, now, warnings, start):
                 complete = (not snap["failed"] and timedelta(0) <=
                             now - datetime.fromisoformat(snap["observed"]) < timedelta(hours=2))
                 attach_paris_returns(lines, key, snap["data"])
+                for event in snap["data"]:
+                    paris_events[event["sub"], event["item"]].append(event)
                 requests = {(r["sub"], r["item"]) for r in snap["data"] if r["sub"] and r["item"]}
             if not complete:
                 reason = "最近一次退货同步失败" if snap and snap["failed"] else (
                     "退货数据已过期" if snap and snap["observed"] else "退货数据尚未同步")
-                warnings.add(f"{key} {reason}，未按零值计算。")
+                issue = "退货接口不可用（404）" if snap and snap.get("error_code") == "http_404" else reason
+                warnings.add(f"{key} {issue}，未按零值计算。")
         else:
             ids = {r["_oid"] for r in lines}
             cases, complete = sales.performance_returns(ctx, key, ids)
             attach_returns(lines, key, cases, complete)
+            for case in cases:
+                for order in case["order_ids"]:
+                    by_order[str(order)].append(case)
             claims = {str(oid) for case in cases for oid in case["order_ids"]}
             refunds = sales.catalog_refunds(ctx, key, ids)
             if not complete:
-                warnings.add(f"{key} 售后同步未完成，仅统计已记录订单。")
+                issue = "售后同步未完成或已过期"
+                if hasattr(sales, "aftersales_coverage"):
+                    coverage = sales.aftersales_coverage(ctx, key)
+                    if coverage.get("last_error_code") == "upstream_rate_limited":
+                        issue = "平台限流，售后同步未完成"
+                warnings.add(f"{key} {issue}，仅统计已记录订单。")
         stale = bool(_order_warning(account, start, now))
         for row in lines:
             oid = row["_oid"]
@@ -405,6 +419,24 @@ def attach_aftersales(ctx, sales, accounts, rows, now, warnings, start):
             if row["cancelled"] and not row["after"]:
                 row.pop("after_order")
                 continue
+            if issue or stale:
+                row["coverage_issue"] = issue or "订单覆盖不完整"
+            if row["after"]:
+                events = []
+                for c in by_order[oid]:
+                    # Never forward buyer text or the private claim projection.
+                    states = {t.get("status") for t in c.get("returns", ())
+                              if any(str(o.get("order_id")) == oid and str(o.get("item_id")) == row["item"]
+                                     and (not row.get("variation") or not o.get("variation_id")
+                                          or str(o["variation_id"]) == row["variation"])
+                                     for o in t.get("orders", ()))}
+                    events.append(dict(reason=c.get("reason_id"), status=c.get("status"),
+                                       partial=bool(c.get("_partial")), logistics=sorted(x for x in states if x)))
+                if paris:
+                    for event in paris_events[row["_sub"],row["_line"]]:
+                        events.append(dict(reason=event.get("reason"), status=event.get("status"),
+                                           partial=False, logistics=["arrived" if event["arrival"] else "requested"]))
+                row["after_events"] = events
             row["after_partial"] = not complete or stale
             row["after_unavailable"] = unavailable
             if paris and (not complete or row.get("returned") is None):

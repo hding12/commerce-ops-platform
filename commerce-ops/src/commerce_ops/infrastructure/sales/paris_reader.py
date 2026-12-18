@@ -178,6 +178,10 @@ class ParisSalesReader:
                         datetime.fromisoformat(arrival)
                     rows.append(dict(sub=sub, item=item_id, sku=_id(item.get("sku")),
                                      seller_sku=_id(item.get("skuSeller")), arrival=arrival))
+                    for field, target in (("returnReason", "reason"), ("status", "status")):
+                        value = record.get(field)
+                        if isinstance(value, Mapping) and isinstance(value.get("name"), str):
+                            rows[-1][target] = value["name"][:100]
             if len(seen)==total:
                 return rows
             if not batch or len(seen)>total:

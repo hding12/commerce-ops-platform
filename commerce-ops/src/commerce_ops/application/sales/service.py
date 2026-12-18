@@ -324,9 +324,11 @@ class SalesService:
             raise InvalidArgumentError("Aftersales sync budget is invalid", details={"reason": "invalid_budget"})
         account = self._require_account(context, account_key, "sync")
         self._write_gate.require_write_allowed(context, "sales.sync")
-        fetch_page = getattr(self._gateway, "search_aftersales", None)
-        fetch_detail = getattr(self._gateway, "get_aftersales_detail", None)
-        fetch_returns = getattr(self._gateway, "fetch_aftersales_returns", None)
+        factory = getattr(self._gateway, "for_aftersales_page", None)
+        reader = factory(account) if callable(factory) else self._gateway
+        fetch_page = getattr(reader, "search_aftersales", None)
+        fetch_detail = getattr(reader, "get_aftersales_detail", None)
+        fetch_returns = getattr(reader, "fetch_aftersales_returns", None)
         required = ("get_aftersales_sync_state", "save_aftersales_sync_state", "upsert_aftersales_cases")
         if not all(callable(getattr(self._store, name, None)) for name in required) or not callable(fetch_page):
             return {"status": "unknown", "last_error_code": "aftersales_not_configured"}
@@ -353,9 +355,20 @@ class SalesService:
             claims, total, response_complete = _normalize_aftersales_page(response, account.channel_account_key, offset, page_size)
             if offset < total and not claims:
                 raise InvalidStateError("Aftersales sync returned an empty page before the reported end", details={"reason": "incomplete_page"})
+            lookup = getattr(self._store, "settled_claims", None)
+            settled = lookup(account.channel_account_key, [c["claim_id"] for c in claims]) if callable(lookup) else set()
             hydrated = []
+            skipped = 0
             throttled = False
-            for index, case in enumerate(claims):
+            for case in claims:
+                index = len(hydrated)
+                if (case["status"] == "closed" and case.get("last_updated")
+                        and case["last_updated"] < _utc_text(now - timedelta(days=7)) and
+                        (case["claim_id"], case["last_updated"], case["resource"], case["resource_id"]) in settled):
+                    skipped += 1
+                    continue
+                if detail_limit and index >= detail_limit:
+                    break
                 if time.monotonic() >= deadline:
                     break
                 if index < detail_limit and callable(fetch_detail):
@@ -396,12 +409,12 @@ class SalesService:
                     break
             self._store.upsert_aftersales_cases(account.channel_account_key, hydrated, now,
                                                 context=context, write_gate=self._write_gate)
-            next_offset = offset + len(hydrated)
+            next_offset = offset + skipped + len(hydrated)
             # Retry this position once on the next tick. A persistent limit must
             # not prevent the rest of the account from being visited.
             if throttled and not (limited and len(hydrated) == 1):
                 next_offset -= 1
-            all_claims_processed = len(hydrated) == len(claims)
+            all_claims_processed = skipped + len(hydrated) == len(claims)
             page_complete = state.get("window_complete", True) is True and response_complete
             round_finished = next_offset >= total
             complete = round_finished and page_complete and all_claims_processed
@@ -817,7 +830,7 @@ class SalesService:
                   "coverage": self._store.sync_coverage(account_key)}
         if callable(getattr(self._gateway, "search_aftersales", None)):
             # Keep aftersales failure isolated from the already completed order/shipment sync.
-            result["aftersales"] = self.sync_aftersales_account(context, account_key)
+            result["aftersales"] = self.sync_aftersales_account(context, account_key, page_size=20)
         else:
             result["aftersales"] = {"status": "unknown", "last_error_code": "aftersales_not_configured"}
         return result

@@ -42,3 +42,14 @@ describe("商品表现",()=>{
     expect(saleStatus({...row,read_reason:"read_failed"},true)).toBe("读取失败");
   });
 });
+
+import {afterDetails} from "./AfterDetails";
+it("separates cancellation, complaint and return shipment and deduplicates orders",()=>{
+  const row={account:"a",sku:"bag",platform:"ml",day:"2026-01-01",after:true,after_order:"1",refund:true,cancelled:1};
+  const b={...row,after_order:"2",claim:true,after_events:[{reason:"PDD9963",partial:false,logistics:["shipped"]}]};
+  const result=afterDetails([row,row,b,{...b,after_order:"3",returned:1},
+    {...b,after_order:"4",after_events:[{partial:true,logistics:[]}]},
+    {...b,after_order:"5",after_unavailable:true}] as Data["rows"]);
+  expect(result.map(x=>x.category)).toEqual(["取消退款","已寄出","已退回","待核对"]);
+  expect(result[1]).toMatchObject({progress:"已寄出",reason:"颜色、尺码或型号不符"});
+});

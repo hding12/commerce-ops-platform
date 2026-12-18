@@ -124,13 +124,30 @@ class MercadoSalesReader:
         self._transport = transport
         self._label_transport = label_transport or MercadoSalesTransport()
 
+    def for_aftersales_page(self, account):
+        """One isolated reader per page, never share identity between accounts or ticks."""
+        from copy import copy
+        reader = copy(self)
+        reader._page_account = account
+        reader._page_run = None
+        return reader
+
+    def _claim_run(self, account, deadline):
+        if not hasattr(self, "_page_account"):
+            return self._run(account, deadline=deadline)
+        if self._page_account is not account:
+            raise MercadoSalesReaderError("account_mismatch")
+        if self._page_run is None:
+            self._page_run = self._run(account, deadline=deadline)
+        return self._page_run
+
     def search_aftersales(self, account: object, *, offset: int = 0, limit: int = 50,
                           deadline: float | None = None) -> dict[str, Any]:
         """Read seller-respondent claims and retain raw payload only in a private snapshot."""
         self._validate_account(account)
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= _MAX_PAGE:
             raise MercadoSalesReaderError("invalid_paging")
-        run = self._run(account, deadline=deadline)
+        run = self._claim_run(account, deadline)
         seller = self._seller(run)
         params = {"players.user_id": seller, "players.role": "respondent", "site_id": "MLC", "sort": "last_updated:desc",
                   "offset": offset, "limit": limit}
@@ -179,12 +196,13 @@ class MercadoSalesReader:
         """Read both supported claim detail resources, requiring seller respondent ownership."""
         self._validate_account(account)
         key = _safe_numeric_id(claim_id)
-        run = self._run(account, deadline=deadline)
+        run = self._claim_run(account, deadline)
         seller = self._seller(run)
         base, base_status = self._get_json_with_status(run, f"/post-purchase/v1/claims/{key}")
         if not isinstance(base, Mapping) or _scalar_id(base.get("id")) != key:
             raise MercadoSalesReaderError("invalid_aftersales_detail_response")
         self._assert_claim_owner(base, seller)
+        run["verified_claim"] = base
         detail, detail_status = self._get_json_with_status(run, f"/post-purchase/v1/claims/{key}/detail")
         if not isinstance(detail, Mapping):
             raise MercadoSalesReaderError("invalid_aftersales_detail_response")
@@ -207,9 +225,11 @@ class MercadoSalesReader:
         """Read the seller's claim return facts; never expose the raw response as a projection."""
         self._validate_account(account)
         key = _safe_numeric_id(claim_id)
-        run = self._run(account, deadline=deadline)
+        run = self._claim_run(account, deadline)
         seller = self._seller(run)
-        claim = self._get_json(run, f"/post-purchase/v1/claims/{key}")
+        claim = run.pop("verified_claim", None)
+        if not claim or _scalar_id(claim.get("id")) != key:
+            claim = self._get_json(run, f"/post-purchase/v1/claims/{key}")
         if not isinstance(claim, Mapping) or _scalar_id(claim.get("id")) != key:
             raise MercadoSalesReaderError("invalid_aftersales_detail_response")
         self._assert_claim_owner(claim, seller)

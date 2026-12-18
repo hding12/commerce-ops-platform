@@ -106,6 +106,11 @@ class SalesWorkbenchService:
             raise PermissionDeniedError("Sales account access changed")
         return self._repo.catalog_members(keys, self._clock().astimezone(timezone.utc).isoformat(timespec="microseconds"))
 
+    def aftersales_coverage(self, context, key):
+        self._sales._require_account(context, key, "read")
+        state = self._sales._store.get_aftersales_sync_state(key) or {}
+        return {"last_error_code": state.get("last_error_code")}
+
     def performance_returns(self, context, key, order_ids):
         self._sales._require_account(context, key, "read")
         state = self._sales._store.get_aftersales_sync_state(key) or {}

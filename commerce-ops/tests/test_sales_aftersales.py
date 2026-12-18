@@ -550,3 +550,34 @@ def test_shared_reverse_shipment_keeps_distinct_order_lines():
     result = _merge_aftersales_returns(case, dict(complete=True,snapshots=[],
         returns=[shipment("9"),shipment("10"),shipment("9")]))
     assert [r["orders"][0]["order_id"] for r in result["projection"]["returns"]] == ["9", "10"]
+
+
+def test_one_page_reuses_verified_owner_and_claim_only_inside_account():
+    account = _account()
+    claim = {"id":"91001","players":[{"user_id":7,"role":"respondent"}]}
+    reader, _ = _reader([_response({"id":7}), _response(claim), _response({"title":"OK"}),
+                         _response({"returns":[]})])
+    scoped = reader.for_aftersales_page(account)
+    scoped.get_aftersales_detail(account,"91001")
+    assert scoped.fetch_aftersales_returns(account,"91001")["returns"] == []
+    with pytest.raises(MercadoSalesReaderError):
+        scoped.fetch_aftersales_returns(_account(),"91001")
+
+
+def test_settled_claims_skip_only_unchanged_complete_closed_orders(repo):
+    _,store=repo
+    old=_case_summary("91")
+    old["last_updated"]="2026-10-09T11:00:00.000000+00:00"
+    old.update(status="closed",fetch_status="complete")
+    old["projection"]["status"]="closed"
+    moving=_case_summary("92")
+    moving.update(status="closed",fetch_status="complete")
+    moving["projection"].update(status="closed",returns=[{"status":"shipped"}])
+    store.upsert_aftersales_cases("acct-1",[old,moving],datetime.now(timezone.utc),
+                                 context=_context(),write_gate=_Gate())
+    assert store.settled_claims("acct-1",["91","92"])=={("91",old["last_updated"],"order","9")}
+    class Gateway(_UnusedGateway):
+        def search_aftersales(self,account,*,offset,limit,deadline=None):
+            return {"items":[old],"paging":{"total":1,"offset":0},"complete":True}
+    result=_sales_service(store,gateway=Gateway(),clock=lambda:datetime(2026,11,1,tzinfo=timezone.utc)).sync_aftersales_account(_context(),"acct-1")
+    assert result["status"]=="complete" and result["claims_seen"]==0

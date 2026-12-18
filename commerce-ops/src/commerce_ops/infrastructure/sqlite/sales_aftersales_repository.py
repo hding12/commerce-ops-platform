@@ -17,6 +17,21 @@ from commerce_ops.infrastructure.sqlite.sales_repository import SQLiteSalesRepos
 class SQLiteSalesAftersalesRepository(SQLiteSalesRepository):
     """Adds aftersales storage without changing the v29 immutable order archive."""
 
+    def settled_claims(self, key, ids):
+        """Only complete, closed records without a pending reverse shipment."""
+        conn = self._database.connect()
+        try:
+            return {tuple(r) for r in conn.execute("""
+                SELECT claim_id,last_updated,resource,resource_id FROM sales_aftersales_cases
+                WHERE account_key=? AND status='closed' AND fetch_status='complete'
+                AND claim_id IN (SELECT value FROM json_each(?))
+                AND needs_attention=0 AND NOT EXISTS (
+                    SELECT 1 FROM json_each(projection_json,'$.returns') r
+                    WHERE coalesce(json_extract(r.value,'$.status'),'') NOT IN ('delivered','cancelled','canceled'))
+            """, (key,json.dumps(ids)))}
+        finally:
+            conn.close()
+
     def get_aftersales_sync_state(self, account_key: str) -> dict[str, Any] | None:
         account = self._token(account_key, "account_key")
         conn = self._database.connect()
