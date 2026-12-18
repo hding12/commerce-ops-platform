@@ -177,3 +177,26 @@ it("release progress filters local orders and opens their ledger", async () => {
   expect(requests.some(url => url.includes("release_status=pending"))).toBe(true);
   expect(requests.some(url => url.includes("/sync") && !url.includes("latest"))).toBe(false);
 });
+
+it("distinguishes released contribution from pending cash and reuses local orders",async()=>{
+  vi.useFakeTimers({toFake:["Date"]});
+  vi.setSystemTime(new Date("2026-12-20T12:00:00Z"));
+  let requests=0;
+  const business={verified:1,sales:"900",cash:"700",cost:"100",contribution:"600",days:[]};
+  const rows=[true,false].map((verified,i)=>({...entry,order_id:"ord"+i,verified,cash_net:"700",gross_amount:"900",cost_amount:"100",refund_amount:"0",release_status:verified?"released":"pending",release_checked_at:null,lines:[{product_key:"example",internal_sku:"sku",quantity:1,units_per_sale:1,cost_state:"known",original_cost_amount:"100"}]}));
+  vi.stubGlobal("fetch",vi.fn(async(input:RequestInfo|URL)=>{
+    const path=new URL(String(input),window.location.origin).pathname;
+    if(path.endsWith("/orders"))requests++;
+    const data=path.endsWith("/accounts")?[]:path.endsWith("/overview")?{...overview,business,quality:{order_count:2,issues:[]}}:path.endsWith("/orders")?{items:rows,total:2,page:1,page_size:200}:null;
+    return Response.json({data});
+  }));
+  render(<MemoryRouter><FinancePage/></MemoryRouter>);
+  fireEvent.click(await screen.findByRole("button",{name:"商品利润"}));
+  expect(await screen.findByText("600")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button",{name:"待核对 1"}));
+  fireEvent.click(await screen.findByRole("button",{name:"sku"}));
+  expect(screen.getByText(/ord1/)).toBeInTheDocument();
+  expect(screen.queryByText(/ord0/)).toBeNull();
+  expect(requests).toBe(1);
+  vi.useRealTimers();
+});

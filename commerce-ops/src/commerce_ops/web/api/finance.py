@@ -60,6 +60,10 @@ def create_finance_router(service: Any) -> APIRouter:
                      context: ExecutionContext = Depends(web_execution_context)):
         return response(service.order_detail(context, order_id, period=period, account_key=account_key))
 
+    @router.post("/refresh-costs")
+    def refresh_costs(body: FinanceSyncRequest, context: ExecutionContext = Depends(web_execution_context)):
+        return response(service.refresh_local_costs(context, **body.model_dump()))
+
     @router.post("/sync")
     def sync(body: FinanceSyncRequest, tasks: BackgroundTasks,
              context: ExecutionContext = Depends(web_execution_context)):

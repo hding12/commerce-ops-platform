@@ -77,7 +77,20 @@ class FinanceService:
     def _load(self, context: ExecutionContext, period: str, account_key: str | None):
         keys = self._account_keys(context, account_key)
         months = self._period(period)
-        return self._store.load_months(keys, months), keys, months
+        snapshots = self._store.load_months(keys, months)
+        # Enrich missing identities only. Historical amounts stay pinned to the snapshot.
+        enrich = getattr(self._store, "association_cost_facts", None)
+        if enrich:
+            snapshots = list(snapshots)
+            for index, snapshot in enumerate(snapshots):
+                payload = snapshot.get("payload") or {}
+                facts = payload.get("cost_facts", [])
+                if not payload.get("orders") or (len(facts) == sum(len(o.get("items", [])) for o in payload["orders"])
+                                                 and all(f.get("internal_sku") for f in facts)):
+                    continue
+                linked = enrich(snapshot["account_key"], payload["orders"], facts)
+                snapshots[index] = {**snapshot, "payload": {**payload, "cost_facts": linked}}
+        return snapshots, keys, months
 
     def product_contributions(self, context, account, months, product, orders):
         """Return settled single-line orders only. Do not allocate shared fees or carts."""
@@ -93,8 +106,7 @@ class FinanceService:
                         or len(row["items"])!=1 or row["items"][0]["product_key"]!=product
                         or (row["raw"].get("release") or {}).get("status")!="released"):
                     continue
-                cash = reporting._cash_order(snapshots,key,oid)
-                if not cash or not cash["complete"] or (cash["group"] and cash["group"]["order_count"]>1):
+                if not reporting.verified(row):
                     continue
                 item = row["items"][0]
                 if orders[oid] == (item["internal_sku"],item["quantity"]):

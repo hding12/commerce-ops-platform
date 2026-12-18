@@ -1,6 +1,6 @@
 import type { Overview } from "./financeTypes";
 
-const money = (value: string) => new Intl.NumberFormat("es-CL", { style: "currency", currency: "CLP", currencyDisplay: "code", maximumFractionDigits: 0 }).format(Number(value));
+const money = (value: string) => new Intl.NumberFormat("es-CL", { style: "currency", currency: "CLP", currencyDisplay: "code", maximumFractionDigits: 2 }).format(Number(value));
 
 export function FinanceCashSummary({ cash }: { cash: NonNullable<Overview["cash"]> }) {
   const coverage = cash.cost_coverage;
@@ -11,6 +11,7 @@ export function FinanceCashSummary({ cash }: { cash: NonNullable<Overview["cash"
     : blockers.includes("cost_incomplete") ? "待成本与公共费用核对" : "待公共费用核对";
   return <section className="card" aria-label="订单到账核对">
     <h2>订单到账核对</h2>
+    <p>所选期间下单的全部订单，含跨月入账及待释放流水。这里按流水核对，不代表当月店铺可提现余额。</p>
     <p>{cash.matched_orders} 单已关联流水 · 截至 {cash.as_of ? new Date(cash.as_of).toLocaleString("zh-CN", { timeZone: "America/Santiago" }) : "待核对"}（智利时间）</p>
     {!cash.complete && <p role="status">资金报表或订单关联尚未全部核对，以下仅显示已确认部分。</p>}
     <div className="finance-metrics finance-cash-metrics">

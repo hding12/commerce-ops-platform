@@ -272,3 +272,20 @@ def test_cash_basis_does_not_reuse_mismatched_billing_surplus_or_treat_unassigne
     assert cash['contribution'] == '6600'
     assert cash['operating_surplus'] is None
     assert cash['operating_surplus_blockers'] == ['common_expenses_unreconciled']
+
+
+def test_verified_cohort_excludes_pending_and_refund_even_with_cash():
+    rows = [order("a"), order("b"), order("c", refund="10000")]
+    for row in rows:
+        row["release"] = {"status": "pending" if row["order_id"] == "b" else "released"}
+    snap = snapshot(orders=rows, costs=[cost("a"), cost("b")], fees=[])
+    movement = dict(DATE="2026-10-15", SOURCE_ID="test", RECORD_TYPE="SETTLEMENT", DESCRIPTION="test",
+                    NET_CREDIT_AMOUNT="9000.40", NET_DEBIT_AMOUNT="0", MP_FEE_AMOUNT="0", SHIPPING_FEE_AMOUNT="0")
+    snap["payload"]["cash"] = dict(complete=True, orders={i: [movement] for i in "abc"})
+    b = summary([snap])["business"]
+    assert b["verified"] == 1 and float(b["contribution"]) == 6600.4
+    assert b["days"][0]["orders"] == 3
+    orders = reporting.orders([snap], months=["2026-10"], account_keys=["shop-a"])["items"]
+    assert [r["order_id"] for r in orders if r["verified"]] == ["a"]
+    assert orders[0]["lines"][0]["cost_state"] == "return_pending"
+    assert orders[0]["lines"][0]["original_cost_amount"] is None
