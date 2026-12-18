@@ -60,3 +60,16 @@ it("separates buyer cancellation from the aftersales denominator and shows its s
  expect(returnStats(rows)).toMatchObject({base:1,after:"0"});
  expect(afterDetails(rows)).toMatchObject([{bucket:"buyer",reason:"买家主动取消",detail:cancel.cancel_detail}]);
 });
+
+it("uses a shared denominator and counts each confirmed milestone only once",()=>{
+  const rows=Array.from({length:329},(_,i)=>({after_order:String(i),after:i<5,platform:"ml",
+    returned:i===0?1:0,after_events:i<5?[{partial:i===4,logistics:[["delivered"],["shipped"],["label_generated"],["requested"],[]][i]}]:[]}));
+  const sample=[...rows,{...rows[1],after_events:[{partial:false,logistics:["label_generated"]}]}] as Data["rows"];
+  expect(returnStats(sample)).toMatchObject({base:329,afterRate:"1.52%",requested:"4*",requestRate:"1.22%*",
+    shipped:"2*",shippingRate:"0.61%*",returned:"1",rate:"0.30%"});
+});
+it("counts an application without inferring physical shipment",()=>{
+  const row={after_order:"a",after:true,returned:0,platform:"ml",after_events:[{partial:false,logistics:["label_generated"]}]};
+  expect(returnStats([row] as Data["rows"])).toMatchObject({requested:"1",shippingRate:"0.00%",returned:"0"});
+  expect(returnStats([{...row,platform:"paris"}] as Data["rows"])).toMatchObject({requested:"1",shippingRate:"—"});
+});
