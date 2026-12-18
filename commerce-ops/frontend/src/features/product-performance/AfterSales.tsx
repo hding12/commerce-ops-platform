@@ -9,6 +9,7 @@ export function AfterSales({data,scope,days,expanded,open,renderHero}:Props){
   const keys=new Set(scope.map(skuKey)), dates=new Set(days);
   const sales=data.rows.filter(r=>keys.has(skuKey(r))&&dates.has(r.day)&&r.after_order);
   const all=returnStats(sales);
+  const incidents=data.rows.filter(r=>keys.has(skuKey(r))&&dates.has(r.day)&&(r.incident_order||r.after_order));
   const label=all.mlOnly?"仅 ML ":all.excluded&&!all.base?"暂无统计 · ":"";
   const issues=[...new Set(sales.filter(r=>r.coverage_issue).map(r=>r.account+" · "+r.coverage_issue))];
   const clean=(s:string)=>s.replace(/[*]$/,"");
@@ -27,7 +28,7 @@ export function AfterSales({data,scope,days,expanded,open,renderHero}:Props){
   const head=(name:string)=><thead><tr><th>{name}</th><th>统计订单</th><th>售后单</th><th>售后率</th>
     <th>退货单</th><th>退货率</th><th>退回件数</th><th>ML 投诉单</th><th>ML 退款单</th></tr></thead>;
   return <section className="pp-after">
-    <h2>{label}售后概况</h2>
+    <h2>{label}商品售后</h2>
     <div className="pp-after-total">
       <div>统计订单<b>{all.base||(all.excluded?"—":0)}</b></div>
       <div>售后单 / 售后率<b>{clean(all.after)} / {clean(all.afterRate)}</b></div>
@@ -35,12 +36,12 @@ export function AfterSales({data,scope,days,expanded,open,renderHero}:Props){
     </div>
     {all.returnPartial&&<details className="af-coverage"><summary>数据未齐 · {all.excluded>0?"已排除 Paris "+all.excluded+" 单":"仅统计已记录数据"} · 查看原因</summary>
       {issues.map(x=><p key={x}>{x}</p>)}<p>— 表示无法核实。明细不完整的退货仍需核对。</p></details>}
-    <AfterDetails key={days.join()+shops.map(([k])=>k).join()} rows={sales}/>
+    <AfterDetails key={days.join()+shops.map(([k])=>k).join()} rows={incidents}/>
     <h2>按店铺查看</h2>
     <div className="pp-scroll"><table>{head("店铺")}<tbody>
       {shops.map(([key,ls])=>line(key,(ls[0]!.platform==="ml"?"ML":"Paris")+" · "+key,sales.filter(r=>r.account===key)))}
     </tbody></table></div>
-    <p>按下单日统计。ML 统计投诉、退款和退回，Paris 统计退货申请和到仓。同一订单多次售后只算一次。退货只计 ML 已签收或 Paris 已到仓的订单。两项比率都除以统计订单数，含退款后关闭的订单，排除无售后的取消单。</p>
+    <p>按下单日统计。ML 统计投诉、退款和退回，Paris 统计退货申请和到仓。同一订单多次售后只算一次。退货只计 ML 已签收或 Paris 已到仓的订单。两项比率都除以统计订单数，包含因商品售后关闭的订单，排除单独取消、物流异常和原因待核对的订单。</p>
     {!!styles.length&&<><h2>按款式查看</h2><div className="pp-scroll"><table>{head("款式 / 颜色")}<tbody>
       {styles.map(([key,ls])=>line(key,<span className="pp-after-style">{renderHero?.(groups.get(key)??[])}{colorName(ls[0]!)}</span>,ls))}
     </tbody></table></div></>}

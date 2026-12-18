@@ -19,6 +19,11 @@ def test_matching_and_scope(tmp_path):
         INSERT INTO sales_orders VALUES('a','1','paid','2026-01-04T13:00:00Z','CLP','[{"item_id":"i","quantity":2,"unit_price":110}]');
         INSERT INTO sales_orders VALUES('a','2','paid','2026-01-04T13:00:00Z','CLP','[{"item_id":"j"}]');
         INSERT INTO sales_orders VALUES('other','1','paid','2026-01-04T13:00:00Z','CLP','[{"item_id":"i"}]');
+        ALTER TABLE sales_orders ADD COLUMN date_last_updated;
+        ALTER TABLE sales_orders ADD COLUMN shipment_id;
+        CREATE TABLE sales_shipments(account_key,shipment_id,status);
+        CREATE TABLE sales_resource_snapshots(account_key,resource_kind,resource_id,version,source,is_complete,payload_json,upstream_updated_at);
+        CREATE TABLE sales_resource_observations(account_key,resource_kind,resource_id,snapshot_version,observation_id);
         INSERT INTO paris_sales_suborders VALUES('b','1','completed','2026-01-04T14:00:00Z','[{"sku":"s","quantity":1,"price_after_discounts":99}]','sub1');
         """)
     finally:
@@ -269,3 +274,18 @@ def test_family_growth_across_sync_windows():
     for bad in (snap("2026-01-02",18,range(12)),snap("2026-01-03",18,range(1,13)),
                 snap("2026-01-03",16,range(12)),dict(a,failed=True)):
         assert review_rollup([bad,b])["rating_pending"]
+
+
+def test_incident_attribution_precedes_refund_executor():
+    from commerce_ops.application.sales.product_performance import incident_kind
+    def classify(group, actor, **fields):
+        return incident_kind(dict(cancelled=1, after=True, refund=True,
+            cancel_detail=dict(group=group, requested_by=actor), **fields))
+    assert classify("buyer","buyer") == "buyer"
+    assert classify("seller","seller") == "seller"
+    assert classify("internal","meli") == "platform"
+    assert classify("shipment","meli", claim=True) == "logistics"
+    assert classify("mediations","meli",claim=True) == "product"
+    assert classify("buyer","seller") == "unknown"
+    assert classify("","") == "unknown"
+    assert classify("","meli") == "unknown"

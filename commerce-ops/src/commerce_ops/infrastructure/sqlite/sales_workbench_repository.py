@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
@@ -468,14 +469,30 @@ class SQLiteSalesWorkbenchRepository:
                         part = dict(sub=sub,status=state, date_created=moment, item_rows=self._paris_items(lines))
                         result.append(dict(account_key=key, channel="paris", order_id=oid, suborders=[part]))
                 else:
-                    sql = """SELECT order_id,status,date_created,currency_id,item_rows_json
-                         FROM sales_orders WHERE account_key=? AND julianday(date_created)>=julianday(?)
+                    sql = """SELECT order_id,status,date_created,currency_id,item_rows_json,
+                         CASE WHEN status IN ('cancelled','canceled') THEN (
+                           SELECT json_extract(s.payload_json,'$.resource.cancel_detail')
+                           FROM sales_resource_observations obs JOIN sales_resource_snapshots s
+                             ON s.account_key=obs.account_key AND s.resource_kind=obs.resource_kind
+                             AND s.resource_id=obs.resource_id AND s.version=obs.snapshot_version
+                           WHERE obs.account_key=o.account_key AND obs.resource_kind='order'
+                             AND obs.resource_id=o.order_id AND (s.source='orders_search' OR (s.source='order_detail' AND s.is_complete=1))
+                             AND json_type(s.payload_json,'$.resource.cancel_detail')='object'
+                             AND (o.date_last_updated IS NULL OR s.upstream_updated_at>=o.date_last_updated)
+                           ORDER BY s.upstream_updated_at DESC, obs.observation_id DESC LIMIT 1) END,
+                         (SELECT sh.status FROM sales_shipments sh
+                          WHERE sh.account_key=o.account_key AND sh.shipment_id=o.shipment_id)
+                         FROM sales_orders o WHERE account_key=? AND julianday(date_created)>=julianday(?)
                          AND julianday(date_created)<julianday(?) AND EXISTS (
                          SELECT 1 FROM json_each(item_rows_json) j WHERE json_extract(j.value,'$.item_id')
                          IN (SELECT value FROM json_each(?)))"""
-                    for oid, state, moment, currency, lines in conn.execute(sql, params):
+                    for oid, state, moment, currency, lines, detail, shipping in conn.execute(sql, params):
+                        raw = json.loads(detail) if isinstance(detail, str) and detail.startswith("{") else {}
+                        cancel = {f:raw[f] for f in ("group","code","requested_by")
+                                  if isinstance(raw.get(f), str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", raw[f])}
                         result.append(dict(account_key=key, channel="mercado_libre", order_id=oid,
                                            status=state, date_created=moment, currency_id=currency,
+                                           cancel_detail=cancel, shipment_status=shipping,
                                            item_rows=json.loads(lines)))
             return result
         finally:

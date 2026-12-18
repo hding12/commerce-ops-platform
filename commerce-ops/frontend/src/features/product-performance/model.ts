@@ -12,6 +12,9 @@ const daily = z.object({day:z.string(),account:z.string(),item:z.string()});
 export const schema = z.object({data:z.object({
   listings:z.array(listing), warnings:z.array(z.string()),
   rows:z.array(listing.extend({day:z.string(),state:z.string().optional(),
+    incident_order:z.string().optional(),incident:z.enum(["buyer","seller","platform","logistics","product","unknown"]).optional(),
+    cancel_detail:z.object({group:z.string().optional(),code:z.string().optional(),requested_by:z.string().optional()}).optional(),
+    shipment_status:z.string().nullish(),
     after_order:z.string().optional(),after:z.boolean().optional(),claim:z.boolean().optional(),refund:z.boolean().optional(),
     coverage_issue:z.string().optional(),
     after_events:z.array(z.object({reason:z.string().nullish(),status:z.string().nullish(),partial:z.boolean(),logistics:z.array(z.string())})).optional(),

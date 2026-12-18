@@ -53,3 +53,10 @@ it("separates cancellation, complaint and return shipment and deduplicates order
   expect(result.map(x=>x.category)).toEqual(["取消退款","已寄出","已退回","待核对"]);
   expect(result[1]).toMatchObject({progress:"已寄出",reason:"颜色、尺码或型号不符"});
 });
+
+it("separates buyer cancellation from the aftersales denominator and shows its source",()=>{
+ const cancel={incident:"buyer",incident_order:"1",platform:"ml",cancelled:1,refund:true,day:"2026-01-01",sku:"s",cancel_detail:{group:"buyer",requested_by:"buyer",code:"buyer_cancel_express"}};
+ const rows=[cancel,cancel,{platform:"ml",after_order:"2",after:false,returned:0}] as Data["rows"];
+ expect(returnStats(rows)).toMatchObject({base:1,after:"0"});
+ expect(afterDetails(rows)).toMatchObject([{bucket:"buyer",reason:"买家主动取消",detail:cancel.cancel_detail}]);
+});

@@ -141,7 +141,8 @@ def _sales(orders, listings, start, end, warnings, traffic):
                 if not paris and (line.get("currency_id") or order.get("currency_id")) != "CLP":
                     price = None
                 identity = {k:v for k,v in matches[0].items() if not k.startswith("visit_")}
-                yield dict(**identity, _sub=part.get("sub"), _line=line.get("item_id"), _sku=line.get("product_sku"), state=status, _oid=str(order["order_id"]), day=day.isoformat(), after_order=token, orders=[] if cancelled or refund else [token],
+                yield dict(**identity, cancel_detail=order.get("cancel_detail") or {},
+                           shipment_status=order.get("shipment_status"), _sub=part.get("sub"), _line=line.get("item_id"), _sku=line.get("product_sku"), state=status, _oid=str(order["order_id"]), day=day.isoformat(), after_order=token, orders=[] if cancelled or refund else [token],
                            _ordered=quantity, cancelled=int(cancelled), units=0 if cancelled or refund else quantity,
                            revenue=0 if cancelled or refund else _amount(price, quantity))
 
@@ -361,6 +362,31 @@ def attach_paris_returns(rows,key,items):
             row["returned"] = 1
 
 
+def incident_kind(row):
+    """Use the cause before the executor. ML also executes refunds for mediations."""
+    detail = row.get("cancel_detail") or {}
+    group = detail.get("group", "").lower()
+    actor = detail.get("requested_by", "").lower()
+    shipment = row.get("shipment_status")
+    if row.get("returned") or group == "mediations":
+        return "product"
+    if group in {"shipment", "delivery"} or shipment in {"not_delivered", "lost", "damaged"}:
+        return "logistics"
+    if row.get("claim") or (row.get("after") and (not row.get("cancelled") or shipment == "delivered")):
+        return "product"
+    if not row.get("cancelled"):
+        return None
+    if group in {"buyer", "seller"}:
+        if actor in {"buyer", "seller"} and actor != group:
+            return "unknown"
+        return group
+    if group in {"fraud", "internal", "platform", "meli"} and actor in {"meli", "platform"}:
+        return "platform"
+    if not group and actor in {"buyer", "seller"}:
+        return actor
+    return "unknown"
+
+
 def attach_aftersales(ctx, sales, accounts, rows, now, warnings, start):
     """One order cohort for cards and drill-down. Never expose raw order ids."""
     grouped = defaultdict(list)
@@ -416,7 +442,15 @@ def attach_aftersales(ctx, sales, accounts, rows, now, warnings, start):
             row["refund"] = oid in refunds or row["state"] in ("partially_refunded", "refunded")
             row["after"] = bool(row["claim"] or row["refund"] or row.get("returned")
                                 or (row["_sub"], row["_line"]) in requests)
-            if row["cancelled"] and not row["after"]:
+            kind = incident_kind(row) if not paris else ("product" if row["after"] else None)
+            if paris and row["cancelled"] and not kind:
+                row.pop("after_order")
+                continue
+            if kind:
+                row["incident"] = kind
+                row["incident_order"] = row["after_order"]
+            row["after"] = kind == "product"
+            if kind in {"buyer", "seller", "platform", "logistics", "unknown"}:
                 row.pop("after_order")
                 continue
             if issue or stale:
