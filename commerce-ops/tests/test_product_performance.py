@@ -253,3 +253,19 @@ def test_rating_rollup_uses_detail_mean_only_without_gaps_or_conflicts():
         result=review_rollup([fresh,bad])
         assert result["rating_pending"] and result["rating"] is None
         assert result["reviews"]==[review]
+
+
+def test_family_growth_across_sync_windows():
+    from commerce_ops.application.sales.feedback import review_rollup
+    def snap(day, count, ids):
+        return dict(observed=day, data=dict(incomplete=True,
+            reviews=[dict(id=i,stars=5) for i in ids],
+            rating=dict(scope="family:test",total=count,levels=[0,0,0,0,count],average=5)))
+    a,b=snap("2026-01-01",14,range(9)),snap("2026-01-02",17,range(12))
+    for rows in ([a]*38+[b]*3, [b]*3+[a]*38):
+        result=review_rollup(rows)
+        assert result["rating"] == dict(count=17,stars=5,levels=[0,0,0,0,17])
+        assert not result["rating_pending"] and len(result["reviews"]) == 12
+    for bad in (snap("2026-01-02",18,range(12)),snap("2026-01-03",18,range(1,13)),
+                snap("2026-01-03",16,range(12)),dict(a,failed=True)):
+        assert review_rollup([bad,b])["rating_pending"]

@@ -174,6 +174,13 @@ def test_feedback_upgrade_retry_lanes_and_pause(tmp_path, monkeypatch):
     first, second = sorted(batch.index(i) for i in ("MLC9","MLC10"))
     assert max(first, batch.index("MLC11")) < second
     assert batch.index("MLC11") < batch.index("MLC7")
+    family = dict(incomplete=False, pageable=1, reviews=[dict(id="a")], rating=dict(scope="family:one"))
+    store.save(None,gate,key,"MLC14",stamp,family)
+    later = "2026-01-02T00:00:00+00:00"
+    assert set(store.queue(key,later,30)[0]) & {"MLC13","MLC14"} == {"MLC13"}
+    store.save(None,gate,key,"MLC13",later,family)
+    assert "MLC14" not in store.queue(key,later,30)[0]
+    assert "MLC14" in store.queue(key,"2026-01-03T00:00:00+00:00",30)[0]
 
 
 def test_feedback_pause():

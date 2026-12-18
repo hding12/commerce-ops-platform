@@ -118,6 +118,7 @@ def rating_summary(snapshots, reviews):
     groups, owners = {}, {}
     shared, legacy = set(), set()
     group_rows = {}
+    families = {}
     for snap in snapshots:
         if not snap or not snap.get("observed") or snap.get("failed"):
             return None
@@ -136,7 +137,9 @@ def rating_summary(snapshots, reviews):
         scope = rating["scope"]
         if scope.startswith(("family:", "catalog:")) and fingerprint:
             shared.add(fingerprint)
-        if groups.setdefault(scope, rating) != rating:
+        if scope.startswith("family:"):
+            families.setdefault(scope, []).append((snap["observed"], rating, fingerprint))
+        elif groups.setdefault(scope, rating) != rating:
             return None
         observed = group_rows.setdefault(scope, {})
         for row in data["reviews"]:
@@ -144,6 +147,19 @@ def rating_summary(snapshots, reviews):
                 return None
             if observed.setdefault(row["id"], row["stars"]) != row["stars"]:
                 return None
+    for scope, samples in families.items():
+        # A newer distribution supersedes older ones only with monotone
+        # star counts and complete coverage of their visible review IDs.
+        newest, current, _ = max(samples, key=lambda sample: sample[0])
+        visible = set().union(*(ids for _, stat, ids in samples if stat == current))
+        for when, prior, ids in samples:
+            if prior == current:
+                continue
+            if (when >= newest or prior["total"] >= current["total"]
+                    or not ids.issubset(visible)
+                    or any(a > b for a, b in zip(prior["levels"], current["levels"]))):
+                return None
+        groups[scope] = current
     if not groups or not legacy.issubset(shared):
         return None
     # A conflicting distribution on one family must not be masked by

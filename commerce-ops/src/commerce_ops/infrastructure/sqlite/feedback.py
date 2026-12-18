@@ -32,6 +32,7 @@ class FeedbackStore:
                          AND (json_extract(snapshot,'$.incomplete')=1 OR json_array_length(snapshot,'$.reviews')>0)
                          THEN 1 ELSE 0 END AS legacy,
                     CASE WHEN failed=0 THEN json_extract(snapshot,'$.rating.scope') END,
+                    CASE WHEN failed=0 THEN json_extract(snapshot,'$.rating.levels') END,
                     json_extract(snapshot,'$.reviews[0].id'),
                     attempted_at IS NULL OR
                     julianday(?) >= julianday(attempted_at) + CASE
@@ -45,15 +46,24 @@ class FeedbackStore:
             # The first ID is only a scheduling hint, never proof of membership.
             # Preserve this priority across batches: a pool sampled last round
             # should not use the next round's first slot again.
-            pools = {hint for _, _, _, scope, hint, _ in rows
+            pools = {hint for _, _, _, scope, _, hint, _ in rows
                      if hint and scope and scope.startswith(("catalog:", "family:"))}
             first, siblings = [], []
-            for item, failed, legacy, _, hint, ready in rows:
+            # Rotate the oldest member first. Never suppress retries or
+            # unsampled items, and never copy a snapshot to another listing.
+            sampled = {(scope, levels, hint) for _, _, _, scope, levels, hint, ready in rows
+                       if scope and scope.startswith("family:") and not ready}
+            for item, failed, legacy, scope, levels, hint, ready in rows:
                 if legacy:
                     (siblings if hint and hint in pools else first).append(item)
                     pools.add(hint)
                     continue
                 if ready:
+                    if scope and scope.startswith("family:"):
+                        pool = (scope, levels, hint)
+                        if pool in sampled:
+                            continue
+                        sampled.add(pool)
                     (retries if failed else normal).append(item)
                 elif failed:
                     waiting += 1
