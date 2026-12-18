@@ -47,7 +47,7 @@ def test_bill_refresh_uses_local_admin_only_and_replays():
             if actor == "editor":
                 assert response.status_code == 403 and not store.updated
             else:
-                assert response.status_code == 200
+                assert response.status_code == 202
                 assert client.post(url, json=body, headers=headers).json()["data"]["replayed"]
     assert len(store.updated) == 1 and not upstream.calls
     assert store.updated[0] == dict(payload(),monthly_bill=example())
@@ -75,3 +75,40 @@ def test_bill_only_preserves_order_snapshot(tmp_path):
     assert repo.load_months(["acct"],["2026-11"])[0]==dict(before,payload=updated)
     with pytest.raises(ConflictError):
         repo.replace_monthly_bill_snapshot(**common,expected_payload=original,payload=updated)
+
+
+def test_estimate_net_fees_and_missing():
+    from commerce_ops.application.finance.monthly import estimate
+    data = [dict(account_key="a",month="m",payload=dict(complete=True,document_summaries={"BILL":{}},
+        charges=[dict(sub_type="CESM",amount="5"),dict(sub_type="BESM",amount="-5")]))]
+    cash=dict(complete=True,net="90",known_goods_cost="30",known_original_goods_cost="40",
+              return_original_goods_cost="10",cost_coverage=dict(total=2,known=1,return_pending=1,missing=0,unlinked=0))
+    def compute():
+        return estimate(data,{("a","m")},cash,"100","70")
+    result=compute()
+    assert (result["low"],result["high"],result["shop"],result["break_even"])==("-20","-10","0","60")
+    cash["complete"]=False
+    assert compute() is None
+    cash["complete"]=True
+    cash["cost_coverage"]["missing"]=1
+    assert compute() is None
+
+
+def test_tax_documents_are_scoped_balanced_and_minimized():
+    from commerce_ops.infrastructure.finance.fiscal import collect
+    import pytest
+    class Reader:
+        owner="42"
+        def _get(self,run,path,params=None,binary=False):
+            if not binary:
+                k=params["document_type"]
+                return dict(total=1,results=[dict(id=k,site_id="MLC",user_id=self.owner,currency_id="CLP",
+                    document_type=k,amount=119 if k=="BILL" else 12,files=[dict(file_id=k)])])
+            code,n,t=("39",100,19) if path.endswith("BILL") else ("61",10,2)
+            return f'<DTE xmlns="urn:test"><Encabezado><IdDoc><TipoDTE>{code}</TipoDTE></IdDoc><Totales><MntNeto>{n}</MntNeto><IVA>{t}</IVA><MntTotal>{n+t}</MntTotal></Totales></Encabezado></DTE>'.encode()
+    r=Reader()
+    def run():
+        return collect(r,{},"42","2026-10",dict(BILL=dict(total=119),CREDIT_NOTE=dict(total=-12)))
+    assert run()==dict(net="90",iva="17",gross="107",exempt="0",billed="19",credited="2")
+    r.owner="43"
+    with pytest.raises(ValueError):run()

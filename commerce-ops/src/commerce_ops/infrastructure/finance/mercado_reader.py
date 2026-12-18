@@ -104,6 +104,8 @@ class MercadoFinanceReader:
             "summary": {"charges": self._money(sums.get("charges")), "bonuses": self._money(sums.get("bonuses")), "total": self._money(sums.get("total"))},
             "monthly_bill": monthly_bill, "document_summaries": summaries, "document_periods": summary_periods, "billing_period":billing_period, "source_issues": issues, "complete": True, "fetched_at": self._clock().isoformat()}
         self._check_summary(result)
+        if monthly_bill and monthly_bill.get("total_payment") is not None:
+            self._attach_tax(run, seller, month, monthly_bill, summaries)
         return result
 
     def _read_billing_document(self, run, month, doc_type, summary):
@@ -174,13 +176,29 @@ class MercadoFinanceReader:
 
     def fetch_monthly_bill(self, account, month):
         from commerce_ops.application.finance.monthly import extract
-        run, _ = self._verified_session(account, month)
+        run, seller = self._verified_session(account, month)
         summary = self._get(run, f"/billing/integration/periods/key/{month}-01/summary/details",
                             {"group": "ML", "document_type": "BILL"})
         if not isinstance(summary, Mapping):
             raise MercadoFinanceReaderError("invalid_billing_summary")
         self._billing_period(summary, month)
-        return extract(summary, month, self._clock().isoformat())
+        bill = extract(summary, month, self._clock().isoformat())
+        if bill:
+            credit = self._get(run, f"/billing/integration/periods/key/{month}-01/summary/details",
+                               {"group": "ML", "document_type": "CREDIT_NOTE"})
+            self._billing_period(credit, month)
+            self._attach_tax(run, seller, month, bill, {
+                "BILL": {"total": bill["total_amount"]},
+                "CREDIT_NOTE": {"total": credit["bill_includes"]["total_amount"]}})
+        return bill
+
+    def _attach_tax(self, run, seller, month, bill, summaries):
+        from .fiscal import collect
+        from xml.etree.ElementTree import ParseError
+        try:
+            bill["tax"] = collect(self, run, seller, month, summaries)
+        except (MercadoFinanceReaderError, ValueError, TypeError, KeyError, ParseError, AttributeError):
+            bill["tax"] = None
 
     def _read_orders(self, account, month):
         run, seller = self._verified_session(account, month)
@@ -331,7 +349,7 @@ class MercadoFinanceReader:
             return start.isoformat(), inclusive_end.isoformat()
         except (ValueError, TypeError): raise MercadoFinanceReaderError("invalid_month") from None
 
-    def _get(self, run: Mapping[str, str], path: str, params: Mapping[str, Any] | None = None) -> Any:
+    def _get(self, run: Mapping[str, str], path: str, params: Mapping[str, Any] | None = None, *, binary=False) -> Any:
         url = _ROOT + path + ("?" + urlencode(params) if params else "")
         for retry in range(3):
             now = self._monotonic()
@@ -378,6 +396,8 @@ class MercadoFinanceReader:
         if status != 200: raise MercadoFinanceReaderError("upstream_error", http_status=status)
         body = getattr(response, "body_bytes", None)
         if not isinstance(body, bytes) or len(body) > 8_000_000: raise MercadoFinanceReaderError("invalid_response")
+        if binary:
+            return body
         try: payload = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError): raise MercadoFinanceReaderError("invalid_json") from None
         if isinstance(payload, Mapping) and payload.get("errors") not in (None, [], {}):

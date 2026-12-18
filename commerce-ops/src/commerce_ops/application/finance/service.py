@@ -258,10 +258,10 @@ class FinanceService:
         return self._refresh_snapshot(context, period, idempotency_key, account_key, billing=False)
 
     def refresh_monthly_bill(self, context: ExecutionContext, period: str, idempotency_key: str,
-                            account_key: str | None = None) -> dict[str, Any]:
-        return self._refresh_snapshot(context, period, idempotency_key, account_key, billing=True)
+                            account_key: str | None = None, *, schedule=None) -> dict[str, Any]:
+        return self._refresh_snapshot(context, period, idempotency_key, account_key, billing=True, schedule=schedule)
 
-    def _refresh_snapshot(self, context, period, idempotency_key, account_key, *, billing):
+    def _refresh_snapshot(self, context, period, idempotency_key, account_key, *, billing, schedule=None):
         self._identity(context, sync=True)
         keys, months = self._account_keys(context, account_key), self._period(period)
         if billing and (len(keys) != 1 or len(months) != 1):
@@ -278,6 +278,15 @@ class FinanceService:
         # Separate idempotency namespace from remote sync requests.
         job = self._store.create_job(context=context, account_keys=keys, period=period, months=months,
                                      idempotency_key=("monthly-bill:" if billing else "local-cost:") + idempotency_key, now=self._clock(), write_gate=self._gate)
+        if schedule and not job.get("replayed"):
+            schedule(self._apply_snapshot, context, keys, months, job, billing)
+            return _public_job(job, self._clock())
+        return self._apply_snapshot(context, keys, months, job, billing)
+
+    def _apply_snapshot(self, context, keys, months, job, billing):
+        self._identity(context, sync=True)
+        if not set(keys) <= set(self._account_keys(context, None)):
+            raise InvalidStateError("Finance account changed")
         if job.get("replayed") or not self._store.claim_job(context=context, job_id=job["job_id"], now=self._clock(), write_gate=self._gate):
             return _public_job(job, self._clock())
         completed = 0
@@ -297,6 +306,8 @@ class FinanceService:
                         row = project(key, month, {"monthly_bill": bill})
                         if row["state"] in ("missing", "incomplete") or not row["date_to"] or not row["date_from"]:
                             raise InvalidStateError("Incomplete monthly bill", details={"reason": "finance_bill_incomplete"})
+                        if (payload.get("monthly_bill") or {}).get("tax") and not bill.get("tax"):
+                            raise InvalidStateError("Fiscal evidence unavailable")
                         reports = (payload.get("cash") or {}).get("reports", [])
                         if self._cash_source and reports and row["match"] != "not_needed":
                             bill["debits"] = self._cash_source.existing_bill_debits(context, key, reports, bill)

@@ -53,34 +53,46 @@ export function Summary({
   const max = Math.max(1, ...b.days.map((d) => Number(d.sales)));
   return (
     <>
-      <section className="ledger-lead">
-        <div>
-          <span>已核实订单贡献 · CLP</span>
-          <strong>{money(b.contribution)}</strong>
-          <span>
-            {b.verified} / {n} 单 · 已释放且流水、成本齐全
-          </span>
-          <button onClick={() => go("待核对")}>
-            查看待核对 {n - b.verified} 单 →
-          </button>
-        </div>
-        <dl>
-          {[
-            ["净销售额", b.sales],
-            ["净入账", b.cash],
-            ["商品净成本", b.cost],
-            ["订单贡献", b.contribution],
-          ].map(([name, value]) => (
-            <div key={name}>
-              <dt>{name}</dt>
-              <dd>{money(value)}</dd>
-            </div>
-          ))}
-        </dl>
-      </section>
-      <p className="finance-foot">
-        以上金额仅含已核实订单。净入账减去商品净成本得到订单贡献。广告等公共费用尚未核清，期间盈余待定。
-      </p>
+      {o.estimate ? (
+        <Profit overview={o} value={o.estimate} go={go} />
+      ) : (
+        <p className="finance-foot">
+          预估盈余待核对 · 需要完整的订单流水、成本和平台费用。
+        </p>
+      )}
+      <details open={!o.estimate}>
+        <summary>
+          已核实订单贡献 · {b.verified} / {n} 单
+        </summary>
+        <section className="ledger-lead">
+          <div>
+            <span>已核实订单贡献 · CLP</span>
+            <strong>{money(b.contribution)}</strong>
+            <span>
+              {b.verified} / {n} 单 · 已释放且流水、成本齐全
+            </span>
+            <button onClick={() => go("待核对")}>
+              查看待核对 {n - b.verified} 单 →
+            </button>
+          </div>
+          <dl>
+            {[
+              ["净销售额", b.sales],
+              ["净入账", b.cash],
+              ["商品净成本", b.cost],
+              ["订单贡献", b.contribution],
+            ].map(([name, value]) => (
+              <div key={name}>
+                <dt>{name}</dt>
+                <dd>{money(value)}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+        <p className="finance-foot">
+          以上金额仅含已核实订单。净入账减去商品净成本得到订单贡献。广告等公共费用尚未核清，期间盈余待定。
+        </p>
+      </details>
       {b.days.length > 0 && (
         <section className="card ledger-chart">
           <h2>
@@ -486,6 +498,149 @@ export function Ledger({
           )}
         </div>
       )}
+    </section>
+  );
+}
+
+function Profit({
+  overview: o,
+  value: v,
+  go,
+}: {
+  overview: Overview;
+  value: NonNullable<Overview["estimate"]>;
+  go: (s: Section) => void;
+}) {
+  const range = Number(v.low) !== Number(v.high);
+  const pct = (x: string | null) => (x === null ? "—" : x + "%");
+  const result =
+    Number(v.high) < 0
+      ? "预估亏损"
+      : Number(v.low) > 0
+        ? "预估盈利"
+        : "预估经营盈余";
+  const loss = Number(v.high) < 0;
+  const span = loss
+    ? [Math.abs(Number(v.high)), Math.abs(Number(v.low))]
+    : [v.low, v.high];
+  const row = (
+    label: string,
+    x: string | null | undefined,
+    note: string,
+    section: Section,
+  ) => (
+    <details>
+      <summary>
+        <span>{label}</span>
+        <b>{money(x)}</b>
+      </summary>
+      <p>
+        {note}{" "}
+        <button type="button" onClick={() => go(section)}>
+          查看{section} →
+        </button>
+      </p>
+    </details>
+  );
+  return (
+    <section className="profit-report">
+      <div className="profit-head">
+        <div>
+          <span>{result} · CLP</span>
+          <strong className={loss ? "loss" : ""}>
+            {money(span[0])}
+            {range ? " – " + money(span[1]) : ""}
+          </strong>
+          <span>
+            利润率 {pct(v.margin_low)}
+            {range ? " 至 " + pct(v.margin_high) : ""}
+          </span>
+        </div>
+        <div>
+          <span>净销售额</span>
+          <strong>{money(v.sales)}</strong>
+          <span>{o.quality.order_count} 单 · 已扣退款</span>
+        </div>
+        <div>
+          <span>广告费占销售额</span>
+          <strong>{pct(v.ads_pct)}</strong>
+          <span>已确认采购成本占比 {pct(v.goods_pct)}</span>
+        </div>
+      </div>
+      <div className="profit-bridge">
+        <div>
+          <h3>从到账到盈余</h3>
+          {row(
+            "订单净入账",
+            v.net,
+            "入账 " +
+              money(o.cash?.credits) +
+              " − 扣款 " +
+              money(o.cash?.debits) +
+              "。已扣佣金和运费不重复扣除。",
+            "资金与账单",
+          )}
+          {row(
+            "减 · 已确认商品成本",
+            v.goods,
+            "按订单中的实际销售包装换算采购成本。",
+            "订单明细",
+          )}
+          {row(
+            "扣除已确认成本后",
+            v.contribution,
+            "尚未扣除广告费、主页费与待核实的退货损失。",
+            "商品利润",
+          )}
+          {row("减 · 广告费", v.ads, "取平台账期广告费，含税。", "资金与账单")}
+          {row(
+            "减 · 店铺主页费",
+            v.shop,
+            "收费 " +
+              money(v.fee) +
+              "，减免 " +
+              money(Math.abs(Number(v.discount))) +
+              "。",
+            "资金与账单",
+          )}
+          {row(
+            "减 · 待确认损失上限",
+            v.exposure,
+            v.pending + " 单待确认商品回收。",
+            "待核对",
+          )}
+        </div>
+        <div>
+          <h3>估算依据</h3>
+          {range && (
+            <>
+              <p>
+                {v.pending} 单待确认商品回收，涉及 {money(v.exposure)} CLP。
+              </p>
+              <p>
+                全部可回收 <b>{money(v.high)}</b>
+                <br />
+                全部损失 <b>{money(v.low)}</b>
+              </p>
+              <button type="button" onClick={() => go("待核对")}>
+                核对退货与成本 →
+              </button>
+            </>
+          )}
+          <p>
+            保持销售和其他成本不变，
+            {Number(v.break_even) < 0
+              ? "即使广告费为零也会亏损。"
+              : "全部回收时，广告费盈亏平衡点为 " +
+                money(v.break_even) +
+                " CLP。"}
+          </p>
+          <small>
+            订单按智利下单日，流水截至 {date(o.cash?.as_of ?? null)}
+            。广告和主页费按平台账期，未分摊跨期差异，非最终结账。
+          </small>
+        </div>
+      </div>
     </section>
   );
 }

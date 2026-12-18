@@ -321,7 +321,10 @@ def overview(snapshots, *, period, months, account_keys):
             monthly.append({"period": month, "status": m["status"], "income": text(m["income"]),
                             "expenses": text(m["expense"]), "surplus": text(m["surplus"]),
                             "margin_pct": _rate(m["surplus"], m["income"])})
-    return {"period": period, "mode": "year" if len(period) == 4 else "month", "currency": "CLP",
+    from .monthly import estimate
+    cash = summarize_cash(snapshots, account_keys, months, result["orders"])
+    return {"estimate": estimate(snapshots, wanted, cash, result["income"], result["values"]["ads"]),
+            "period": period, "mode": "year" if len(period) == 4 else "month", "currency": "CLP",
             "status": result["status"], "basis_label": BASIS, "last_synced_at": result["last_synced_at"],
             "totals": {"income": text(result["income"]), "expenses": text(result["expense"]),
                        "surplus": text(result["surplus"]), "margin_pct": _rate(result["surplus"], result["income"]),
@@ -332,7 +335,7 @@ def overview(snapshots, *, period, months, account_keys):
             "cancel_loss": text(result["cancel"]), "billing_periods": billing_periods,
             "monthly_bills": sorted(settlements, key=lambda r: (r["month"], r["account_key"]), reverse=True),
             "business": _business(result["orders"]),
-            "cash": summarize_cash(snapshots, account_keys, months, result["orders"]),
+            "cash": cash,
             "release_progress": {"total": len(release_statuses), "released": released, "pending": pending,
                 "partial": partial, "not_applicable": not_applicable, "unknown": unknown,
                 "percent": 100 * released / len(release_statuses) if release_statuses else 0,

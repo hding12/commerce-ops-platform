@@ -94,3 +94,9 @@
 按渠道原符号计算，账单总额加交易扣款、贷项抵扣和付款应等于欠款，同时用账单总额加收款合计复核。单列 total_perception，不据此推算 IVA。结算不再抵减订单利润。平台账期与自然月分别显示。按智利日期，在账期结束至到期日间寻找唯一等额 payment 扣款，仅作旁证。缺流水、多笔同额、拆分或逾期付款均不自动认定凭证匹配。
 
 参考 [ML 账单](https://vendedores.mercadolibre.cl/nota/descubre-todo-acerca-de-tus-facturas?suScope=prod) 和 [费用明细](https://vendedores.mercadolibre.cl/aprender/nota/como-revisar-el-detalle-de-mis-cargos?guideKeyId=GE19)。字段与符号依据既有接口实测，尚未核实可跨报表关联的付款编号。
+
+### 2026-12-18 收益估算与智利税票
+
+已核实订单贡献与全店收益分开。完整的订单净流水减已确认商品成本、账期广告和主页净费，得到全部回收场景；再减待核实的原始商品成本，得到全部损失场景。两者仅表示回收情况的影响。流水、商品关联或原始成本缺失时不估算。佣金、运费、已扣 IVA 和月度还款不再重复计入。销售按下单日、公共费用按账期，结果不代表自然月结账。
+
+按 [ML 官方对账说明](https://developers.mercadolibre.com.ar/es_ar/administra-proyectos-aplicaciones/buenas-practicas-para-el-consumo-de-las-apis-de-reportes-de-facturacion)，手动同步和仅更新结算经已认证账号读取 documents 与 legal_document。只解析对应店铺与账期的智利 CLP 发票、电子小票和贷项 XML，核对净额、免税额、IVA 与合计后保存汇总，不保存票据正文。缺件或不平显示待核对，不按税率推算，不判断进项抵扣资格。仅更新结算后台执行，沿用原有任务进度查询。

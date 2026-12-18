@@ -476,3 +476,18 @@ button.finance-row[aria-expanded="true"] {
   max-width: calc(100% - 54px);
   overflow-wrap: anywhere;
 }
+.profit-report {border:1px solid #d9e2e4;background:white;border-radius:14px;overflow:hidden;font-variant-numeric:tabular-nums;color:#153237}
+.profit-head,.profit-bridge{display:grid;gap:24px;padding:22px;grid-template-columns:1.6fr 1fr 1fr}
+.profit-head{background:#f1f6f5}
+.profit-head strong{display:block;font-size:clamp(19px,1.7vw,28px);letter-spacing:-.035em;margin:7px 0;overflow-wrap:anywhere}
+.profit-head .loss{color:#ae3529}
+.profit-head span,.profit-bridge small{font-size:13px;color:#495f64}
+.profit-bridge{grid-template-columns:1.35fr 1fr;line-height:1.65;font-size:14px}
+.profit-bridge h3{margin:0 0 10px;font-size:16px}
+.profit-bridge details{padding:8px 0;border-bottom:1px solid #e4eaea}
+.profit-bridge summary{cursor:pointer;display:flex;align-items:baseline;gap:6px}
+.profit-bridge summary:before{content:"＋";color:#387671}
+.profit-bridge details[open] summary:before{content:"−"}
+.profit-bridge b{float:right;margin-left:auto}
+.profit-bridge button{color:#00685d;background:none;border:0;padding:0;cursor:pointer;font-weight:600}
+@media(max-width:860px){.profit-head,.profit-bridge{grid-template-columns:1fr;gap:16px;padding:15px}.profit-head strong{margin:2px 0}}

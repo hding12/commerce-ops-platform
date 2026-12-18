@@ -67,6 +67,7 @@ def project(account, month, payload):
     row = {"account_key": account, "month": month, "state": "missing", "match": "unavailable",
            "payment_date": None, "difference": None, "due": None, "ledger_amount": None,
            "checked_at": bill.get("checked_at")}
+    row["tax"] = bill.get("tax")
     row.update({k: iso(bill.get(k)) for k in ("date_from", "date_to", "expiration_date")})
     numbers = {k: amount(bill.get(k)) for k in FIELDS}
     row.update({k: str(v) if v is not None else None for k, v in numbers.items()})
@@ -102,3 +103,41 @@ def project(account, month, payload):
     else:
         row["match"] = "ambiguous" if matches else "unmatched"
     return row
+
+
+def estimate(snapshots, wanted, cash, sales, ads):
+    """Order cohort plus period overhead. No inference of a finalized profit."""
+    coverage = (cash or {}).get("cost_coverage") or {}
+    data = {(r["account_key"], r["month"]): r["payload"] for r in snapshots
+            if (r["account_key"], r["month"]) in wanted and r["payload"].get("complete")}
+    if (not wanted or set(data) != wanted or not coverage or not cash.get("complete")
+            or coverage["missing"] or coverage["unlinked"] or not coverage["total"]
+            or coverage["known"] + coverage["return_pending"] != coverage["total"]):
+        return None
+    net, goods, exposure, sales, ads = map(amount, (cash["net"], cash["known_goods_cost"],
+        cash.get("return_original_goods_cost"), sales, ads))
+    if None in (net, goods, exposure, sales, ads) or amount(cash.get("known_original_goods_cost")) != goods + exposure:
+        return None
+    fee = discount = Decimal(0)
+    for payload in data.values():
+        if not payload.get("document_summaries"):
+            return None
+        for charge in payload["charges"]:
+            kind = charge.get("sub_type")
+            if kind not in ("CESM", "BESM"):
+                continue
+            value = amount(charge.get("amount"))
+            if value is None or charge.get("order_ids"):
+                return None
+            if kind == "CESM":
+                fee += value
+            else:
+                discount += value
+    ceiling = net - goods - fee - discount - ads
+    def pct(v):
+        return str(round(v * 100 / sales, 2)) if sales > 0 else None
+    return dict(sales=str(sales), net=str(net), goods=str(goods), exposure=str(exposure),
+                contribution=str(net-goods), ads=str(ads), fee=str(fee), discount=str(discount),
+                shop=str(fee+discount), low=str(ceiling-exposure), high=str(ceiling),
+                margin_low=pct(ceiling-exposure), margin_high=pct(ceiling), ads_pct=pct(ads),
+                goods_pct=pct(goods), break_even=str(ceiling+ads), pending=coverage["return_pending"])

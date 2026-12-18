@@ -84,11 +84,42 @@ export const releaseOrderPageSchema = z.object({
 });
 export type ReleaseFilter = "all" | z.infer<typeof releaseStatusSchema>;
 export const overviewSchema = z.object({
+  estimate: z
+    .object({
+      sales: z.string(),
+      net: z.string(),
+      goods: z.string(),
+      exposure: z.string(),
+      contribution: z.string(),
+      ads: z.string(),
+      fee: z.string(),
+      discount: z.string(),
+      shop: z.string(),
+      low: z.string(),
+      high: z.string(),
+      margin_low: money,
+      margin_high: money,
+      ads_pct: money,
+      goods_pct: money,
+      break_even: z.string(),
+      pending: z.number(),
+    })
+    .nullish(),
   monthly_bills: z
     .array(
       z.object({
         account_key: z.string(),
         month: z.string(),
+        tax: z
+          .object({
+            net: z.string(),
+            iva: z.string(),
+            exempt: z.string(),
+            gross: z.string(),
+            billed: z.string(),
+            credited: z.string(),
+          })
+          .nullish(),
         state: z.enum(["missing", "incomplete", "mismatch", "settled", "open"]),
         match: z.enum([
           "unavailable",

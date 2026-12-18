@@ -1004,8 +1004,8 @@ function MonthlyBill({
       style={{ paddingBlock: 12, borderBottom: "1px solid #ddd" }}
     >
       <summary style={{ cursor: "pointer" }}>
-        {b.month} · {b.account_key} · <strong>{status[b.state]}</strong>
-         · 剩余应付 {money(b.total_debt)}
+        {b.month} · {b.account_key} · <strong>{status[b.state]}</strong>·
+        剩余应付 {money(b.total_debt)}
       </summary>
       {b.state === "missing" ? (
         <p>此快照尚无月账单，请按店铺和月份更新结算。</p>
@@ -1050,6 +1050,21 @@ function MonthlyBill({
               </div>
             ))}
           </dl>
+          {b.tax ? (
+            <details open>
+              <summary>票据净 IVA · {money(b.tax.iva)}</summary>
+              <p>
+                开票 IVA {money(b.tax.billed)} − 贷项税额{" "}
+                {money(b.tax.credited)}。已包含在费用中。
+              </p>
+              <p>
+                未税 {money(b.tax.net)} · 免税 {money(b.tax.exempt)} · 票据净额{" "}
+                {money(b.tax.gross)}
+              </p>
+            </details>
+          ) : (
+            <p>暂无已核对的 IVA 票据，税额未知。</p>
+          )}
           {b.state === "mismatch" && (
             <p role="alert">
               请核对收款合计 {money(b.total_collected)}
