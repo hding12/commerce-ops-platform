@@ -178,53 +178,7 @@ export function Ledger({
   const [rows, setRows] = useState<Row[] | undefined>(() =>
     cache.get(overview),
   );
-  const [photos, setPhotos] = useState(() => images.get(overview));
-  useEffect(() => {
-    const c = new AbortController();
-    const known = images.get(overview);
-    if (known) {
-      return;
-    }
-    void apiRequest("/api/v1/products/catalog", {
-      schema: catalogEnvelopeSchema,
-      signal: c.signal,
-    })
-      .then(({ data }) => {
-        if (c.signal.aborted) return;
-        const map = new Map<string, string>();
-        for (const item of data.items)
-          if (item.thumbnail_sha256)
-            map.set(item.product_key, item.thumbnail_sha256);
-        images.set(overview, map);
-        setPhotos(map);
-      })
-      .catch(() => {
-        /* financial records remain readable without catalog access */
-      });
-    return () => c.abort();
-  }, [overview]);
-  function photo(key: string | null | undefined) {
-    const hash = key && photos?.get(key);
-    return key && hash ? (
-      <img
-        loading="lazy"
-        width="42"
-        height="42"
-        alt=""
-        title="商品主图"
-        src={
-          "/api/v1/products/" +
-          encodeURIComponent(key) +
-          "/gallery/" +
-          encodeURIComponent(hash) +
-          "?rendition=thumbnail"
-        }
-        onError={(e) => {
-          e.currentTarget.hidden = true;
-        }}
-      />
-    ) : null;
-  }
+  const photo = useFinancePhoto(overview);
   const [error, setError] = useState(false);
   const [retry, setRetry] = useState(0);
   const [q, search] = useState(day);
@@ -643,4 +597,55 @@ function Profit({
       </div>
     </section>
   );
+}
+
+export function useFinancePhoto(overview: Overview) {
+  const [photos, setPhotos] = useState(() => images.get(overview));
+  useEffect(() => {
+    const c = new AbortController();
+    const known = images.get(overview);
+    if (known) {
+      return;
+    }
+    void apiRequest("/api/v1/products/catalog", {
+      schema: catalogEnvelopeSchema,
+      signal: c.signal,
+    })
+      .then(({ data }) => {
+        if (c.signal.aborted) return;
+        const map = new Map<string, string>();
+        for (const item of data.items)
+          if (item.thumbnail_sha256)
+            map.set(item.product_key, item.thumbnail_sha256);
+        images.set(overview, map);
+        setPhotos(map);
+      })
+      .catch(() => {
+        /* financial records remain readable without catalog access */
+      });
+    return () => c.abort();
+  }, [overview]);
+  function photo(key: string | null | undefined) {
+    const hash = key && photos?.get(key);
+    return key && hash ? (
+      <img
+        loading="lazy"
+        width="42"
+        height="42"
+        alt=""
+        title="商品主图"
+        src={
+          "/api/v1/products/" +
+          encodeURIComponent(key) +
+          "/gallery/" +
+          encodeURIComponent(hash) +
+          "?rendition=thumbnail"
+        }
+        onError={(e) => {
+          e.currentTarget.hidden = true;
+        }}
+      />
+    ) : null;
+  }
+  return photo;
 }

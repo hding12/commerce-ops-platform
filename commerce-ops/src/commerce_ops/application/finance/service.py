@@ -29,7 +29,8 @@ class FinanceGateway(Protocol):
 
 class FinanceService:
     def __init__(self, *, accounts: object, sales: object, store: object, gateway: FinanceGateway,
-                 write_gate: object, clock: Callable[[], datetime] = utc_now, cash_source: object | None = None, purchase_costs: object | None = None) -> None:
+                 write_gate: object, clock: Callable[[], datetime] = utc_now, cash_source: object | None = None, purchase_costs: object | None = None, profit_links=None, profit_ads=None) -> None:
+        self._profit_links, self._profit_ads = profit_links, profit_ads
         self._accounts, self._sales, self._store = accounts, sales, store
         self._gateway, self._gate, self._clock = gateway, write_gate, clock
         self._cash_source = cash_source
@@ -92,6 +93,10 @@ class FinanceService:
                 linked = enrich(snapshot["account_key"], payload["orders"], facts)
                 snapshots[index] = {**snapshot, "payload": {**payload, "cost_facts": linked}}
         return snapshots, keys, months
+
+    def product_profit(self, context, *, period, account_key=None):
+        from .product_profit import project
+        return project(self, context, period, account_key, self._profit_links, self._profit_ads)
 
     def product_contributions(self, context, account, months, product, orders):
         """Return settled single-line orders only. Do not allocate shared fees or carts."""

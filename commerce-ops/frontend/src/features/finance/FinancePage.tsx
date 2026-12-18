@@ -1,3 +1,4 @@
+import { ProductProfit } from "./ProductProfit";
 import { Ledger, Summary } from "./Business";
 import {
   useLayoutEffect,
@@ -620,16 +621,25 @@ export function FinancePage() {
                           <span>仅补齐已有历史成本，不请求渠道</span>
                         </div>
                       )}
-                    <Ledger
-                      overview={scopedOverview}
+                    <ProductProfit
                       key={JSON.stringify([scope, section, day, snapshotId])}
-                      day={day}
+                      overview={scopedOverview}
                       period={periodValue}
-                      total={scopedOverview.quality.order_count}
                       account={account}
-                      section={section}
                       open={openOrder}
-                    />
+                      active={section === "商品利润"}
+                    >
+                      <Ledger
+                        overview={scopedOverview}
+                        key={JSON.stringify([scope, section, day, snapshotId])}
+                        day={day}
+                        period={periodValue}
+                        total={scopedOverview.quality.order_count}
+                        account={account}
+                        section={section}
+                        open={openOrder}
+                      />
+                    </ProductProfit>
                   </>
                 )}
               {section === "经营总览" && scopedOverview.status !== "empty" && (

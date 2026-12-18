@@ -1,0 +1,172 @@
+.product-pnl {
+  --gain: #096551;
+  --line: #d8e1df;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: #23393a;
+}
+.pnl-head {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr 1fr;
+  border-block: 1px solid var(--line);
+  background: #f2f7f5;
+  margin-top: 14px;
+}
+.pnl-head > div {
+  padding: 18px 20px;
+  font-size: 12px;
+  color: #4d6763;
+}
+.pnl-head > div:first-child {
+  background: #12483e;
+  color: #d2efe7;
+}
+.pnl-head strong {
+  display: block;
+  font-size: clamp(20px, 2.1vw, 30px);
+  line-height: 1.2;
+  margin: 7px 0;
+  letter-spacing: -0.035em;
+  color: #142f2c;
+}
+.pnl-head > div:first-child strong {
+  color: white;
+}
+.product-pnl summary {
+  cursor: pointer;
+  padding: 12px 0;
+  color: var(--gain);
+  font-weight: 600;
+}
+.pnl-audit article {
+  border-left: 3px solid #69a895;
+  padding: 4px 14px;
+  margin-bottom: 12px;
+  background: #f7faf9;
+}
+.product-pnl p {
+  line-height: 1.65;
+  color: #526467;
+  font-size: 12px;
+  margin: 6px 0;
+}
+.pnl-tools {
+  display: flex;
+  gap: 10px;
+  margin: 12px 0;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.pnl-tools :is(input, select) {
+  border: 1px solid #bccdca;
+  padding: 8px 10px;
+  font: inherit;
+  border-radius: 6px;
+  background: white;
+  color: inherit;
+  min-width: 0;
+}
+.pnl-tools input {
+  width: min(315px, 100%);
+}
+.pnl-scroll {
+  overflow: auto;
+  max-width: 100%;
+  border-block: 1px solid var(--line);
+}
+.pnl-scroll table {
+  width: 100%;
+  border-spacing: 0;
+  font-size: 13px;
+  text-align: right;
+  white-space: nowrap;
+}
+.pnl-scroll :is(th, td) {
+  padding: 10px 9px;
+  border-bottom: 1px solid var(--line);
+  text-align: right;
+}
+.pnl-scroll th {
+  background: #f3f6f5;
+  font-weight: 500;
+  font-size: 12px;
+  color: #485e5a;
+}
+.pnl-scroll tr > :first-child {
+  text-align: left;
+}
+.pnl-scroll td button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  border: none;
+  padding: 0;
+  background: none;
+  color: #12483e;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.pnl-scroll td button:hover {
+  text-decoration: underline;
+}
+.pnl-scroll td button span:first-of-type {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  width: clamp(130px, 15vw, 232px);
+}
+.pnl-scroll td img {
+  object-fit: contain;
+  background: white;
+  flex: none;
+}
+.pnl-scroll .pnl-gain {
+  font-weight: 700;
+  color: var(--gain);
+}
+.pnl-scroll .pnl-loss {
+  font-weight: 700;
+  color: #ad3429;
+}
+.pnl-scroll .pnl-selected,
+.pnl-scroll > table > tbody > tr:hover {
+  background: #f2f8f6;
+}
+.pnl-break {
+  white-space: normal;
+  padding: 4px 10px 12px;
+}
+.pnl-break table {
+  font-size: 12px;
+}
+.pnl-break p {
+  max-width: min(80vw, 850px);
+}
+@media (max-width: 680px) {
+  .pnl-head {
+    grid-template-columns: 1fr 1fr;
+  }
+  .pnl-head > div {
+    padding: 12px;
+  }
+  .pnl-head > div:first-child {
+    grid-column: span 2;
+  }
+  .pnl-scroll > table > tbody > tr:not(:has(.pnl-break)) > td:first-child,
+  .pnl-scroll > table > thead th:first-child {
+    position: sticky;
+    left: 0;
+    background: #f6faf9;
+    box-shadow: 1px 0 var(--line);
+  }
+  .pnl-scroll td button span:first-of-type {
+    width: 100px;
+  }
+  .pnl-scroll td img {
+    height: 30px;
+    width: 30px;
+  }
+}

@@ -36,6 +36,12 @@ def create_finance_router(service: Any) -> APIRouter:
                  context: ExecutionContext = Depends(web_execution_context)):
         return response(service.overview(context, period=period, account_key=account_key))
 
+    @router.get("/product-profit")
+    def product_profit(period: str = Query(..., min_length=4, max_length=7),
+                       account_key: str | None = Query(None, min_length=1, max_length=128),
+                       context: ExecutionContext = Depends(web_execution_context)):
+        return response(service.product_profit(context, period=period, account_key=account_key))
+
     @router.get("/entries")
     def entries(period: str = Query(..., min_length=4, max_length=7),
                 category: str = Query(..., min_length=1, max_length=32),

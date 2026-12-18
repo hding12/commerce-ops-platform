@@ -545,7 +545,7 @@ class MercadoFinanceReader:
         if not did or kind not in ("CHARGE","BONUS") or amount is None or Decimal(amount) < 0 or currency_info.get("currency_id") != "CLP": raise MercadoFinanceReaderError("invalid_billing_row")
         signed=Decimal(amount) * (1 if kind=="CHARGE" else -1)
         subtype=_text(info.get("detail_sub_type"))
-        categories={"CXD":"shipping","BXD":"shipping","CV":"commission","BV":"commission","PADS":"ads","CESM":"other","BESM":"other","CDSD":"other"}
+        categories={"CDS":"shipping","BDS":"shipping","CXD":"shipping","BXD":"shipping","CV":"commission","BV":"commission","PADS":"ads","CESM":"other","BESM":"other","CDSD":"other"}
         typ=categories.get(subtype.upper(),"unclassified") if subtype else "unclassified"
         sales=row.get("sales_info") if isinstance(row.get("sales_info"),list) else []
         issues = ([{"code":"unknown_charge_subtype","message":"账单费用类型待核查: " + (subtype or "(empty)"),"count":1}] if typ == "unclassified" else [])
