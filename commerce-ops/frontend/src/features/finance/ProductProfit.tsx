@@ -50,6 +50,9 @@ const schema = z.object({
       model_delta: amount,
       modeled: amount,
       unmatched: amount,
+      uncarded: z
+        .array(z.object({ item: z.string(), amount: z.string() }))
+        .default([]),
       invoice_iva: amount,
       tax_missing: z.number(),
       fee_missing: z.number(),
@@ -88,6 +91,7 @@ const schema = z.object({
         z.object({
           account: z.string(),
           item: z.string(),
+          reviewed: z.boolean().optional(),
           day: z.string(),
           amount: z.string(),
         }),
@@ -184,6 +188,8 @@ function Panel({
     );
   if (!data) return <p role="status">正在核对订单与广告明细…</p>;
   const list = data.products;
+  const uncarded = data.months.flatMap((m) => m.uncarded);
+  const uncardedCount = new Set(uncarded.map((a) => a.item)).size;
   const term = q.trim().toLowerCase();
   const rows = list
     .filter(
@@ -216,14 +222,25 @@ function Panel({
         <div>
           刊登广告消耗（未税）
           <strong>{sum(data.months.map((m) => m.natural.items))}</strong>
-          {data.complete ? "逐日核对一致" : "仅已采集部分"}
+          {uncardedCount > 0 ? (
+            <>
+              含 {uncardedCount} 条未建卡刊登 ·{" "}
+              {sum(uncarded.map((a) => a.amount))}
+            </>
+          ) : data.complete ? (
+            "逐日核对一致"
+          ) : (
+            "仅已采集部分"
+          )}
         </div>
       </div>
       <details className="pnl-audit">
         <summary>
           {data.ads_allowed
             ? data.complete
-              ? "广告归属已核对"
+              ? uncardedCount > 0
+                ? "未建卡广告费仅计全店"
+                : "广告归属已核对"
               : "广告覆盖或商品归属不完整"
             : "缺少广告读取权限"}{" "}
           · 查看月度账单差异
@@ -255,6 +272,19 @@ function Panel({
               {m.natural.days} 天 · 未归属 {money(m.unmatched)} · 未绑定活动另列{" "}
               {money(m.excluded)}
             </p>
+            {m.uncarded.length > 0 && (
+              <details>
+                <summary>
+                  商品库尚未建卡 · {m.uncarded.length} 条 ·{" "}
+                  {sum(m.uncarded.map((a) => a.amount))} CLP
+                </summary>
+                {m.uncarded.map((a) => (
+                  <p key={a.item}>
+                    {a.item} · {money(a.amount)} CLP
+                  </p>
+                ))}
+              </details>
+            )}
             {m.natural.gaps.length > 0 && (
               <details>
                 <summary>查看刊登与活动差额</summary>
@@ -512,7 +542,10 @@ function Breakdown({ x, open }: { x: Product; open: Open }) {
                 <tr key={a.account + a.item + a.day}>
                   <td>{a.day}</td>
                   <td>{a.account}</td>
-                  <td>{a.item}</td>
+                  <td>
+                    {a.item}
+                    {a.reviewed && " · 人工确认"}
+                  </td>
                   <td>{money(a.amount)}</td>
                 </tr>
               ))}

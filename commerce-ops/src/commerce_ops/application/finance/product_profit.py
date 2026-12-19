@@ -254,12 +254,39 @@ def rollup(
         )
 
     natural = reconcile(first, last)
+    reviewed = p.get("ad_reviews", {})
+    uncarded = defaultdict(Decimal)
+    approved = {}
+    for item, decision in reviewed.items():
+        spend_total = sum(
+            (daily.get(day, {}).get(item, ZERO) for day in dates(first, last)), ZERO
+        )
+        if spend_total != money(decision.get("spend")):
+            continue
+        target = decision.get("product")
+        if target is None and item not in links:
+            approved[item] = None
+        elif (
+            target
+            and canonical(target)
+            and (item not in links or links[item] == {canonical(target)})
+        ):
+            approved[item] = canonical(target)
     for day in dates(first, last):
         for item, amount in daily.get(day, {}).items():
             if amount:
-                product = only(links.get(item, ()))
+                product = approved.get(item, only(links.get(item, ())))
+                if item in approved and product is None:
+                    uncarded[item] += amount
+                    continue
                 spend[product].append(
-                    dict(account=account, day=day, item=item, amount=amount)
+                    dict(
+                        account=account,
+                        day=day,
+                        item=item,
+                        amount=amount,
+                        reviewed=item in approved,
+                    )
                 )
     unmatched = sum((x["amount"] for x in spend.get(None, [])), ZERO)
     period = p.get("billing_period") or {}
@@ -347,6 +374,9 @@ def rollup(
         delta=delta,
         modeled=modeled,
         model_delta=billed - modeled if modeled is not None else None,
+        uncarded=[
+            dict(item=item, amount=amount) for item, amount in sorted(uncarded.items())
+        ],
         unmatched=unmatched if natural["observed"] else None,
         invoice_iva=money((invoice.get("tax") or {}).get("iva")),
         orders=len(movements),

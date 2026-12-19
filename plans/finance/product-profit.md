@@ -26,3 +26,11 @@ GET /api/v1/finance/product-profit 沿用 period 及可选 account_key。只读�
 
 - [ML Chile 广告后台指标](https://vendedores.mercadolibre.cl/nota/como-funciona-el-administrador-de-campanas-de-product-ads)说明投资额未含 IVA，开票另加。
 - [智利 SII IVA 税率](https://www.sii.cl/preguntas_frecuentes/impuestos_mensuales/001_130_0572.htm)及[进销项税说明](https://www.sii.cl/destacados/operacion_iva/)。
+
+## 历史刊登的财务归属
+
+交互式 CLI 的 Admin 可通过 `application.finance.ad_review.review_ads` 确认指定账号、月份、刊登的广告归属。传入按月份分组的刊登字典，值为已确认的商品 key 或明确未建卡的 null。只接受已采集正消耗，且不允许覆盖渠道关联。第一次调用返回归属、金额和指纹。核对后将指纹作为 confirm 传回，使用同一账号的财务及广告权限，写入键为 `ad-review:` 加指纹。
+
+仅在对应月份财务快照中增加 ad_reviews，不改变订单、金额、商品、库存、刊登或变体。写入前验证商品修订、广告版本、原快照及维护门禁。多月在同一事务追加新快照、切换指针并写审计。保留原快照。后续手动同步保留确认，消耗金额变化时停止沿用，出现渠道关系时优先重新检查。未建卡刊登保留在全店广告费中，单独展示，不分摊给其他商品。该操作不开放 Web 或机器权限。
+
+操作入口为 `python -m commerce_ops.cli.finance_ad_review --account-key <账号>`，标准输入接收 JSON。核对返回的 evidence 后，原输入加参数 `--confirm <fingerprint>` 执行。可用同一输入和原指纹验证幂等回执。合成输入示例为 `{"2026-01":{"MLC123":"example-product","MLC456":null}}`。

@@ -164,7 +164,7 @@ class FinanceService:
             raise InvalidStateError("No enabled ML account", details={"reason": "finance_no_accounts"})
         if not isinstance(idempotency_key, str) or not _KEY.fullmatch(idempotency_key):
             raise InvalidArgumentError("Finance request identity is invalid", details={"reason": "invalid_idempotency_key"})
-        if idempotency_key.startswith(("local-cost:", "monthly-bill:", "monthly-cash:")):
+        if idempotency_key.startswith(("local-cost:", "monthly-bill:", "monthly-cash:", "ad-review:")):
             raise InvalidArgumentError("Finance request identity is reserved", details={"reason": "invalid_idempotency_key"})
         if context.idempotency_key is not None and context.idempotency_key != idempotency_key:
             raise InvalidArgumentError("Finance request identities differ", details={"reason": "idempotency_key_mismatch"})
@@ -194,7 +194,7 @@ class FinanceService:
         self._identity(context, sync=True)
         self.job(context, job_id)  # Account authorization before any external read.
         candidate = self._store.get_job(job_id)
-        if candidate and str(candidate.get("idempotency_key", "")).startswith(("local-cost:", "monthly-bill:", "monthly-cash:")):
+        if candidate and str(candidate.get("idempotency_key", "")).startswith(("local-cost:", "monthly-bill:", "monthly-cash:", "ad-review:")):
             raise InvalidStateError("Local cost jobs cannot run remote synchronization", details={"reason": "finance_job_mode_mismatch"})
         self._gate.require_write_allowed(context, "finance.sync")
         if not self._store.claim_job(context=context, job_id=job_id, now=self._clock(), write_gate=self._gate):
@@ -235,6 +235,8 @@ class FinanceService:
                         previous = self._store.load_months([account_key], [month])
                         if previous:
                             old = previous[0]["payload"]
+                            if old.get("ad_reviews"):
+                                payload["ad_reviews"] = old["ad_reviews"]
                             if ((old.get("cash") or {}).get("complete") and not (payload.get("cash") or {}).get("complete")
                                     or (old.get("monthly_bill") or {}).get("tax") and not (payload.get("monthly_bill") or {}).get("tax")):
                                 payload["complete"] = False
@@ -304,7 +306,7 @@ class FinanceService:
             raise InvalidStateError("No enabled ML account", details={"reason": "finance_no_accounts"})
         if not isinstance(idempotency_key, str) or not _KEY.fullmatch(idempotency_key):
             raise InvalidArgumentError("Finance request identity is invalid", details={"reason": "invalid_idempotency_key"})
-        if idempotency_key.startswith(("local-cost:", "monthly-bill:", "monthly-cash:")):
+        if idempotency_key.startswith(("local-cost:", "monthly-bill:", "monthly-cash:", "ad-review:")):
             raise InvalidArgumentError("Finance request identity is reserved", details={"reason": "invalid_idempotency_key"})
         if context.idempotency_key is not None and context.idempotency_key != idempotency_key:
             raise InvalidArgumentError("Finance request identities differ", details={"reason": "idempotency_key_mismatch"})
