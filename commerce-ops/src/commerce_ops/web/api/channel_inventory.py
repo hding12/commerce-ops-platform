@@ -37,6 +37,15 @@ class _Target(_Body):
     variation_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
+class _ZeroPreview(_Body):
+    item_id: str = Field(pattern=r"^MK[A-Z0-9]{1,30}$")
+
+
+class _ZeroConfirm(_Body):
+    expected_version: int = Field(ge=1)
+    confirm: Literal["DISABLE_ZERO"]
+
+
 class _Read(_Body):
     targets: list[_Target] = Field(min_length=1, max_length=100)
 
@@ -132,5 +141,29 @@ def create_channel_inventory_router(catalog, service):
     @router.post("/accounts/{account_key}/plans/{plan_id}/reconcile", name="channel_inventory_reconcile")
     def reconcile(account_key: str, plan_id: str, body: _Body, ctx: ExecutionContext = Depends(web_execution_context)):
         return {"data": service.reconcile(ctx, account_key, plan_id)}
+
+    from commerce_ops.application.inventory.paris_zero import ParisZero
+    zero = ParisZero(service)
+    base = "/accounts/{account_key}/paris/disable-zero"
+
+    @router.get(base+"/candidates")
+    def zero_candidates(account_key: str, offset: int = 0, ctx: ExecutionContext = Depends(web_execution_context)):
+        return {"data":zero.candidates(ctx,account_key,offset)}
+
+    @router.post(base+"/preview")
+    def zero_preview(account_key: str, body: _ZeroPreview, ctx: ExecutionContext = Depends(web_execution_context)):
+        return {"data":zero.preview(ctx,account_key,body.item_id)}
+
+    @router.get(base+"/{plan_id}")
+    def zero_get(account_key: str, plan_id: str, ctx: ExecutionContext = Depends(web_execution_context)):
+        return {"data":zero.get(ctx,account_key,plan_id)}
+
+    @router.post(base+"/{plan_id}/confirm")
+    def zero_confirm(account_key: str, plan_id: str, body: _ZeroConfirm, ctx: ExecutionContext = Depends(web_execution_context)):
+        return {"data":zero.confirm(ctx,account_key,plan_id,body.expected_version)}
+
+    @router.post(base+"/{plan_id}/reconcile")
+    def zero_reconcile(account_key: str, plan_id: str, body: _Body, ctx: ExecutionContext = Depends(web_execution_context)):
+        return {"data":zero.reconcile(ctx,account_key,plan_id)}
 
     return router

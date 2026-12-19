@@ -249,7 +249,7 @@ class DirectChannelStockService:
 
     def _plan(self, ctx, account_key, plan_id):
         plan = self._store.get_plan(plan_id)
-        if plan is None or plan.get("account_key") != account_key:
+        if plan is None or plan.get("action") or plan.get("account_key") != account_key:
             raise NotFoundError("Stock plan was not found", details={"reason": "plan_not_found"})
         return plan
 

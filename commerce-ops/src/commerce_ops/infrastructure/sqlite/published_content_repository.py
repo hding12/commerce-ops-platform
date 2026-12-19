@@ -239,6 +239,8 @@ class SQLitePublishedContentRepository:
                 for row in plan["rows"]:
                     if row["status"] != "READY": continue
                     locked = conn.execute("SELECT 1 FROM published_content_locks WHERE account_key=? AND content_identity=?", (plan["account_key"], row["content_identity"])).fetchone()
+                    if row["content_identity"].startswith("paris-description:"):
+                        locked = locked or conn.execute("SELECT 1 FROM direct_stock_locks WHERE account_key=? AND stock_identity=?", (plan["account_key"],"paris-zero:"+row["item_id"])).fetchone()
                     if locked:
                         row.update(status="BLOCKED", reason="已有未完成的渠道内容操作，请先对账。")
                         plan["version"] += 1; self._aggregate(plan); self._save(conn, plan)
