@@ -238,6 +238,8 @@ class FinanceService:
                             if ((old.get("cash") or {}).get("complete") and not (payload.get("cash") or {}).get("complete")
                                     or (old.get("monthly_bill") or {}).get("tax") and not (payload.get("monthly_bill") or {}).get("tax")):
                                 payload["complete"] = False
+                        if payload.get("cash"):
+                            self._supplement_fees(context, account_key, payload["cash"], payload, previous[0]["payload"].get("cash") if previous else None)
                         self._store.save_month(context=context, job_id=job_id, account_key=account_key,
                                                month=month, payload=payload, now=self._clock(), write_gate=self._gate)
                         saved += 1
@@ -273,6 +275,21 @@ class FinanceService:
     def refresh_monthly_bill(self, context: ExecutionContext, period: str, idempotency_key: str,
                             account_key: str | None = None, *, schedule=None) -> dict[str, Any]:
         return self._refresh_snapshot(context, period, idempotency_key, account_key, billing=True, schedule=schedule)
+
+    def _supplement_fees(self, context, account_key, cash, payload, previous):
+        fetch = getattr(self._cash_source, "supplement_fees", None)
+        if not callable(fetch) or not cash.get("complete"):
+            return
+        try:
+            fetch(context, account_key, cash, payload.get("charges", []))
+        except Exception:
+            # Keep the reconciled cash and signal the independent breakdown gap.
+            cash["supplemental_fees_pending"] = True
+        if previous and previous.get("supplemental_fees"):
+            keep = {x["detail_id"] for x in cash.get("supplemental_fees", [])}
+            for fee in previous["supplemental_fees"]:
+                if fee["detail_id"] not in keep and set(fee["order_ids"]) <= cash["orders"].keys():
+                    cash.setdefault("supplemental_fees", []).append(fee)
 
     def refresh_monthly_cash(self, context, period, idempotency_key, account_key):
         return self._refresh_snapshot(context, period, idempotency_key, account_key,
@@ -322,6 +339,7 @@ class FinanceService:
                         previous_cash = payload.get("cash") or {}
                         if not cash.get("complete") or (cash.get("as_of") or "") < (previous_cash.get("as_of") or ""):
                             raise InvalidStateError("Incomplete cash evidence", details={"reason":"cash_incomplete"})
+                        self._supplement_fees(context, key, cash, payload, previous_cash)
                         update = dict(payload, cash=cash)
                         replace = self._store.replace_cash_snapshot
                     elif billing:

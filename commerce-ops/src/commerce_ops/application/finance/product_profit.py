@@ -1,11 +1,12 @@
 """按下单月归集资金，按投放日归集广告。账单作为独立核对证据。"""
 
 from calendar import monthrange
-from collections import defaultdict
+from collections import defaultdict, Counter
 from datetime import date, timedelta
 from decimal import Decimal
 
 from commerce_ops.application.finance import reporting
+from .settlement_evidence import checked_fees, recover_spend, ad_invoices, charged_ad
 from commerce_ops.application.finance.reporting import money, text, ZERO
 from commerce_ops.application.ads.finance_spend import daily_spend
 from commerce_ops.application.contracts.errors import (
@@ -96,18 +97,21 @@ def billing_breakdown(snapshots):
                 money(charge.get("amount")),
             )
             if identity in seen and seen[identity] != value:
-                conflicts.add(identity)
+                for owners, kind, _ in (seen[identity], value):
+                    conflicts.update((oid, kind) for oid in owners)
             seen[identity] = value
     index = defaultdict(lambda: defaultdict(list))
     for identity, (ids, category, value) in seen.items():
         for oid in ids:
             index[oid][category].append(
-                value if len(ids) == 1 and identity not in conflicts else None
+                value if len(ids) == 1 and (oid, category) not in conflicts else None
             )
-    return index if not conflicts else {}
+    for oid, kind in conflicts:
+        index[oid][kind] = [None]
+    return index
 
 
-def order_line(row, movements, canonical, account, month, oid, bills):
+def order_line(row, movements, canonical, account, month, oid, bills, evidence):
     product = only(canonical(i.get("product_key")) for i in row["items"])
     cash = row.get("cash_net")
     fees = expenses(movements) if cash is not None else expenses([])
@@ -116,6 +120,8 @@ def order_line(row, movements, canonical, account, month, oid, bills):
         # Older settlement splits have placeholder zeroes, not fee evidence.
         for k in ("commission", "shipping"):
             fees[k] = total(bills[k]) if bills.get(k) else None
+    if component and cash is not None:
+        fees.update(evidence)
     deductions = total(fees.values())
     other = (
         row["net"] - cash - deductions
@@ -128,7 +134,14 @@ def order_line(row, movements, canonical, account, month, oid, bills):
         id=oid,
         product=product,
         verified=reporting.verified(row),
-        fee_source="bill" if component else "cash",
+        release_pending=(row["raw"].get("release") or {}).get("status")
+        in {"pending", "partial"},
+        recovery_pending=row["recovery_pending"],
+        fee_source="pack"
+        if component and "shipping" in evidence
+        else "bill"
+        if component
+        else "cash",
         gross=row["gross"],
         refunds=row["refund"],
         cash=cash,
@@ -176,7 +189,20 @@ def product_row(product, lines, spend, complete):
     )
 
 
-def rollup(snapshot, canonical, links, daily, control, invalid, bills, unassigned):
+def rollup(
+    snapshot,
+    canonical,
+    links,
+    daily,
+    control,
+    invalid,
+    bills,
+    unassigned,
+    charges,
+    campaigns,
+    recovered,
+    invoices,
+):
     account, month, p = snapshot["account_key"], snapshot["month"], snapshot["payload"]
     result = reporting._collect([snapshot], [month], [account])
     if len(result["orders"]) != len(p["orders"]):
@@ -185,9 +211,17 @@ def rollup(snapshot, canonical, links, daily, control, invalid, bills, unassigne
         )
     by_product = defaultdict(list)
     ledger = (p.get("cash") or {}).get("orders", {})
+    evidence = checked_fees(p.get("cash") or {}, bills, charges)
     for (_, oid), row in result["orders"].items():
         line = order_line(
-            row, ledger.get(oid, []), canonical, account, month, oid, bills.get(oid, {})
+            row,
+            ledger.get(oid, []),
+            canonical,
+            account,
+            month,
+            oid,
+            bills.get(oid, {}),
+            evidence.get(oid, {}),
         )
         by_product[line["product"]].append(line)
     spend = defaultdict(list)
@@ -253,18 +287,53 @@ def rollup(snapshot, canonical, links, daily, control, invalid, bills, unassigne
         else None
     )
     modeled = (
-        prior["campaigns"] * IVA_FACTOR
+        sum(
+            (
+                charged_ad(v)
+                for day in dates(
+                    date.fromisoformat(start) - timedelta(days=1),
+                    date.fromisoformat(end) - timedelta(days=1),
+                )
+                for v in campaigns[day]
+            ),
+            ZERO,
+        )
         if (
             prior
             and prior["campaign_days"] == prior["days"]
+            and not any(
+                day in invalid
+                for day in dates(
+                    date.fromisoformat(start) - timedelta(days=1),
+                    date.fromisoformat(end) - timedelta(days=1),
+                )
+            )
             and billed is not None
             and any(x.get("sub_type") == "PADS" for x in p.get("charges", []))
         )
         else None
     )
+    differences = []
+    if modeled is not None:
+        for when in dates(date.fromisoformat(start), date.fromisoformat(end)):
+            prev = (date.fromisoformat(when) - timedelta(days=1)).isoformat()
+            expected = Counter(charged_ad(v) for v in campaigns[prev] if charged_ad(v))
+            observed = invoices.get(when, Counter())
+            if expected != observed:
+                differences.append(
+                    dict(
+                        day=when,
+                        difference=sum(observed.elements()) - sum(expected.elements()),
+                    )
+                )
     movements = [r for group in by_product.values() for r in group]
     invoice = p.get("monthly_bill") or {}
     summary = dict(
+        release_pending=sum(r["release_pending"] for r in movements),
+        pending_cash=total(r["cash"] for r in movements if r["release_pending"]),
+        recovery_pending=sum(r["recovery_pending"] for r in movements),
+        billing_gaps=differences,
+        recovered=sum((recovered.get(day, ZERO) for day in dates(first, last)), ZERO),
         excluded=sum((unassigned.get(day, ZERO) for day in dates(first, last)), ZERO)
         if natural["observed"]
         else None,
@@ -350,6 +419,8 @@ def project(service, context, period, account_key, link_source, analytics):
         daily = defaultdict(lambda: defaultdict(Decimal))
         control = defaultdict(Decimal)
         unassigned = defaultdict(Decimal)
+        orphan = defaultdict(list)
+        campaigns = defaultdict(list)
         invalid = set()
         try:
             for day, kind, item, raw in daily_spend(
@@ -361,26 +432,54 @@ def project(service, context, period, account_key, link_source, analytics):
                 elif kind == "unassigned":
                     # Store campaign control excludes rows without a campaign parent.
                     unassigned[day] += amount
+                    if amount:
+                        orphan[day].append((item, amount))
                 elif kind == "item":
                     daily[day][item] += amount
                 else:
                     control[day] += amount
+                    if amount:
+                        campaigns[day].append(amount)
         except PermissionDeniedError:
             allowed = False
             daily.clear()
             control.clear()
             unassigned.clear()
+            orphan.clear()
+            campaigns.clear()
         adjacent = {
             (first - timedelta(days=1)).isoformat()[:7],
             (last + timedelta(days=1)).isoformat()[:7],
         } - set(months)
-        bills = billing_breakdown(
-            selected + list(service._store.load_months([account], sorted(adjacent)))
+        supporting = selected + list(
+            service._store.load_months([account], sorted(adjacent))
         )
+        invoices = ad_invoices(supporting)
+        recovered = recover_spend(orphan, campaigns, daily, control, invalid, invoices)
+        for day in recovered:
+            unassigned[day] -= recovered[day]
+        charges = [c for snap in supporting for c in snap["payload"].get("charges", [])]
+        charges.extend(
+            c
+            for snap in supporting
+            for c in (snap["payload"].get("cash") or {}).get("supplemental_fees", [])
+        )
+        bills = billing_breakdown([{"payload": {"charges": charges}}])
         seen = set()
         for snap in sorted(selected, key=lambda row: row["month"]):
             groups, spend, summary = rollup(
-                snap, canonical, links, daily, control, invalid, bills, unassigned
+                snap,
+                canonical,
+                links,
+                daily,
+                control,
+                invalid,
+                bills,
+                unassigned,
+                charges,
+                campaigns,
+                recovered,
+                invoices,
             )
             summaries.append(summary)
             for k, rows in groups.items():
@@ -400,7 +499,9 @@ def project(service, context, period, account_key, link_source, analytics):
         and allowed
         and all(snapshot["payload"].get("complete") for snapshot in snapshots)
         and all(
-            s["natural"]["aligned"] == s["natural"]["days"] and s["unmatched"] == ZERO
+            s["natural"]["aligned"] == s["natural"]["days"]
+            and s["unmatched"] == ZERO
+            and s["excluded"] == ZERO
             for s in summaries
         )
     )

@@ -1,6 +1,7 @@
 """Read only the authorized daily Product Ads evidence, including ads without orders."""
 
 from datetime import timedelta
+from .spend_evidence import orphan_copies
 from .permissions import require_ads_access
 
 
@@ -17,7 +18,10 @@ def daily_spend(service, context, account, start, end):
         items = {r["entity"]["id"] for r in rows if r["entity"]["level"] == "item"}
         recovered = store.verified_items(account, items, start, stop)
         replaced = {(r["entity"]["id"], r["date"]) for r in recovered}
+        skip = orphan_copies(rows)
         for r in rows:
+            if (r["date"], r["key"]) in skip:
+                continue
             entity = r["entity"]
             if entity["level"] == "campaign":
                 yield r["date"], "campaign", entity["id"], r["metrics"].get("spend")

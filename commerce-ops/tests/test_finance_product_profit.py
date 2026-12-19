@@ -150,3 +150,13 @@ def test_empty_link_projection_real_schema(tmp_path):
     from test_finance_service import NOW
 
     assert FinanceLinks(make_db(tmp_path)).read("shop-a", NOW) == ([], [])
+
+
+def test_cash_credit_does_not_imply_release(monkeypatch):
+    service, store, _ = setup_report(monkeypatch)
+    store.snapshots[0]["payload"]["orders"][0]["release"] = {"status": "pending"}
+    report = service.product_profit(context(), period="2026-10")
+    month = report["months"][0]
+    assert month["release_pending"] == 1 and month["pending_cash"] == "8550"
+    assert month["recovery_pending"] == 0 and month["verified"] == 0
+    assert report["products"][0]["operating"] is None

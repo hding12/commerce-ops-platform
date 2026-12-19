@@ -41,6 +41,11 @@ const schema = z.object({
       low: amount,
       high: amount,
       excluded: amount,
+      recovered: amount.optional(),
+      release_pending: z.number().optional(),
+      recovery_pending: z.number().optional(),
+      pending_cash: amount.optional(),
+      billing_gaps: dayTotals.shape.gaps.optional(),
       delta: amount,
       model_delta: amount,
       modeled: amount,
@@ -73,7 +78,9 @@ const schema = z.object({
           id: z.string(),
           month: z.string(),
           verified: z.boolean(),
-          fee_source: z.enum(["cash", "bill"]),
+          release_pending: z.boolean().optional(),
+          recovery_pending: z.boolean().optional(),
+          fee_source: z.enum(["cash", "bill", "pack"]),
           exposure: amount,
         }),
       ),
@@ -232,8 +239,16 @@ function Panel({
             <p>
               订单已核实 {m.verified} / {m.orders} · 缺佣金或物流拆分{" "}
               {m.fee_missing} 单 · 缺扣税明细 {m.tax_missing} 单 · 退货成本待定{" "}
+              {m.recovery_pending !== undefined &&
+                m.recovery_pending + " 单 · "}
               {money(m.exposure)}
             </p>
+            {!!m.release_pending && (
+              <p>
+                仍有 {m.release_pending} 单待释放，相关净流水{" "}
+                {money(m.pending_cash ?? null)} 计入全店测算，未计入已核实贡献。
+              </p>
+            )}
             <p>
               自然月刊登消耗 {money(m.natural.items)} · 广告活动{" "}
               {money(m.natural.campaigns)} · 逐日一致 {m.natural.aligned} /{" "}
@@ -260,14 +275,40 @@ function Panel({
             {m.bill ? (
               <>
                 <p>
-                  账期 {m.start} 至 {m.end} · 账单广告费 {money(m.billed)} −
-                  同期刊登消耗 {money(m.bill.items)} = 差额 {money(m.delta)}
+                  账期 {m.start} 至 {m.end} · 账单广告费 {money(m.billed)}
+                  {m.modeled !== null && (
+                    <>
+                      {" "}
+                      · 含税试算 {money(m.modeled)} · 余差{" "}
+                      {money(m.model_delta)}
+                    </>
+                  )}
                 </p>
-                {m.modeled !== null && (
+                {Number(m.recovered) > 0 && (
                   <p>
-                    按前一日广告活动消耗 × 1.19 试算 {money(m.modeled)} · 余差{" "}
-                    {money(m.model_delta)}，仅供核对。
+                    已计入经账单核对的未分组消耗 {money(m.recovered ?? null)}
+                    （未税）
                   </p>
+                )}
+                {m.modeled !== null ? (
+                  <details>
+                    <summary>
+                      {m.billing_gaps?.length
+                        ? m.billing_gaps.length + " 天明细有差异"
+                        : "查看试算口径"}
+                    </summary>
+                    {m.billing_gaps?.map((g) => (
+                      <p key={g.day}>
+                        {g.day} · 账单减试算 {money(g.difference)} CLP
+                      </p>
+                    ))}
+                    <p>
+                      以每个活动前一天的消耗乘
+                      1.19，逐项取整数后合计。仅用于核对，不向商品分摊差额。
+                    </p>
+                  </details>
+                ) : (
+                  <p>缺少完整的逐日投放或账单明细，无法试算。</p>
                 )}
               </>
             ) : (
@@ -387,7 +428,10 @@ function Breakdown({ x, open }: { x: Product; open: Open }) {
         {money(x.tax)} · 融资费 {money(x.financing)} · 其他差额{" "}
         {money(x.adjustment)}
       </p>
-      <p>— 表示缺少明细。合单结算优先核对单笔账单，不分摊共用费用。</p>
+      <p>
+        —
+        表示缺少明细。合单核对使用逐单扣费减佣金，仅在合计与物流账单相符时列出运费。
+      </p>
       {x.orders.length > 0 && (
         <table>
           <thead>
@@ -417,10 +461,21 @@ function Breakdown({ x, open }: { x: Product; open: Open }) {
                     }
                   >
                     {o.month} · {o.id}
-                    {!o.verified && " · 待核对"}
+                    {!o.verified &&
+                      (o.recovery_pending
+                        ? " · 退货成本待定"
+                        : o.release_pending
+                          ? " · 待释放"
+                          : " · 待核对")}
                   </button>
                 </td>
-                <td>{o.fee_source === "bill" ? "账单参考" : "资金流水"}</td>
+                <td>
+                  {o.fee_source === "pack"
+                    ? "合单核对"
+                    : o.fee_source === "bill"
+                      ? "账单参考"
+                      : "资金流水"}
+                </td>
                 {[
                   o.gross,
                   o.refunds,

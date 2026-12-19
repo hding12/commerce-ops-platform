@@ -207,7 +207,7 @@ it("商品利润显示广告含税估算，并按刊登查到每日消耗", asyn
   try {
     const amounts={gross:"900",refunds:"0",commission:"125",shipping:"75",tax:"0",financing:"0",adjustment:"0",cash:"700",cost:"100"};
     const business={verified:1,sales:"900",cash:"700",cost:"100",contribution:"600",days:[]};
-    const one={...amounts,account:"a1",id:"o1",month:"2026-12",fee_source:"cash",verified:true,exposure:"0"};
+    const one={...amounts,account:"a1",id:"o1",month:"2026-12",fee_source:"pack",verified:true,exposure:"0"};
     const product={...amounts,product:"example",verified:1,pending:0,ads:"100",operating:"481",modeled_ads:"119",contribution:"600",orders:[one],spend:[{day:"2026-12-01",account:"a1",item:"MLC000",amount:"100"}]};
     const month={account:"a1",month:"2026-12",orders:1,verified:1,natural:{days:31,aligned:31,observed:31,items:"100",campaigns:"100",gaps:[]},bill:null,start:null,end:null,delta:null,modeled:null,model_delta:null,unmatched:"0",excluded:"0",billed:null,invoice_iva:null,low:"481",high:"481",tax_missing:0,fee_missing:0,cash:"700",cost:"100",exposure:"0"};
     vi.stubGlobal("fetch",vi.fn(async(input:RequestInfo|URL)=>{
@@ -220,6 +220,7 @@ it("商品利润显示广告含税估算，并按刊登查到每日消耗", asyn
     fireEvent.click(await screen.findByRole("button",{name:"example"}));
     expect(screen.getByText(/含 IVA 估算 119/)).toBeInTheDocument();
     fireEvent.click(screen.getByText(/按刊登查看每日广告费/));
+    expect(screen.getByText("合单核对")).toBeVisible();
     expect(screen.getByText("MLC000")).toBeVisible();
   } finally {vi.useRealTimers()}
 });

@@ -72,6 +72,11 @@ class FinanceCashCollector:
         self._reports,self._decoder,self._clock=reports,decoder,clock
         self._wait,self._sleep,self._timer=wait_seconds,sleeper,timer
         self._settlement_reports,self._settlement_decoder,self._pack_reader=settlement_reports,settlement_decoder,pack_reader
+    def supplement_fees(self, context, account_key, cash, charges):
+        from .settlement_evidence import supplement
+        if self._fee_reader:
+            supplement(cash, charges, lambda ids: self._fee_reader(context, account_key, ids))
+
     def existing_bill_debits(self, context, account, metadata, bill):
         from .monthly import payment_debits
         end, expiry = bill["date_to"], bill["expiration_date"]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Mapping
@@ -240,17 +241,28 @@ class MercadoFinanceReader:
     def read_order_fees(self, account, ids):
         run,seller=self._verified_session(account)
         result={}
-        for start in range(0,len(ids),60):
-            batch=ids[start:start+60]
-            if not all(i.isdigit() for i in batch):
+        def fetch(batch):
+            if not all(isinstance(i,str) and i.isdigit() for i in batch):
                 raise MercadoFinanceReaderError("invalid_order")
-            page=self._get(run,"/billing/integration/group/ML/order/details",
-                           {"order_ids":",".join(batch),"seller_id":seller})
+            try:
+                page=self._get(run,"/billing/integration/group/ML/order/details",
+                               {"order_ids":",".join(batch),"seller_id":seller})
+            except MercadoFinanceReaderError as exc:
+                # Some groups exceed ML's response bound even below the ID limit.
+                # Split only rejected batch reads, sharing one call/time budget.
+                if exc.http_status != 400 or len(batch) == 1:
+                    raise
+                middle=len(batch)//2
+                fetch(batch[:middle])
+                fetch(batch[middle:])
+                return
             for row in page["results"]:
                 oid=str(row["order_id"])
                 if oid not in batch: continue
                 if oid in result: raise MercadoFinanceReaderError("duplicate_order_fees")
                 result[oid]=[self._charge(x,"BILL") for x in row["details"]]
+        for start in range(0,len(ids),12):
+            fetch(ids[start:start+12])
         return result
 
     def read_pack_members(self, account, pack_ids):
@@ -315,7 +327,16 @@ class MercadoFinanceReader:
             evidence = order.pop("_payment_evidence", [])
             order["payment_ids"] = [p["payment_id"] for p in evidence if p.get("payment_id")]
             order["release"] = classify_release(order, evidence, found.get(oid), checked_at)
-            if order["release"]["status"] != "unknown" or not self._payment_reader or fallback_stopped:
+            state = order["release"]["status"]
+            # A past billing date only triggers a fresh owner-checked payment read.
+            # It never proves release, even when a payment credit exists locally.
+            stale = state in {"pending", "partial"} and any(
+                p.get("status") == "pending" and isinstance(p.get("released_at"), str)
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", p["released_at"][:10])
+                and p["released_at"][:10] < checked_at[:10]
+                for p in order["release"]["payments"]
+            )
+            if (state != "unknown" and not stale) or not self._payment_reader or fallback_stopped:
                 continue
             if not evidence or any(not p.get("payment_id") for p in evidence): continue
             verified=[]
@@ -333,8 +354,10 @@ class MercadoFinanceReader:
                         raise MercadoFinanceReaderError("payment_state_changed")
                     verified.append({"payment_id":pid,"money_release_status":payment.get("money_release_status"),
                                      "money_release_date":payment.get("money_release_date")})
-                order["release"]=classify_release(order,evidence,verified,self._clock().isoformat())
-                order["release"]["source"]="mercado_pago_payment"
+                confirmed = classify_release(order,evidence,verified,self._clock().isoformat())
+                if not stale or confirmed["status"] == "released":
+                    order["release"] = confirmed
+                    order["release"]["source"]="mercado_pago_payment"
             except Exception as exc:
                 if getattr(exc,"http_status",None) in {401,403,429} or getattr(exc,"code",None)=="finance_read_budget_exceeded":
                     fallback_stopped=True
