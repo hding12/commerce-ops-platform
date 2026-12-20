@@ -69,6 +69,9 @@ const schema = z.object({
   products: z.array(
     amounts.extend({
       product: z.string().nullable(),
+      sold_units: z.number().int().nonnegative().nullable().default(null),
+      income: amount.default(null),
+      expense: amount.default(null),
       verified: z.number(),
       pending: z.number(),
       ads: amount,
@@ -80,6 +83,7 @@ const schema = z.object({
           account: z.string(),
           id: z.string(),
           month: z.string(),
+          sold_units: z.number().nullable().optional(),
           verified: z.boolean(),
           release_pending: z.boolean().optional(),
           recovery_pending: z.boolean().optional(),
@@ -105,16 +109,34 @@ type Open = (e: { account_key: string; order_id: string }) => void;
 const fmt = new Intl.NumberFormat("es-CL", { maximumFractionDigits: 2 });
 const money = (s: string | null | number) =>
   s === null ? "—" : fmt.format(Number(s));
-const pct = (r: Product) =>
-  r.operating !== null &&
-  r.gross !== null &&
-  r.refunds !== null &&
-  Number(r.gross) > Number(r.refunds)
-    ? (
-        (100 * Number(r.operating)) /
-        (Number(r.gross) - Number(r.refunds))
-      ).toFixed(1) + "%"
-    : "—";
+type Metric =
+  | "sold_units"
+  | "income"
+  | "expense"
+  | "operating"
+  | "margin"
+  | "average"
+  | "ads";
+const columns = [
+  ["sold_units", "成交量"],
+  ["income", "总收入"],
+  ["expense", "总支出"],
+  ["operating", "经营利润"],
+  ["margin", "利润率"],
+  ["average", "单位利润"],
+] as const;
+function ratio(a: number | string | null, b: number | string | null) {
+  return a !== null && b !== null && Number(b) > 0
+    ? Number(a) / Number(b)
+    : null;
+}
+const percent = (r: number | null) =>
+  r === null ? "—" : (r * 100).toFixed(1) + "%";
+function metric(x: Product, key: Metric) {
+  if (key === "margin") return ratio(x.operating, x.income);
+  if (key === "average") return ratio(x.operating, x.sold_units);
+  return x[key] === null ? null : Number(x[key]);
+}
 const sum = (a: (string | null)[]) =>
   a.length && a.every((x) => x !== null)
     ? money(a.reduce((t, v) => t + Number(v), 0))
@@ -151,9 +173,8 @@ function Panel({
   const [data, set] = useState<Report>();
   const [failed, fail] = useState(false);
   const [q, search] = useState("");
-  const [sort, order] = useState<"operating" | "ads" | "cash" | "contribution">(
-    "operating",
-  );
+  const [sort, order] = useState<Metric>("operating");
+  const [ascending, direction] = useState(false);
   const [expanded, expand] = useState<string | null>(null);
   const photo = useFinancePhoto(overview);
   useEffect(() => {
@@ -199,41 +220,54 @@ function Panel({
         x.spend.some((a) => a.item.toLowerCase().includes(term)) ||
         x.orders.some((o) => o.id.includes(term)),
     )
-    .sort(
-      (a, b) =>
-        Number(b[sort] ?? -Infinity) - Number(a[sort] ?? -Infinity) ||
-        Number(b.contribution) - Number(a.contribution),
-    );
+    .sort((a, b) => {
+      const x = metric(a, sort),
+        y = metric(b, sort);
+      if (x === null || y === null)
+        return Number(x === null) - Number(y === null);
+      return (ascending ? 1 : -1) * (x - y);
+    });
   const pending = list.reduce((n, x) => n + x.pending, 0);
   const comparable = list.filter((x) => x.operating !== null);
   return (
     <section className="product-pnl">
       <div className="pnl-head">
         <div>
-          已核实商品 · 预估广告后贡献
+          经营利润 · 估算
           <strong>{sum(comparable.map((x) => x.operating))}</strong>
-          {comparable.length} / {list.filter((x) => x.product).length} 个商品 ·
-          未计公共费用
+          合计仅含可核算的 {comparable.length} /{" "}
+          {list.filter((x) => x.product).length} 个商品
         </div>
         <div>
-          订单净入账<strong>{sum(list.map((x) => x.cash))}</strong>
-          {pending} 单贡献待核对
+          总收入<strong>{sum(comparable.map((x) => x.income))}</strong>
+          销售额扣除退款
         </div>
         <div>
-          刊登广告消耗（未税）
-          <strong>{sum(data.months.map((m) => m.natural.items))}</strong>
-          {uncardedCount > 0 ? (
-            <>
-              含 {uncardedCount} 条未建卡刊登 ·{" "}
-              {sum(uncarded.map((a) => a.amount))}
-            </>
-          ) : data.complete ? (
-            "逐日核对一致"
-          ) : (
-            "仅已采集部分"
-          )}
+          总支出<strong>{sum(comparable.map((x) => x.expense))}</strong>
+          含采购、平台扣费与广告
         </div>
       </div>
+      <p>
+        按下单月统计，广告按投放日归集 · CLP。
+        {pending > 0 && pending + " 单待核对。"}
+        {uncardedCount > 0 &&
+          "未建卡广告费（未税）" +
+            sum(uncarded.map((a) => a.amount)) +
+            "，未分摊。"}
+      </p>
+      <details>
+        <summary>查看计算口径</summary>
+        <p>
+          成交量按成交件或套计算，不含取消单。退款不推算退回件数。总收入 =
+          销售额 − 退款。总支出 = 总收入 − 订单净入账 + 采购成本 +
+          含税广告估算。
+        </p>
+        <p>
+          经营利润 = 总收入 −
+          总支出。利润率按总收入计算，单位利润按成交量计算。未分摊公共费用及企业纳税调整。缺少依据或分母为零时显示
+          —。
+        </p>
+      </details>
       <details className="pnl-audit">
         <summary>
           {data.ads_allowed
@@ -359,33 +393,49 @@ function Panel({
         <select
           aria-label="商品利润排序"
           value={sort}
-          onChange={(e) => order(e.target.value as typeof sort)}
+          onChange={(e) => {
+            order(e.target.value as Metric);
+            direction(false);
+          }}
         >
-          <option value="operating">广告后贡献优先</option>
-          <option value="contribution">已核实贡献优先</option>
-          <option value="ads">广告费从高到低</option>
-          <option value="cash">净入账从高到低</option>
+          {columns.map(([k, title]) => (
+            <option key={k} value={k}>
+              {title}排序
+            </option>
+          ))}
+          <option value="ads">广告费排序</option>
         </select>
+        <button type="button" onClick={() => direction(!ascending)}>
+          {ascending ? "从低到高 ↑" : "从高到低 ↓"}
+        </button>
       </div>
-      <p>
-        净入账已反映退款和渠道扣费。再减采购成本和自然月广告消耗 × 1.19（含 IVA
-        估算），得到预估贡献。未计公共费用和企业纳税调整。
-      </p>
       <div className="pnl-scroll">
         <table>
           <thead>
             <tr>
-              {[
-                "商品",
-                "预估贡献",
-                "贡献率",
-                "已核实 / 订单",
-                "净入账",
-                "采购成本",
-                "已核实贡献",
-                "广告消耗（未税）",
-              ].map((t) => (
-                <th key={t}>{t}</th>
+              <th>商品</th>
+              {columns.map(([k, title]) => (
+                <th
+                  key={k}
+                  aria-sort={
+                    sort === k
+                      ? ascending
+                        ? "ascending"
+                        : "descending"
+                      : "none"
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      direction(sort === k ? !ascending : false);
+                      order(k);
+                    }}
+                  >
+                    {title}
+                    {sort === k ? (ascending ? " ↑" : " ↓") : ""}
+                  </button>
+                </th>
               ))}
             </tr>
           </thead>
@@ -406,32 +456,42 @@ function Panel({
                         <span aria-hidden>{show ? "−" : "+"}</span>
                       </button>
                     </td>
-                    <td
-                      className={
-                        Number(x.operating) < 0 ? "pnl-loss" : "pnl-gain"
-                      }
-                    >
-                      {x.operating !== null
-                        ? money(x.operating)
-                        : !x.product
-                          ? "待归属"
-                          : x.pending
-                            ? "待核对"
-                            : "广告待核对"}
-                    </td>
-                    <td>{pct(x)}</td>
-                    <td>
-                      {x.verified} / {x.orders.length}
-                    </td>
-                    <td>{money(x.cash)}</td>
-                    <td>{money(x.cost)}</td>
-                    <td>{money(x.contribution)}</td>
-                    <td>{money(x.ads)}</td>
+                    {columns.map(([k, title]) => {
+                      const v = metric(x, k);
+                      const profit = [
+                        "operating",
+                        "margin",
+                        "average",
+                      ].includes(k);
+                      return (
+                        <td
+                          data-metric={title}
+                          key={k}
+                          className={
+                            profit && v !== null
+                              ? v < 0
+                                ? "pnl-loss"
+                                : "pnl-gain"
+                              : ""
+                          }
+                        >
+                          {k === "operating" && v === null
+                            ? !x.product
+                              ? "待归属"
+                              : x.pending
+                                ? "待核对"
+                                : "广告待核对"
+                            : k === "margin"
+                              ? percent(v)
+                              : money(v)}
+                        </td>
+                      );
+                    })}
                   </tr>
                   {show && (
                     <tr>
-                      <td colSpan={8}>
-                        <Breakdown x={x} open={open} />
+                      <td colSpan={7}>
+                        <Breakdown key={key} x={x} open={open} />
                       </td>
                     </tr>
                   )}
@@ -446,81 +506,105 @@ function Panel({
   );
 }
 function Breakdown({ x, open }: { x: Product; open: Open }) {
+  const [refundsOnly, filterRefunds] = useState(false);
+  const refunded = x.orders.filter(
+    (o) => o.refunds !== null && Number(o.refunds) > 0,
+  );
+  const shown = refundsOnly ? refunded : x.orders;
   return (
     <div className="pnl-break">
+      <ExpenseMix x={x} />
       <p>
-        广告消耗 {money(x.ads)} · 含 IVA 估算 {money(x.modeled_ads)} ·
-        未按销量分摊
+        销售额 {money(x.gross)} − 退款 {money(x.refunds)} = 总收入{" "}
+        {money(x.income)} · 订单净入账 {money(x.cash)} · 已核实 {x.verified} /{" "}
+        {x.orders.length} 单
       </p>
       <p>
-        销售 {money(x.gross)} · 退款 {money(x.refunds)} · 佣金{" "}
-        {money(x.commission)} · 物流 {money(x.shipping)} · 流水扣税{" "}
-        {money(x.tax)} · 融资费 {money(x.financing)} · 其他差额{" "}
-        {money(x.adjustment)}
+        广告消耗 {money(x.ads)} · 含 IVA 估算 {money(x.modeled_ads)}
+        。广告税额已单列，流水扣税不含该估算。
       </p>
       <p>
-        —
-        表示缺少明细。合单核对使用逐单扣费减佣金，仅在合计与物流账单相符时列出运费。
+        售后相关费用未单独拆分。退款已冲减收入，退货运费等可能包含在平台扣费中，不重复计费。
       </p>
+      {refunded.length > 0 && (
+        <div className="pnl-refunds">
+          <button
+            type="button"
+            aria-pressed={refundsOnly}
+            onClick={() => filterRefunds(!refundsOnly)}
+          >
+            {refundsOnly ? "查看全部订单" : "只看退款订单"} · {refunded.length}{" "}
+            单
+          </button>
+          <span>
+            已知退款 {sum(refunded.map((o) => o.refunds))} · 这些订单的净物流费{" "}
+            {sum(refunded.map((o) => o.shipping))}（已在物流中核算）
+          </span>
+        </div>
+      )}
       {x.orders.length > 0 && (
-        <table>
-          <thead>
-            <tr>
-              {[
-                "下单月 / 订单",
-                "费用来源",
-                "销售",
-                "退款",
-                "佣金",
-                "物流",
-                "扣税",
-                "净入账",
-                "成本",
-              ].map((t) => (
-                <th key={t}>{t}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {x.orders.map((o) => (
-              <tr key={o.account + o.id}>
-                <td>
-                  <button
-                    onClick={() =>
-                      open({ account_key: o.account, order_id: o.id })
-                    }
-                  >
-                    {o.month} · {o.id}
-                    {!o.verified &&
-                      (o.recovery_pending
-                        ? " · 退货成本待定"
-                        : o.release_pending
-                          ? " · 待释放"
-                          : " · 待核对")}
-                  </button>
-                </td>
-                <td>
-                  {o.fee_source === "pack"
-                    ? "合单核对"
-                    : o.fee_source === "bill"
-                      ? "账单参考"
-                      : "资金流水"}
-                </td>
+        <div className="pnl-orders">
+          <table>
+            <thead>
+              <tr>
                 {[
-                  o.gross,
-                  o.refunds,
-                  o.commission,
-                  o.shipping,
-                  o.tax,
-                  o.cash,
-                  o.cost,
-                ].map((v, i) => (
-                  <td key={i}>{money(v)}</td>
+                  "下单月 / 订单",
+                  "成交量",
+                  "费用来源",
+                  "销售",
+                  "退款",
+                  "佣金",
+                  "物流",
+                  "扣税",
+                  "净入账",
+                  "成本",
+                ].map((t) => (
+                  <th key={t}>{t}</th>
                 ))}
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {shown.map((o) => (
+                <tr key={o.account + o.id}>
+                  <td>
+                    <button
+                      onClick={() =>
+                        open({ account_key: o.account, order_id: o.id })
+                      }
+                    >
+                      {o.month} · {o.id}
+                      {!o.verified &&
+                        (o.recovery_pending
+                          ? " · 退货成本待定"
+                          : o.release_pending
+                            ? " · 待释放"
+                            : " · 待核对")}
+                    </button>
+                  </td>
+                  <td>{money(o.sold_units ?? null)}</td>
+                  <td>
+                    {o.fee_source === "pack"
+                      ? "合单核对"
+                      : o.fee_source === "bill"
+                        ? "账单参考"
+                        : "资金流水"}
+                  </td>
+                  {[
+                    o.gross,
+                    o.refunds,
+                    o.commission,
+                    o.shipping,
+                    o.tax,
+                    o.cash,
+                    o.cost,
+                  ].map((v, i) => (
+                    <td key={i}>{money(v)}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
       {x.spend.length > 0 && (
         <details>
@@ -554,5 +638,94 @@ function Breakdown({ x, open }: { x: Product; open: Open }) {
         </details>
       )}
     </div>
+  );
+}
+
+function ExpenseMix({ x }: { x: Product }) {
+  const taxAd =
+    x.modeled_ads !== null && x.ads !== null
+      ? Number(x.modeled_ads) - Number(x.ads)
+      : null;
+  const parts = [
+    ["商品成本", x.cost, "#196b60"],
+    ["平台佣金", x.commission, "#426bb1"],
+    ["物流", x.shipping, "#cb8237"],
+    ["广告（未税）", x.ads, "#7556a8"],
+    ["流水扣税", x.tax, "#ad5263"],
+    ["广告 IVA（估算）", taxAd, "#bd749b"],
+    ["融资费", x.financing, "#608b43"],
+    ["其他收支差额", x.adjustment, "#697987"],
+  ] as const;
+  const rows = parts
+    .map(([name, value, color]) => ({
+      name,
+      value: value === null ? null : Number(value),
+      color,
+    }))
+    .sort((a, b) => (b.value ?? -Infinity) - (a.value ?? -Infinity));
+  const total = Number(x.expense);
+  const chart =
+    total > 0 &&
+    rows.every((r) => r.value !== null && r.value >= 0) &&
+    Math.abs(total - rows.reduce((s, r) => s + Number(r.value), 0)) < 0.005;
+  let end = 0;
+  const segments = chart
+    ? rows
+        .map((r) => {
+          const start = end;
+          end += (Number(r.value) / total) * 100;
+          return r.color + " " + start + "% " + end + "%";
+        })
+        .join(",")
+    : "";
+  return (
+    <section className="expense-mix" aria-label="支出构成">
+      <div
+        className="expense-total"
+        style={
+          chart ? { background: "conic-gradient(" + segments + ")" } : undefined
+        }
+      >
+        <div>
+          总支出<strong>{money(x.expense)}</strong>
+        </div>
+      </div>
+      <div>
+        <table>
+          <thead>
+            <tr>
+              {["支出项目", "金额", "占总支出", "占总收入", "每销售单位"].map(
+                (h) => (
+                  <th key={h}>{h}</th>
+                ),
+              )}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.name}>
+                <td>
+                  <i style={{ background: r.color }} />
+                  {r.name}
+                </td>
+                <td>{money(r.value)}</td>
+                <td data-metric="占总支出">
+                  {percent(ratio(r.value, x.expense))}
+                </td>
+                <td data-metric="占总收入">
+                  {percent(ratio(r.value, x.income))}
+                </td>
+                <td data-metric="每单位">
+                  {money(ratio(r.value, x.sold_units))}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {!chart && (
+          <p>费用未拆齐、存在冲销或总支出非正时，仅展示可核对的金额和占比。</p>
+        )}
+      </div>
+    </section>
   );
 }

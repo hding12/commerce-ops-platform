@@ -170,3 +170,146 @@
     width: 30px;
   }
 }
+.pnl-scroll th button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+.pnl-scroll th[aria-sort]:not([aria-sort="none"]) button {
+  color: var(--gain);
+  font-weight: 700;
+}
+.pnl-tools input {
+  margin-right: auto;
+}
+.expense-mix {
+  display: grid;
+  grid-template-columns: minmax(170px, 24%) 1fr;
+  align-items: center;
+  gap: 22px;
+  margin: 10px 0 16px;
+  text-align: left;
+}
+.expense-total {
+  width: min(100%, 190px);
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  justify-self: center;
+  background: #e3ebe8;
+}
+.expense-total div {
+  width: 78%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: white;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  color: #496661;
+}
+.expense-total strong {
+  font-size: 16px;
+  color: #173b34;
+  margin-top: 4px;
+}
+.expense-mix i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  margin-right: 7px;
+}
+.expense-mix table :is(td, th) {
+  padding: 7px 10px;
+}
+.expense-mix table tr:last-child td {
+  border-bottom: 0;
+}
+.pnl-orders {
+  overflow-x: auto;
+  max-width: 100%;
+}
+.pnl-refunds {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 0;
+  font-size: 12px;
+}
+.pnl-scroll .pnl-refunds button {
+  color: var(--gain);
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+@media (max-width: 760px) {
+  .product-pnl .pnl-scroll > table,
+  .product-pnl .pnl-scroll > table > tbody,
+  .expense-mix table,
+  .expense-mix tbody {
+    display: block;
+    width: 100%;
+    white-space: normal;
+  }
+  .pnl-scroll > table > thead,
+  .expense-mix thead {
+    display: none;
+  }
+  .pnl-scroll > table > tbody > tr,
+  .expense-mix tbody tr {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border-bottom: 1px solid var(--line);
+  }
+  .pnl-scroll > table > tbody > tr > td:first-child {
+    grid-column: 1/-1;
+    position: static !important;
+  }
+  .pnl-scroll > table > tbody > tr > td,
+  .expense-mix table td {
+    padding: 7px 4px;
+    border: 0;
+    overflow-wrap: anywhere;
+  }
+  .pnl-scroll > table > tbody > tr > td button span:first-of-type {
+    width: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .pnl-scroll td[data-metric]::before {
+    display: block;
+    content: attr(data-metric);
+    color: #536c66;
+    font-size: 11px;
+    font-weight: 400;
+    margin-bottom: 3px;
+  }
+  .pnl-break {
+    padding: 0 4px 10px;
+  }
+  .expense-mix {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .expense-total {
+    width: 144px;
+  }
+  .expense-mix tbody tr td:first-child {
+    grid-column: span 2;
+  }
+  .expense-mix tbody tr td:nth-child(2) {
+    font-weight: 650;
+  }
+  .pnl-orders {
+    max-width: 100%;
+    white-space: nowrap;
+  }
+}

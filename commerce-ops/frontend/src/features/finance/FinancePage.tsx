@@ -9,7 +9,6 @@ import {
   useState,
 } from "react";
 import { apiRequest } from "../../shared/api/client";
-import { secureMutationKey } from "../../shared/api/secureMutationKey";
 import { FinanceReleaseProgress } from "./FinanceReleaseProgress";
 import { FinanceCashSummary } from "./FinanceCashSummary";
 import { FinanceOrderDetail } from "./FinanceOrderDetail";
@@ -112,11 +111,6 @@ export function FinancePage() {
       .querySelector<HTMLMetaElement>('meta[name="app-role"]')
       ?.content.trim()
       .toLowerCase() === "viewer";
-  const admin =
-    document
-      .querySelector<HTMLMetaElement>('meta[name="app-role"]')
-      ?.content.trim()
-      .toLowerCase() === "admin";
   const periodValue = mode === "month" ? period : period.slice(0, 4);
   const scope = `${periodValue}\u0000${account}`;
   const scopeRef = useRef(scope);
@@ -124,11 +118,6 @@ export function FinancePage() {
     scopeRef.current = scope;
   }, [scope]);
   const accountOrOnly = account || accounts.length === 1;
-  const canSync =
-    admin &&
-    accounts.some(
-      (item) => item.can_sync && (!account || item.account_key === account),
-    );
 
   const loadOverview = useCallback(async () => {
     if (viewer) return;
@@ -335,49 +324,6 @@ export function FinancePage() {
     };
   }, [job, loadOverview, syncing]);
 
-  const startSync = async (local: boolean | "bill" = false) => {
-    if (!canSync || syncing || uncertain) return;
-    const requestScope = scope;
-    const idempotencyKey = secureMutationKey();
-    setSyncing(true);
-    setSyncMessage("");
-    try {
-      const result = await apiRequest(
-        local === "bill"
-          ? "/api/v1/finance/refresh-bill"
-          : local
-            ? "/api/v1/finance/refresh-costs"
-            : "/api/v1/finance/sync",
-        {
-          method: "POST",
-          body: {
-            period: periodValue,
-            ...(account ? { account_key: account } : {}),
-            idempotency_key: idempotencyKey,
-          },
-          idempotencyKey,
-          schema: envelope(jobSchema),
-        },
-      );
-      if (scopeRef.current !== requestScope) return;
-      setJob(result.data);
-      if (terminal(result.data.status)) {
-        setSyncing(false);
-        setSyncMessage(jobStatusMessage(result.data));
-        void loadOverview();
-      }
-    } catch (cause) {
-      if (scopeRef.current !== requestScope) return;
-      setSyncing(false);
-      setUncertain(true);
-      setSyncMessage(
-        cause instanceof Error
-          ? `${cause.message} 正在等待人工核对，不会自动重发。`
-          : "同步请求结果未知，不会自动重发。",
-      );
-    }
-  };
-
   const openOrder = async (entry: Pick<Entry, "order_id" | "account_key">) => {
     const requestId = ++detailGeneration.current;
     setSelected(null);
@@ -481,15 +427,6 @@ export function FinancePage() {
                 </option>
               ))}
             </select>
-          )}
-          {canSync && (
-            <button
-              type="button"
-              disabled={syncing || uncertain}
-              onClick={() => void startSync()}
-            >
-              {syncing ? "同步进行中…" : "手动同步"}
-            </button>
           )}
           {uncertain && (
             <button type="button" onClick={() => void checkLatest(true)}>
@@ -607,20 +544,6 @@ export function FinancePage() {
                 section !== "经营总览" &&
                 section !== "资金与账单" && (
                   <>
-                    {section === "待核对" &&
-                      canSync &&
-                      mode === "month" &&
-                      !!accountOrOnly && (
-                        <div className="finance-controls">
-                          <button
-                            disabled={syncing || uncertain}
-                            onClick={() => void startSync(true)}
-                          >
-                            重算本地成本
-                          </button>
-                          <span>仅补齐已有历史成本，不请求渠道</span>
-                        </div>
-                      )}
                     <ProductProfit
                       key={JSON.stringify([scope, section, day, snapshotId])}
                       overview={scopedOverview}
@@ -657,15 +580,6 @@ export function FinancePage() {
                     <section aria-label="月度结算">
                       <div className="finance-controls">
                         <h3>月度结算</h3>
-                        {canSync && mode === "month" && !!accountOrOnly && (
-                          <button
-                            type="button"
-                            disabled={syncing || uncertain}
-                            onClick={() => void startSync("bill")}
-                          >
-                            仅更新结算
-                          </button>
-                        )}
                       </div>
                       {scopedOverview.monthly_bills.map((b) => (
                         <MonthlyBill
@@ -943,7 +857,7 @@ function jobStatusMessage(job: Job) {
   )
     return "订单、账单和资金流水已保存；部分付款尚未与流水对齐，暂不计算最终盈余。";
   if (job.status === "partial" && job.last_error_code === "cash_report_pending")
-    return "订单与账单已保存；资金报表仍在生成或待核对，下次手动同步将读取原任务结果。";
+    return "订单与账单已保存；资金报表仍在生成或待核对，等待后台更新。";
   if (job.status === "partial")
     return `同步部分完成：${job.completed_months}/${job.total_months} 月。失败月份未返回，本地快照可能不完整。`;
   if (job.status === "failed")

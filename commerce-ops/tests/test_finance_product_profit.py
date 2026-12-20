@@ -69,6 +69,7 @@ def test_order_bridge_ads_without_orders_and_web_scope(monkeypatch):
     assert report["complete"]
     a, b = report["products"]
     assert a["product"] == "new" and a["operating"] == "2461"
+    assert a["sold_units"] == 2 and a["income"] == "10000" and a["expense"] == "7539"
     assert [a[k] for k in ("commission", "shipping", "tax", "adjustment")] == [
         "1000",
         "400",
@@ -160,3 +161,26 @@ def test_cash_credit_does_not_imply_release(monkeypatch):
     assert month["release_pending"] == 1 and month["pending_cash"] == "8550"
     assert month["recovery_pending"] == 0 and month["verified"] == 0
     assert report["products"][0]["operating"] is None
+
+
+def test_sales_units_count_packages_and_reject_unknown():
+    from commerce_ops.application.finance.product_profit import sales_units
+    row = dict(raw={"status": "paid"}, items=[dict(quantity=2, units_per_sale=12),dict(quantity=1)])
+    assert sales_units(row) == 3
+    assert sales_units(dict(row, items=[dict(quantity=None)])) is None
+    assert sales_units(dict(row, raw={"status":"cancelled"})) == 0
+    assert sales_units(dict(row, raw={"status":"unknown"})) is None
+
+
+def test_expense_bridge_keeps_refund_and_platform_fees_single():
+    from commerce_ops.application.finance.product_profit import product_row
+    line = dict(gross=Decimal("100"), refunds=Decimal("20"), cost=Decimal("30"),
+                cash=Decimal("60"), verified=True, sold_units=2,
+                commission=Decimal("12"), shipping=Decimal("8"),
+                tax=Decimal(0), financing=Decimal(0), adjustment=Decimal(0))
+    result = product_row("sample", [line], [{"amount": Decimal("10")}], True)
+    assert result["income"] == 80
+    assert result["expense"] == Decimal("61.90")
+    assert result["operating"] == Decimal("18.10")
+    pending = product_row("sample", [dict(line, verified=False)], [], True)
+    assert pending["expense"] is None and pending["operating"] is None

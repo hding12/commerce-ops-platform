@@ -111,6 +111,18 @@ def billing_breakdown(snapshots):
     return index
 
 
+def sales_units(row):
+    """成交包装数。退款金额不足以证明退回件数。"""
+    status = str(row["raw"].get("status", "")).lower()
+    if status in {"canceled", "cancelled", "invalid", "payment_required", "payment_in_process"}:
+        return 0
+    quantities = [item.get("quantity") for item in row["items"]]
+    if (status not in {"paid", "partially_refunded", "refunded"} or not quantities
+            or any(type(q) is not int or q <= 0 for q in quantities)):
+        return None
+    return sum(quantities)
+
+
 def order_line(row, movements, canonical, account, month, oid, bills, evidence):
     product = only(canonical(i.get("product_key")) for i in row["items"])
     cash = row.get("cash_net")
@@ -142,6 +154,7 @@ def order_line(row, movements, canonical, account, month, oid, bills, evidence):
         else "bill"
         if component
         else "cash",
+        sold_units=sales_units(row),
         gross=row["gross"],
         refunds=row["refund"],
         cash=cash,
@@ -175,7 +188,17 @@ def product_row(product, lines, spend, complete):
         if (not pending and complete and ad is not None and product is not None)
         else None
     )
+    units = [line["sold_units"] for line in lines]
+    sold = sum(units) if None not in units else None
+    income = total(line["gross"] - line["refunds"] if line["gross"] is not None
+                   and line["refunds"] is not None and line["gross"] >= line["refunds"]
+                   else None for line in lines)
+    # Cash already includes platform deductions. Do not subtract them twice.
+    expense = income - operating if income is not None and operating is not None else None
     return dict(
+        sold_units=sold,
+        income=income,
+        expense=expense,
         product=product,
         orders=lines,
         spend=spend,
