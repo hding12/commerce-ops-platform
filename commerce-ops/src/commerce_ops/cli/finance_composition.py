@@ -18,7 +18,11 @@ def build_finance_service(runtime, *, sales_service=None, credential_resolver=No
                                    transport=transport if transport is not None else MercadoSalesTransport(),
                                    payment_reader=read_payment if transport is None else None)
     kwargs = {} if clock is None else {"clock": clock}
-    service = FinanceService(accounts=runtime.channel_store,
+    from commerce_ops.infrastructure.sqlite.finance_links import FinanceLinks
+    from .ads_composition import build_ads_read_service
+    service = FinanceService(profit_links=FinanceLinks(runtime.database),
+                          profit_ads=build_ads_read_service(runtime, credential_resolver=resolver).analytics,
+                          accounts=runtime.channel_store,
                           sales=sales_service if sales_service is not None else build_sales_service(runtime),
                           store=SQLiteFinanceRepository(runtime.database), gateway=gateway,
                           write_gate=runtime.maintenance_gate, purchase_costs=runtime.purchase_costs, **kwargs)
@@ -48,6 +52,10 @@ def build_finance_service(runtime, *, sales_service=None, credential_resolver=No
     def pack_reader(context,account_key,pack_ids):
         service._identity(context,sync=True);service._account_keys(context,account_key)
         return gateway.read_pack_members(runtime.channel_store.get_account(account_key),pack_ids)
+    def fee_reader(context, account_key, ids):
+        service._identity(context,sync=True)
+        service._account_keys(context,account_key)
+        return gateway.read_order_fees(runtime.channel_store.get_account(account_key),ids)
     service._cash_source=FinanceCashCollector(reports,parse_report,service._clock,wait_seconds=300,
-        settlement_reports=settlements,settlement_decoder=parse_settlement,pack_reader=pack_reader)
+        settlement_reports=settlements,settlement_decoder=parse_settlement,pack_reader=pack_reader,fee_reader=fee_reader)
     return service

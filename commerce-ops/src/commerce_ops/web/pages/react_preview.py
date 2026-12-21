@@ -25,6 +25,8 @@ def react_preview(request: Request, path: str = "") -> HTMLResponse:
         request,
         "react_preview.html",
         {**page_context(request), "assets": assets,
+         "catalog_list": path.strip("/") == "products",
+         "archived_list": "archived" in request.query_params.getlist("view"),
          "app_base": "/" if getattr(request.app.state, "ui_release_type", "legacy") == "react" else "/preview/react",
          "page_title": "Commerce Ops" if getattr(request.app.state, "ui_release_type", "legacy") == "react" else "React 预览",
          "page_capabilities": {

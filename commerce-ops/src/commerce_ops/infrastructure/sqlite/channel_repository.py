@@ -4006,11 +4006,19 @@ def _snapshot_values_doc(snapshot: ObservedSnapshot) -> dict[str, object]:
     return {key: item for key, item in (snapshot.values or {}).items()}
 
 
-def _decode_snapshot_row(row: sqlite3.Row) -> ObservedSnapshot:
+def _decode_snapshot_row(row: sqlite3.Row, *, checked_keys: set[str] | None = None) -> ObservedSnapshot:
     try:
         values_doc = _doc_column(row, "values_json")
         values = _doc_mapping(values_doc, field="values")
-        _ensure_no_sensitive_keys(values, field="values")
+        if checked_keys is None:
+            _ensure_no_sensitive_keys(values, field="values")
+        else:
+            # Only reuse exact field-name checks within this batch, never values.
+            for key in values:
+                if key not in checked_keys:
+                    if _matches_sensitive_key(key):
+                        _fail()
+                    checked_keys.add(key)
         for item in values.values():
             if isinstance(item, bool) or not isinstance(item, (int, str)):
                 raise ValueError("invalid stored observed value")
@@ -4143,12 +4151,16 @@ class SQLiteObservedSnapshotRepository:
         try:
             _require_schema(conn)
             conn.execute("BEGIN")
-            result = {}
-            for key in listing_keys:
-                cleaned = _clean_key(key, field="listing_key")
-                row = conn.execute(_SNAPSHOT_SELECT + " WHERE channel_account_key=? AND listing_key=?",
-                                   (account, cleaned)).fetchone()
-                result[cleaned] = _decode_snapshot_row(row) if row is not None else None
+            result = dict.fromkeys(_clean_key(key, field="listing_key") for key in listing_keys)
+            checked_keys: set[str] = set()
+            if result:
+                rows = conn.execute(
+                    _SNAPSHOT_SELECT + " WHERE channel_account_key=? AND listing_key IN "
+                    "(SELECT value FROM json_each(?))",
+                    (account, json.dumps(list(result))),
+                )
+                for row in rows:
+                    result[row["listing_key"]] = _decode_snapshot_row(row, checked_keys=checked_keys)
             return result
         except sqlite3.Error as exc:
             raise _storage_error() from exc

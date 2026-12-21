@@ -36,6 +36,12 @@ def create_finance_router(service: Any) -> APIRouter:
                  context: ExecutionContext = Depends(web_execution_context)):
         return response(service.overview(context, period=period, account_key=account_key))
 
+    @router.get("/product-profit")
+    def product_profit(period: str = Query(..., min_length=4, max_length=7),
+                       account_key: str | None = Query(None, min_length=1, max_length=128),
+                       context: ExecutionContext = Depends(web_execution_context)):
+        return response(service.product_profit(context, period=period, account_key=account_key))
+
     @router.get("/entries")
     def entries(period: str = Query(..., min_length=4, max_length=7),
                 category: str = Query(..., min_length=1, max_length=32),
@@ -59,6 +65,14 @@ def create_finance_router(service: Any) -> APIRouter:
                      account_key: str = Query(..., min_length=1, max_length=128),
                      context: ExecutionContext = Depends(web_execution_context)):
         return response(service.order_detail(context, order_id, period=period, account_key=account_key))
+
+    @router.post("/refresh-bill")
+    def refresh_bill(body: FinanceSyncRequest, tasks: BackgroundTasks, context: ExecutionContext = Depends(web_execution_context)):
+        return response(service.refresh_monthly_bill(context, schedule=tasks.add_task, **body.model_dump()), 202)
+
+    @router.post("/refresh-costs")
+    def refresh_costs(body: FinanceSyncRequest, context: ExecutionContext = Depends(web_execution_context)):
+        return response(service.refresh_local_costs(context, **body.model_dump()))
 
     @router.post("/sync")
     def sync(body: FinanceSyncRequest, tasks: BackgroundTasks,

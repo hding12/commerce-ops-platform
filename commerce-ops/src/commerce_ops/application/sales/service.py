@@ -309,7 +309,12 @@ class SalesService:
         coverage = {"status": state.get("status", "pending") if state else "pending",
                     "last_attempt_at": state.get("last_attempt_at") if state else None,
                     "last_success_at": state.get("last_success_at") if state else None,
-                    "last_error_code": state.get("last_error_code") if state else None}
+                    "last_error_code": state.get("last_error_code") if state else None,
+                    "next_offset": state.get("next_offset") if state else None,
+                    "window_total": state.get("window_total") if state else None}
+        counts = getattr(self._store, "stage_counts", None)
+        if callable(counts):
+            coverage["account_stages"] = counts(account.channel_account_key)
         return {**result, "coverage": coverage}
 
     def sync_aftersales_account(self, context: ExecutionContext, account_key: str, *,
@@ -324,15 +329,23 @@ class SalesService:
             raise InvalidArgumentError("Aftersales sync budget is invalid", details={"reason": "invalid_budget"})
         account = self._require_account(context, account_key, "sync")
         self._write_gate.require_write_allowed(context, "sales.sync")
-        fetch_page = getattr(self._gateway, "search_aftersales", None)
-        fetch_detail = getattr(self._gateway, "get_aftersales_detail", None)
-        fetch_returns = getattr(self._gateway, "fetch_aftersales_returns", None)
+        factory = getattr(self._gateway, "for_aftersales_page", None)
+        reader = factory(account) if callable(factory) else self._gateway
+        fetch_page = getattr(reader, "search_aftersales", None)
+        fetch_detail = getattr(reader, "get_aftersales_detail", None)
+        fetch_returns = getattr(reader, "fetch_aftersales_returns", None)
         required = ("get_aftersales_sync_state", "save_aftersales_sync_state", "upsert_aftersales_cases")
         if not all(callable(getattr(self._store, name, None)) for name in required) or not callable(fetch_page):
             return {"status": "unknown", "last_error_code": "aftersales_not_configured"}
         now = self._now()
         cursor = self._store.get_aftersales_sync_state(account.channel_account_key) or {}
         offset = int(cursor.get("next_offset", 0)) if cursor.get("status") in {"running", "failed"} else 0
+        limited = cursor.get("last_error_code") == "upstream_rate_limited"
+        if limited and cursor.get("last_attempt_at"):
+            last = datetime.fromisoformat(cursor["last_attempt_at"].replace("Z", "+00:00"))
+            if now - last < timedelta(minutes=5):
+                return {"status": cursor["status"], "last_error_code": "upstream_rate_limited",
+                        "next_offset": offset, "claims_seen": 0}
         is_new_window = not cursor.get("window_started_at")
         state = {**cursor, "status": "running", "window_started_at": cursor.get("window_started_at") or _utc_text(now),
                  "next_offset": offset, "last_attempt_at": _utc_text(now), "last_error_code": None}
@@ -347,46 +360,101 @@ class SalesService:
             claims, total, response_complete = _normalize_aftersales_page(response, account.channel_account_key, offset, page_size)
             if offset < total and not claims:
                 raise InvalidStateError("Aftersales sync returned an empty page before the reported end", details={"reason": "incomplete_page"})
+            lookup = getattr(self._store, "settled_claims", None)
+            settled = lookup(account.channel_account_key, [c["claim_id"] for c in claims]) if callable(lookup) else set()
+            progress = getattr(self._store, "claim_progress", None)
+            prior = progress(account.channel_account_key, [c["claim_id"] for c in claims]) if callable(progress) else {}
             hydrated = []
-            for index, case in enumerate(claims):
+            skipped = 0
+            calls_used = 0
+            throttled = False
+            for case in claims:
+                index = calls_used
+                if (case["status"] == "closed" and case.get("last_updated")
+                        and case["last_updated"] < _utc_text(now - timedelta(days=7)) and
+                        (case["claim_id"], case["last_updated"], case["resource"], case["resource_id"]) in settled):
+                    skipped += 1
+                    continue
+                if detail_limit and index >= detail_limit:
+                    break
                 if time.monotonic() >= deadline:
                     break
-                if index < detail_limit and callable(fetch_detail):
-                    try:
-                        detail = _call_aftersales_gateway(fetch_detail, account, case["claim_id"], deadline=deadline)
-                        case = _merge_aftersales_detail(case, detail)
-                    except PermissionDeniedError:
-                        raise
-                    except Exception as detail_error:
-                        case["fetch_status"] = "failed"
-                        case["last_error_code"] = _safe_error_code(detail_error)
-                if index < detail_limit and callable(fetch_returns):
+                projection = case["projection"]
+                previous = prior.get(tuple(case[k] for k in (
+                    "claim_id", "last_updated", "resource", "resource_id", "status")), {})
+                stages = projection["sync_stages"] = {"search": {"ok": response_complete, "at": _utc_text(now)}}
+                attempted = False
+                for name, fetch in (("detail", fetch_detail), ("returns", fetch_returns)):
+                    if index >= detail_limit or not callable(fetch):
+                        continue
+                    old = previous.get("sync_stages", {}).get(name, {})
+                    closed = case["status"] == "closed"
+                    if old.get("ok"):
+                        ttl = timedelta(hours=24 if closed and name == "detail" else 1)
+                        if old["at"] > _utc_text(now - ttl):
+                            stages[name] = old
+                            fields = ("returns", "order_ids") if name == "returns" else (
+                                "due_date", "action_responsible", "title", "description", "problem")
+                            for field in fields:
+                                if field in previous:
+                                    projection[field] = previous[field]
+                            if name == "detail":
+                                case["fetch_status"] = "complete"
+                            continue
+                    elif (old.get("error") in ("upstream_not_found", "incomplete_detail_response") and
+                          old["at"] > _utc_text(now - timedelta(hours=(
+                              24 if closed and old["error"] == "upstream_not_found" else 1)))):
+                        stages[name] = old
+                        case.update(fetch_status="partial", last_error_code=old["error"])
+                        continue
+                    stage = stages[name] = {"at": _utc_text(now), "ok": False}
                     if time.monotonic() >= deadline:
-                        case["fetch_status"] = "partial"
-                        case["last_error_code"] = "sync_budget_exhausted"
-                        projection = case["projection"]
-                        case["needs_attention"] = True
-                        hydrated.append(case)
+                        stage["error"] = "sync_budget_exhausted"
+                        case.update(fetch_status="partial", last_error_code=stage["error"])
                         break
                     try:
-                        return_data = _call_aftersales_gateway(fetch_returns, account, case["claim_id"], deadline=deadline)
-                        case = _merge_aftersales_returns(case, return_data)
+                        attempted = True
+                        data = _call_aftersales_gateway(fetch, account, case["claim_id"], deadline=deadline)
+                        if name == "detail":
+                            _merge_aftersales_detail(case, data)
+                            stage["ok"] = case["fetch_status"] == "complete"
+                        else:
+                            _merge_aftersales_returns(case, data)
+                            stage["ok"] = data.get("complete") is True and all(
+                                snap.get("complete") is True for snap in data["snapshots"])
+                        if not stage["ok"]:
+                            stage["error"] = case["last_error_code"]
                     except PermissionDeniedError:
                         raise
-                    except Exception as return_error:
-                        case["fetch_status"] = "partial"
-                        case["last_error_code"] = _safe_error_code(return_error)
-                projection = case["projection"]
+                    except Exception as error:
+                        stage["error"] = _safe_error_code(error)
+                        endpoint = getattr(error, "aftersales_endpoint", None)
+                        if endpoint in ("claim", "detail", "returns"):
+                            stage["endpoint"] = endpoint
+                        case.update(fetch_status="failed" if name == "detail" else "partial",
+                                    last_error_code=stage["error"])
+                        if stage["error"] == "upstream_rate_limited":
+                            throttled = True
+                            break
+                calls_used += int(attempted)
                 action = str(projection.get("action_responsible") or "").lower()
                 return_attention = any(str(ret.get("status", "")).lower() in {"pending", "in_process", "unknown"}
                                        for ret in projection.get("returns", ()) if isinstance(ret, Mapping))
                 case["needs_attention"] = (case.get("fetch_status") in {"failed", "partial"}
                                             and bool(case.get("last_error_code"))) or action == "seller" or return_attention
                 hydrated.append(case)
+                if throttled:
+                    break
             self._store.upsert_aftersales_cases(account.channel_account_key, hydrated, now,
                                                 context=context, write_gate=self._write_gate)
-            next_offset = offset + len(hydrated)
-            all_claims_processed = len(hydrated) == len(claims)
+            next_offset = offset + skipped + len(hydrated)
+            # A failed return has its own checkpoint. Resume the next claim after
+            # cooldown; revisit missing returns on the next scan.
+            if throttled and not (limited and len(hydrated) == 1) and not (
+                    hydrated[-1]["projection"]["sync_stages"].get("returns", {}).get("error")
+                    == "upstream_rate_limited"):
+                next_offset -= 1
+            all_claims_processed = skipped + len(hydrated) == len(claims)
             page_complete = state.get("window_complete", True) is True and response_complete
             round_finished = next_offset >= total
             complete = round_finished and page_complete and all_claims_processed
@@ -395,6 +463,8 @@ class SalesService:
                      "window_complete": page_complete,
                      "window_total": total, "last_success_at": _utc_text(now) if complete else cursor.get("last_success_at"),
                      "last_error_code": None if complete or not round_finished else "incomplete_search_response"}
+            if throttled:
+                state["last_error_code"] = "upstream_rate_limited"
             if round_finished:
                 # Every completed pass starts at page zero next time; absence never deletes a stored row.
                 state["window_started_at"] = None
@@ -800,7 +870,7 @@ class SalesService:
                   "coverage": self._store.sync_coverage(account_key)}
         if callable(getattr(self._gateway, "search_aftersales", None)):
             # Keep aftersales failure isolated from the already completed order/shipment sync.
-            result["aftersales"] = self.sync_aftersales_account(context, account_key)
+            result["aftersales"] = self.sync_aftersales_account(context, account_key, page_size=20)
         else:
             result["aftersales"] = {"status": "unknown", "last_error_code": "aftersales_not_configured"}
         return result
@@ -1192,9 +1262,6 @@ def _merge_aftersales_returns(case: dict[str, Any], value: object) -> dict[str, 
         if not isinstance(entry, Mapping):
             raise InvalidStateError("Aftersales return is invalid", details={"reason": "invalid_aftersales_returns"})
         return_id = _clean_token(entry.get("return_id"), "return_id")
-        if return_id in seen_returns:
-            continue
-        seen_returns.add(return_id)
         orders = entry.get("orders", ())
         if not isinstance(orders, Sequence) or isinstance(orders, (str, bytes)):
             raise InvalidStateError("Aftersales return orders are invalid", details={"reason": "invalid_aftersales_returns"})
@@ -1209,6 +1276,12 @@ def _merge_aftersales_returns(case: dict[str, Any], value: object) -> dict[str, 
                                  "total_quantity": _validate_int(order.get("total_quantity"), "total_quantity", 0, 1_000_000),
                                  "return_quantity": _validate_int(order.get("return_quantity"), "return_quantity", 0, 1_000_000),
                                  "context_type": _safe_text(order.get("context_type")) or None})
+        # A single reverse shipment can cover several order lines.
+        signature = (return_id, tuple(sorted((line["order_id"], line["item_id"],
+                     line["variation_id"] or "", line["return_quantity"]) for line in clean_orders)))
+        if signature in seen_returns:
+            continue
+        seen_returns.add(signature)
         shipments = entry.get("shipments", ())
         if not isinstance(shipments, Sequence) or isinstance(shipments, (str, bytes)):
             raise InvalidStateError("Aftersales return shipments are invalid", details={"reason": "invalid_aftersales_returns"})

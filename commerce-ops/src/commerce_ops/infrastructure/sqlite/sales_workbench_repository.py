@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
@@ -375,6 +376,54 @@ class SQLiteSalesWorkbenchRepository:
                     result[identity] = None if identity in result else official
         return result
 
+    def catalog_refunds(self, key, ids):
+        conn = self._database.connect()
+        try:
+            return {str(r[0]) for r in conn.execute("""
+                SELECT order_id FROM sales_orders WHERE account_key=?
+                AND order_id IN (SELECT value FROM json_each(?))
+                AND (lower(status)='partially_refunded' OR EXISTS(
+                    SELECT 1 FROM json_each(payments_json) p
+                    WHERE lower(json_extract(p.value,'$.status'))='refunded'))""",
+                (key,json.dumps(sorted(ids))))}
+        finally:
+            conn.close()
+
+    def catalog_members(self, keys, as_of):
+
+        """Project only the fields required for authorized store sales attribution."""
+        conn = self._database.connect()
+        try:
+            return [dict(row) for row in conn.execute("""
+            WITH allowed AS (SELECT value FROM json_each(?)),
+            versions AS (
+              SELECT channel_account_key, listing_key, member_key, target_product_key,
+                     target_internal_sku, effective_at FROM existing_listing_binding_versions
+              UNION ALL
+              SELECT channel_account_key, listing_key, member_key, target_product_key,
+                     target_internal_sku, effective_at FROM existing_listing_binding_batch_versions
+            ), latest AS (
+              SELECT *,row_number() OVER (PARTITION BY channel_account_key,listing_key,member_key
+                                          ORDER BY effective_at DESC) AS seq
+              FROM versions WHERE effective_at<=?
+            )
+            SELECT l.channel_account_key AS account,l.listing_key AS link,
+                   l.external_listing_id AS item,coalesce(b.target_product_key,l.product_key) AS product,
+                   coalesce(b.target_internal_sku,m.internal_sku) AS sku,
+                   coalesce(nullif(m.seller_sku,''),m.internal_sku) AS seller,m.external_variant_id AS variation
+            FROM channel_listings l JOIN channel_listing_members m USING(channel_account_key,listing_key)
+            LEFT JOIN latest b ON b.channel_account_key=l.channel_account_key AND b.listing_key=l.listing_key
+                AND b.member_key=m.member_key AND b.seq=1
+            WHERE l.channel_account_key IN allowed AND l.external_listing_id IS NOT NULL
+            UNION ALL
+            SELECT a.channel_account_key,'external:'||a.association_id,a.external_listing_id,a.product_key,
+                   json_extract(j.value,'$.internal_sku'),NULL,json_extract(j.value,'$.external_variation_id')
+            FROM external_listing_associations a,json_each(a.mapping_json) j
+            WHERE a.channel_account_key IN allowed
+            """, (json.dumps(sorted(keys)), as_of))]
+        finally:
+            conn.close()
+
     def performance_returns(self, key, order_ids):
         conn = self._database.connect()
         try:
@@ -384,7 +433,7 @@ class SQLiteSalesWorkbenchRepository:
                   SELECT 1 FROM json_each(c.projection_json,'$.order_ids') ids
                   WHERE ids.value IN (SELECT value FROM json_each(?)))""",
                 (key, json.dumps(sorted(order_ids)))).fetchall()
-            return [json.loads(r[1]) for r in records], all(r[0]=="complete" for r in records)
+            return [dict(json.loads(payload), _partial=status != "complete") for status, payload in records]
         finally:
             conn.close()
 
@@ -408,6 +457,8 @@ class SQLiteSalesWorkbenchRepository:
                     official = {l["official_sku"] for l in listings if l["account"] == key and l.get("official_sku")}
                     params += (json.dumps(sorted(official)),)
                     status = self._paris_category_sql(self._columns(conn, "paris_sales_suborders"))
+                    if {"status_mapping", "status_label"}.issubset(self._columns(conn, "paris_sales_suborders")):
+                        status = f"CASE WHEN status_mapping='legacy_v1' AND status_label='returned_to_seller' THEN 'returned_to_seller' ELSE {status} END"
                     sql = f"""SELECT origin_order_number,{status},paris_order_datetime(created_at),items_json,suborder_number
                          FROM paris_sales_suborders WHERE account_key=?
                          AND julianday(paris_order_datetime(created_at))>=julianday(?)
@@ -420,14 +471,30 @@ class SQLiteSalesWorkbenchRepository:
                         part = dict(sub=sub,status=state, date_created=moment, item_rows=self._paris_items(lines))
                         result.append(dict(account_key=key, channel="paris", order_id=oid, suborders=[part]))
                 else:
-                    sql = """SELECT order_id,status,date_created,currency_id,item_rows_json
-                         FROM sales_orders WHERE account_key=? AND julianday(date_created)>=julianday(?)
+                    sql = """SELECT order_id,status,date_created,currency_id,item_rows_json,
+                         CASE WHEN status IN ('cancelled','canceled') THEN (
+                           SELECT json_extract(s.payload_json,'$.resource.cancel_detail')
+                           FROM sales_resource_observations obs JOIN sales_resource_snapshots s
+                             ON s.account_key=obs.account_key AND s.resource_kind=obs.resource_kind
+                             AND s.resource_id=obs.resource_id AND s.version=obs.snapshot_version
+                           WHERE obs.account_key=o.account_key AND obs.resource_kind='order'
+                             AND obs.resource_id=o.order_id AND (s.source='orders_search' OR (s.source='order_detail' AND s.is_complete=1))
+                             AND json_type(s.payload_json,'$.resource.cancel_detail')='object'
+                             AND (o.date_last_updated IS NULL OR s.upstream_updated_at>=o.date_last_updated)
+                           ORDER BY s.upstream_updated_at DESC, obs.observation_id DESC LIMIT 1) END,
+                         (SELECT sh.status FROM sales_shipments sh
+                          WHERE sh.account_key=o.account_key AND sh.shipment_id=o.shipment_id)
+                         FROM sales_orders o WHERE account_key=? AND julianday(date_created)>=julianday(?)
                          AND julianday(date_created)<julianday(?) AND EXISTS (
                          SELECT 1 FROM json_each(item_rows_json) j WHERE json_extract(j.value,'$.item_id')
                          IN (SELECT value FROM json_each(?)))"""
-                    for oid, state, moment, currency, lines in conn.execute(sql, params):
+                    for oid, state, moment, currency, lines, detail, shipping in conn.execute(sql, params):
+                        raw = json.loads(detail) if isinstance(detail, str) and detail.startswith("{") else {}
+                        cancel = {f:raw[f] for f in ("group","code","requested_by")
+                                  if isinstance(raw.get(f), str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", raw[f])}
                         result.append(dict(account_key=key, channel="mercado_libre", order_id=oid,
                                            status=state, date_created=moment, currency_id=currency,
+                                           cancel_detail=cancel, shipment_status=shipping,
                                            item_rows=json.loads(lines)))
             return result
         finally:

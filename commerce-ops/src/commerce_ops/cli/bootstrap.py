@@ -687,7 +687,7 @@ class Runtime:
         if facts.schema_status is not SchemaStatus.CURRENT:
             _require_current_or_raise(facts)
         paths = DataPaths(config)
-        database = SQLiteDatabase(paths.db_path)
+        database = SQLiteDatabase(paths.db_path, reuse_point_reads=True)
         lock = GlobalWriteLock(Path(paths.db_path + _LOCK_SUFFIX))
         revision_files = RevisionFileRepository(paths)
         media_blob_files = MediaBlobFileRepository(paths)
@@ -698,7 +698,9 @@ class Runtime:
         # Revision 元数据仓库与同一个文件侧 Revision 适配器。
         product_catalog_repository = SQLiteProductCatalogRepository(database)
         hero_versions = SQLiteHeroVersionRepository(database)
+        from commerce_ops.infrastructure.sqlite.catalog_read_cache import CatalogReadCache
         product_catalog_query = ProductCatalogQueryService(
+            summary_cache=CatalogReadCache(database, paths),
             metadata=revision_metadata_repository,
             catalog=product_catalog_repository,
             products=ProductCoreRevisionAdapter(revision_files),

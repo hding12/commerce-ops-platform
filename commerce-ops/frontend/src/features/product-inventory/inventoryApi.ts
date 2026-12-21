@@ -53,7 +53,15 @@ export async function inventoryRequest<T = unknown>(path: string, options: {
     const code = typeof issue?.code === "string" ? issue.code : null;
     const reason = typeof issue?.reason === "string" ? issue.reason : typeof (issue?.details as JsonRecord | undefined)?.reason === "string" ? String((issue?.details as JsonRecord).reason) : null;
     const messages: Record<string, string> = {
-      unauthorized: "请先登录后再试。", forbidden: "当前账号没有此操作权限。", not_found: "未找到商品或 SKU，请刷新后核对。",
+      csrf_expired: "页面安全校验已过期，请刷新后核对成本。本次请求未执行。",
+      csrf_invalid: "页面安全校验无效，请刷新页面并核对登录账号。",
+      csrf_missing: "缺少页面安全校验，请刷新页面。",
+      csrf_malformed: "页面安全校验异常，请刷新页面。",
+      csrf_unavailable: "服务暂时无法完成安全校验，请稍后重试。",
+      origin_mismatch: "页面来源与服务地址不一致，请从站点首页重新进入。",
+      invalid_origin: "无法验证页面来源，请从站点首页重新进入。",
+      pricing_write_required: "当前账号没有采购成本编辑权限。",
+      unauthorized: "请先登录后再试。", forbidden: "服务拒绝了本次操作，请刷新页面并核对账号权限。", not_found: "未找到商品或 SKU，请刷新后核对。",
       conflict: "数据已变化或与当前状态冲突，请刷新并重新核对。", invalid_state: "当前状态不允许该操作，请刷新后核对。",
       invalid_argument: "提交内容未通过校验，请检查后重试。", validation_failed: "提交内容未通过校验，请检查后重试。",
       idempotency_conflict: "该请求标识已用于不同内容，已停止操作。", maintenance_read_only: "系统处于只读维护状态，暂不能写入。",
@@ -84,7 +92,34 @@ export async function fetchSkuMovements(productKey: string, internalSku: string,
   return inventoryRequest<unknown[]>(`${productPath(productKey)}/inventory/skus/${encodeURIComponent(internalSku)}/movements`, options);
 }
 
+// Renew before the first write on a long-lived page. Never replay a POST.
+let refreshedAt = 0;
+export async function prepareCostSession() {
+  if (performance.now() - refreshedAt < 25 * 60_000) return;
+  const meta = (doc:Document, name:string) => doc.querySelector<HTMLMetaElement>(`meta[name="${name}"]`);
+  const message = "页面安全校验更新失败，本项未发送。请刷新后核对。";
+  try {
+    const response = await fetch(window.location.href, {
+      credentials:"same-origin",cache:"no-store",redirect:"error",headers:{Accept:"text/html"},
+    });
+    if (!response.ok || new URL(response.url || location.href).origin !== location.origin) throw Error();
+    const fresh = new DOMParser().parseFromString(await response.text(),"text/html");
+    for (const name of ["app-actor","app-role"]) {
+      const value=meta(document,name)?.content;
+      if (!value || value!==meta(fresh,name)?.content) throw Error();
+    }
+    const token=meta(fresh,"csrf-token")?.content;
+    const current=meta(document,"csrf-token");
+    if (!current || !token || current.content===token) throw Error();
+    current.content=token;
+    refreshedAt=performance.now();
+  } catch {
+    throw new InventoryApiError(message);
+  }
+}
+
 export async function postInventoryAction(productKey: string, write: InventoryWrite): Promise<JsonRecord> {
+  if ((write.body as JsonRecord)?.action==="record_cost") await prepareCostSession();
   return inventoryRequest<JsonRecord>(`${productPath(productKey)}/inventory/actions`, { method: "POST", body: write.body, idempotencyKey: write.key });
 }
 

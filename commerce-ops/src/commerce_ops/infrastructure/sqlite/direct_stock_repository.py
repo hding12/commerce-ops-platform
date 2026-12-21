@@ -67,6 +67,7 @@ class SQLiteDirectChannelStockRepository:
                 for row in plan["rows"]:
                     self._audit(conn, context, plan, "preview_row", row, row["status"], {
                         **({"paused_action": row["paused_action"]} if row.get("paused_action") else {}),
+                        **({"action":plan["action"], "targets":row["targets"]} if plan.get("action") else {}),
                         "item_id": row["item_id"], "variation_id": row["variation_id"],
                         "before_quantity": row["before_quantity"], "target_quantity": row["target_quantity"],
                         "stock_identity": row["stock_identity"], "observed_at": row.get("observed_at"),
@@ -95,7 +96,7 @@ class SQLiteDirectChannelStockRepository:
             raise InvalidArgumentError("limit must be between 1 and 100", details={"field": "limit", "reason": "out_of_range"})
         conn = self._database.connect()
         try:
-            rows = conn.execute("SELECT plan_json FROM direct_stock_plans WHERE account_key=? ORDER BY created_at DESC,plan_id DESC LIMIT ?", (account_key, limit)).fetchall()
+            rows = conn.execute("SELECT plan_json FROM direct_stock_plans WHERE account_key=? AND json_extract(plan_json, '$.action') IS NULL ORDER BY created_at DESC,plan_id DESC LIMIT ?", (account_key, limit)).fetchall()
             return [json.loads(r[0]) for r in rows]
         except sqlite3.Error as exc:
             raise _storage_error() from exc
@@ -145,6 +146,16 @@ class SQLiteDirectChannelStockRepository:
                     if row["status"] != "READY":
                         continue
                     locked = conn.execute("SELECT 1 FROM direct_stock_locks WHERE account_key=? AND stock_identity=?", (plan["account_key"], row["stock_identity"])).fetchone()
+                    if row["item_id"].startswith("MK"):
+                        identity = "paris-zero:" + row["item_id"]
+                        locked = locked or conn.execute("SELECT 1 FROM direct_stock_locks WHERE account_key=? AND stock_identity=?", (plan["account_key"],identity)).fetchone()
+                        if plan.get("action") == "paris_disable_zero":
+                            locked = locked or conn.execute("""
+                                SELECT 1 FROM direct_stock_locks l JOIN direct_stock_plans p USING(plan_id),
+                                json_each(p.plan_json,'$.rows') r WHERE l.account_key=?
+                                AND json_extract(r.value,'$.row_id')=l.row_id AND json_extract(r.value,'$.item_id')=?
+                                UNION ALL SELECT 1 FROM published_content_locks WHERE account_key=? AND content_identity=?
+                            """,(plan["account_key"],row["item_id"],plan["account_key"],"paris-description:"+row["item_id"])).fetchone()
                     if locked:
                         row["status"], row["reason"] = "BLOCKED", "该渠道库存身份已有未完成操作，请先只读对账。"
                         plan["version"] += 1

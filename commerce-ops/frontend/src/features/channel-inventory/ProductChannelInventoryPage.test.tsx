@@ -27,6 +27,15 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 describe("product channel inventory", () => {
+  it("never leaves a loading placeholder for a null listing alongside a real one", async () => {
+    api.accounts.mockResolvedValue([accounts[0]]);
+    api.catalog.mockResolvedValue({account: accounts[0], rows: [
+      {...catalogRow("a"), external_listing_id:null, external_member_id:null}, catalogRow("a")
+    ]});
+    renderPage();
+    expect(await inputA()).toHaveValue(4);
+    expect(screen.queryByText(/正在读取|^null$/)).toBeNull();
+  });
   it("shows recent quantities read-only until the channel returns on revisit", async () => {
     api.accounts.mockResolvedValue([accounts[0]]);
     const first = renderPage(); await inputA(); first.unmount();

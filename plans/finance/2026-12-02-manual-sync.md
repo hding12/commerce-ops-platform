@@ -86,3 +86,23 @@
 ```
 
 中断后先检查数据库版本与备份报告，不自动重跑；已经57则工具拒绝再次执行。旧运行时写授权不改写，仍经原 enable-writes 按候选真实绑定授权。财务业务同步须用户另指定测试月份，发布不自动同步。
+
+### 2026-12-18 月度结算补充
+
+从「财务 → 资金与账单」查看各店铺各账期的结清状态。全量手动同步同时保存 ML BILL 摘要。已有完整月快照时，管理员可选一个店铺和月份，点击「仅更新结算」（POST /api/v1/finance/refresh-bill，沿用同步请求、权限、幂等、维护与审计）。只读取该期 BILL 和已有相关释放报表，不生成报表、不付款、不刷新订单或成本。旧快照无摘要时显示待同步。
+
+按渠道原符号计算，账单总额加交易扣款、贷项抵扣和付款应等于欠款，同时用账单总额加收款合计复核。单列 total_perception，不据此推算 IVA。结算不再抵减订单利润。平台账期与自然月分别显示。按智利日期，在账期结束至到期日间寻找唯一等额 payment 扣款，仅作旁证。缺流水、多笔同额、拆分或逾期付款均不自动认定凭证匹配。
+
+参考 [ML 账单](https://vendedores.mercadolibre.cl/nota/descubre-todo-acerca-de-tus-facturas?suScope=prod) 和 [费用明细](https://vendedores.mercadolibre.cl/aprender/nota/como-revisar-el-detalle-de-mis-cargos?guideKeyId=GE19)。字段与符号依据既有接口实测，尚未核实可跨报表关联的付款编号。
+
+### 2026-12-18 收益估算与智利税票
+
+已核实订单贡献与全店收益分开。完整的订单净流水减已确认商品成本、账期广告和主页净费，得到全部回收场景；再减待核实的原始商品成本，得到全部损失场景。两者仅表示回收情况的影响。流水、商品关联或原始成本缺失时不估算。佣金、运费、已扣 IVA 和月度还款不再重复计入。销售按下单日、公共费用按账期，结果不代表自然月结账。
+
+按 [ML 官方对账说明](https://developers.mercadolibre.com.ar/es_ar/administra-proyectos-aplicaciones/buenas-practicas-para-el-consumo-de-las-apis-de-reportes-de-facturacion)，手动同步和仅更新结算经已认证账号读取 documents 与 legal_document。只解析对应店铺与账期的智利 CLP 发票、电子小票和贷项 XML，核对净额、免税额、IVA 与合计后保存汇总，不保存票据正文。缺件或不平显示待核对，不按税率推算，不判断进项抵扣资格。仅更新结算后台执行，沿用原有任务进度查询。
+
+### 资金流水独立补采与合单核对
+
+允许通过 FinanceService.refresh_monthly_cash 单独补采已有月份的资金流水，沿用权限、任务和审计检查，按原快照版本条件保存。保持订单、成本和账单不变，已有核实结果不得退化。合单分批读取并检查覆盖范围，多付款按付款标识归集，共享运费只归属有证据的订单一次。付款归属、金额或流水不能闭合时保留待核对。账单文档读取遇到空响应体的 400 仅重试一次，缺失税额不得按零入账。
+
+参考 [Mercado Pago 资金释放报告](https://www.mercadopago.cl/developers/es/docs/reports/released-money/introduction)（2026-12-18）。订单净到账与账单归集周期分别展示，已在到账中扣除的费用不再重复扣减。

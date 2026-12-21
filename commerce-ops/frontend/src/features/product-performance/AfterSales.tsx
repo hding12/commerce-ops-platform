@@ -1,39 +1,59 @@
+import {AfterDetails} from "./AfterDetails";
 import type {ReactNode} from "react";
 import {colorName,partition,skuKey,styleKey,type Data,type Listing} from "./model";
-
 import {returnStats} from "./returnStats";
-export function AfterSales({data,scope,days,expanded,open,renderHero}:{renderHero:(list:Listing[])=>ReactNode;data:Data;scope:Listing[];days:string[];expanded:boolean;open:()=>void}){
+import "./performance.css";
+
+type Props={renderHero?:(list:Listing[])=>ReactNode;data:Data;scope:Listing[];days:string[];expanded:boolean;open?:()=>void};
+export function AfterSales({data,scope,days,expanded,open,renderHero}:Props){
   const keys=new Set(scope.map(skuKey)), dates=new Set(days);
-  const sales=data.rows.filter(r=>keys.has(skuKey(r))&&dates.has(r.day)&&r.units>0);
+  const sales=data.rows.filter(r=>keys.has(skuKey(r))&&dates.has(r.day)&&r.after_order);
   const all=returnStats(sales);
+  const incidents=data.rows.filter(r=>keys.has(skuKey(r))&&dates.has(r.day)&&(r.incident_order||r.after_order));
+  const label=all.mlOnly?"仅 ML ":all.excluded&&!all.base?"暂无统计 · ":"";
+  const issues=[...new Set(sales.filter(r=>r.coverage_issue).map(r=>r.account+" · "+r.coverage_issue))];
+  const clean=(s:string)=>s.replace(/[*]$/,"");
   if(!expanded)return <button className="pp-after-link" onClick={open}>
-    <strong>售后</strong><span>{!all.sold?"所选期间无销量":all.known===all.sold?
-      '退回 '+all.returned+' 件 · 退货率 '+all.rate:
-      '已核实 '+all.known+' / '+all.sold+' 件，暂无法计算整体退货率'}</span><b>查看各店退货 ›</b></button>;
+    <strong>{label}售后</strong><span>{all.after==="—"?(sales.length?"记录待补齐":"暂无可统计订单"):
+      clean(all.after)+" 单 · 售后率 "+clean(all.afterRate)+(all.partial?" · 数据未齐":"")}</span><b>查看售后 ›</b></button>;
   const shops=partition(scope,l=>l.account);
   const groups=new Map(partition(scope,styleKey));
-  const styles=partition(sales,styleKey).sort((a,b)=>returnStats(b[1]).returned-returnStats(a[1]).returned);
-  function line(key:string,label:ReactNode,rows:Data["rows"]){
+  const styles=partition(sales,styleKey).sort((a,b)=>returnStats(b[1]).afterCount-returnStats(a[1]).afterCount);
+  function line(key:string,name:ReactNode,rows:Data["rows"]){
     const s=returnStats(rows);
-    return <tr key={key}><td>{label}</td><td>{s.sold}</td><td>{s.quantity}</td>
-      <td>{s.sold===s.known?s.rate:"暂不可算"}</td>
-      <td>{!s.sold?"—":s.sold===s.known?"已核实":s.known?(s.sold-s.known)+" 件待核实":"退货数据不可用"}</td></tr>;
+    return <tr key={key}><td>{name}{s.returnPartial&&s.base>0&&<small>{s.partial?"数据未齐":"退货待核对"}</small>}</td><td>{s.base||(s.excluded?"未同步":0)}</td>
+      <td>{clean(s.after)}</td><td>{clean(s.afterRate)}</td><td>{clean(s.requested)} / {clean(s.requestRate)}</td>
+      <td>{clean(s.shipped)} / {clean(s.shippingRate)}</td><td>{clean(s.returned)} / {clean(s.rate)}</td>
+      <td>{clean(s.quantity)}</td><td>{clean(s.claims)}</td><td>{clean(s.refunds)}</td></tr>;
   }
-  const head=(label:string)=><thead><tr><th>{label}</th><th>售出件数</th><th>已退回件数</th><th>退货率</th><th>数据状态</th></tr></thead>;
+  const head=(name:string)=><thead><tr><th>{name}</th><th>统计订单</th><th>售后单</th><th>售后率</th>
+    <th>申请单 / 申请率</th><th>寄出单 / 实际退货率</th><th>退回单 / 已退回率</th><th>退回件数</th><th>ML 投诉单</th><th>ML 退款单</th></tr></thead>;
   return <section className="pp-after">
-    <h2>售后 · 退货情况</h2>
+    <h2>{label}商品售后 <span className="af-base">统计订单 {all.base||(all.excluded?"—":0)} 单</span></h2>
     <div className="pp-after-total">
-      <div>售出件数<b>{all.sold}</b></div>
-      <div>已退回件数<b>{all.quantity}</b></div>
-      <div>整体退货率<b>{all.known===all.sold?all.rate:"暂不可算"}</b></div>
+      <div>商品售后率<b>{clean(all.afterRate)}</b>{clean(all.after)} 单</div>
+      <div>退货申请率<b>{clean(all.requestRate)}</b>{clean(all.requested)} 单</div>
+      <div>实际退货率<b>{clean(all.shippingRate)}</b>{clean(all.shipped)} 单</div>
     </div>
-    {all.known<all.sold&&<p>还有 {all.sold-all.known} 件未核实退货情况。各店已核实的结果见下表。</p>}
+    <details className="af-stages">
+      <summary>退货进度 · 已退回 {clean(all.returned)} 单</summary>
+      <ol>{[
+        ["已申请",all.requested,all.requestRate,"含已生成面单及后来撤销的申请"],
+        ["已寄出",all.shipped,all.shippingRate,"含在途和已退回，不含仅生成面单"],
+        ["已退回",all.returned,all.rate,"ML 已签收或 Paris 已到仓"],
+      ].map(([name,n,rate,note])=><li key={name}><strong>{name} {clean(n!)} 单 · {clean(rate!)}</strong><small>{note}</small></li>)}</ol>
+      <p>按订单累计，后一步包含在前一步内，不能相加。未核实的进度不计入对应阶段。</p>
+    </details>
+    {all.returnPartial&&<details className="af-coverage"><summary>数据未齐 · {all.excluded>0?"已排除 Paris "+all.excluded+" 单":"仅统计已记录数据"} · 查看原因</summary>
+      {issues.map(x=><p key={x}>{x}</p>)}<p>— 表示无法核实。明细不完整的退货仍需核对。</p></details>}
+    <AfterDetails key={days.join()+shops.map(([k])=>k).join()} rows={incidents}/>
+    <h2>按店铺查看</h2>
     <div className="pp-scroll"><table>{head("店铺")}<tbody>
       {shops.map(([key,ls])=>line(key,(ls[0]!.platform==="ml"?"ML":"Paris")+" · "+key,sales.filter(r=>r.account===key)))}
     </tbody></table></div>
-    <p>按下单日统计。退货率 = 已退回件数 ÷ 售出件数。ML 以卖家签收为准，Paris 以商品到仓为准。仅退款不计退货。</p>
+    <p>按下单日统计。ML 统计投诉、退款和退回，Paris 统计退货申请和到仓。同一订单多次售后只算一次。各项比率都除以统计订单数，包含因商品售后关闭的订单，排除单独取消、物流异常和原因待核对的订单。</p>
     {!!styles.length&&<><h2>按款式查看</h2><div className="pp-scroll"><table>{head("款式 / 颜色")}<tbody>
-      {styles.map(([key,ls])=>line(key,<span className="pp-after-style">{renderHero(groups.get(key)??[])}{colorName(ls[0]!)}</span>,ls))}
+      {styles.map(([key,ls])=>line(key,<span className="pp-after-style">{renderHero?.(groups.get(key)??[])}{colorName(ls[0]!)}</span>,ls))}
     </tbody></table></div></>}
   </section>;
 }

@@ -286,7 +286,7 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
       <details className="profile-revision"><summary>Revision #{detail.revision_number}</summary><small>{detail.revision_id}</small></details>
     </header>
     </>}
-    {embedded && <header className="profile-local-heading"><h1>商品概况</h1><a href="#profile-measurements">尺码测量</a><details className="profile-revision"><summary>版本记录</summary><small>{detail.revision_id}</small></details></header>}
+    {embedded && <header className="profile-local-heading"><h1>{currentHref.includes("view=profile")?"商品资料":"商品概况"}</h1><a href="#profile-measurements">尺码测量</a><details className="profile-revision"><summary>版本记录</summary><small>{detail.revision_id}</small></details></header>}
     {!embedded && !detail.merged_target && <nav className="profile-navigation" aria-label="商品功能导航">
       <div><a href="#profile-description" aria-current="page">商品资料</a><a href="#profile-measurements">尺码与测量</a><Link to={`/products/${encodeURIComponent(productKey)}/styles`}>款式与变体</Link><Link to={`/products/${encodeURIComponent(productKey)}/sales-packaging`}>销售包装</Link><Link to={`/products/${encodeURIComponent(productKey)}/inventory`}>库存与分配</Link></div>
       <div><Link to={`/products/${encodeURIComponent(productKey)}/hero`}>主图版本</Link><Link to={`/products/${encodeURIComponent(productKey)}/detail-media`}>详情图</Link><Link to={`/products/${encodeURIComponent(productKey)}/gallery`}>素材库</Link><Link to={`/products/${encodeURIComponent(productKey)}/media/diagnostics#diagnostics`}>媒体诊断</Link></div>

@@ -16,9 +16,8 @@
   版本；按 Product 原顺序取首个活动 Variant 的首张绑定。``updated_at`` 表示
   完成顺序，绑定元组顺序表示同一 Variant 的媒体顺序。详情图与 Gallery 不作
   回退，引用不到时为 None，由入口渲染中性占位。
-- 每次查询先要求 ``Capability.READ``（授权先于任何 IO），随后独立完成
-  「活动元数据 → 严格 Product 解码 → 身份核验 → 结构投影」，不缓存、不共享状态；
-  本服务**不提供任何写方法**、不读时钟、不生成 ID。
+- 每次查询先要求 Capability.READ。列表可复用经当前依赖核验的摘要，未命中时
+  经严格 Product 解码和身份核验构建。详情仍读取完整 Revision。
 
 读取侧纪律（与 ``application.media.workspace_query_service`` 同一方向）：
 
@@ -37,7 +36,7 @@ adapters / web / cli / worker / sqlite / files / 路径 / 环境变量 / 网络�
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Protocol, runtime_checkable
@@ -628,25 +627,18 @@ class CatalogListing:
 # ---------------------------------------------------------------------------
 
 
+class CatalogSummaryCache(Protocol):
+    def read(self, build: Callable[[set[str] | None], CatalogListing]) -> CatalogListing: ...
+
+
 class ProductCatalogQueryService:
-    """商品目录**只读**查询服务（渠道无关；安全稳定投影，零写入）。
+    """商品目录只读查询。可选的列表缓存不参与业务写入和商品详情查询。"""
 
-    构造注入三个最小只读 Port：
-
-    - ``metadata``：``RevisionMetadataRepository``（``latest``，用于落地页）。
-    - ``catalog``：``ProductCatalogRepository``（``list_active_revisions``）。
-    - ``products``：``ProductRevisionReader``（严格 Product Revision 解码）。
-
-    商品列表与详情每次独立完成「活动 Revision 元数据 → 严格 Product 解码 →
-    身份核验 → 结构投影」链路；分类查询先读身份，只有需要建议的商品解码正文。
-    不缓存、不共享状态、不做一致性写入。全部失败走稳定
-    ``CommerceOpsError``。
-    """
-
-    __slots__ = ("_metadata", "_catalog", "_products", "_hero_versions")
+    __slots__ = ("_metadata", "_catalog", "_products", "_hero_versions", "_summary_cache")
 
     def __init__(self, *, metadata: object, catalog: object, products: object,
-                 hero_versions: object | None = None) -> None:
+                 hero_versions: object | None = None,
+                 summary_cache: CatalogSummaryCache | None = None) -> None:
         _require_dependency(metadata, RevisionMetadataRepository, "metadata")
         _require_dependency(catalog, ProductCatalogRepository, "catalog")
         _require_dependency(products, ProductRevisionReader, "products")
@@ -656,15 +648,25 @@ class ProductCatalogQueryService:
         self._catalog = catalog
         self._products = products
         self._hero_versions = hero_versions
+        self._summary_cache = summary_cache
 
     # ------------------------------------------------------------ 查询入口
 
     def list_products(self, context: object) -> CatalogListing:
         """全部商品的活动 Revision 投影（``product_key`` 升序；空库空列表）。"""
         self._require_read(context)
+        if self._summary_cache is not None:
+            return self._summary_cache.read(self._list_uncached)
+        return self._list_uncached(None)
+
+    def _list_uncached(self, keys: set[str] | None) -> CatalogListing:
         revisions = self._call(self._catalog.list_active_revisions, field="catalog")
         if not isinstance(revisions, Sequence) or isinstance(revisions, (str, bytes)):
             raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE)
+        if keys is not None:
+            if not all(isinstance(row, RevisionMetadata) for row in revisions):
+                raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE)
+            revisions = tuple(row for row in revisions if row.product_key in keys)
         initial_created_at = self._list_initial_revision_created_at()
         items: list[CatalogProductSummary] = []
         hero_rows: Mapping[str, Sequence[object]] | None = None

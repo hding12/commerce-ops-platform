@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent, ReactNode } from "react";
+import type { FormEvent, ImgHTMLAttributes, ReactNode } from "react";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
 import { z } from "zod";
 import { ApiError, apiRequest } from "../../shared/api/client";
@@ -8,6 +8,7 @@ import {
   validateCategoryResult, validateClassificationResult, validateTaxonomy,
   type Category, type Product, type ProductListings, type PublicationSummary, type Taxonomy,
 } from "./productsListDomain";
+import { ratingText } from "../product-performance/reviewRating";
 import "./productsList.css";
 
 const CATALOG_API = "/api/v1/products/catalog";
@@ -15,6 +16,7 @@ const TAXONOMY_API = "/api/v1/catalog/classifications";
 const CATEGORY_API = "/api/v1/catalog/categories";
 const PENDING_KEY = "commerce-ops.catalog-classification.pending.v1";
 const PAGE_SIZE = 24;
+const FIRST_ROW = 5;
 type Pending = { actor: string; endpoint: string; action: "classify" | "category"; bodyText: string; key: string };
 type RouteState = { query: string; category: string; page: number; view: "active" | "archived" };
 
@@ -135,12 +137,113 @@ function ListingObservations({ channel, values, members }: { channel: string; va
   })}</section>;
 }
 
-
 type LiveListing = { payload?: ReturnType<typeof listingDetailEnvelopeSchema.parse>["data"]; failed: boolean };
 type DialogState = { productKey: string; channel: string; loadingList: boolean; loadingLive: boolean; error: string; model: ProductListings | null; live: Record<string, LiveListing> };
 
 // Only a same-tab detail departure arms restoration for this history entry.
-let detailReturnPosition: { key: string; url: string; actor: string | null; x: number; y: number } | null = null;
+let detailReturnPosition: { key: string; url: string; actor: string | null; x: number; y: number;
+  snapshot?: { products: Product[]; taxonomy: Taxonomy | null; observed: string; role: string };
+} | null = null;
+
+const metricSchema = z.object({ data: z.object({
+  partial: z.boolean(), start: z.string(), end: z.string(),
+  stores: z.array(z.object({key:z.string(), name:z.string(), channel:z.string()})),
+  products: z.record(z.string(), z.object({
+    daily:z.array(z.number()), units:z.number(), ml:z.number(), after:z.number().nullable(), after_base:z.number().nonnegative().optional(), after_ml_only:z.boolean().optional(),
+    stars:z.number().nullable(), count:z.number(), partial:z.boolean(),
+    after_missing:z.array(z.string()).optional(),
+    by_store:z.array(z.object({name:z.string(),platform:z.string(),units:z.number()})).optional(),
+  })),
+}) });
+type Metrics = z.infer<typeof metricSchema>["data"];
+const sorts = ["最新入库", "销量", "售后订单", "评价星级"];
+function CopyKey({value}:{value:string}) {
+  const [status,setStatus]=useState("");
+  useEffect(()=>{
+    if(!status)return;
+    const timer=setTimeout(()=>setStatus(""),2000);
+    return ()=>clearTimeout(timer);
+  },[status]);
+  async function copy(){
+    try { await navigator.clipboard.writeText(value); setStatus("已复制"); }
+    catch {
+      const input=document.createElement("textarea");
+      input.value=value;
+      input.style.position="fixed";
+      input.style.opacity="0";
+      const previous=document.activeElement;
+      document.body.append(input);
+      input.select();
+      try { if(!document.execCommand("copy")) throw Error(); setStatus("已复制"); }
+      catch { window.prompt("请手动复制商品 key",value); }
+      finally {input.remove(); if(previous instanceof HTMLElement)previous.focus();}
+    }
+  }
+  return <button className="pl-copy" type="button" title="复制商品 key" aria-label={"复制 "+value} onClick={copy}>
+    <svg width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" viewBox="0 0 20 20" aria-hidden="true"><rect x="6" y="6" width="11" height="12" rx="2"/><path d="M13 4V3a1 1 0 0 0-1-1H3a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h1"/></svg>
+    <span role="status">{status}</span></button>;
+}
+
+// Chrome may start native lazy images more than a screen ahead. Keep lower
+// rows out of the authenticated queue until they approach the viewport.
+function CatalogImage({src, ...props}: ImgHTMLAttributes<HTMLImageElement>) {
+  const ref = useRef<HTMLImageElement>(null);
+  const [requested, setRequested] = useState(false);
+  const defer = props.loading === "lazy" && !requested && typeof IntersectionObserver !== "undefined";
+  useEffect(() => {
+    if (!ref.current || !defer) return;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        observer.disconnect();
+        setRequested(true);
+      }
+    }, {rootMargin: "450px 0px"});
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [defer]);
+  return <img {...props} ref={ref} src={defer ? undefined : src} />;
+}
+
+function ChannelShare({m,missing}:{m?:Metrics["products"][string];missing:string}) {
+  const total=m?.units??0;
+  const ml=m?.ml??0;
+  const share=total?100*ml/total:0;
+  const percent=(n:number)=>total?(100*n/total).toFixed(1)+"%":"—";
+  const summary=!m?"暂无销量数据":!total?"所选期间无销量":
+    "ML "+ml+" 件 · "+percent(ml)+"，Paris "+(total-ml)+" 件 · "+percent(total-ml);
+  const tip=[summary,...(m?.by_store??[]).map(s=>
+    s.platform+" · "+s.name+"   "+s.units+" 件 · "+percent(s.units))].join("\n");
+  return <div className="pl-share" role="img" aria-label={tip.replaceAll("\n","，")} title={tip}>
+    <span>ML {m?ml:missing}</span><span>Paris {m?total-ml:missing}</span>
+    <span className="pl-share-track">{total>0&&<>
+      <span style={{width:share+"%"}}/><span style={{width:(100-share)+"%"}}/>
+    </>}</span>
+  </div>;
+}
+
+function CardMetrics({m,path,store,days,loading}:{days:number;m?:Metrics["products"][string];path:string;store:string;loading:boolean}) {
+  const max=Math.max(1,...(m?.daily??[]));
+  const missing=loading?"…":"—";
+  const afterPath=path+"?view=returns&days="+days+(store?"&store="+encodeURIComponent(store):"");
+  const gap=!!m?.after_missing?.length;
+  const mark=gap&&m?.after!=null?"*":"";
+  const label=m?.after_ml_only?"ML ":"";
+  const rate=m?.after!=null&&m.after_base?(100*m.after/m.after_base).toFixed(2)+"%"+mark:missing;
+  const afterNote=(gap?m?.after_missing?.join("、")+" 数据不完整。":"")+
+    (m?.after_ml_only?"仅统计 ML。":"")+(m?.after_base?"已记录售后单 ÷ "+m.after_base+" 单，按店铺和订单去重。":"暂无可计算的订单。");
+  return <div className="pl-figures" aria-busy={loading}>
+    <Link to={path+"/performance"}><span>销量 <b>{m?m.units.toLocaleString():missing}</b></span>
+      {m&&<svg width="42%" height="22" viewBox="0 0 100 26" preserveAspectRatio="none" role="img" aria-label="每日销量"><title>{m.daily.join(" · ")}</title>
+      <polyline fill="none" stroke="#007764" strokeWidth="1.5" vectorEffect="non-scaling-stroke" points={m.daily.map((v,i)=>[i*100/Math.max(1,m.daily.length-1),24-v*22/max].join(",")).join(" ")}/></svg>}</Link>
+    {!store&&<ChannelShare m={m} missing={missing}/>}
+    <Link to={path+"/reviews"} title={m?.partial?"评分总数尚未核实，查看评价详情":"ML 历史评分"}>
+      <span>ML 评价</span><strong>{m?ratingText(m.stars,m.count,m.partial):missing}</strong></Link>
+    <Link to={afterPath} title={afterNote}><span>{label}售后订单</span>
+      <strong>{m?.after==null?missing:m.after+" 单"}{mark}</strong></Link>
+    <Link to={afterPath} title={afterNote}><span>{label}售后率</span>
+      <strong>{rate}</strong></Link>
+  </div>;
+}
 
 export function ProductsListPage() {
   const location = useLocation();
@@ -148,14 +251,25 @@ export function ProductsListPage() {
   const navigationType = useNavigationType();
   const route = useMemo(() => readRoute(location.search), [location.search]);
   const [expandedCategories, setExpandedCategories] = useState<Set<string>>(() => new Set());
-  const [products, setProducts] = useState<Product[]>([]);
-  const [taxonomy, setTaxonomy] = useState<Taxonomy | null>(null);
+  const actorKey = readActorKey();
+  const role = document.querySelector<HTMLMetaElement>('meta[name="app-role"]')?.content ?? "";
+  // One navigation entry, memory only. Never restore write permissions or store data.
+  const [initial] = useState(() => {
+    const saved = detailReturnPosition;
+    if (!actorKey || navigationType !== "POP" || saved?.actor !== actorKey ||
+        saved.key !== location.key || saved.url !== location.pathname + location.search ||
+        saved.snapshot?.role !== role) return;
+    const age = Date.now() - Date.parse(saved.snapshot.observed);
+    if (age >= 0 && age < 120_000) return saved.snapshot;
+  });
+  const [products, setProducts] = useState<Product[]>(initial?.products ?? []);
+  const [taxonomy, setTaxonomy] = useState<Taxonomy | null>(initial?.taxonomy ?? null);
   const [publications, setPublications] = useState<Record<string, PublicationSummary>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [catalogObservedAt, setCatalogObservedAt] = useState("");
+  const [catalogObservedAt, setCatalogObservedAt] = useState(initial?.observed ?? "");
   const [taxonomyError, setTaxonomyError] = useState("");
-  const [taxonomyLoaded, setTaxonomyLoaded] = useState(false);
+  const [taxonomyLoaded, setTaxonomyLoaded] = useState(Boolean(initial?.taxonomy));
   const [publicationError, setPublicationError] = useState("");
   const [publicationLoaded, setPublicationLoaded] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
@@ -171,23 +285,12 @@ export function ProductsListPage() {
   const [categoryParent, setCategoryParent] = useState("");
   const [categoryOrder, setCategoryOrder] = useState("0");
   const [imageFailures, setImageFailures] = useState<Record<string, number>>({});
-  const actorKey = readActorKey();
   const rememberDetailPosition = (event: React.MouseEvent<HTMLAnchorElement>) => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    detailReturnPosition = { key: location.key, url: location.pathname + location.search, actor: actorKey, x: window.scrollX, y: window.scrollY };
+    detailReturnPosition = { key: location.key, url: location.pathname + location.search, actor: actorKey, x: window.scrollX, y: window.scrollY,
+      snapshot: actorKey && !loading && !error ? { products, observed: catalogObservedAt, role,
+        taxonomy: taxonomy && {...taxonomy, can_write:false, can_manage:false} } : undefined };
   };
-  useLayoutEffect(() => {
-    const saved = detailReturnPosition;
-    if (!saved) return;
-    if (navigationType !== "POP" || saved.key !== location.key || saved.url !== location.pathname + location.search || saved.actor !== actorKey) {
-      detailReturnPosition = null;
-      return;
-    }
-    if (loading || error) return;
-    window.scrollTo({ left: saved.x, top: saved.y, behavior: "instant" });
-    detailReturnPosition = null;
-  }, [navigationType, location.key, location.pathname, location.search, actorKey, loading, error]);
-
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const dialogElement = useRef<HTMLDialogElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
@@ -215,8 +318,8 @@ export function ProductsListPage() {
         setProducts(sortProducts(envelope.data.items));
         setCatalogObservedAt(new Date().toISOString());
         setError("");
-      } catch (cause) { setError(titleError(cause)); if (!preserveCatalogOnError) setProducts([]); }
-    } else { setError(titleError(catalogResult.reason)); if (!preserveCatalogOnError) setProducts([]); }
+      } catch (cause) { setError(titleError(cause)); if (!preserveCatalogOnError) { setProducts([]); setCatalogObservedAt(""); } }
+    } else { setError(titleError(catalogResult.reason)); if (!preserveCatalogOnError) { setProducts([]); setCatalogObservedAt(""); } }
     setLoading(false);
     await Promise.allSettled([taxonomyPromise, publicationPromise]);
   }, []);
@@ -230,15 +333,113 @@ export function ProductsListPage() {
 
   const activeProducts = useMemo(() => products.filter((product) => (product.status === "archived") === (route.view === "archived")), [products, route.view]);
   const itemByKey = useMemo(() => new Map((taxonomy?.items ?? []).map((item) => [item.product_key, item])), [taxonomy]);
+  const [order,setOrder] = useState(1);
+  const [descending,setDescending] = useState(true);
+  const [days,setDays] = useState(30);
+  const [store,setStore] = useState("");
+  const [result,setResult] = useState<{url:string; data?:Metrics; denied?:boolean}>();
+  const [retry,setRetry] = useState(0);
+  const metricsUrl = "/api/v1/sales/workbench/catalog-metrics?days="+days+(store?"&store="+encodeURIComponent(store):"");
+  const metrics = result?.url===metricsUrl ? result.data : undefined;
+  const metricsEnabled = route.view!=="archived" && document.querySelector('meta[name="app-sales-enabled"]')?.getAttribute("content")==="1" && document.querySelector('meta[name="app-role"]')?.getAttribute("content")?.toLowerCase()!=="viewer";
+  const visible = metricsEnabled && products.length > 0;
+  useEffect(()=>{
+    if (!metricsEnabled) return;
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => {
+      controller.abort();
+      setResult({url:metricsUrl});
+    }, 15000);
+    apiRequest(metricsUrl,{schema:metricSchema, signal:controller.signal}).then(v=>{
+      if(!controller.signal.aborted) setResult({url:metricsUrl,data:v.data});
+    },e=>{if(!controller.signal.aborted)setResult({url:metricsUrl,denied:e instanceof ApiError && e.status===403});}).finally(()=>window.clearTimeout(timeout));
+    return ()=>{window.clearTimeout(timeout);controller.abort();};
+  },[metricsEnabled,metricsUrl,retry]);
+  const parisOnly = metrics?.stores.find(s=>s.key===store)?.channel==="paris";
+
   const shown = useMemo(() => {
     const needle = route.query.trim().toLocaleLowerCase();
-    return activeProducts.filter((product) => (!needle || `${product.product_key} ${product.name}`.toLocaleLowerCase().includes(needle))
+    const filtered = activeProducts.filter((product) => (!needle || `${product.product_key} ${product.name}`.toLocaleLowerCase().includes(needle))
       && (!route.category || (taxonomy ? categoryBelongs(itemByKey.get(product.product_key), route.category) : false)));
-  }, [activeProducts, itemByKey, route.category, route.query, taxonomy]);
+    if (!visible || !order || !metrics) return !visible || order || descending ? filtered : filtered.reverse();
+    const value = (p:Product) => {
+      const m = metrics.products[p.product_key];
+      return m ? [null,m.units,m.after,m.stars][order] : null;
+    };
+    return filtered.sort((a,b)=>{
+      const l=value(a), r=value(b);
+      if(l==null||r==null) return Number(l==null)-Number(r==null);
+      return (descending?r-l:l-r) || (order===3?(metrics.products[b.product_key]?.count??0)-(metrics.products[a.product_key]?.count??0):0);
+    });
+  }, [activeProducts, itemByKey, route.category, route.query, taxonomy, metrics,order,descending,visible]);
   const pageCount = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
   const currentPage = Math.min(route.page, pageCount);
-  const pageProducts = shown.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
-  const writeLocked = !actorKey || Boolean(pending) || pendingInvalid || busy;
+  const pageStart = (currentPage - 1) * PAGE_SIZE;
+  const grid = useRef<HTMLDivElement>(null);
+  // Browser-local milestones only. No URLs, actor names or product identifiers.
+  const waitingForSort = visible && order !== 0 && result?.url !== metricsUrl;
+  const hasCards = !waitingForSort && shown.length > 0;
+  useLayoutEffect(() => {
+    const saved = detailReturnPosition;
+    if (!saved) return;
+    if (navigationType !== "POP" || saved.key !== location.key || saved.url !== location.pathname + location.search || saved.actor !== actorKey) {
+      detailReturnPosition = null;
+      return;
+    }
+    if (waitingForSort || (loading && !initial) || error) return;
+    window.scrollTo({ left: saved.x, top: saved.y, behavior: "instant" });
+    detailReturnPosition = null;
+  }, [navigationType, location.key, location.pathname, location.search, actorKey, loading, error, initial, waitingForSort]);
+
+
+  useLayoutEffect(() => {
+    if (!performance.mark || !performance.clearMarks) return;
+    for (const name of ["start", "cards", "images", "image-error", "metrics"]) {
+      performance.clearMarks("catalog:" + name);
+    }
+    performance.mark("catalog:start");
+  }, [location.key]);
+  useLayoutEffect(() => {
+    if (!hasCards || !grid.current || !performance.mark) return;
+    performance.mark("catalog:cards");
+    const cards = Array.from(grid.current.querySelectorAll<HTMLElement>(".pl-card")).slice(0, FIRST_ROW);
+    const images = cards.filter(card => card.offsetTop === cards[0]?.offsetTop)
+      .flatMap(card => Array.from(card.querySelectorAll<HTMLImageElement>(".pl-cover img")));
+    let active = true;
+    if (images.length && images.every(image => typeof image.decode === "function")) {
+      void Promise.allSettled(images.map(image => image.decode())).then(results => {
+        if (active) performance.mark(results.every(r => r.status === "fulfilled") ? "catalog:images" : "catalog:image-error");
+      });
+    }
+    return () => { active = false; };
+  }, [hasCards, location.key]);
+  useLayoutEffect(() => {
+    if (metrics && visible) performance.mark?.("catalog:metrics");
+  }, [metrics, visible, location.key]);
+  const pageTurn = useRef(false);
+  const [prefetchFor, setPrefetchFor] = useState("");
+  const [prefetchFailures, setPrefetchFailures] = useState<Set<string>>(() => new Set());
+  const saveData = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData;
+  useEffect(() => {
+    if (saveData || currentPage >= pageCount || loading || error) return;
+    const timer = window.setTimeout(() => setPrefetchFor(location.key), 400);
+    return () => window.clearTimeout(timer);
+  }, [currentPage, pageCount, location.key, loading, error, saveData]);
+  // The gallery sends no-store. Keep the actual keyed image mounted across page turns.
+  const lookahead = !saveData && prefetchFor === location.key ? FIRST_ROW : 0;
+  const pageProducts = waitingForSort ? [] : shown.slice(pageStart, pageStart + PAGE_SIZE + lookahead);
+  const visibleCount = Math.min(PAGE_SIZE, pageProducts.length);
+  if (!waitingForSort && !saveData && pageStart > 0) {
+    // Retain the previous first row when paging forward, including its decoded images.
+    pageProducts.push(...shown.slice(pageStart - PAGE_SIZE, pageStart - PAGE_SIZE + FIRST_ROW));
+  }
+  useLayoutEffect(() => {
+    if (pageTurn.current && !waitingForSort) {
+      pageTurn.current = false;
+      grid.current?.scrollIntoView?.({ block: "start", behavior: "instant" });
+    }
+  }, [currentPage, waitingForSort]);
+  const writeLocked = loading || !actorKey || Boolean(pending) || pendingInvalid || busy;
   const counts = useMemo(() => {
     const result = new Map<string, number>();
     for (const category of taxonomy?.categories ?? []) result.set(category.category_id, activeProducts.filter((product) => itemByKey.get(product.product_key)?.category_path.includes(category.category_id)).length);
@@ -246,6 +447,7 @@ export function ProductsListPage() {
   }, [activeProducts, itemByKey, taxonomy]);
 
   const setRouteValue = (patch: Partial<RouteState>, replace = false) => {
+    pageTurn.current = patch.page !== undefined && !("query" in patch || "category" in patch || "view" in patch) && patch.page !== currentPage;
     const next = { ...route, ...patch };
     navigate({ pathname: location.pathname, search: routeSearch(location.search, next), hash: location.hash }, { replace });
     setSelected([]);
@@ -257,11 +459,15 @@ export function ProductsListPage() {
     }
     return map;
   }, [taxonomy]);
-  useEffect(() => {
-    const selectedPath = route.category && route.category !== "__unclassified__" ? categoryPathIds(route.category, taxonomy?.categories ?? []) : [];
-    if (!selectedPath.length) return;
-    setExpandedCategories((current) => new Set([...current, ...selectedPath]));
-  }, [route.category, taxonomy]);
+  const selectedPath = useMemo(() => route.category && route.category !== "__unclassified__"
+    ? categoryPathIds(route.category, taxonomy?.categories ?? []) : [], [route.category, taxonomy?.categories]);
+  const [previousPath, setPreviousPath] = useState(selectedPath);
+  if (previousPath !== selectedPath) {
+    setPreviousPath(selectedPath);
+    if (selectedPath.some(id => !expandedCategories.has(id))) {
+      setExpandedCategories(new Set([...expandedCategories, ...selectedPath]));
+    }
+  }
   const flatCategories = useMemo(() => { const out: Category[] = []; const visit = (parent: string | null) => { for (const row of treeChildren.get(parent) ?? []) { out.push(row); visit(row.category_id); } }; visit(null); return out; }, [treeChildren]);
 
   const submitFrozen = async (request: Pending, classificationUpdates?: ReturnType<typeof classificationBody>["updates"]) => {
@@ -402,7 +608,7 @@ export function ProductsListPage() {
   });
 
   return <main id="main" tabIndex={-1} className="products-list-page">
-    <header className="pl-header"><div><h1>{route.view === "archived" ? "历史商品" : "商品库"}</h1><p>按首次入库时间从新到旧排列</p></div><Link className="pl-button pl-quiet" to={route.view === "archived" ? "/products" : "/products?view=archived"}>{route.view === "archived" ? "返回商品库" : "历史商品"}</Link></header>
+    <header className="pl-header"><div><h1>{route.view === "archived" ? "历史商品" : "商品库"}</h1></div><Link className="pl-button pl-quiet" to={route.view === "archived" ? "/products" : "/products?view=archived"}>{route.view === "archived" ? "返回商品库" : "历史商品"}</Link></header>
     <section className="pl-tools" aria-label="商品搜索与分类操作">
       <label htmlFor="pl-search">搜索商品</label><input id="pl-search" type="search" value={route.query} placeholder="按名称或商品 key 搜索" onChange={(event) => setRouteValue({ query: event.currentTarget.value, page: 1 }, true)} />
       <span className="pl-count" role="status" aria-live="polite">{route.category && !taxonomyLoaded ? "正在读取分类筛选结果…" : `${shown.length} / ${activeProducts.length} 件商品`}</span>
@@ -422,28 +628,47 @@ export function ProductsListPage() {
         </>}
       </aside>
       <section className="pl-results" aria-label="商品列表">
-        <p className="pl-muted">发布状态仅反映本系统已关联记录</p>
-        {loading && <p role="status" className="pl-loading">{products.length > 0 ? "正在刷新商品…" : "正在读取商品…"}</p>}
+
+        {loading && !initial && <p role="status" className="pl-loading">{products.length > 0 ? "正在刷新商品…" : "正在读取商品…"}</p>}
         {error && <div className="pl-error" role="alert"><p>商品目录读取失败：{error}{catalogObservedAt ? ` 上次成功读取：${formatTime(catalogObservedAt)}；当前仍显示该次结果。` : ""}</p><button className="pl-button pl-secondary" onClick={() => { setLoading(true); setError(""); void load(undefined, products.length > 0); }}>重新读取</button></div>}
         {!loading && !error && products.length === 0 && <section className="pl-empty"><h2>暂无商品</h2><p>请联系有商品入库权限的成员添加商品；如果你预期已有商品，请联系管理员核对当前账号范围。</p></section>}
         {!loading && !error && route.category && !taxonomyLoaded && <p className="pl-loading" role="status">正在读取分类，稍后显示筛选结果…</p>}
         {!loading && !error && products.length > 0 && shown.length === 0 && (!route.category || (taxonomyLoaded && Boolean(taxonomy) && !taxonomyError)) && <section className="pl-empty"><h2>没有匹配商品</h2><p>调整搜索词或分类条件后再试。</p></section>}
-        <div className="pl-grid">{pageProducts.map((product, index) => {
+        {visible && !result?.denied && <div className="pl-order">
+          {sorts.map((label,i)=><button type="button" key={label} disabled={i>0&&(!metrics||(i===3&&parisOnly))} aria-pressed={order===i} onClick={()=>{
+            setDescending(i!==order||!descending); setOrder(i); setRouteValue({page:1});
+          }}>{i===0&&order===0&&!descending?"最早入库":label}{order===i?(descending?" ↓":" ↑"):""}</button>)}
+          <select aria-label="经营店铺" value={store} disabled={!metrics} onChange={e=>{
+            setStore(e.target.value); if(order===3&&metrics?.stores.find(s=>s.key===e.target.value)?.channel==="paris"){setOrder(0);setDescending(true);}setRouteValue({page:1});
+          }}><option value="">全部店铺</option>{result?.data?.stores.map(s=><option key={s.key} value={s.key}>{s.name}</option>)}</select>
+          <select aria-label="统计周期" value={days} onChange={e=>{setDays(Number(e.target.value));setRouteValue({page:1});}}><option value="7">近 7 天</option><option value="30">近 30 天</option></select>
+          {metrics?<details><summary>{metrics.partial?"部分数据不完整 · ":""}统计口径</summary><p>{metrics.start} 至 {metrics.end}，按智利下单日统计已同步成交。售后率按有售后的订单数除以可统计订单数，同一店铺同一订单只计一次。缺少 Paris 数据时仅列 ML。* 表示数据不完整，— 表示暂无可靠数值。星级优先用 ML 官方汇总，共享评价去重，同分按评价数降序。缺失值排最后。</p></details>:result?.url===metricsUrl?<button onClick={()=>{setResult(undefined);setRetry(v=>v+1);}}>{order ? "暂按入库时间显示，重试读取经营数据" : "重试读取经营数据"}</button>:<span role="status">{waitingForSort ? `正在按${sorts[order]}排序…` : "正在汇总…"}</span>}
+        </div>}
+
+        <div className="pl-grid" ref={grid}>{pageProducts.map((product, index) => {
+          const preview = index >= visibleCount;
+          if (preview && (!product.thumbnail_sha256 || prefetchFailures.has(product.product_key))) return null;
           const classification = itemByKey.get(product.product_key);
+          const cardData = metrics?.products[product.product_key];
           const publication = publications[product.product_key];
           const imageUrl = product.thumbnail_sha256 ? `/api/v1/products/${encodeURIComponent(product.product_key)}/gallery/${encodeURIComponent(product.thumbnail_sha256)}?rendition=thumbnail${imageFailures[product.product_key] ? `&retry=${imageFailures[product.product_key]}` : ""}` : "";
-          return <article className="pl-card" key={product.product_key}>
-            {taxonomy?.can_write && <label className="pl-select"><input type="checkbox" checked={selected.includes(product.product_key)} disabled={!actorKey || !taxonomy || !classification || busy || Boolean(pending) || pendingInvalid} onChange={(event) => setSelected((old) => event.target.checked ? [...old, product.product_key] : old.filter((key) => key !== product.product_key))} /><span>选择商品</span></label>}
+          return <article className={preview ? undefined : "pl-card"} hidden={preview} key={product.product_key}>
+            {!preview && taxonomy?.can_write && <label className="pl-select"><input type="checkbox" checked={selected.includes(product.product_key)} disabled={!actorKey || !taxonomy || !classification || busy || Boolean(pending) || pendingInvalid} onChange={(event) => setSelected((old) => event.target.checked ? [...old, product.product_key] : old.filter((key) => key !== product.product_key))} /><span>选择商品</span></label>}
             <Link className="pl-cover" onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`} aria-label={`打开商品：${product.name}`}>
-              {imageUrl && imageFailures[product.product_key] !== -1 ? <img src={imageUrl} alt={product.name} width={240} height={240} loading={index === 0 ? "eager" : "lazy"} fetchPriority={index === 0 ? "high" : "auto"} decoding="async" onError={() => setImageFailures((old) => ({ ...old, [product.product_key]: -1 }))} /> : <span className={imageUrl ? "pl-cover-failure" : "pl-cover-empty"} role="img" aria-label={imageUrl ? "图片加载失败" : "无可用缩略图"}>{imageUrl ? <>图片加载失败 <button type="button" onClick={(event) => { event.preventDefault(); event.stopPropagation(); setImageFailures((old) => ({ ...old, [product.product_key]: Date.now() })); }}>手动重试</button></> : "无图"}</span>}
+              {imageUrl && imageFailures[product.product_key] !== -1 ? <CatalogImage src={imageUrl} alt={product.name} width={240} height={240} loading={!preview && index >= FIRST_ROW * (saveData ? 1 : 2) ? "lazy" : "eager"} fetchPriority={index < FIRST_ROW ? "high" : index >= FIRST_ROW * 2 || preview ? "low" : "auto"} decoding="async"
+                onError={() => {
+                  if (preview) setPrefetchFailures(old => new Set(old).add(product.product_key));
+                  else setImageFailures(old => ({ ...old, [product.product_key]: -1 }));
+                }} /> : <span className={imageUrl ? "pl-cover-failure" : "pl-cover-empty"} role="img" aria-label={imageUrl ? "图片加载失败" : "无可用缩略图"}>{imageUrl ? <>图片加载失败 <button type="button" onClick={(event) => { event.preventDefault(); event.stopPropagation(); setImageFailures((old) => ({ ...old, [product.product_key]: Date.now() })); }}>手动重试</button></> : "无图"}</span>}
             </Link>
-            <div className="pl-card-body">{taxonomyLoaded && <p className="pl-type">{classification ? categoryLabel(classification.category_id, taxonomy?.categories ?? []) : productType(product.product_type_key)}</p>}<h2><Link onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`}>{product.name}</Link></h2><p className="pl-key">{product.product_key}</p>
-              <ul className="pl-stats"><li>款式 <strong>{product.style_count}</strong></li><li>活动 SKU <strong>{product.active_variant_count}</strong></li>{product.variant_count > product.active_variant_count && <li>历史 SKU <strong>{product.variant_count - product.active_variant_count}</strong></li>}</ul>
-              <p className="pl-meta"><span className="pl-badge">{statusName[product.status] ?? `未知状态（${product.status}）`}</span><span>首次入库：{formatTime(product.intake_created_at)}</span></p>
-              {classification && <p className="pl-source">{classification.classification_source === "manual" ? "人工分类" : classification.classification_source === "suggested" ? "系统建议 · 可人工调整" : "尚未分类"}{classification.needs_refinement ? " · 需要细化" : ""}</p>}
+            {!preview && <div className="pl-card-body">
+              <div className="pl-identity"><h2 aria-label={product.name}><Link className="pl-key" title={product.product_key} onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`}>{product.product_key}</Link></h2><CopyKey value={product.product_key}/></div>
+              {visible&&!result?.denied&&<CardMetrics days={days} m={cardData} store={store} loading={result?.url!==metricsUrl} path={"/products/"+encodeURIComponent(product.product_key)}/>}
+              <div className="pl-brief" title={[classification ? categoryLabel(classification.category_id, taxonomy?.categories ?? []) : productType(product.product_type_key),statusName[product.status],formatTime(product.intake_created_at),"历史 SKU "+(product.variant_count-product.active_variant_count)].join(" · ")}><span>{product.style_count} 款 · {product.active_variant_count} SKU</span>{visible&&!result?.denied&&<Link to={"/products/"+encodeURIComponent(product.product_key)+"/inventory"}>库存</Link>}</div>
+
               <section className="pl-publication" aria-label="发布状态"><p>{publication ? publication.state === "published" ? "已发布" : publication.state === "uncertain" ? "发布结果待核实" : publication.pending_count ? `尚未发布 · 待发布 ${publication.pending_count}` : "尚未发布" : publicationError ? "发布信息暂不可用" : publicationLoaded ? "尚未发布" : "正在读取发布信息…"}</p>
-                {publication?.channels.map((channel) => { const names = channel.accounts.map((account) => account.display_name || account.channel_account_key); const label = names.slice(0, 2).join("、") + (names.length > 2 ? ` +${names.length - 2}账号` : ""); return <button key={channel.channel} type="button" className="pl-publication-channel" title={channel.accounts.map((account) => `${account.display_name}（${account.channel_account_key}）`).join("、")} aria-label={`查看${channelName[channel.channel] ?? channel.channel}发布信息`} onClick={(event) => openPublication(product.product_key, channel.channel, event.currentTarget)}>{channelName[channel.channel] ?? channel.channel}{label ? ` · ${label}` : ""}</button>; })}</section>
-            </div>
+                {publication?.channels.map((channel) => { return <button key={channel.channel} type="button" className="pl-publication-channel" title={channel.accounts.map((account) => `${account.display_name}（${account.channel_account_key}）`).join("、")} aria-label={`查看${channelName[channel.channel] ?? channel.channel}发布信息`} onClick={(event) => openPublication(product.product_key, channel.channel, event.currentTarget)}> {channel.channel==="mercado_libre"?"ML":channelName[channel.channel]??channel.channel} {channel.accounts.length}</button>; })}</section>
+            </div>}
           </article>;
         })}</div>
         {shown.length > PAGE_SIZE && <nav className="pl-pagination" aria-label="商品列表分页"><button className="pl-button pl-quiet" disabled={currentPage <= 1} onClick={() => setRouteValue({ page: currentPage - 1 })}>上一页</button><span>第 {currentPage} / {pageCount} 页</span><button className="pl-button pl-quiet" disabled={currentPage >= pageCount} onClick={() => setRouteValue({ page: currentPage + 1 })}>下一页</button></nav>}

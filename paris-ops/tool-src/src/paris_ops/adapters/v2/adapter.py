@@ -2376,68 +2376,70 @@ class ParisV2Adapter:
         return self._observe_listing(account, listing, detail=True)
 
     def search_products_by_seller_sku(self, seller_sku: str) -> Mapping[str, Any]:
-        """Bounded read-only REF_ID search; a miss is not proof of absence."""
-        if not isinstance(seller_sku, str) or not seller_sku or len(seller_sku) > 128:
+        return self.search_products_by_seller_skus((seller_sku,))[seller_sku]
+
+    def search_products_by_seller_skus(self, seller_skus: Sequence[str]) -> Mapping[str, Any]:
+        """Scan once per account. REF_ID misses variant-only SKUs. Offset is a page index."""
+        if not isinstance(seller_skus, (list, tuple)) or any(
+            not isinstance(s, str) or not s.strip() or len(s) > 128 for s in seller_skus
+        ):
             raise InvalidArgumentError("seller SKU is invalid")
-        limit = 100
-        offset = 0
-        total: int | None = None
-        products: list[Mapping[str, Any]] = []
+        matches: dict[str, list[dict[str, Any]]] = {s: [] for s in seller_skus}
+        if not matches:
+            return {}
+        seen: set[str] = set()
+        total = None
         complete = False
-        for _ in range(20):
-            result = self._call(
-                lambda offset=offset: self._public().search_products({
-                    "identifier": seller_sku,
-                    "typeFilter": "REF_ID",
-                    "limit": str(limit),
-                    "offset": str(offset),
-                }),
-                method="GET",
-                path="/v2/products/search",
-            )
-            self._channel_failure(result)
+        limit = 100
+        for page in range(20):
+            params = {"limit": str(limit), "offset": str(page)}
+            result = self._call(lambda: self._public().search_products(params), method="GET", path="/v2/products/search")
+            if not result.success:
+                self._channel_failure(result)
             body = result.data
             if not isinstance(body, Mapping):
                 break
             rows = body.get("results")
-            page_total, page_offset, page_limit = body.get("total"), body.get("offset"), body.get("limit")
-            if (not isinstance(rows, list) or isinstance(page_total, bool) or not isinstance(page_total, int) or page_total < 0
-                    or isinstance(page_offset, bool) or not isinstance(page_offset, int)
-                    or isinstance(page_limit, bool) or not isinstance(page_limit, int)
-                    or page_offset != offset or page_limit <= 0 or len(rows) > page_limit
-                    or any(not isinstance(row, Mapping) for row in rows)):
+            count, offset, size = body.get("total"), body.get("offset"), body.get("limit")
+            if (not isinstance(rows, list) or any(type(n) is not int for n in (count, offset, size))
+                    or count < 0 or offset != page or size <= 0 or size > limit
+                    or (total is not None and (total != count or size != limit))
+                    or len(rows) != min(size, count - len(seen))):
                 break
-            if total is None:
-                total = page_total
-            elif total != page_total:
-                break
+            total, limit = count, size
             for row in rows:
-                if isinstance(row, Mapping):
-                    variants = row.get("variants")
-                    matched_variants = []
-                    if isinstance(variants, list):
-                        for variant in variants:
-                            if isinstance(variant, Mapping) and variant.get("skuSeller") == seller_sku:
-                                matched_variants.append({
-                                    key: variant.get(key) for key in
-                                    ("id", "sku", "skuSeller", "status", "statusApproval", "rejectionReasons")
-                                    if key in variant and (isinstance(variant.get(key), (str, int, bool)) or variant.get(key) is None)
-                                })
-                    parent_match = row.get("sellerSku") == seller_sku
-                    if parent_match or matched_variants:
-                        products.append({
-                            key: row.get(key) for key in
-                            ("id", "sellerSku", "name", "status", "statusApproval")
-                            if key in row and (isinstance(row.get(key), (str, int, bool)) or row.get(key) is None)
-                        } | {"matched_parent_sku": parent_match, "matched_variants": matched_variants})
-            if offset + len(rows) >= total:
-                complete = True
-                break
-            if not rows:
-                break
-            offset += len(rows)
-        return {"seller_sku": seller_sku, "products": products[:20],
-                "matches_truncated": len(products) > 20, "query_complete": complete}
+                if not isinstance(row, Mapping):
+                    break
+                identity, variants = row.get("id"), row.get("variants")
+                if (not isinstance(identity, str) or not identity or identity in seen
+                        or not isinstance(variants, list) or any(not isinstance(v, Mapping) for v in variants)):
+                    break
+                seen.add(identity)
+                parent = row.get("sellerSku")
+                groups: dict[str, list[dict[str, Any]]] = {}
+                if isinstance(parent, str) and parent in matches:
+                    groups[parent] = []
+                for variant in variants:
+                    sku = variant.get("skuSeller")
+                    if isinstance(sku, str) and sku in matches:
+                        groups.setdefault(sku, []).append({
+                            key: variant[key] for key in ("id", "sku", "skuSeller", "status", "statusApproval", "rejectionReasons")
+                            if key in variant and isinstance(variant[key], (str, int, type(None)))
+                        })
+                for sku, selected in groups.items():
+                    matches[sku].append({
+                        key: row[key] for key in ("id", "sellerSku", "name", "status", "statusApproval")
+                        if key in row and isinstance(row[key], (str, int, type(None)))
+                    } | {"matched_parent_sku": parent == sku, "matched_variants": selected})
+            else:
+                if len(seen) == total:
+                    complete = True
+                    break
+                continue
+            break  # malformed row or repeated page
+        return {sku: {"seller_sku": sku, "products": items[:20],
+                      "matches_truncated": len(items) > 20, "query_complete": complete}
+                for sku, items in matches.items()}
 
     def _observe_listing(
         self, account: ChannelAccount, listing: ChannelListing, *, detail: bool

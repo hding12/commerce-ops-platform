@@ -17,6 +17,49 @@ from commerce_ops.infrastructure.sqlite.sales_repository import SQLiteSalesRepos
 class SQLiteSalesAftersalesRepository(SQLiteSalesRepository):
     """Adds aftersales storage without changing the v29 immutable order archive."""
 
+    def stage_counts(self, key):
+        """Whole-account latest results. Legacy partial rows have unknown stages."""
+        conn = self._database.connect()
+        try:
+            row = conn.execute("""
+                SELECT count(*),
+                       count(*) FILTER (WHERE coalesce(json_extract(projection_json,
+                           '$.sync_stages.detail.ok'),fetch_status='complete')),
+                       count(*) FILTER (WHERE coalesce(json_extract(projection_json,
+                           '$.sync_stages.returns.ok'),fetch_status='complete'))
+                FROM sales_aftersales_cases WHERE account_key=?
+            """, (key,)).fetchone()
+            return dict(recorded=row[0], detail_ok=row[1], returns_ok=row[2])
+        finally:
+            conn.close()
+
+    def claim_progress(self, key, ids):
+        conn = self._database.connect()
+        try:
+            rows = conn.execute("""
+                SELECT claim_id,last_updated,resource,resource_id,status,projection_json
+                FROM sales_aftersales_cases WHERE account_key=?
+                AND claim_id IN (SELECT value FROM json_each(?))
+            """, (key, json.dumps(ids)))
+            return {tuple(row[:5]): json.loads(row[5]) for row in rows if row[1]}
+        finally:
+            conn.close()
+
+    def settled_claims(self, key, ids):
+        """Only complete, closed records without a pending reverse shipment."""
+        conn = self._database.connect()
+        try:
+            return {tuple(r) for r in conn.execute("""
+                SELECT claim_id,last_updated,resource,resource_id FROM sales_aftersales_cases
+                WHERE account_key=? AND status='closed' AND fetch_status='complete'
+                AND claim_id IN (SELECT value FROM json_each(?))
+                AND needs_attention=0 AND NOT EXISTS (
+                    SELECT 1 FROM json_each(projection_json,'$.returns') r
+                    WHERE coalesce(json_extract(r.value,'$.status'),'') NOT IN ('delivered','cancelled','canceled'))
+            """, (key,json.dumps(ids)))}
+        finally:
+            conn.close()
+
     def get_aftersales_sync_state(self, account_key: str) -> dict[str, Any] | None:
         account = self._token(account_key, "account_key")
         conn = self._database.connect()
@@ -110,7 +153,15 @@ class SQLiteSalesAftersalesRepository(SQLiteSalesRepository):
                             old_projection = json.loads(str(existing[2]))
                             new_projection = json.loads(str(row[11]))
                             # Keep last-known detail visible but explicitly stale after a partial refresh.
-                            for field in ("due_date", "action_responsible", "title", "description", "problem", "returns"):
+                            stages = new_projection.get("sync_stages", {})
+                            fields = []
+                            if not stages.get("detail", {}).get("ok"):
+                                fields.extend(("due_date", "action_responsible", "title", "description", "problem"))
+                            if not stages.get("returns", {}).get("ok"):
+                                fields.append("returns")
+                                new_projection["order_ids"] = list(dict.fromkeys(
+                                    new_projection.get("order_ids", []) + old_projection.get("order_ids", [])))
+                            for field in fields:
                                 if old_projection.get(field) is not None:
                                     new_projection[field] = old_projection[field]
                             new_projection_json = self._json(new_projection)

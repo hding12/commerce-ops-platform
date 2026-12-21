@@ -134,26 +134,21 @@ it("keeps the latest month when an older overview arrives late", async () => {
   expect(screen.queryByText(/8\.888/)).not.toBeInTheDocument();
 });
 
-it("keeps a failed sync submission single and offers a read-only status check", async () => {
-  document.head.innerHTML = '<meta name="app-role" content="admin"><meta name="csrf-token" content="synthetic-csrf">';
+it("管理员浏览财务各页时也只有查询权限", async () => {
+  document.head.innerHTML = '<meta name="app-role" content="admin">';
   mockApi();
-  const normalFetch = globalThis.fetch;
-  const posts: RequestInit[] = [];
-  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
-    if (init?.method === "POST") { posts.push(init); return Promise.reject(new TypeError("synthetic disconnect")); }
-    return normalFetch(input, init);
+  const normal = globalThis.fetch;
+  vi.stubGlobal("fetch",vi.fn(async (url:RequestInfo|URL,init?:RequestInit)=>{
+    if(String(url).includes("/overview")) return Response.json({data:{...overview,business:{verified:1,sales:"900",cash:"700",cost:"100",contribution:"600",days:[]},quality:{order_count:2,issues:[]}}});
+    return normal(url,init);
   }));
   render(<MemoryRouter><FinancePage /></MemoryRouter>);
-  await screen.findByText("账期参考差额");
-  fireEvent.click(screen.getByRole("button", { name: "手动同步" }));
-  await screen.findByRole("button", { name: "核对同步状态" });
-  expect(screen.getByRole("button", { name: "手动同步" })).toBeDisabled();
-  expect(posts).toHaveLength(1);
-  const body = JSON.parse(String(posts[0]!.body)) as { idempotency_key: string };
-  expect(new Headers(posts[0]!.headers).get("Idempotency-Key")).toBe(body.idempotency_key);
-  fireEvent.click(screen.getByRole("button", { name: "核对同步状态" }));
-  await screen.findByText(/没有找到此筛选条件的同步任务/);
-  expect(posts).toHaveLength(1);
+  await screen.findByRole("button",{name:"商品利润"});
+  for (const label of ["待核对 1", "资金与账单", "商品利润"]) {
+    fireEvent.click(screen.getByRole("button", {name:label}));
+    expect(screen.queryByText(/手动同步|重算本地成本|仅更新结算/)).toBeNull();
+  }
+  for (const [, init] of vi.mocked(fetch).mock.calls) expect(init?.method ?? "GET").toBe("GET");
 });
 
 it("release progress filters local orders and opens their ledger", async () => {
@@ -176,4 +171,58 @@ it("release progress filters local orders and opens their ledger", async () => {
   expect(await screen.findByRole("article", {name:"订单完整账目"})).toBeInTheDocument();
   expect(requests.some(url => url.includes("release_status=pending"))).toBe(true);
   expect(requests.some(url => url.includes("/sync") && !url.includes("latest"))).toBe(false);
+});
+
+it("distinguishes released contribution from pending cash and reuses local orders",async()=>{
+  vi.useFakeTimers({toFake:["Date"]});
+  vi.setSystemTime(new Date("2026-12-20T12:00:00Z"));
+  let requests=0;
+  const business={verified:1,sales:"900",cash:"700",cost:"100",contribution:"600",days:[]};
+  const rows=[true,false].map((verified,i)=>({...entry,order_id:"ord"+i,verified,cash_net:"700",gross_amount:"900",cost_amount:"100",refund_amount:"0",release_status:verified?"released":"pending",release_checked_at:null,lines:[{product_key:"example",internal_sku:"sku",quantity:1,units_per_sale:1,cost_state:"known",original_cost_amount:"100"}]}));
+  vi.stubGlobal("fetch",vi.fn(async(input:RequestInfo|URL)=>{
+    const path=new URL(String(input),window.location.origin).pathname;
+    if(path.endsWith("/orders"))requests++;
+    const data=path.endsWith("/accounts")?[]:path.endsWith("/overview")?{...overview,business,quality:{order_count:2,issues:[]}}:path.endsWith("/orders")?{items:rows,total:2,page:1,page_size:200}:null;
+    return Response.json({data});
+  }));
+  render(<MemoryRouter><FinancePage/></MemoryRouter>);
+  fireEvent.click(await screen.findByRole("button",{name:"商品利润"}));
+  expect(await screen.findByText("600")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button",{name:"待核对 1"}));
+  fireEvent.click(await screen.findByRole("button",{name:"sku"}));
+  expect(screen.getByText(/ord1/)).toBeInTheDocument();
+  expect(screen.queryByText(/ord0/)).toBeNull();
+  expect(requests).toBe(1);
+  vi.useRealTimers();
+});
+
+it("商品利润显示广告含税估算，并按刊登查到每日消耗", async () => {
+  vi.useFakeTimers({toFake:["Date"]});
+  vi.setSystemTime(new Date("2026-12-20T12:00:00Z"));
+  try {
+    const amounts={gross:"900",refunds:"0",commission:"125",shipping:"75",tax:"0",financing:"0",adjustment:"0",cash:"700",cost:"100"};
+    const business={verified:1,sales:"900",cash:"700",cost:"100",contribution:"600",days:[]};
+    const one={...amounts,account:"a1",id:"o1",month:"2026-12",fee_source:"pack",verified:true,exposure:"0"};
+    const product={...amounts,product:"example",sold_units:2,income:"900",expense:"419",verified:1,pending:0,ads:"100",operating:"481",modeled_ads:"119",contribution:"600",orders:[one],spend:[{day:"2026-12-01",account:"a1",item:"MLC000",amount:"100",reviewed:true}]};
+    const month={account:"a1",month:"2026-12",orders:1,verified:1,uncarded:[{item:"MLC111",amount:"50"}],natural:{days:31,aligned:31,observed:31,items:"150",campaigns:"150",gaps:[]},bill:null,start:null,end:null,delta:null,modeled:null,model_delta:null,unmatched:"0",excluded:"0",billed:null,invoice_iva:null,low:"481",high:"481",tax_missing:0,fee_missing:0,cash:"700",cost:"100",exposure:"0"};
+    vi.stubGlobal("fetch",vi.fn(async(input:RequestInfo|URL)=>{
+      const path=new URL(String(input),window.location.origin).pathname;
+      const data=path.endsWith("/accounts")?[]:path.endsWith("/overview")?{...overview,business,quality:{order_count:1,issues:[]}}:path.endsWith("/product-profit")?{months:[month],products:[product],ads_allowed:true,missing:[],complete:true}:null;
+      return Response.json({data});
+    }));
+    render(<MemoryRouter><FinancePage/></MemoryRouter>);
+    fireEvent.click(await screen.findByRole("button",{name:"商品利润"}));
+    fireEvent.click(await screen.findByRole("button",{name:"example"}));
+    expect(screen.getByText("单位利润")).toBeVisible();
+    expect(screen.getByText("240,5")).toBeVisible();
+    expect(screen.getByText("53.4%")).toBeVisible();
+    expect(screen.getByText("29.8%")).toBeVisible();
+    expect(screen.getByText(/含 IVA 估算 119/)).toBeInTheDocument();
+    fireEvent.click(screen.getByText(/按刊登查看每日广告费/));
+    expect(screen.getByText("合单核对")).toBeVisible();
+    expect(screen.getByText("MLC000 · 人工确认")).toBeVisible();
+    fireEvent.click(screen.getByText(/查看月度账单差异/));
+    fireEvent.click(screen.getByText(/商品库尚未建卡/));
+    expect(screen.getByText("MLC111 · 50 CLP")).toBeVisible();
+  } finally {vi.useRealTimers()}
 });

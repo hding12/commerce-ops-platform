@@ -2648,3 +2648,37 @@ def test_inventory_catalog_fetches_member_sets_per_page_not_per_listing(database
     assert store.get_confirmed_member_packaging_many("acct-1", pairs) == facts
     assert sum(" FROM channel_listing_members WHERE" in q for q in calls) == 2
     assert sum(" FROM channel_listings WHERE" in q for q in calls) == 2
+
+
+def test_snapshot_batch_one_select_preserves_missing_and_scope(database, monkeypatch):
+    _seed_listing(database)
+    repo = SQLiteObservedSnapshotRepository(database)
+    first = repo.put(make_snapshot())
+    calls = []
+    connect = type(database).connect
+
+    def traced(self):
+        conn = connect(self)
+        conn.set_trace_callback(calls.append)
+        return conn
+
+    monkeypatch.setattr(type(database), "connect", traced)
+    result = repo.get_many("acct-1", ["missing", "L-1", "L-1"])
+    assert list(result) == ["missing", "L-1"]
+    assert result == {"missing": None, "L-1": first}
+    assert sum("FROM channel_observed_snapshots" in q for q in calls) == 1
+    assert repo.get_many("acct-2", ["L-1"]) == {"L-1": None}
+    assert repo.get_many("acct-1", []) == {}
+
+
+def test_snapshot_batch_rejects_new_sensitive_field(database, db_path):
+    _seed_listing(database)
+    repo = SQLiteObservedSnapshotRepository(database)
+    repo.put(make_snapshot())
+    conn = sqlite3.connect(db_path)
+    with conn:
+        conn.execute("""UPDATE channel_observed_snapshots SET values_json =
+                     '{"access_token":"synthetic","channel_status":"active"}'""")
+    conn.close()
+    with pytest.raises(ConfigurationError):
+        repo.get_many("acct-1", ["L-1"])

@@ -235,12 +235,15 @@ class ParisDirectStockGateway:
         return None
 
     def _public(self, account):
+        return self._session(account).public
+
+    def _session(self, account):
         from commerce_ops.adapters.channel.paris_account_router import resolve_paris_account, default_session_builder
         resolved = resolve_paris_account(account)
         builder = self._session_builder or default_session_builder
         session = builder(resolver=self._resolver, credential_ref=resolved.credential_ref,
                           public_base_url=resolved.public_base_url, bff_base_url=resolved.bff_base_url)
-        return session.public
+        return session
 
     @staticmethod
     def _unavailable(row, reason="read_failed", *, stage=None, status=None, detail=None):
@@ -257,6 +260,18 @@ class RoutedDirectStockGateway:
         self._mercado, self._paris = mercado, paris
         self._limits = {}
         self._lock = Lock()
+
+    def zero_candidates(self, account, offset):
+        from .paris_zero_gateway import candidates
+        return candidates(self._paris, account, offset)
+
+    def zero_snapshot(self, account, item):
+        from .paris_zero_gateway import snapshot
+        return snapshot(self._paris, account, item)
+
+    def disable_zero(self, account, item, doc, seller):
+        from .paris_zero_gateway import disable
+        return disable(self._paris, account, item, doc, seller)
 
     def _gateway(self, account):
         channel = getattr(account, "channel", None)

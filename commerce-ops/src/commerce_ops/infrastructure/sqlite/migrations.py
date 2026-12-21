@@ -4578,6 +4578,12 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         ) STRICT""",
     )),
     SchemaMigration(version=61, name="sales-feedback", statements=FEEDBACK_SQL),
+    SchemaMigration(version=62, name="feedback-retries", statements=(
+        "ALTER TABLE sales_feedback ADD COLUMN last_error_code TEXT",
+        "ALTER TABLE sales_feedback ADD COLUMN retry_not_before TEXT",
+        "ALTER TABLE sales_feedback ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0 CHECK(failure_count>=0)",
+        "UPDATE sales_feedback SET failure_count=1,last_error_code='legacy_unknown' WHERE failed=1",
+    )),
 )
 
 

@@ -15,15 +15,23 @@ export const galleryEnvelope = z.object({ data: z.array(asset) }).passthrough();
 export type GalleryAsset = z.infer<typeof asset>;
 const binding = z.object({ variant_id: opaque, sha256: z.string().regex(SHA256) }).passthrough();
 const heroVersion = z.object({ hero_version_id: opaque, product_key: z.string(), version_name: z.string(), status: z.string(), created_at: z.string(), updated_at: z.string(), bindings: z.array(binding) }).passthrough();
+export const singleHeroEnvelope = z.object({ data: heroVersion });
 export const heroEnvelope = z.object({ data: z.array(heroVersion) }).passthrough();
 export type HeroVersion = z.infer<typeof heroVersion>;
 export const uploadEnvelope = z.object({ data: z.object({ mutation_id: opaque, product_key: z.string(), sha256: z.string().regex(SHA256), basename: z.string(), image_format: z.string(), width: z.number().int().positive(), height: z.number().int().positive(), byte_size: z.number().int().positive(), created_at: z.string(), replayed: z.boolean() }).passthrough() }).passthrough();
 export const detailResultEnvelope = z.object({ data: z.object({ product_key: z.string(), action: z.string(), status: z.string(), source_revision_id: z.string(), source_revision_number: z.number().int().positive(), revision_id: z.string().nullable(), mutation_id: z.string().nullable(), replayed: z.boolean() }).passthrough() }).passthrough();
 export const heroResultEnvelope = z.object({ data: z.object({ product_key: z.string(), action: z.string(), status: z.string(), hero_version_id: z.string().nullable(), mutation_id: z.string().nullable(), replayed: z.boolean() }).passthrough() }).passthrough();
 
-export type PendingUpload = { actor: string; productKey: string; fileName: string; byteSize: number; sha256: string; key: string };
+export type PendingUpload = z.infer<typeof pendingUploadSchema>;
 export type PendingWrite = { actor: string; productKey: string; endpoint: string; key: string; action: string; body: Record<string, unknown> };
-export const pendingUploadSchema = z.object({ actor: z.string().min(1), productKey: z.string().min(1), fileName: z.string().min(1), byteSize: z.number().int().positive(), sha256: z.string().regex(SHA256), key: z.string().min(1) }).strict();
+const fileIdentity = z.object({
+  fileName: z.string().min(1).max(255), byteSize: z.number().int().positive().max(20 * 1024 * 1024),
+  sha256: z.string().regex(SHA256),
+});
+export const pendingUploadSchema = fileIdentity.extend({
+  actor: z.string().min(1), productKey: z.string().min(1), key: z.string().min(1),
+  original: fileIdentity.extend({ quality: z.number().min(0.8).max(1) }).strict().optional(),
+}).strict();
 export const pendingWriteSchema = z.object({ actor: z.string().min(1), productKey: z.string().min(1), endpoint: z.string().min(1), key: z.string().min(1), action: z.string().min(1), body: z.record(z.string(), z.unknown()) }).strict();
 export const storageKey = (actor: string, productKey: string, kind: "upload" | "write") => `commerce-ops.product-media.${kind}.v1.${encodeURIComponent(actor)}.${encodeURIComponent(productKey)}`;
 export const apiPath = (productKey: string, suffix: string) => `/api/v1/products/${encodeURIComponent(productKey)}/${suffix}`;
@@ -40,7 +48,7 @@ export function usedHashes(workspace: Workspace, versions: HeroVersion[]): Set<s
 export function chooseHero(versions: HeroVersion[]): string | null {
   const compare = (a: HeroVersion, b: HeroVersion) => Date.parse(b.updated_at || b.created_at) - Date.parse(a.updated_at || a.created_at);
   return versions.filter((item) => item.status === "ready").sort(compare)[0]?.hero_version_id
-    ?? versions.slice().sort(compare)[0]?.hero_version_id ?? null;
+    ?? versions.filter(item=>item.status !== "archived").sort(compare)[0]?.hero_version_id ?? null;
 }
 export function validateHeroName(value: string): string | null {
   return /^[\p{L}\p{Nd}_-]{1,60}$/u.test(value) ? null : "名称须为 1–60 个字母、数字、短横线或下划线，不能包含空格。";

@@ -34,7 +34,7 @@ def test_charge_bonus_sign_and_unknown_category_preserve_label():
     assert charge["order_ids"] == ["7"]
 
 
-@pytest.mark.parametrize(("subtype", "category"), [("CXD", "shipping"), ("BXD", "shipping"), ("PADS", "ads"), ("CV", "commission"), ("SHIPPING", "unclassified")])
+@pytest.mark.parametrize(("subtype", "category"), [("CDS","shipping"),("BDS","shipping"),("CXD", "shipping"), ("BXD", "shipping"), ("PADS", "ads"), ("CV", "commission"), ("SHIPPING", "unclassified")])
 def test_only_documented_charge_subtypes_are_classified(subtype, category):
     charge=MercadoFinanceReader._charge({"charge_info":{"detail_id":"1","detail_type":"CHARGE","detail_sub_type":subtype,
         "detail_amount":"2","transaction_detail":"platform description","creation_date_time":"2026-02-01T00:00:00Z"},

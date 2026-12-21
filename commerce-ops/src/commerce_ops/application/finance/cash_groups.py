@@ -51,6 +51,18 @@ def group_cash(orders, release_rows, settlements, evidence, release_reports):
         cash=rows_by_pack.get(pack,[])
         if not rows or not cash:continue
         if len({_identity(r) for r in rows})!=len(rows) or len({_identity(r) for _,r in cash})!=len(cash):continue
+        if (proof.get('billing') and len(ships.get(shipment,()))==1 and
+                all(r.get('ORDER_ID') in members and r.get('PACK_ID')==pack and r.get('SHIPPING_ID')==shipment for r in rows)
+                and all(payments.get(pid)=={pack} for o in members for pid in targets[o].get('payment_ids',[]))):
+            direct=verified_shipping_cash(members, shipment, targets, cash, rows, proof['billing'])
+            if direct:
+                net=sum(Decimal(c['NET_CREDIT_AMOUNT'])-Decimal(c['NET_DEBIT_AMOUNT']) for _,c in cash)
+                groups[pack]={'order_ids':sorted(members),'shipment_id':shipment,'net':str(net),
+                              'movements':[r for _,r in cash],'settlements':rows,'billing':proof['billing']}
+                ledger.update(direct)
+                consumed.update(index for index,_ in cash)
+                failed.difference_update(members)
+                continue
         if any(r.get('TRANSACTION_TYPE') not in KINDS or r.get('ORDER_ID') not in members or
                r.get('IS_RELEASED')!='true' or r.get('PACK_ID') not in ('',None,pack) or
                (shipment and r.get('SHIPPING_ID') not in ('',None,shipment)) for r in rows):continue
@@ -110,3 +122,81 @@ def group_cash(orders, release_rows, settlements, evidence, release_reports):
                     'NET_DEBIT_AMOUNT':str(max(-amount,Decimal(0))), 'MP_FEE_AMOUNT':'0','SHIPPING_FEE_AMOUNT':'0',
                     'report_id':r['report_id'],'reconciliation_group':pack})
     return groups,ledger,consumed,failed
+
+
+def verified_shipping_cash(members, shipment, targets, cash, rows, fees):
+    """Use actual releases, corroborated by order billing, never guessed allocation."""
+    if not fees or not shipment or not cash or not rows:
+        return None
+    if any(targets[o].get("status") != "paid" or Decimal(targets[o].get("refund_amount") or "1") != 0
+           or targets[o]["release"]["status"] != "released" or len(targets[o]["payment_ids"]) != 1
+           for o in members):
+        return None
+    if any(c.get("RECORD_TYPE") != "release" or c.get("DESCRIPTION") not in ("shipping","payment") for _,c in cash):
+        return None
+    if any(r.get("TRANSACTION_TYPE") not in ("SETTLEMENT","SETTLEMENT_SHIPPING") for r in rows):
+        return None
+    paid = {targets[o]["payment_ids"][0]:o for o in members}
+    if len(paid) != len(members):
+        return None
+    sales = [r for r in rows if r["TRANSACTION_TYPE"] == "SETTLEMENT"]
+    if len(sales) != len(members) or {r["SOURCE_ID"] for r in sales} != set(paid):
+        return None
+    if any(paid[r["SOURCE_ID"]] != r["ORDER_ID"] for r in sales):
+        return None
+    billing = [(o,c) for o in members for c in fees.get(o,[])]
+    if len(billing) != len(members)+1 or len({c["detail_id"] for _,c in billing}) != len(billing):
+        return None
+    shipment_fees = [(o,c) for o,c in billing if c["sub_type"]=="CXD" and set(c["order_ids"])==members]
+    if len(shipment_fees)!=1:
+        return None
+    owner, charge = shipment_fees[0]
+    commission = {o:Decimal(c["amount"]) for o,c in billing if c["sub_type"]=="CV" and c["order_ids"]==[o]}
+    if set(commission)!=members or any(c["type"]!="CHARGE" for _,c in billing):
+        return None
+    shipping = [c for _,c in cash if c["DESCRIPTION"]=="shipping"]
+    if len(shipping)!=1 or shipping[0]["EXTERNAL_REFERENCE"]!=shipment:
+        return None
+    ship = shipping[0]
+    received = Decimal(ship["GROSS_AMOUNT"])
+    if received < 0 or Decimal(charge["amount"]) <= 0:
+        return None
+    if received:
+        freight = [r for r in rows if r["TRANSACTION_TYPE"]=="SETTLEMENT_SHIPPING"]
+        if len(freight)!=1 or freight[0]["SOURCE_ID"]!=ship["SOURCE_ID"] or Decimal(freight[0]["TRANSACTION_AMOUNT"])!=received:
+            return None
+    elif ship["SOURCE_ID"]!=shipment or Decimal(ship["NET_DEBIT_AMOUNT"])!=Decimal(charge["amount"]) or len(rows)!=len(sales):
+        return None
+    ledger=defaultdict(list)
+    for _,c in cash:
+        if c is ship:
+            continue
+        o=paid.get(c["SOURCE_ID"])
+        if not o or c["EXTERNAL_REFERENCE"]!=o or ledger[o] or Decimal(c["GROSS_AMOUNT"])!=Decimal(targets[o]["gross_amount"]):
+            return None
+        ledger[o].append(c)
+    if len(members)>1 and set(ledger)!=members:
+        return None
+    expected = received - Decimal(charge["amount"]) + sum(Decimal(targets[o]["gross_amount"])-commission[o] for o in members)
+    actual = sum(Decimal(c["NET_CREDIT_AMOUNT"])-Decimal(c["NET_DEBIT_AMOUNT"]) for _,c in cash)
+    if expected != actual:
+        return None
+    ledger[owner].append(ship)
+    return dict(ledger)
+
+
+def split_payment_matches(order, movements, details):
+    ids=set(order.get("payment_ids",[]))
+    if len(ids)<2 or len(ids)!=len(order["payment_ids"]) or order.get("pack_id") or order["release"]["status"]!="released":
+        return False
+    oid=order["order_id"]
+    rows=[r for r in details if r["SOURCE_ID"] in ids or r["ORDER_ID"]==oid]
+    if len(rows)!=len(ids) or {r["SOURCE_ID"] for r in rows}!=ids or len(movements)!=1:
+        return False
+    if any(r["ORDER_ID"]!=oid or r["TRANSACTION_TYPE"]!="SETTLEMENT" or r["IS_RELEASED"]!="true" or r.get("PACK_ID") for r in rows):
+        return False
+    c=movements[0]
+    return (c["DESCRIPTION"]=="payment" and c["RECORD_TYPE"]=="release" and c["SOURCE_ID"] in ids
+            and c["EXTERNAL_REFERENCE"]==oid and Decimal(c["NET_CREDIT_AMOUNT"])>0
+            and Decimal(c["NET_DEBIT_AMOUNT"])==0 and
+            sum(Decimal(r["SETTLEMENT_NET_AMOUNT"]) for r in rows)==Decimal(c["NET_CREDIT_AMOUNT"]))

@@ -66,3 +66,32 @@ describe("inventory API contracts", () => {
     expect(new Headers((fetch.mock.calls[0]?.[1] as RequestInit).headers).get("Idempotency-Key")).toBe("confirm-key");
   });
 });
+
+describe("cost session safety",()=>{
+ afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();document.head.innerHTML=""});
+ const page=(actor:string,token:string)=>'<meta name="app-role" content="admin"><meta name="app-actor" content="'+actor+'"><meta name="csrf-token" content="'+token+'">';
+ it("distinguishes expired session from permission rejection without replay",async()=>{
+   document.head.innerHTML=page("demo","old");
+   const fetch=vi.fn().mockResolvedValue(json({error:{code:"forbidden",details:{reason:"csrf_expired"}}},403));
+   vi.stubGlobal("fetch",fetch);
+   await expect(postInventoryAction("demo",{body:{action:"record_cost"},key:"stable"})).rejects.toThrow(/已过期/);
+   expect(fetch).toHaveBeenCalledTimes(1);
+ });
+ it("stops before mutation when the operator changed",async()=>{
+   document.head.innerHTML=page("demo","old");
+   vi.spyOn(performance,"now").mockReturnValue(1800001);
+   const fetch=vi.fn().mockResolvedValue(new Response(page("other","fresh")));
+   vi.stubGlobal("fetch",fetch);
+   await expect(postInventoryAction("demo",{body:{action:"record_cost"},key:"stable"})).rejects.toThrow(/未发送/);
+   expect(fetch).toHaveBeenCalledTimes(1);
+ });
+ it("renews once for long-lived cost batches",async()=>{
+   document.head.innerHTML=page("demo","old");
+   vi.spyOn(performance,"now").mockReturnValue(1800001);
+   const fetch=vi.fn().mockResolvedValueOnce(new Response(page("demo","fresh"))).mockResolvedValueOnce(json({data:{}})).mockResolvedValueOnce(json({data:{}}));
+   vi.stubGlobal("fetch",fetch);
+   for(const key of ["a","b"])await postInventoryAction("demo",{body:{action:"record_cost"},key});
+   expect(fetch).toHaveBeenCalledTimes(3);
+   expect(fetch.mock.calls[1]?.[1].headers["X-CSRF-Token"]).toBe("fresh");
+ });
+});

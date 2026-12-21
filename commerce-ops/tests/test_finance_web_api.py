@@ -73,3 +73,23 @@ def test_finance_capability_is_optional_and_no_machine_route_is_added():
                        trusted_proxy_hosts={"testclient"}, allowed_hosts={"testserver"})
     assert empty.state.finance_pages_enabled is False
     assert not any(getattr(route, "path", "").startswith("/api/v1/finance") for route in empty.routes)
+
+
+def test_cost_refresh_uses_local_admin_only_and_replays():
+    from test_finance_cost_refresh import service, payload
+    svc, store, upstream = service({("shop-a", "2026-11"): payload()})
+    body = {"period": "2026-11", "idempotency_key": "local-refresh-test"}
+    for actor in ("editor", "admin"):
+        client, app = client_for(svc, actor)
+        headers = {"X-CSRF-Token": app.state.csrf.issue(actor=actor, host="testserver"),
+                   "Idempotency-Key": body["idempotency_key"]}
+        with client:
+            url = "/api/v1/finance/refresh-costs"
+            assert client.post(url, json=body).status_code == 403
+            response = client.post(url, json=body, headers=headers)
+            if actor == "editor":
+                assert response.status_code == 403 and not store.updated
+            else:
+                assert response.status_code == 200
+                assert client.post(url, json=body, headers=headers).json()["data"]["replayed"]
+    assert len(store.updated) == 1 and not upstream.calls

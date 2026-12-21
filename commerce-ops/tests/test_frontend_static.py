@@ -171,6 +171,10 @@ def test_create_app_keeps_identity_gate_and_nonstatic_cache_boundaries(tmp_path:
             X_AUTHENTICATED_USER: "viewer", "Accept-Encoding": "gzip",
         })
     assert denied.status_code in {401, 403}
+    assert "server-timing" not in denied.headers
+    assert "identity_queue;dur=" in asset.headers["server-timing"]
+    assert "identity_work;dur=" in asset.headers["server-timing"]
+    assert "app;dur=" in asset.headers["server-timing"]
     assert shell.status_code == 200
     assert shell.headers["cache-control"] == "no-store"
     assert asset.status_code == 200

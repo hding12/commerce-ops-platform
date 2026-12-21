@@ -96,11 +96,33 @@ class SalesWorkbenchService:
             raise PermissionDeniedError("Sales account access changed")
         return self._repo.paris_performance_skus(account_key, listing_keys)
 
+    def catalog_refunds(self, context, key, ids):
+        self._sales._require_account(context, key, "read")
+        return self._repo.catalog_refunds(key, ids)
+
+    def catalog_members(self, context, keys):
+        allowed = {a["channel_account_key"] for a in self._accounts_for(context)}
+        if not set(keys) <= allowed:
+            raise PermissionDeniedError("Sales account access changed")
+        return self._repo.catalog_members(keys, self._clock().astimezone(timezone.utc).isoformat(timespec="microseconds"))
+
+    def aftersales_coverage(self, context, key):
+        self._sales._require_account(context, key, "read")
+        state = self._sales._store.get_aftersales_sync_state(key) or {}
+        return {"last_error_code": state.get("last_error_code")}
+
     def performance_returns(self, context, key, order_ids):
         self._sales._require_account(context, key, "read")
         state = self._sales._store.get_aftersales_sync_state(key) or {}
-        cases, complete = self._repo.performance_returns(key, order_ids)
-        return cases, complete and state.get("status") == "complete"
+        cases = self._repo.performance_returns(key, order_ids)
+        # A page currently refreshing does not invalidate a recent completed pass.
+        try:
+            last = datetime.fromisoformat(state["last_success_at"].replace("Z", "+00:00"))
+            covered = (state.get("status") in {"complete", "running"}
+                       and timedelta(0) <= self._clock() - last <= timedelta(hours=2))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            covered = False
+        return cases, covered
 
     def feedback_snapshots(self, context, key, resources):
         if context.source.value not in ("web","cli") or context.actor.startswith("machine:"):

@@ -44,14 +44,29 @@ class ChannelInventoryCatalogService:
         if product_key is not None:
             product_key = clean_identity_token(product_key, field="product_key")
         account = self._query.get_account(context, account_key)
+        bindings = {}
         scoped_reader = getattr(self._query, "list_listings_for_account_product", None)
-        listings = (scoped_reader(context, account_key, product_key)
-                    if product_key is not None and callable(scoped_reader)
-                    else self._query.list_listings_for_account(context, account_key))
-        # Keep account authorization/query scope authoritative, then narrow before
-        # snapshot and packaging reads. Product pages do not show sales analytics.
         if product_key is not None:
-            listings = tuple(row for row in listings if row.product_key == product_key)
+            resolve = getattr(self._query, "effective_listing_bindings", None)
+            bindings = {
+                (b["origin_product_key"], b["listing_key"], b["member_key"]): b
+                for b in (resolve(context, product_key) if callable(resolve) else ())
+                if b["channel_account_key"] == account_key and b["target_product_key"] == product_key
+            }
+        if product_key is not None and callable(scoped_reader):
+            sources = {product_key, *(origin for origin, _, _ in bindings)}
+            listings = tuple(row for source in sorted(sources)
+                             for row in scoped_reader(context, account_key, source))
+        else:
+            listings = self._query.list_listings_for_account(context, account_key)
+        if product_key is not None:
+            # Keep source identities intact for snapshots and confirmed packaging.
+            listings = tuple(row for row in listings if row.channel_account_key == account_key and (
+                row.product_key == product_key or any(
+                    (row.product_key, row.listing_key, m.member_key) in bindings for m in row.members)))
+        # Canceled plans can leave active local rows without a channel target.
+        listings = tuple(row for row in listings
+                         if isinstance(row.external_listing_id, str) and row.external_listing_id.strip())
         sales_allowed, coverage = self._sales_access(context, account_key) if product_key is None else (False, None)
         now = self._clock()
         if not isinstance(now, datetime) or now.tzinfo is None:
@@ -99,6 +114,15 @@ class ChannelInventoryCatalogService:
                                      if isinstance(facts, Mapping) else None)
                 if not isinstance(effective_product, str) or not effective_product.strip():
                     effective_product = listing.product_key
+                if product_key is not None:
+                    if effective_product != product_key:
+                        continue
+                    if listing.product_key != product_key:
+                        binding = bindings.get((listing.product_key, listing.listing_key, member.member_key))
+                        version = facts.get("batch_binding_version_id") or facts.get("binding_version_id")
+                        if (not binding or binding["binding_version_id"] != version
+                                or binding["target_internal_sku"] != effective_sku):
+                            continue
                 effective_name = facts.get("packaging_name") if isinstance(facts, Mapping) else None
                 if not isinstance(effective_name, str) or not effective_name.strip():
                     if isinstance(facts, Mapping) and facts.get("binding_version_id") is not None:

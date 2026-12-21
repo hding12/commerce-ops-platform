@@ -9,6 +9,8 @@ never contain response bodies or buyer/contact data.
 from __future__ import annotations
 
 import json
+import logging
+from time import sleep
 import re
 import socket
 import ssl
@@ -74,7 +76,10 @@ class MercadoSalesTransport:
                 response_headers = {str(k).lower(): str(v) for k, v in response.headers.items()}
                 return _BinaryExchange(status, response_headers, body)
         except HTTPError as exc:
-            raise HttpFailure(int(exc.code), b"", method=method, endpoint=endpoint) from None
+            failure = HttpFailure(int(exc.code), b"", method=method, endpoint=endpoint)
+            if exc.code == 429 and exc.headers:
+                failure.retry_after = exc.headers.get("Retry-After")
+            raise failure from None
         except (TimeoutError, socket.timeout) as exc:
             raise TransportFailure("timeout", "request timed out", method=method, endpoint=endpoint) from exc
         except (ssl.SSLError, URLError, OSError) as exc:
@@ -121,13 +126,30 @@ class MercadoSalesReader:
         self._transport = transport
         self._label_transport = label_transport or MercadoSalesTransport()
 
+    def for_aftersales_page(self, account):
+        """One isolated reader per page, never share identity between accounts or ticks."""
+        from copy import copy
+        reader = copy(self)
+        reader._page_account = account
+        reader._page_run = None
+        return reader
+
+    def _claim_run(self, account, deadline):
+        if not hasattr(self, "_page_account"):
+            return self._run(account, deadline=deadline)
+        if self._page_account is not account:
+            raise MercadoSalesReaderError("account_mismatch")
+        if self._page_run is None:
+            self._page_run = self._run(account, deadline=deadline)
+        return self._page_run
+
     def search_aftersales(self, account: object, *, offset: int = 0, limit: int = 50,
                           deadline: float | None = None) -> dict[str, Any]:
         """Read seller-respondent claims and retain raw payload only in a private snapshot."""
         self._validate_account(account)
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= _MAX_PAGE:
             raise MercadoSalesReaderError("invalid_paging")
-        run = self._run(account, deadline=deadline)
+        run = self._claim_run(account, deadline)
         seller = self._seller(run)
         params = {"players.user_id": seller, "players.role": "respondent", "site_id": "MLC", "sort": "last_updated:desc",
                   "offset": offset, "limit": limit}
@@ -176,12 +198,13 @@ class MercadoSalesReader:
         """Read both supported claim detail resources, requiring seller respondent ownership."""
         self._validate_account(account)
         key = _safe_numeric_id(claim_id)
-        run = self._run(account, deadline=deadline)
+        run = self._claim_run(account, deadline)
         seller = self._seller(run)
         base, base_status = self._get_json_with_status(run, f"/post-purchase/v1/claims/{key}")
         if not isinstance(base, Mapping) or _scalar_id(base.get("id")) != key:
             raise MercadoSalesReaderError("invalid_aftersales_detail_response")
         self._assert_claim_owner(base, seller)
+        run["verified_claim"] = base
         detail, detail_status = self._get_json_with_status(run, f"/post-purchase/v1/claims/{key}/detail")
         if not isinstance(detail, Mapping):
             raise MercadoSalesReaderError("invalid_aftersales_detail_response")
@@ -204,9 +227,11 @@ class MercadoSalesReader:
         """Read the seller's claim return facts; never expose the raw response as a projection."""
         self._validate_account(account)
         key = _safe_numeric_id(claim_id)
-        run = self._run(account, deadline=deadline)
+        run = self._claim_run(account, deadline)
         seller = self._seller(run)
-        claim = self._get_json(run, f"/post-purchase/v1/claims/{key}")
+        claim = run.pop("verified_claim", None)
+        if not claim or _scalar_id(claim.get("id")) != key:
+            claim = self._get_json(run, f"/post-purchase/v1/claims/{key}")
         if not isinstance(claim, Mapping) or _scalar_id(claim.get("id")) != key:
             raise MercadoSalesReaderError("invalid_aftersales_detail_response")
         self._assert_claim_owner(claim, seller)
@@ -519,7 +544,20 @@ class MercadoSalesReader:
             reviews.append(dict(id=_safe_id(entry["id"]), date=date.isoformat(), stars=entry["rate"],
                                 title=str(entry.get("title") or ""), content=str(entry.get("content") or "")))
         cursor = offset + len(batch)
-        return dict(reviews=reviews, catalog=bool(catalog), total=total,
+        # ML exposes more ratings than it makes available as individual reviews.
+        levels = body.get("rating_levels")
+        average = body.get("rating_average")
+        rating = None
+        if isinstance(levels, Mapping) and total:
+            counts = [levels.get(key + "_star") for key in ("one","two","three","four","five")]
+            if (all(type(n) is int and n >= 0 for n in counts) and sum(counts) == total
+                    and type(average) in (int, float) and 1 <= average <= 5):
+                family = _scalar_id(raw.get("family_id"))
+                scope = ("catalog:" + _safe_id(catalog) if catalog else
+                         "family:" + family if family else "item:" + item)
+                rating = dict(scope=scope, total=total, average=average, levels=counts)
+        return dict(reviews=reviews, catalog=bool(catalog), total=total, rating=rating,
+                    pageable=available,
                     incomplete=available < total or len(reviews) != len(batch) or (not batch and cursor < available),
                     next_offset=cursor if batch and cursor < available else None)
 
@@ -640,7 +678,32 @@ class MercadoSalesReader:
     def _get_json_with_status(self, run: dict[str, Any], path: str,
                               params: Mapping[str, Any] | None = None) -> tuple[Any, int]:
         url = _ROOT + path + ("?" + urlencode(params) if params else "")
-        response = self._request(self._transport, run, url)
+        if path.startswith("/post-purchase/"):
+            endpoint = path.rsplit("/", 1)[-1]
+            if endpoint not in ("search", "detail", "returns"):
+                endpoint = "claim"
+            delay = run.get("next_claim_call", 0) - monotonic()
+            if delay > 0:
+                if monotonic() + delay >= run["deadline"]:
+                    raise MercadoSalesReaderError("sync_budget_exhausted")
+                sleep(delay)
+            started = monotonic()
+            run["next_claim_call"] = started + 1.0
+            status = None
+            try:
+                response = self._request(self._transport, run, url)
+                status = response.status
+            except MercadoSalesReaderError as exc:
+                status = exc.http_status
+                exc.aftersales_endpoint = endpoint
+                raise
+            finally:
+                logging.getLogger(__name__).log(
+                    logging.WARNING if status == 429 else logging.INFO,
+                    "ml_aftersales endpoint=%s status=%s elapsed_ms=%d",
+                    endpoint, status, int((monotonic()-started)*1000))
+        else:
+            response = self._request(self._transport, run, url)
         if getattr(response, "status", None) == 204 and path.endswith("/shipments"):
             return None, 204
         if getattr(response, "status", None) not in (200, 206):
@@ -691,7 +754,10 @@ class MercadoSalesReader:
                 raise MercadoSalesReaderError("invalid_label_pdf", http_status=status)
             return response
         except HttpFailure as exc:
-            raise MercadoSalesReaderError(_http_code(exc.status), http_status=exc.status) from None
+            failure = MercadoSalesReaderError(_http_code(exc.status), http_status=exc.status)
+            if exc.status == 429:
+                failure.retry_after = getattr(exc, "retry_after", None)
+            raise failure from None
         except (TransportFailure, TimeoutError, OSError):
             raise MercadoSalesReaderError("upstream_unavailable") from None
 

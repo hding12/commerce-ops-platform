@@ -112,7 +112,7 @@ export function HeroShopUpdateControl({productKey,heroId,versionName,records=[],
     catch(e){setError(message(e));}finally{setBusy(false);onUpdated();}
   }
   return <div className="pm-shop-update"><button type="button" disabled={busy} aria-expanded={open} onClick={()=>setOpen(v=>!v)}>更新到店铺</button>
-    {open&&<section aria-label="更新店铺主图"><p>使用「{versionName}」替换主图，保留店铺其他图片。</p>
+    {open&&<section aria-label="更新店铺主图"><p>使用「{versionName}」替换主图，保留店铺其他图片。按所选店铺预览整版，款式筛选不限制更新范围。</p>
       {!shops&&!error&&<p role="status">正在读取可更新店铺…</p>}
       {shops&&plans.length===0&&<>
         {shops.length===0&&<p>暂无可更新的店铺刊登。</p>}

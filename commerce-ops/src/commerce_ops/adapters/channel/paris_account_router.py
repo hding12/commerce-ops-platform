@@ -455,6 +455,9 @@ class ParisAccountRouter:
     def read_listing(self, account: ChannelAccount, listing: ChannelListing) -> ListingStatusResult:
         return self._execute("read_listing", account, listing)
 
+    def search_products_by_seller_skus(self, account: ChannelAccount, seller_skus: tuple[str, ...]):
+        return self._execute("search_products_by_seller_skus", account, seller_skus)
+
     def search_products_by_seller_sku(self, account: ChannelAccount, seller_sku: str):
         """Narrow read-only diagnostic query routed through the account session."""
         return self._execute("search_products_by_seller_sku", account, seller_sku)

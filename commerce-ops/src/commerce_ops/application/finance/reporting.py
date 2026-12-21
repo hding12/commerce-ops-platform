@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from .cash import summarize_cash
@@ -192,8 +194,11 @@ def _collect(snapshots, months, account_keys):
         if any(s.get("account_key")==identity[0] and s.get("month") in months and
                isinstance(s.get("payload",{}).get("cash"),Mapping) for s in snapshots):
             cash=_cash_order(snapshots,identity[0],identity[1])
-            row["contribution"]=(sum((money(m["credit"])-money(m["debit"]) for m in cash["movements"]),ZERO)-row["cost"]
-                if cash and cash["complete"] and row["cost"] is not None else None)
+            if cash and cash["complete"]:
+                row["cash_net"] = sum((money(m["credit"]) - money(m["debit"])
+                                       for m in cash["movements"]), ZERO)
+            row["contribution"] = (row["cash_net"] - row["cost"]
+                                   if "cash_net" in row and row["cost"] is not None else None)
         for category, value in (("gross", row["gross"]), ("refunds", -row["refund"] if row["refund"] is not None else None), ("goods", row["cost"])):
             entries_out.append(_entry(identity, row, category, value))
     for c in charges:
@@ -248,6 +253,34 @@ def _entry(identity, row, category, amount):
             "contribution": text(row["contribution"]), "category": category, "description": LABELS[category]}
 
 
+def verified(row):
+    release = row["raw"].get("release")
+    return (isinstance(release, Mapping) and release.get("status") == "released"
+            and row.get("cash_net") is not None and row["cost"] is not None
+            and row["net"] is not None)
+
+
+def _business(orders):
+    confirmed = [row for row in orders.values() if verified(row)]
+    def total(key):
+        return text(sum((row[key] for row in confirmed), ZERO)) if confirmed else None
+
+    days = defaultdict(list)
+    for row in orders.values():
+        try:
+            stamp = datetime.fromisoformat(row["raw"]["occurred_at"].replace("Z", "+00:00"))
+            day = stamp.astimezone(ZoneInfo("America/Santiago")) if stamp.tzinfo else stamp
+            days[day.date().isoformat()].append(row)
+        except (AttributeError, KeyError, ValueError):
+            continue
+    return {"verified": len(confirmed), "sales": total("net"), "cash": total("cash_net"),
+            "cost": total("cost"), "contribution": total("contribution"),
+            "days": [{"date": day, "orders": len(rows), "verified": sum(map(verified, rows)),
+                      "sales": text(sum((r["net"] for r in rows), ZERO))
+                      if all(r["net"] is not None for r in rows) else None}
+                     for day, rows in sorted(days.items())]}
+
+
 def overview(snapshots, *, period, months, account_keys):
     result = _collect(snapshots, months, account_keys)
     release_rows = [row["raw"].get("release") if isinstance(row["raw"].get("release"), Mapping) else {} for row in result["orders"].values()]
@@ -259,12 +292,15 @@ def overview(snapshots, *, period, months, account_keys):
     unknown = release_statuses.count("unknown")
     release_checks = [row.get("checked_at") for row in release_rows if isinstance(row.get("checked_at"), str)]
     wanted = {(account, month) for account in account_keys for month in months}
+    from .monthly import project
+    settlements = []
     billing_periods = []
     for snapshot in snapshots:
         account, month = snapshot.get("account_key"), snapshot.get("month")
         if (account, month) not in wanted:
             continue
         payload = snapshot.get("payload", {})
+        settlements.append(project(account, month, payload))
         periods = payload.get("document_periods")
         if isinstance(periods, Mapping):
             for document_type in ("BILL", "CREDIT_NOTE"):
@@ -285,7 +321,10 @@ def overview(snapshots, *, period, months, account_keys):
             monthly.append({"period": month, "status": m["status"], "income": text(m["income"]),
                             "expenses": text(m["expense"]), "surplus": text(m["surplus"]),
                             "margin_pct": _rate(m["surplus"], m["income"])})
-    return {"period": period, "mode": "year" if len(period) == 4 else "month", "currency": "CLP",
+    from .monthly import estimate
+    cash = summarize_cash(snapshots, account_keys, months, result["orders"])
+    return {"estimate": estimate(snapshots, wanted, cash, result["income"], result["values"]["ads"]),
+            "period": period, "mode": "year" if len(period) == 4 else "month", "currency": "CLP",
             "status": result["status"], "basis_label": BASIS, "last_synced_at": result["last_synced_at"],
             "totals": {"income": text(result["income"]), "expenses": text(result["expense"]),
                        "surplus": text(result["surplus"]), "margin_pct": _rate(result["surplus"], result["income"]),
@@ -294,7 +333,9 @@ def overview(snapshots, *, period, months, account_keys):
             "expenses": [_category(k, result["values"][k], result["known"][k], result["income"]) for k in EXPENSES],
             "months": monthly, "quality": {"order_count": len(result["orders"]), "issues": result["issues"]},
             "cancel_loss": text(result["cancel"]), "billing_periods": billing_periods,
-            "cash": summarize_cash(snapshots, account_keys, months, result["orders"]),
+            "monthly_bills": sorted(settlements, key=lambda r: (r["month"], r["account_key"]), reverse=True),
+            "business": _business(result["orders"]),
+            "cash": cash,
             "release_progress": {"total": len(release_statuses), "released": released, "pending": pending,
                 "partial": partial, "not_applicable": not_applicable, "unknown": unknown,
                 "percent": 100 * released / len(release_statuses) if release_statuses else 0,
@@ -369,7 +410,10 @@ def orders(snapshots, *, months, account_keys, release_status="all", page=1, pag
         status = release["status"]
         if release_status != "all" and not (release_status == "pending" and status in {"pending", "partial"}) and status != release_status:
             continue
-        rows.append({"order_id": order_id, "account_key": account, "occurred_at": row["raw"].get("occurred_at"),
+        rows.append({"verified": verified(row), "cash_net": text(row.get("cash_net")),
+            "lines": [{key: item[key] for key in ("product_key", "internal_sku", "quantity",
+                       "units_per_sale", "cost_state", "original_cost_amount")} for item in row["items"]],
+            "order_id": order_id, "account_key": account, "occurred_at": row["raw"].get("occurred_at"),
             "product_title": _title(row), "status": row["raw"].get("status", "unknown"), "release_status": status,
             "release_checked_at": release["checked_at"], "gross_amount": text(row["gross"]),
             "refund_amount": text(row["refund"]), "cost_amount": text(row["cost"]),

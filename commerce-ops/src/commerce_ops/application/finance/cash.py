@@ -21,12 +21,13 @@ def report_intervals(month, now):
 
 
 def reconcile_cash(orders, reports, *, settlements=None, pack_evidence=None):
+    from .monthly import payment_debits
     targets={str(o['order_id']):o for o in orders}
     payment_orders=defaultdict(set)
     for oid,order in targets.items():
         for pid in order.get('payment_ids',[]):payment_orders[str(pid)].add(oid)
     rows=[{**r,'report_id':str(report['metadata']['id'])} for report in reports for r in report.get('movements',[])]
-    from .cash_groups import group_cash
+    from .cash_groups import group_cash, split_payment_matches
     groups,group_orders,consumed,failed=group_cash(orders,rows,settlements or [],pack_evidence or {},reports)
     ledger=defaultdict(list);unassigned=0;ambiguous=0
     for index,row in enumerate(rows):
@@ -38,6 +39,7 @@ def reconcile_cash(orders, reports, *, settlements=None, pack_evidence=None):
         oid=next(iter(candidates))
         ledger[oid].append(row)
     ledger.update(group_orders)
+    details=[x for rep in settlements or [] for x in rep.get('movements',[])]
     missing=[]
     for oid,order in targets.items():
         if oid in group_orders:continue
@@ -49,20 +51,54 @@ def reconcile_cash(orders, reports, *, settlements=None, pack_evidence=None):
         expected=set(map(str,order.get('payment_ids',[])))-pending
         covered={r['SOURCE_ID'] for r in ledger.get(oid,[]) if r.get('DESCRIPTION')=='payment'}
         if oid in failed or not expected or not expected<=covered:
+            if (oid not in failed and len(expected)>1 and all(payment_orders[pid]=={oid} for pid in expected)
+                    and all('movements' in rep for rep in settlements or [])
+                    and split_payment_matches(order,ledger.get(oid,[]),details)):
+                groups["split:"+oid]=dict(order_ids=[oid],net=ledger[oid][0]["NET_CREDIT_AMOUNT"],
+                    movements=ledger[oid],settlements=[x for x in details if x["ORDER_ID"]==oid])
+                continue
             missing.append(oid)
     complete=bool(reports) and all('movements' in r for r in reports) and ambiguous==0 and not missing
     return {'complete':complete,'as_of':min((r['metadata'].get('end_date','') for r in reports),default=None) if not complete else max(r['metadata']['end_date'] for r in reports),
-        'reports':[r['metadata'] for r in reports], 'orders':dict(ledger),
+        'payment_debits':payment_debits(reports), 'reports':[r['metadata'] for r in reports], 'orders':dict(ledger),
         'reconciled_groups':groups, 'settlement_reports':[r['metadata'] for r in settlements or []],
         'unassigned_movements':unassigned,'ambiguous_movements':ambiguous,'missing_cash_order_ids':missing,
         'reason':'cash_order_unmatched' if missing else 'cash_report_pending' if not complete else None}
 
 
 class FinanceCashCollector:
-    def __init__(self, reports, decoder, clock, *, wait_seconds=0, sleeper=sleep, timer=monotonic, settlement_reports=None, settlement_decoder=None, pack_reader=None):
+    def __init__(self, reports, decoder, clock, *, wait_seconds=0, sleeper=sleep, timer=monotonic, settlement_reports=None, settlement_decoder=None, pack_reader=None, fee_reader=None):
+        self._fee_reader=fee_reader
         self._reports,self._decoder,self._clock=reports,decoder,clock
         self._wait,self._sleep,self._timer=wait_seconds,sleeper,timer
         self._settlement_reports,self._settlement_decoder,self._pack_reader=settlement_reports,settlement_decoder,pack_reader
+    def supplement_fees(self, context, account_key, cash, charges):
+        from .settlement_evidence import supplement
+        if self._fee_reader:
+            supplement(cash, charges, lambda ids: self._fee_reader(context, account_key, ids))
+
+    def existing_bill_debits(self, context, account, metadata, bill):
+        from .monthly import payment_debits
+        end, expiry = bill["date_to"], bill["expiration_date"]
+        if not end or not expiry or expiry < end:
+            return None
+        reports = []
+        zone = ZoneInfo("America/Santiago")
+        for m in metadata:
+            def local(key):
+                return datetime.fromisoformat(m[key].replace("Z", "+00:00")).astimezone(zone).date().isoformat()
+            if local("end_date") < end or local("begin_date") > expiry:
+                continue
+            if m.get("resource_type") == "report":
+                data = self._reports.read_generated(context, account_key=account, report=m, decoder=self._decoder)
+            else:
+                data, = self._reports.read(context, account_key=account, task_ids=[m["id"]], decoder=self._decoder)
+            if any(data["metadata"][k] != m[k] for k in ("begin_date", "end_date")):
+                raise ValueError("report_interval_mismatch")
+            if "movements" in data:
+                reports.append(data)
+        return payment_debits(reports) if reports else None
+
     def collect(self,context,*,account_key,month,orders):
         intervals=report_intervals(month,self._clock())
         if not intervals:return {'complete':False,'as_of':None,'orders':{},'reports':[],'unassigned_movements':0,'ambiguous_movements':0}
@@ -79,14 +115,29 @@ class FinanceCashCollector:
         missing=set(base['missing_cash_order_ids'])
         candidates=[pid for pid,members in by_pack.items() if len(members)>1 or any(
             o['order_id'] in missing or (o.get('shipment_id') and str(o['shipment_id']) in references) for o in members)]
-        if not candidates:return base
+        if not candidates and not any(len(o.get("payment_ids",[]))>1 for o in orders):return base
         try:
             details=self._read(context,account_key,intervals,self._settlement_reports,self._settlement_decoder)
-            proof=self._pack_reader(context,account_key,candidates)
+            proof = {}
+            for start in range(0, len(candidates), 50):
+                batch = candidates[start:start+50]
+                current = self._pack_reader(context, account_key, batch)
+                if set(current) != set(batch):
+                    raise ValueError("cash_pack_coverage")
+                proof.update(current)
         except Exception:
             # A second source failing must not erase the valid release evidence.
             base.update(complete=False,reason='cash_group_unverified')
             return base
+        result=reconcile_cash(orders,data,settlements=details,pack_evidence=proof)
+        missing=set(result["missing_cash_order_ids"])
+        packs=[pid for pid in proof if missing.intersection(proof[pid]["order_ids"])]
+        if not packs or not self._fee_reader:
+            return result
+        ids=sorted({o["order_id"] for pid in packs for o in by_pack[pid]})
+        fees=self._fee_reader(context,account_key,ids)
+        for pid in packs:
+            proof[pid]["billing"]={o["order_id"]:fees.get(o["order_id"],[]) for o in by_pack[pid]}
         return reconcile_cash(orders,data,settlements=details,pack_evidence=proof)
 
     def _read(self,context,account_key,intervals,reports,decoder):

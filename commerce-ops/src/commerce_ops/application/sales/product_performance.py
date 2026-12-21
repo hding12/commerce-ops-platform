@@ -8,6 +8,9 @@ from zoneinfo import ZoneInfo
 from commerce_ops.application.contracts import Capability, Source
 from commerce_ops.application.contracts.errors import InvalidArgumentError, PermissionDeniedError, InvalidStateError
 
+from .feedback import review_rollup
+from .return_attribution import historical, digest
+
 ZONE = ZoneInfo("America/Santiago")
 
 
@@ -44,7 +47,9 @@ def _catalog(ctx, product, channels, media, external, accounts):
                 since=(accounts[key].get("coverage",{}).get("coverage_start") or "")[:10] or None,
                 **variants[sku], sku=sku, account=key, item=item,
                 platform="paris" if listing["channel"] == "paris" else "ml",
-                seller=member.get("seller_sku") or member.get("effective_seller_sku") or member.get("internal_sku"),
+                seller=member.get("seller_sku") or (
+                    override.get("source_internal_sku") if override and listing["channel"] == "paris" else None
+                ) or member.get("effective_seller_sku") or member.get("internal_sku"),
                 variation=member.get("external_variant_id"), family=None)
     return list(index.values())
 
@@ -70,6 +75,8 @@ def _sales(orders, listings, start, end, warnings, traffic):
         by_item[listing["account"], listing["item"]].append(listing)
         if listing.get("official_sku"):
             by_official[listing["account"], listing["official_sku"]].append(listing)
+        if "_history" in listing:
+            continue
         for code in {listing["sku"], listing["seller"]} - {None}:
             by_seller[listing["account"], code].append(listing)
     for order in orders:
@@ -84,12 +91,25 @@ def _sales(orders, listings, start, end, warnings, traffic):
                 if paris:
                     official = line.get("product_sku")
                     matches = by_official.get((account, official), [])
+                    if matches and any("_history" in m for m in matches):
+                        matches = [m for m in matches if "_history" not in m or
+                                   (seller == m["seller"] and digest([part.get("sub"),line.get("item_id")]) in m["_history"])]
+                        if not matches:
+                            continue
                     if matches:
                         if seller and len(matches) == 1 and seller not in (matches[0]["seller"], matches[0]["sku"]):
                             warnings.add("Paris 订单变体与卖家 SKU 不一致，已排除。")
                             continue
                     else:
                         matches = by_seller.get((account, seller), [])
+                        # A re-list may reuse a seller SKU. Only an exact Paris
+                        # parent and numeric variant suffix can disambiguate it.
+                        parent, _, suffix = (official or "").rpartition("-")
+                        if len(matches) > 1 and parent and suffix.isdecimal():
+                            matches = [m for m in matches if m["item"] == parent and not m.get("official_sku")]
+                            if not matches:
+                                warnings.add("Paris 订单变体与刊登不一致，已排除。")
+                                continue
                         if len(matches) == 1 and official and matches[0].get("official_sku"):
                             warnings.add("Paris 订单变体与刊登不一致，已排除。")
                             continue
@@ -107,13 +127,17 @@ def _sales(orders, listings, start, end, warnings, traffic):
                 if len(matches) != 1:
                     warnings.add("部分订单无法唯一匹配刊登，已排除。")
                     continue
-                if not cancelled and status not in ({"needs_action","in_transit","completed"} if paris else {"paid"}):
+                # A refund is evidence of an order even when it no longer
+                # contributes to the existing paid-only sales projection.
+                refund = (paris and status == "returned_to_seller") or (
+                    not paris and status in {"partially_refunded", "refunded"})
+                if not cancelled and not refund and status not in ({"needs_action","in_transit","completed"} if paris else {"paid"}):
                     if paris:
                         warnings.add("Paris 状态未确认的订单未计入成交。")
                     continue
                 moment = datetime.fromisoformat(part["date_created"])
                 day = moment.astimezone(ZONE).date()
-                if not paris and not cancelled:
+                if not paris and not cancelled and not refund:
                     for delta in (-1, 0, 1):
                         window = windows.get((account, matches[0]["item"], day+timedelta(days=delta)))
                         if window and window[0] <= moment < window[1]:
@@ -127,34 +151,51 @@ def _sales(orders, listings, start, end, warnings, traffic):
                 price = line.get("price_after_discounts") if paris else line.get("unit_price")
                 if not paris and (line.get("currency_id") or order.get("currency_id")) != "CLP":
                     price = None
-                identity = {k:v for k,v in matches[0].items() if not k.startswith("visit_")}
-                yield dict(**identity, _sub=part.get("sub"), _line=line.get("item_id"), _sku=line.get("product_sku"), state=status, _oid=str(order["order_id"]), day=day.isoformat(), orders=[] if cancelled else [token],
-                           cancelled=int(cancelled), units=0 if cancelled else quantity,
-                           revenue=0 if cancelled else _amount(price, quantity))
+                identity = {k:v for k,v in matches[0].items() if k != "_history" and not k.startswith("visit_")}
+                yield dict(**identity, cancel_detail=order.get("cancel_detail") or {},
+                           shipment_status=order.get("shipment_status"), _sub=part.get("sub"), _line=line.get("item_id"), _sku=line.get("product_sku"), state=status, _oid=str(order["order_id"]), day=day.isoformat(), after_order=token, orders=[] if cancelled or refund else [token],
+                           _ordered=quantity, cancelled=int(cancelled), units=0 if cancelled or refund else quantity,
+                           revenue=0 if cancelled or refund else _amount(price, quantity))
+
+
+def _returns_pending(case):
+    return bool(case.get("_partial") and not case.get("sync_stages", {}).get("returns", {}).get("ok"))
 
 
 def attach_returns(rows, account, cases, complete):
+    """Match delivered lines even after refund cancellation. Never change net sales."""
     index = defaultdict(list)
+    partial = {str(oid) for case in cases if _returns_pending(case) for oid in case["order_ids"]}
     for row in rows:
-        if row["account"] == account and row["platform"] == "ml" and row["units"]:
-            index[row["_oid"], row["item"]].append(row)
-            row["returned"] = 0 if complete else None
-    seen = set()
+        if row["account"] != account or row["platform"] != "ml":
+            continue
+        index[row["_oid"], row["item"]].append(row)
+        row["return_partial"] = not complete or row["_oid"] in partial
+        row["returned"] = None if row["return_partial"] else 0
+    seen, invalid = {}, set()
     for case in cases:
         for ret in case.get("returns", ()):
-            if ret["status"] != "delivered" or ret["return_id"] in seen:
+            if ret["status"] != "delivered":
                 continue
-            seen.add(ret["return_id"])
             for line in ret["orders"]:
-                matches = index.get((line["order_id"], line["item_id"]), [])
+                oid, item = str(line["order_id"]), str(line["item_id"])
+                matches = index.get((oid, item), [])
                 if line.get("variation_id") and any(m.get("variation") for m in matches):
                     matches = [m for m in matches if m["variation"] == line["variation_id"]]
-                for m in matches:
-                    if len(matches) != 1 or m["returned"] is None or not line["return_quantity"]:
-                        m["returned"] = None
+                for row in matches:
+                    # Several orders can travel in one return shipment.
+                    identity = (ret["return_id"], oid, item, row.get("variation"))
+                    qty = line["return_quantity"]
+                    if identity in seen and seen[identity] == qty:
+                        continue
+                    count = (row["returned"] or 0) + (qty or 0)
+                    if (identity in seen or len(matches) != 1 or not qty or id(row) in invalid
+                            or count > row.get("_ordered", row["units"])):
+                        invalid.add(id(row))
+                        row.update(returned=None, return_partial=True)
                     else:
-                        count = m["returned"] + line["return_quantity"]
-                        m["returned"] = count if count <= m["units"] else None
+                        row["returned"] = count
+                    seen[identity] = qty
 
 
 def _insights(ctx, product, listings, rows, hero, finance, warnings, versions):
@@ -244,6 +285,7 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
         else:
             warnings.add("尚未成功同步订单的店铺不参与汇总。")
     listings = _catalog(ctx, product, channels, media, external, accounts)
+    listings.extend(historical(ctx,sales,accounts,listings,product))
     selected = [v for k,v in accounts.items() if any(l["account"] == k for l in listings)]
     now = datetime.now(ZONE)
     for a in selected:
@@ -274,7 +316,8 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
             identities = sales.paris_performance_skus(ctx, key, {l["link"] for l in scoped})
             for listing in scoped:
                 identity = (listing["link"], listing["item"], listing["variation"], listing["seller"])
-                listing["official_sku"] = identities.get(identity)
+                if "_history" not in listing:
+                    listing["official_sku"] = identities.get(identity)
     orders = sales.performance_orders(ctx, selected, listings, start-timedelta(days=1), end+timedelta(days=1)) if selected else []
     expected = {(l["account"],l["item"]):max(start,date.fromisoformat(l["started"]) if l["started"] else start)
                 for l in listings if l["platform"]=="ml"}
@@ -301,27 +344,11 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
             span = sample if len(dates)<=3 else f"{sample} 等 {len(dates)} 天"
             warnings.add(f"ML 广告 {span} {reason}，未按零值计算。")
     rows = list(_sales(orders, listings, start, end, warnings, traffic))
-    for account in selected:
-        if account["channel"] == "paris" and hasattr(sales,"feedback_snapshots"):
-            key = account["channel_account_key"]
-            snap = sales.feedback_snapshots(ctx,key,["returns"]).get("returns")
-            if snap and not snap["failed"] and snap["observed"] and now - datetime.fromisoformat(snap["observed"]) < timedelta(hours=2):
-                attach_paris_returns(rows,key,snap["data"])
-            elif any(r["account"]==key and r["units"] for r in rows):
-                reason = "退货数据尚未同步"
-                if snap and snap["failed"]:
-                    reason = "最近一次退货同步失败"
-                elif snap and snap["observed"]:
-                    reason = "退货数据已过期"
-                warnings.add(f"{key} {reason}，未按零值计算。")
-        if account["channel"] == "mercado_libre" and hasattr(sales, "performance_returns"):
-            key = account["channel_account_key"]
-            cases, complete = sales.performance_returns(ctx, key, {r["_oid"] for r in rows if r["account"] == key})
-            attach_returns(rows, key, cases, complete)
+    attach_aftersales(ctx, sales, selected, rows, now, warnings, start)
     updates = _insights(ctx, product, listings, rows, hero, finance, warnings, versions)
     for collection in (listings,rows):
         for entry in collection:
-            for field in ("link","_oid","_sub","_line","_sku","seller","variation","official_sku"):
+            for field in ("_history","link","_ordered","_oid","_sub","_line","_sku","seller","variation","official_sku"):
                 entry.pop(field,None)
     return dict(listings=listings,rows=rows,ads=ads,traffic=traffic,samples=samples,
                 updates=updates,warnings=sorted(warnings))
@@ -330,7 +357,7 @@ def report(ctx, product, start: date, end: date, *, sales, channels, media, exte
 def attach_paris_returns(rows,key,items):
     groups = defaultdict(list)
     for row in rows:
-        if row["account"] == key and row["platform"] == "paris" and row["units"]:
+        if row["account"] == key and row["platform"] == "paris":
             row["returned"] = 0 if row["_sub"] and row["_line"] else None
             groups[row["_sub"]].append(row)
     for item in items:
@@ -352,6 +379,142 @@ def attach_paris_returns(rows,key,items):
             row["returned"] = 1
 
 
+def incident_kind(row):
+    """Use the cause before the executor. ML also executes refunds for mediations."""
+    detail = row.get("cancel_detail") or {}
+    group = detail.get("group", "").lower()
+    actor = detail.get("requested_by", "").lower()
+    shipment = row.get("shipment_status")
+    if row.get("returned") or group == "mediations":
+        return "product"
+    if group in {"shipment", "delivery"} or shipment in {"not_delivered", "lost", "damaged"}:
+        return "logistics"
+    if row.get("claim") or (row.get("after") and (not row.get("cancelled") or shipment == "delivered")):
+        return "product"
+    if not row.get("cancelled"):
+        return None
+    if group in {"buyer", "seller"}:
+        if actor in {"buyer", "seller"} and actor != group:
+            return "unknown"
+        return group
+    if group in {"fraud", "internal", "platform", "meli"} and actor in {"meli", "platform"}:
+        return "platform"
+    if not group and actor in {"buyer", "seller"}:
+        return actor
+    return "unknown"
+
+
+def attach_aftersales(ctx, sales, accounts, rows, now, warnings, start):
+    """One order cohort for cards and drill-down. Never expose raw order ids."""
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row["account"]].append(row)
+    for account in accounts:
+        key = account["channel_account_key"]
+        lines = grouped[key]
+        if not lines:
+            continue
+        paris = account["channel"] == "paris"
+        requests, claims, refunds = set(), set(), set()
+        by_order = defaultdict(list)
+        issue = None
+        paris_events = defaultdict(list)
+        complete = False
+        unavailable = False
+        if paris:
+            snapshots = sales.feedback_snapshots(ctx, key, ["returns", "return_links"])
+            snap = snapshots.get("returns")
+            fallback = snapshots.get("return_links")
+            order_lines = None
+            unavailable = not (snap and snap["observed"])
+            if not unavailable:
+                complete = (not snap["failed"] and timedelta(0) <=
+                            now - datetime.fromisoformat(snap["observed"]) < timedelta(hours=2))
+                attach_paris_returns(lines, key, snap["data"])
+                for event in snap["data"]:
+                    paris_events[event["sub"], event["item"]].append(event)
+                requests = {(r["sub"], r["item"]) for r in snap["data"] if r["sub"] and r["item"]}
+            if not complete:
+                reason = "最近一次退货同步失败" if snap and snap["failed"] else (
+                    "退货数据已过期" if snap and snap["observed"] else "退货数据尚未同步")
+                issue = "退货接口不可用（404）" if snap and snap.get("error_code") == "http_404" else reason
+                if fallback and fallback.get("observed") and (
+                        not snap or not snap.get("observed") or fallback["observed"] > snap["observed"]):
+                    order_lines = {(i["sub"], i["item"]) for i in fallback["data"]}
+                    for item in fallback["data"]:
+                        identity = (item["sub"], item["item"])
+                        if item["linked"] and identity not in requests:
+                            requests.add(identity)
+                            paris_events[identity].append({"arrival": None})
+                    issue = "已从订单识别退货记录，寄回、到仓及原因未核实"
+                    if fallback["failed"] or not timedelta(0) <= now - datetime.fromisoformat(
+                            fallback["observed"]) < timedelta(hours=2):
+                        issue += "，订单退货记录待刷新"
+                warnings.add(f"{key} {issue}，未按零值计算。")
+        else:
+            ids = {r["_oid"] for r in lines}
+            cases, complete = sales.performance_returns(ctx, key, ids)
+            attach_returns(lines, key, cases, complete)
+            for case in cases:
+                for order in case["order_ids"]:
+                    by_order[str(order)].append(case)
+            claims = {str(oid) for case in cases for oid in case["order_ids"]}
+            refunds = sales.catalog_refunds(ctx, key, ids)
+            if not complete:
+                issue = "售后同步未完成或已过期"
+                if hasattr(sales, "aftersales_coverage"):
+                    coverage = sales.aftersales_coverage(ctx, key)
+                    if coverage.get("last_error_code") == "upstream_rate_limited":
+                        issue = "平台限流，售后同步未完成"
+                warnings.add(f"{key} {issue}，仅统计已记录订单。")
+        stale = bool(_order_warning(account, start, now))
+        for row in lines:
+            oid = row["_oid"]
+            # Reverse logistics alone cannot establish a buyer return or receipt.
+            if paris and row["state"] == "returned_to_seller" and (row["_sub"], row["_line"]) not in requests:
+                row.pop("after_order", None)
+                continue
+            row["claim"] = oid in claims
+            row["refund"] = oid in refunds or row["state"] in ("partially_refunded", "refunded")
+            row["after"] = bool(row["claim"] or row["refund"] or row.get("returned")
+                                or (row["_sub"], row["_line"]) in requests)
+            kind = incident_kind(row) if not paris else ("product" if row["after"] else None)
+            if paris and row["cancelled"] and not kind:
+                row.pop("after_order")
+                continue
+            if kind:
+                row["incident"] = kind
+                row["incident_order"] = row["after_order"]
+            row["after"] = kind == "product"
+            if kind in {"buyer", "seller", "platform", "logistics", "unknown"}:
+                row.pop("after_order")
+                continue
+            if issue or stale:
+                row["coverage_issue"] = issue or "订单覆盖不完整"
+            if row["after"]:
+                events = []
+                for c in by_order[oid]:
+                    # Never forward buyer text or the private claim projection.
+                    states = {t.get("status") for t in c.get("returns", ())
+                              if any(str(o.get("order_id")) == oid and str(o.get("item_id")) == row["item"]
+                                     and (not row.get("variation") or not o.get("variation_id")
+                                          or str(o["variation_id"]) == row["variation"])
+                                     for o in t.get("orders", ()))}
+                    events.append(dict(reason=c.get("reason_id"), status=c.get("status"),
+                                       partial=_returns_pending(c), logistics=sorted(x for x in states if x)))
+                if paris:
+                    for event in paris_events[row["_sub"],row["_line"]]:
+                        events.append(dict(reason=event.get("reason"), status=event.get("status"),
+                                           partial=False, logistics=["arrived" if event["arrival"] else "requested"]))
+                row["after_events"] = events
+            row["after_partial"] = not complete or stale
+            row["after_unavailable"] = unavailable and (
+                order_lines is None or (row["_sub"], row["_line"]) not in order_lines)
+            if paris and (not complete or row.get("returned") is None):
+                row.setdefault("returned", None)
+                row["return_partial"] = True
+
+
 def product_reviews(ctx, product, *, sales, channels, media, external):
     if ctx.actor.startswith("machine:") or ctx.source != Source.WEB:
         raise PermissionDeniedError("Interactive access required")
@@ -361,21 +524,8 @@ def product_reviews(ctx, product, *, sales, channels, media, external):
     for listing in listings:
         if listing["platform"]=="ml" and listing["account"] in accounts:
             groups[listing["account"]].add(listing["item"])
-    reviews, dates = {}, []
-    missing = partial = total = 0
-    for key,items in groups.items():
-        total += len(items)
-        snapshots = sales.feedback_snapshots(ctx,key,items)
-        for item in sorted(items):
-            snap = snapshots.get(item)
-            if not snap or not snap["observed"]:
-                missing += 1
-                continue
-            dates.append(snap["observed"])
-            data = snap["data"]
-            partial += int(snap["failed"] or data["incomplete"])
-            for row in data["reviews"]:
-                if row["id"] not in reviews or reviews[row["id"]][0] < snap["observed"]:
-                    reviews[row["id"]] = (snap["observed"],row)
-    return dict(total=total, missing=missing, partial=partial, oldest=min(dates,default=None),
-                reviews=[r for _,r in reviews.values()])
+    sources = []
+    for key, items in groups.items():
+        snapshots = sales.feedback_snapshots(ctx, key, items)
+        sources.extend(snapshots.get(item) for item in sorted(items))
+    return review_rollup(sources)

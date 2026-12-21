@@ -1,5 +1,5 @@
 import {useEffect,useState} from "react";
-import {useParams} from "react-router-dom";
+import {useParams,useSearchParams} from "react-router-dom";
 import {apiRequest} from "../../shared/api/client";
 import {colorName,days,fmt,itemKey,partition,ratio,schema,shift,shop,styleKey,summarize,titles,windowStart,type Data,type Listing,type Metric} from "./model";
 import {VisitProgress} from "./VisitProgress";
@@ -42,7 +42,8 @@ function ShopShares({rows,data,active,total,choose}:{rows:Listing[];data:Data;ac
 }
 
 function Report({data,dates,productKey,page,setPage}:{data:Data;dates:string[];productKey:string;page:number;setPage:(n:number)=>void}){
-  const [account,setAccount]=useState("");
+  const [params]=useSearchParams();
+  const [account,setAccount]=useState(()=>data.listings.find(l=>l.account===params.get("store"))?.account??"");
   const [family,setFamily]=useState("");
   const [sort,setSort]=useState<Metric>("units");
   const [asc,setAsc]=useState(false);
@@ -182,11 +183,12 @@ export default function ProductPerformancePage(){
   const {productKey=""}=useParams();
   const today=new Intl.DateTimeFormat("sv-SE",{timeZone:"America/Santiago"}).format();
   const end=shift(today,-1);
-  const [range,setRange]=useState<[string,string]>([shift(end,-29),end]);
+  const [params]=useSearchParams();
+  const [range,setRange]=useState<[string,string]>([shift(end,params.get("days")==="7"?-6:-29),end]);
   const [custom,setCustom]=useState(false);
   const [lifetime,setLifetime]=useState(false);
   const [retry,setRetry]=useState(0);
-  const [page,setPage]=useState(0);
+  const [page,setPage]=useState(params.get("tab")==="after"?3:0);
   const [from,to]=range;
   const [result,setResult]=useState<{id:string;range:[string,string];data?:Data;error?:string;insights:boolean}>();
   const id=JSON.stringify([productKey,from,to,retry]);

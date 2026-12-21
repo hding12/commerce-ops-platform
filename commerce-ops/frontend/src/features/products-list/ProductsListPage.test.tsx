@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Link, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { ProductsListPage } from "./ProductsListPage";
@@ -154,8 +154,12 @@ describe("ProductsListPage", () => {
     setActor("scroll-editor");
     const scroll = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
     vi.stubGlobal("scrollY", 640);
+    let hold = false;
+    let finish!: (value: Response) => void;
+    const delayed = new Promise<Response>(resolve => { finish = resolve; });
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
+      if (hold && url.endsWith("/products/catalog")) return delayed;
       if (url.endsWith("/products/catalog")) return Promise.resolve(json({ items: [product] }));
       if (url.endsWith("/catalog/classifications")) return Promise.resolve(json(tax().data));
       return Promise.resolve(json(publications));
@@ -165,15 +169,19 @@ describe("ProductsListPage", () => {
       <Route path="/products/:id" element={<Link to="/products">Fresh list</Link>} /></Routes>
     </MemoryRouter>);
     await screen.findByRole("heading", { name: "Alfombra" });
-    fireEvent.click(screen.getByRole("link", { name: "Alfombra" }));
+    fireEvent.click(screen.getByRole("link", { name: "p1" }));
+    hold = true;
     fireEvent.click(screen.getByRole("button", { name: "测试后退" }));
     await screen.findByRole("heading", { name: "Alfombra" });
     expect(scroll).toHaveBeenCalledWith({ left: 0, top: 640, behavior: "instant" });
+    hold = false;
+    finish(json({items:[{...product,name:"Nueva"}]}));
+    await screen.findByRole("heading", {name:"Nueva"});
     expect(routerSearch().get("q")).toBe("p1");
     expect(routerSearch().get("category")).toBe("leaf");
     expect(routerSearch().get("page")).toBe("1");
     scroll.mockClear();
-    fireEvent.click(screen.getByRole("link", { name: "Alfombra" }));
+    fireEvent.click(screen.getByRole("link", { name: "p1" }));
     fireEvent.click(screen.getByRole("link", { name: "Fresh list" }));
     await screen.findByRole("heading", { name: "Alfombra" });
     expect(scroll).not.toHaveBeenCalled();
@@ -240,12 +248,14 @@ describe("ProductsListPage", () => {
     renderPage();
     expect(await screen.findByRole("heading", { name: "Alfombra" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "历史商品" })).toHaveAttribute("href", "/preview/products?view=archived");
-    expect(screen.getByText("Casa / Textil")).toBeInTheDocument();
+    expect(screen.getByTitle(/^Casa \/ Textil ·/)).toBeInTheDocument();
+    expect(screen.getByRole("link", {name:"p1"})).toHaveTextContent("p1");
+    expect(screen.getByRole("button", {name:"复制 p1"})).toBeEnabled();
     fireEvent.change(screen.getByLabelText("搜索商品"), { target: { value: "p1" } });
     expect(routerSearch().get("q")).toBe("p1");
     fireEvent.click(screen.getByRole("button", { name: "Casa1" }));
     expect(routerSearch().get("category")).toBe("root");
-    expect(screen.getByRole("link", { name: "Alfombra" })).toHaveAttribute("href", "/preview/products/p1");
+    expect(screen.getByRole("link", { name: "p1" })).toHaveAttribute("href", "/preview/products/p1");
   });
 
   it("explains taxonomy limits and excludes third-level parents and cycle choices", async () => {
@@ -405,6 +415,44 @@ describe("ProductsListPage", () => {
     expect(screen.getByRole("heading", { name: "Alfombra" })).toBeInTheDocument();
   });
 
+  it("prioritises the first row and reuses prefetched images without exposing hidden cards", async () => {
+    setActor("editor-1");
+    const rows = Array.from({ length: 36 }, (_, index) => ({ ...product, thumbnail_sha256: "image", product_key: `p${String(index).padStart(2, "0")}`, name: `Product ${index}` }));
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/products/catalog")) return Promise.resolve(json({ items: rows }));
+      if (url.endsWith("/catalog/classifications")) return Promise.resolve(json({ ...tax().data, items: rows.map((row) => ({ ...tax().data.items[0], product_key: row.product_key })) }));
+      if (url.endsWith("/catalog-publications")) return Promise.resolve(json({ products: {} }));
+      throw new Error(`Unexpected API ${url}`);
+    }));
+    renderPage();
+    expect(await screen.findByRole("heading", { name: "Product 0" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Product 25" })).not.toBeInTheDocument();
+    const first = screen.getAllByRole("img");
+    expect(first).toHaveLength(24);
+    expect(first.slice(0, 5).every(img => img.getAttribute("fetchpriority") === "high")).toBe(true);
+    expect(first[5]).toHaveAttribute("loading", "eager");
+    expect(first[23]).toHaveAttribute("loading", "lazy");
+    expect(first[23]).toHaveAttribute("fetchpriority", "low");
+    first.forEach(img => fireEvent.load(img));
+    const next = await waitFor(() => {
+      const image = document.querySelector('img[alt="Product 24"]');
+      expect(image).toBeInTheDocument();
+      return image;
+    });
+    expect(next).not.toBeVisible();
+    expect(document.querySelector('img[alt="Product 29"]')).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    expect(screen.getByRole("img", { name: "Product 24" })).toBe(next);
+    expect(screen.getAllByRole("img")).toHaveLength(12);
+    expect(first[0]).not.toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "上一页" }));
+    expect(screen.getByRole("img", { name: "Product 0" })).toBe(first[0]);
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    expect(screen.getByRole("heading", { name: "Product 25" })).toBeInTheDocument();
+    expect(routerSearch().get("page")).toBe("2");
+  });
+
   it("keeps pagination in the URL and changes the visible slice", async () => {
     setActor("editor-1");
     const rows = Array.from({ length: 26 }, (_, index) => ({ ...product, product_key: `p${String(index).padStart(2, "0")}`, name: `Product ${index}` }));
@@ -556,4 +604,65 @@ describe("ProductsListPage", () => {
     expect(screen.getByRole("heading", { name: "Alfombra" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "商品库" })).toBeInTheDocument();
   });
+});
+
+it.each(["admin", "viewer"])("starts authorized metrics without waiting for catalog (%s)", (role) => {
+  const sales = document.createElement("meta");
+  sales.name = "app-sales-enabled";
+  sales.content = "1";
+  const identity = document.createElement("meta");
+  identity.name = "app-role";
+  identity.content = role;
+  document.head.append(sales, identity);
+  const fetcher = vi.fn<(url: string) => Promise<Response>>(() => new Promise<Response>(() => {}));
+  vi.stubGlobal("fetch", fetcher);
+  try {
+    renderPage();
+    const urls = fetcher.mock.calls.map(([url]) => String(url));
+    expect(urls.some(url => url.endsWith("/products/catalog"))).toBe(true);
+    expect(urls.filter(url => url.includes("catalog-metrics"))).toHaveLength(role === "viewer" ? 0 : 1);
+  } finally {
+    sales.remove();
+    identity.remove();
+  }
+});
+
+it("defaults to descending 30-day sales and allows switching back to newest", async () => {
+  const sales = document.createElement("meta");
+  sales.name = "app-sales-enabled";
+  sales.content = "1";
+  document.head.append(sales);
+  const stats = {daily:[], ml:0, after:0, returned:0, stars:null, count:0, partial:false};
+  let release!: () => void;
+  const delay = new Promise<void>(resolve => { release = resolve; });
+  const older = {...product, product_key:"p2", intake_created_at:"2026-09-01T00:00:00Z"};
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("/products/catalog")) return json({items:[product, older]});
+    if (url.endsWith("/catalog/classifications")) return json(tax().data);
+    if (url.endsWith("/catalog-publications")) return json(publications);
+    if (url.endsWith("catalog-metrics?days=30")) { await delay; return json({partial:false, start:"2026-11-01", end:"2026-11-30", stores:[],
+      products:{p1:{...stats,units:0,partial:true,count:3},p2:{...stats,stars:4.25,count:12,units:472,ml:321,by_store:[{name:"Demo",platform:"ML",units:321}],after:8,after_base:302,after_ml_only:true,returned:1,after_missing:["test"],return_missing:["test"]}}}); }
+    throw new Error(url);
+  }));
+  try {
+    renderPage();
+    await screen.findByRole("button",{name:/销量/});
+    expect(document.querySelector(".pl-key")).toBeNull();
+    release();
+    await screen.findByText("统计口径");
+    expect(screen.getByRole("img",{name:/ML 321 件 · 68.0%.*Paris 151 件 · 32.0%.*Demo/})).toBeVisible();
+    expect(screen.getByRole("img",{name:"所选期间无销量"}).querySelector(".pl-share-track")?.childElementCount).toBe(0);
+    expect(screen.getByText("8 单*")).toBeVisible();
+    expect(screen.getByText("★ 4.25 (12)")).toBeVisible();
+    expect(screen.getByText("待核对")).toBeVisible();
+    expect(screen.queryByText(/条明细/)).toBeNull();
+    expect(screen.getByText("2.65%*")).toBeVisible();
+    expect(screen.queryByText("退回")).toBeNull();
+    expect(screen.getByText("ML 售后率").closest("a")?.getAttribute("href")).toContain("?view=returns&days=");
+    expect(screen.getByRole("button",{name:/销量/})).toHaveAttribute("aria-pressed","true");
+    expect(document.querySelector(".pl-key")).toHaveTextContent("p2");
+    fireEvent.click(screen.getByRole("button",{name:/最新入库/}));
+    expect(document.querySelector(".pl-key")).toHaveTextContent("p1");
+  } finally { sales.remove(); }
 });

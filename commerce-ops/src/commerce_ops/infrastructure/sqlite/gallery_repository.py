@@ -418,17 +418,15 @@ class SQLiteProductGalleryRepository:
         """
         cleaned_product = _clean_key(product_key, field="product_key")
         cleaned_sha = _require_sha256_query_key(sha256)
-        conn = self._database.connect()
         try:
-            _require_schema(conn)
-            row = _fetch_association_row(conn, cleaned_product, cleaned_sha)
-            if row is None:
-                return None
-            return _load_stored_asset(conn, row)
+            with self._database.point_read() as conn:
+                _require_schema(conn)
+                row = _fetch_association_row(conn, cleaned_product, cleaned_sha)
+                if row is None:
+                    return None
+                return _load_stored_asset(conn, row)
         except sqlite3.Error as exc:
             raise _storage_error() from exc
-        finally:
-            conn.close()
 
     # ------------------------------------------------------------ list
 

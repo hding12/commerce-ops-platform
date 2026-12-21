@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Mapping
@@ -44,6 +45,7 @@ class MercadoFinanceReader:
     def fetch_month(self, account: object, month: str) -> dict[str, Any]:
         run, seller, orders = self._read_orders(account, month)
 
+        monthly_bill = None
         summaries: dict[str, dict[str, Any]] = {}
         summary_periods: dict[str, dict[str, str | None]] = {}
         document_charges: dict[str, dict[str, dict[str, Any]]] = {}
@@ -53,6 +55,9 @@ class MercadoFinanceReader:
             summary = self._get(run, f"/billing/integration/periods/key/{month}-01/summary/details", {"group": "ML", "document_type": doc_type})
             if not isinstance(summary, Mapping): raise MercadoFinanceReaderError("invalid_billing_summary")
             period, period_issues = self._billing_period(summary, month)
+            if doc_type == "BILL":
+                from commerce_ops.application.finance.monthly import extract
+                monthly_bill = extract(summary, month, self._clock().isoformat())
             summary_periods[doc_type] = period
             issues.extend({**issue, "document_type": doc_type} for issue in period_issues)
             includes = summary.get("bill_includes")
@@ -98,8 +103,10 @@ class MercadoFinanceReader:
         result = {"account_key": account.channel_account_key, "month": month, "currency": "CLP",
             "orders": sorted(orders.values(), key=lambda o: o["order_id"]), "charges": sorted(charges.values(), key=lambda c: c["detail_id"]),
             "summary": {"charges": self._money(sums.get("charges")), "bonuses": self._money(sums.get("bonuses")), "total": self._money(sums.get("total"))},
-            "document_summaries": summaries, "document_periods": summary_periods, "billing_period":billing_period, "source_issues": issues, "complete": True, "fetched_at": self._clock().isoformat()}
+            "monthly_bill": monthly_bill, "document_summaries": summaries, "document_periods": summary_periods, "billing_period":billing_period, "source_issues": issues, "complete": True, "fetched_at": self._clock().isoformat()}
         self._check_summary(result)
+        if monthly_bill and monthly_bill.get("total_payment") is not None:
+            self._attach_tax(run, seller, month, monthly_bill, summaries)
         return result
 
     def _read_billing_document(self, run, month, doc_type, summary):
@@ -148,9 +155,9 @@ class MercadoFinanceReader:
         self._check_summary(doc_result)
         return doc_charges
 
-    def _read_orders(self, account, month):
+    def _verified_session(self, account, month=None):
         self._validate_account(account)
-        start, end = self._month_window(month)
+        if month is not None: self._month_window(month)
         ref = account.credential_ref
         try:
             token = self._tokens.token_for(ref)
@@ -166,6 +173,37 @@ class MercadoFinanceReader:
         if seller is None or (expected_owner is not None and seller != expected_owner):
             raise MercadoFinanceReaderError("account_owner_mismatch")
 
+        return run, seller
+
+    def fetch_monthly_bill(self, account, month):
+        from commerce_ops.application.finance.monthly import extract
+        run, seller = self._verified_session(account, month)
+        summary = self._get(run, f"/billing/integration/periods/key/{month}-01/summary/details",
+                            {"group": "ML", "document_type": "BILL"})
+        if not isinstance(summary, Mapping):
+            raise MercadoFinanceReaderError("invalid_billing_summary")
+        self._billing_period(summary, month)
+        bill = extract(summary, month, self._clock().isoformat())
+        if bill:
+            credit = self._get(run, f"/billing/integration/periods/key/{month}-01/summary/details",
+                               {"group": "ML", "document_type": "CREDIT_NOTE"})
+            self._billing_period(credit, month)
+            self._attach_tax(run, seller, month, bill, {
+                "BILL": {"total": bill["total_amount"]},
+                "CREDIT_NOTE": {"total": credit["bill_includes"]["total_amount"]}})
+        return bill
+
+    def _attach_tax(self, run, seller, month, bill, summaries):
+        from .fiscal import collect
+        from xml.etree.ElementTree import ParseError
+        try:
+            bill["tax"] = collect(self, run, seller, month, summaries)
+        except (MercadoFinanceReaderError, ValueError, TypeError, KeyError, ParseError, AttributeError):
+            bill["tax"] = None
+
+    def _read_orders(self, account, month):
+        run, seller = self._verified_session(account, month)
+        start, end = self._month_window(month)
         orders: dict[str, dict[str, Any]] = {}
         offset, total = 0, None
         for _ in range(_MAX_PAGES):
@@ -199,6 +237,33 @@ class MercadoFinanceReader:
         else: raise MercadoFinanceReaderError("order_page_limit_exceeded")
 
         return run, seller, orders
+
+    def read_order_fees(self, account, ids):
+        run,seller=self._verified_session(account)
+        result={}
+        def fetch(batch):
+            if not all(isinstance(i,str) and i.isdigit() for i in batch):
+                raise MercadoFinanceReaderError("invalid_order")
+            try:
+                page=self._get(run,"/billing/integration/group/ML/order/details",
+                               {"order_ids":",".join(batch),"seller_id":seller})
+            except MercadoFinanceReaderError as exc:
+                # Some groups exceed ML's response bound even below the ID limit.
+                # Split only rejected batch reads, sharing one call/time budget.
+                if exc.http_status != 400 or len(batch) == 1:
+                    raise
+                middle=len(batch)//2
+                fetch(batch[:middle])
+                fetch(batch[middle:])
+                return
+            for row in page["results"]:
+                oid=str(row["order_id"])
+                if oid not in batch: continue
+                if oid in result: raise MercadoFinanceReaderError("duplicate_order_fees")
+                result[oid]=[self._charge(x,"BILL") for x in row["details"]]
+        for start in range(0,len(ids),12):
+            fetch(ids[start:start+12])
+        return result
 
     def read_pack_members(self, account, pack_ids):
         self._validate_account(account)
@@ -262,7 +327,16 @@ class MercadoFinanceReader:
             evidence = order.pop("_payment_evidence", [])
             order["payment_ids"] = [p["payment_id"] for p in evidence if p.get("payment_id")]
             order["release"] = classify_release(order, evidence, found.get(oid), checked_at)
-            if order["release"]["status"] != "unknown" or not self._payment_reader or fallback_stopped:
+            state = order["release"]["status"]
+            # A past billing date only triggers a fresh owner-checked payment read.
+            # It never proves release, even when a payment credit exists locally.
+            stale = state in {"pending", "partial"} and any(
+                p.get("status") == "pending" and isinstance(p.get("released_at"), str)
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", p["released_at"][:10])
+                and p["released_at"][:10] < checked_at[:10]
+                for p in order["release"]["payments"]
+            )
+            if (state != "unknown" and not stale) or not self._payment_reader or fallback_stopped:
                 continue
             if not evidence or any(not p.get("payment_id") for p in evidence): continue
             verified=[]
@@ -280,8 +354,10 @@ class MercadoFinanceReader:
                         raise MercadoFinanceReaderError("payment_state_changed")
                     verified.append({"payment_id":pid,"money_release_status":payment.get("money_release_status"),
                                      "money_release_date":payment.get("money_release_date")})
-                order["release"]=classify_release(order,evidence,verified,self._clock().isoformat())
-                order["release"]["source"]="mercado_pago_payment"
+                confirmed = classify_release(order,evidence,verified,self._clock().isoformat())
+                if not stale or confirmed["status"] == "released":
+                    order["release"] = confirmed
+                    order["release"]["source"]="mercado_pago_payment"
             except Exception as exc:
                 if getattr(exc,"http_status",None) in {401,403,429} or getattr(exc,"code",None)=="finance_read_budget_exceeded":
                     fallback_stopped=True
@@ -312,7 +388,7 @@ class MercadoFinanceReader:
             return start.isoformat(), inclusive_end.isoformat()
         except (ValueError, TypeError): raise MercadoFinanceReaderError("invalid_month") from None
 
-    def _get(self, run: Mapping[str, str], path: str, params: Mapping[str, Any] | None = None) -> Any:
+    def _get(self, run: Mapping[str, str], path: str, params: Mapping[str, Any] | None = None, *, binary=False) -> Any:
         url = _ROOT + path + ("?" + urlencode(params) if params else "")
         for retry in range(3):
             now = self._monotonic()
@@ -336,6 +412,13 @@ class MercadoFinanceReader:
                 response = self._transport.request("GET", url, headers={"Authorization": f"Bearer {run['token']}", "Accept": "application/json"}, body_bytes=None, timeout_seconds=min(45.0, _MAX_SECONDS - elapsed))
                 break
             except HttpFailure as exc:
+                # Empty 400 on a valid period GET can be transient. Preserve
+                # ordinary validation failures and the global pacing budget.
+                if (retry == 0 and exc.status == 400 and not exc.body_bytes
+                        and path.startswith("/billing/integration/periods/key/")
+                        and path.endswith(("/summary/details", "/documents"))
+                        and (params or {}).get("document_type") in ("BILL", "CREDIT_NOTE")):
+                    continue
                 if exc.status == 429 and retry < 2:
                     delay = 2.0 * (retry + 1)
                     remaining = _MAX_SECONDS - (self._monotonic() - run["started"])
@@ -359,6 +442,8 @@ class MercadoFinanceReader:
         if status != 200: raise MercadoFinanceReaderError("upstream_error", http_status=status)
         body = getattr(response, "body_bytes", None)
         if not isinstance(body, bytes) or len(body) > 8_000_000: raise MercadoFinanceReaderError("invalid_response")
+        if binary:
+            return body
         try: payload = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError): raise MercadoFinanceReaderError("invalid_json") from None
         if isinstance(payload, Mapping) and payload.get("errors") not in (None, [], {}):
@@ -483,7 +568,7 @@ class MercadoFinanceReader:
         if not did or kind not in ("CHARGE","BONUS") or amount is None or Decimal(amount) < 0 or currency_info.get("currency_id") != "CLP": raise MercadoFinanceReaderError("invalid_billing_row")
         signed=Decimal(amount) * (1 if kind=="CHARGE" else -1)
         subtype=_text(info.get("detail_sub_type"))
-        categories={"CXD":"shipping","BXD":"shipping","CV":"commission","BV":"commission","PADS":"ads"}
+        categories={"CDS":"shipping","BDS":"shipping","CXD":"shipping","BXD":"shipping","CV":"commission","BV":"commission","PADS":"ads","CESM":"other","BESM":"other","CDSD":"other"}
         typ=categories.get(subtype.upper(),"unclassified") if subtype else "unclassified"
         sales=row.get("sales_info") if isinstance(row.get("sales_info"),list) else []
         issues = ([{"code":"unknown_charge_subtype","message":"账单费用类型待核查: " + (subtype or "(empty)"),"count":1}] if typ == "unclassified" else [])

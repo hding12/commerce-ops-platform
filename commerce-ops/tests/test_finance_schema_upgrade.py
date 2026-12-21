@@ -102,6 +102,7 @@ def test_visit_schedule_upgrade(tmp_path, monkeypatch):
         old, _, out = setup(tmp_path, scoped)
         scoped.setattr(migrations,'get_migrations',lambda:registry[:59])
         old.db.migrate()
+    monkeypatch.setattr(migrations, "get_migrations", lambda: registry[:60])
     adapter = mod.VisitScheduleUpgradeAdapter(old.paths)
     assert adapter.version()==59
     report = mod.FinanceSchemaUpgrade(adapter).run(ctx(), out, apply=True)

@@ -111,7 +111,8 @@ def build_media_api_services(runtime: Runtime) -> MediaApiServices:
         products=revision_adapter,
     )
     probe = PillowGalleryImageProbe()
-    thumbnail_renderer = PillowGalleryThumbnailRenderer()
+    from commerce_ops.infrastructure.sqlite.catalog_read_cache import ThumbnailCache
+    thumbnail_renderer = PillowGalleryThumbnailRenderer(disk=ThumbnailCache(runtime.data_paths))
 
     # ---- 应用服务（全部最小注入 Port；结构违约构造期 fail-closed） -----------
     from commerce_ops.application.media.detail_service import DetailMediaService

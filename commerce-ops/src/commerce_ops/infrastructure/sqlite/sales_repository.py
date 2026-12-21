@@ -33,6 +33,36 @@ def _storage_error() -> ConfigurationError:
 
 
 class SQLiteSalesRepository:
+    def insert_return_links(store, ctx, gate, batches, event):
+        """Insert-only. One transaction and audit event across all selected shops."""
+        import json
+        from commerce_ops.application.contracts.errors import InvalidStateError
+        conn = store._database.connect()
+        try:
+            with store._database.transaction(conn):
+                gate.require_write_allowed_in_transaction(ctx, "sales.sync", conn)
+                changed = False
+                for key, resource, observed, now, data in batches:
+                    old = conn.execute("SELECT snapshot FROM sales_feedback WHERE account_key=? AND resource=?",
+                                       (key, resource)).fetchone()
+                    if old:
+                        if json.loads(old[0]) != data:
+                            raise InvalidStateError("Historical attribution conflict")
+                        continue
+                    cur = conn.execute("""INSERT INTO sales_feedback
+                        (account_key,resource,attempted_at,observed_at,snapshot,failed,failure_count)
+                        SELECT ?,?,?,?,?,0,0 WHERE EXISTS (SELECT 1 FROM sales_feedback
+                        WHERE account_key=? AND resource='return_links' AND observed_at=? AND failed=0)""",
+                        (key,resource,now,now,json.dumps(data),key,observed))
+                    if cur.rowcount != 1:
+                        raise InvalidStateError("Return snapshot changed")
+                    changed = True
+                if changed:
+                    store._audit.append_locked(conn, event)
+                return changed
+        finally:
+            conn.close()
+
     """Stores normalized sales facts and explicit machine account grants."""
 
     def __init__(self, database: SQLiteDatabase, audit_repository: SQLiteAuditEventRepository | None = None) -> None:

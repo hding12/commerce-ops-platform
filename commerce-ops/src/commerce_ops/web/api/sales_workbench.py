@@ -30,6 +30,17 @@ def create_sales_workbench_router(service: SalesWorkbenchWebService) -> APIRoute
     def response(data: object) -> JSONResponse:
         return JSONResponse(content={"data":jsonable_encoder(data)},headers={"Cache-Control":"private, no-store"})
 
+    from commerce_ops.application.sales.catalog_metrics import CatalogMetricsCache, catalog_metrics
+    metrics_cache = CatalogMetricsCache()
+
+    @router.get("/catalog-metrics")
+    def metrics(request: Request, days: int = 30, store: str | None = None,
+                context=Depends(sales_execution_context)):
+        if getattr(request.state, "machine_scopes", None) is not None:
+            raise HTTPException(status_code=403)
+        data = catalog_metrics(context, service, days, store, cache=metrics_cache)
+        return JSONResponse({"data": data}, headers={"Cache-Control": "private, no-store"})
+
     @router.get("/accounts")
     def accounts(context: ExecutionContext=Depends(sales_execution_context)) -> JSONResponse:
         return response(service.accounts(context))

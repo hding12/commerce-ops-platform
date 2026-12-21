@@ -238,22 +238,10 @@ def test_aftersales_sync_budget_preserves_cursor_for_next_tick(repo, monkeypatch
     monotonic = [100.0]
     monkeypatch.setattr("commerce_ops.application.sales.service.time.monotonic", lambda: monotonic[0])
 
-    def summary(claim_id):
-        return {"account_key": "acct-1", "claim_id": claim_id, "resource": "order", "resource_id": "9",
-            "type": "claim", "status": "opened", "date_created": None,
-            "last_updated": "2026-10-09T11:00:00Z", "needs_attention": False,
-            "fetch_status": "partial", "last_error_code": None,
-            "projection": {"claim_id": claim_id, "resource": "order", "resource_id": "9",
-                "order_ids": ["9"], "type": "claim", "stage": None, "status": "opened",
-                "reason_id": None, "title": None, "description": None, "problem": None,
-                "date_created": None, "last_updated": "2026-10-09T11:00:00Z", "due_date": None,
-                "action_responsible": None, "urgent": False, "returns": [], "orders": []},
-            "_aftersales_snapshots": []}
-
     class SlowGateway(_UnusedGateway):
         def search_aftersales(self, account, *, offset, limit, deadline=None):
             claim_ids = ["91", "92", "93"][offset:offset + limit]
-            return {"items": [summary(claim_id) for claim_id in claim_ids],
+            return {"items": [_case_summary(claim_id) for claim_id in claim_ids],
                     "paging": {"total": 3, "offset": offset, "limit": limit}, "complete": True}
 
         def get_aftersales_detail(self, account, claim_id):
@@ -507,3 +495,147 @@ def test_return_fractional_or_invalid_quantity_is_rejected(quantity):
     reader, _ = _reader([_response({"id": 7}), _response(claim), _response(raw)])
     with pytest.raises(MercadoSalesReaderError, match="invalid aftersales returns response"):
         reader.fetch_aftersales_returns(_account(), "91")
+
+
+def _case_summary(claim_id):
+    return {"account_key": "acct-1", "claim_id": claim_id, "resource": "order", "resource_id": "9",
+        "type": "claim", "status": "opened", "date_created": None,
+        "last_updated": "2026-10-09T11:00:00Z", "needs_attention": False,
+        "fetch_status": "partial", "last_error_code": None,
+        "projection": {"claim_id": claim_id, "resource": "order", "resource_id": "9",
+            "order_ids": ["9"], "type": "claim", "stage": None, "status": "opened",
+            "reason_id": None, "title": None, "description": None, "problem": None,
+            "date_created": None, "last_updated": "2026-10-09T11:00:00Z", "due_date": None,
+            "action_responsible": None, "urgent": False, "returns": [], "orders": []},
+        "_aftersales_snapshots": []}
+
+
+def test_aftersales_throttle_stops_and_resumes(repo):
+    from datetime import timedelta
+    _, store = repo
+    now = [datetime(2026, 10, 9, tzinfo=timezone.utc)]
+    calls = []
+
+    class Gateway(_UnusedGateway):
+        def search_aftersales(self, account, *, offset, limit, deadline=None):
+            ids = ["91", "92"][offset:]
+            return {"items": [_case_summary(i) for i in ids],
+                    "paging": {"total": 2, "offset": offset}, "complete": True}
+
+        def get_aftersales_detail(self, account, claim_id):
+            calls.append(claim_id)
+            error = RuntimeError()
+            error.code = "upstream_rate_limited"
+            raise error
+
+        def fetch_aftersales_returns(self, *args, **kwargs):
+            calls.append("unexpected")
+
+    service = _sales_service(store, gateway=Gateway(), clock=lambda:now[0])
+    def step():
+        return service.sync_aftersales_account(_context(), "acct-1")
+    assert step()["next_offset"] == 0
+    assert step()["claims_seen"] == 0
+    now[0] += timedelta(minutes=5)
+    assert step()["next_offset"] == 1
+    assert calls == ["91", "91"]
+
+
+def test_shared_reverse_shipment_keeps_distinct_order_lines():
+    from commerce_ops.application.sales.service import _merge_aftersales_returns
+    case = _case_summary("91")
+    def shipment(order):
+        return dict(return_id="r",status="delivered", orders=[dict(
+            order_id=order,item_id="x",total_quantity=1,return_quantity=1)])
+    result = _merge_aftersales_returns(case, dict(complete=True,snapshots=[],
+        returns=[shipment("9"),shipment("10"),shipment("9")]))
+    assert [r["orders"][0]["order_id"] for r in result["projection"]["returns"]] == ["9", "10"]
+
+
+def test_one_page_reuses_verified_owner_and_claim_only_inside_account():
+    account = _account()
+    claim = {"id":"91001","players":[{"user_id":7,"role":"respondent"}]}
+    reader, _ = _reader([_response({"id":7}), _response(claim), _response({"title":"OK"}),
+                         _response({"returns":[]})])
+    scoped = reader.for_aftersales_page(account)
+    scoped.get_aftersales_detail(account,"91001")
+    assert scoped.fetch_aftersales_returns(account,"91001")["returns"] == []
+    with pytest.raises(MercadoSalesReaderError):
+        scoped.fetch_aftersales_returns(_account(),"91001")
+
+
+def test_settled_claims_skip_only_unchanged_complete_closed_orders(repo):
+    _,store=repo
+    old=_case_summary("91")
+    old["last_updated"]="2026-10-09T11:00:00.000000+00:00"
+    old.update(status="closed",fetch_status="complete")
+    old["projection"]["status"]="closed"
+    moving=_case_summary("92")
+    moving.update(status="closed",fetch_status="complete")
+    moving["projection"].update(status="closed",returns=[{"status":"shipped"}])
+    store.upsert_aftersales_cases("acct-1",[old,moving],datetime.now(timezone.utc),
+                                 context=_context(),write_gate=_Gate())
+    assert store.settled_claims("acct-1",["91","92"])=={("91",old["last_updated"],"order","9")}
+    class Gateway(_UnusedGateway):
+        def search_aftersales(self,account,*,offset,limit,deadline=None):
+            return {"items":[old],"paging":{"total":1,"offset":0},"complete":True}
+    result=_sales_service(store,gateway=Gateway(),clock=lambda:datetime(2026,11,1,tzinfo=timezone.utc)).sync_aftersales_account(_context(),"acct-1")
+    assert result["status"]=="complete" and result["claims_seen"]==0
+
+
+def test_stage_retry_reuses_success_and_invalidates_on_change(repo):
+    _, store = repo
+    now = [datetime(2026, 10, 10, tzinfo=timezone.utc)]
+    calls = []
+    updated = ["2026-10-09T11:00:00Z"]
+
+    class Gateway(_UnusedGateway):
+        def search_aftersales(self, account, *, offset, limit, deadline=None):
+            case = _case_summary("91")
+            case["last_updated"] = case["projection"]["last_updated"] = updated[0]
+            return {"items":[case], "paging":{"total":1, "offset":0}, "complete":True}
+
+        def get_aftersales_detail(self, account, claim_id):
+            calls.append("detail")
+            snap = {"account_key":"acct-1", "resource_kind":"claim_detail", "resource_id":claim_id,
+                    "payload":{"id":claim_id}, "source":"claim_detail", "complete":True}
+            return {"claim_id":claim_id, "fields":{"title":updated[0]}, "snapshot":snap, "complete":True}
+
+        def fetch_aftersales_returns(self, account, claim_id):
+            calls.append("returns")
+            if len(calls) == 2:
+                exc = RuntimeError()
+                exc.code = "upstream_rate_limited"
+                raise exc
+            return {"returns":[], "snapshots":[], "complete":True}
+
+    service = _sales_service(store, gateway=Gateway(), clock=lambda:now[0])
+    def sync():
+        service.sync_aftersales_account(_context(), "acct-1")
+        return next(iter(store.claim_progress("acct-1", ["91"]).values()))
+
+    first = sync()["sync_stages"]
+    assert first["detail"]["ok"] and not first["returns"]["ok"]
+    assert store.stage_counts("acct-1") == dict(recorded=1,detail_ok=1,returns_ok=0)
+    now[0] += timedelta(minutes=6)
+    assert sync()["sync_stages"]["returns"]["ok"]
+    sync()
+    assert calls == ["detail", "returns", "returns"]
+    updated[0] = "2026-10-09T12:00:00Z"
+    assert sync()["title"] == updated[0]
+    assert calls[-2:] == ["detail", "returns"] and len(calls) == 5
+
+
+def test_request_spacing_and_redacted_endpoint(monkeypatch, caplog):
+    from commerce_ops.infrastructure.sales import mercado_reader as mod
+    now = [10.0]
+    monkeypatch.setattr(mod, "monotonic", lambda: now[0])
+    monkeypatch.setattr(mod, "sleep", lambda seconds: now.__setitem__(0, now[0]+seconds))
+    reader, _ = _reader([_response({}), _response({}, 429)])
+    run = reader._run(_account(), deadline=20.0)
+    reader._get_json_with_status(run, "/post-purchase/v1/claims/91001/detail")
+    with pytest.raises(mod.MercadoSalesReaderError) as error:
+        reader._get_json_with_status(run, "/post-purchase/v2/claims/91001/returns")
+    assert now[0] == 11.0
+    assert error.value.aftersales_endpoint == "returns"
+    assert "endpoint=returns status=429" in caplog.text and "91001" not in caplog.text
