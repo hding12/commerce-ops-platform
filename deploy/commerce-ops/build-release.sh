@@ -311,6 +311,13 @@ raise SystemExit(main())' "$@"
 WRAPPER_EOF
 chmod 0755 "$STAGING/$WRAPPER_REL"
 
+# stdio 入口同样需要在 staging 改名及部署复制后可用。
+sed -e 's/from commerce_ops.cli.main import main/from commerce_ops.cli.mcp_stdio import main/' \
+    -e 's/sys.argv\[0\] = "commerce-ops"/sys.argv[0] = "commerce-ops-mcp"/' \
+    "$STAGING/$WRAPPER_REL" > "$STAGING/$WRAPPER_REL-mcp"
+chmod 0755 "$STAGING/$WRAPPER_REL-mcp"
+"$STAGING/$WRAPPER_REL-mcp" --help | grep -q -- '--token-file' || die "MCP stdio 入口校验失败"
+
 # 4) 部署资产副本（release/share/deploy；与 REQUIRED_ASSETS 布局一致）
 mkdir -p "$STAGING/share/deploy"
 cp -a "$SCRIPT_DIR/install.sh" "$SCRIPT_DIR/README.md" "$SCRIPT_DIR/verify-ui-release.py" "$STAGING/share/deploy/"
