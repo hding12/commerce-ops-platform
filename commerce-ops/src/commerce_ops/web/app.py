@@ -843,6 +843,11 @@ def create_app(
 
     register_error_handlers(app)
     from .security.machine import MachineSecurityGate
+    grants = getattr(machine_identity, "grants", None)
+    app.state.grants_enabled = grants is not None
+    if grants is not None:
+        from .api.grant_admin import router_for
+        app.include_router(router_for(grants))
     machine_gate = MachineSecurityGate(machine_identity, gate.trusted_proxy_hosts)
     app.add_middleware(SecurityMiddleware, gate=gate, machine_gate=machine_gate)
     if public_derived_media_service is not None:
@@ -1082,7 +1087,7 @@ _REACT_RELEASE_PATHS = (
     "/channel/size-grids/new", "/channel/content", "/channel/costing",
     "/channel/inventory", "/channel/plans/new", "/channel/plans/{planId}",
     "/channel/plans/{planId}/recovery", "/intake", "/intake/{sessionId}",
-    "/sales", "/sales/orders", "/sales/aftersales", "/promotions", "/ads", "/finance",
+    "/sales", "/sales/orders", "/sales/aftersales", "/promotions", "/ads", "/finance", "/settings/authorizations",
 )
 
 
@@ -1108,6 +1113,9 @@ def _install_react_release_routes(app: FastAPI) -> None:
 
     def add_alias(old_path: str, destination: str):
         def redirect(request: Request):
+            if destination == "/settings/authorizations":
+                from .api.grant_admin import browser_admin
+                browser_admin(request)
             params = request.path_params
             product_key = params.get("productKey")
             if product_key is not None and not NAVIGABLE_PRODUCT_KEY_RE.fullmatch(product_key):

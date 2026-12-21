@@ -172,3 +172,14 @@ describe("finance navigation", () => {
     expect(screen.queryByRole("link", { name: "财务" })).not.toBeInTheDocument();
   });
 });
+
+describe("应用授权", () => {
+  it.each(["admin", "viewer", "editor", "publisher"])("仅装配完成的管理员显示入口：%s", role => {
+    setIdentity(role);
+    document.head.insertAdjacentHTML("beforeend", '<meta name="app-grants-enabled" content="1">');
+    render(<MemoryRouter><WorkspaceNavigation /></MemoryRouter>);
+    const link = screen.queryByRole("link", { name: "应用授权" });
+    if (role === "admin") expect(link).toHaveAttribute("href", "/settings/authorizations");
+    else expect(link).toBeNull();
+  });
+});

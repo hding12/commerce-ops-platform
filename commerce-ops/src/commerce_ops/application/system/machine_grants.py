@@ -88,6 +88,12 @@ class GrantService:
 
     def issue(self, *, context, name, owner, role, scopes, expires_in_seconds, reason):
         actor, reason = self.require_admin(context, reason)
+        return self._issue(context=context, name=validate_name(name), owner=owner, role=role, scopes=scopes,
+                           expires_in_seconds=expires_in_seconds, actor=actor, reason=reason)
+
+    def _issue(self, *, context, name, owner, role, scopes, expires_in_seconds, actor, reason, web_key=None):
+        if not isinstance(name, str) or not re.fullmatch(r"\w[\w .-]{0,63}", name.strip()):
+            raise InvalidArgumentError("应用名称须为 1 至 64 个字，支持文字、数字、空格、点、横线和下划线")
         role = parse_role(role)
         scopes = validate_scopes(scopes, role)
         if scopes.intersection({"sales.read", "sales.export"}):
@@ -95,10 +101,10 @@ class GrantService:
         if type(expires_in_seconds) is not int or not 1 <= expires_in_seconds <= MAX_GRANT_SECONDS:
             raise InvalidArgumentError("授权期限须为 1 秒至 365 天")
         now = self._now()
-        grant = Grant("mg_" + secrets.token_hex(16), validate_name(name), validate_name(owner),
+        grant = Grant("mg_" + secrets.token_hex(16), name.strip(), validate_name(owner),
                       role, scopes, now, now + expires_in_seconds)
         token = _token("r2", grant.grant_id)
-        self.store.create(grant, _hash(token), actor, reason, partial(self._check, context))
+        self.store.create(grant, _hash(token), actor, reason, partial(self._check, context), web_key=web_key)
         return IssuedGrant(grant, token)
 
     def list(self, *, context):

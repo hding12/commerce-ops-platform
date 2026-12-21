@@ -3,7 +3,7 @@ import { Link, Route, Routes, useLocation, useNavigate, useParams } from "react-
 import { ErrorState, LoadingState } from "../shared/components/States";
 
 import { ProductWorkspace } from "./ProductWorkspace";
-import { WorkspaceNavigation } from "./WorkspaceNavigation";
+import { WorkspaceNavigation, canManageGrants } from "./WorkspaceNavigation";
 import { WorkspaceHome } from "./WorkspaceHome";
 
 const ChannelPlanResultPage = lazy(() => import("../features/channel-plans/ChannelPlanResultPage").then((module) => ({ default: module.ChannelPlanResultPage })));
@@ -12,6 +12,7 @@ const ProductSizeMeasurementsSection = lazy(() => import("../features/product-si
 import { ProductsListPage } from "../features/products-list/ProductsListPage";
 const PublishDraftPage = lazy(() => import("../features/publish-draft/PublishDraftPage").then((module) => ({ default: module.PublishDraftPage })));
 
+const GrantPage = lazy(() => import("../features/grants/GrantPage"));
 const FinancePage = lazy(() => import("../features/finance/FinancePage").then((module) => ({ default: module.FinancePage })));
 
 const AdsAnalyticsPage = lazy(() => import("../features/ads-analytics/AdsAnalyticsPage").then((module) => ({ default: module.AdsAnalyticsPage })));
@@ -191,6 +192,7 @@ export function App() {
             <Route path="/sales/aftersales" element={<SalesPage view="aftersales" />} />
             <Route path="/promotions" element={<PromotionsPage />} />
             <Route path="/ads" element={<AdsAnalyticsPage />} />
+            {canManageGrants() && <Route path="/settings/authorizations" element={<GrantPage />} />}
             <Route path="/finance" element={<FinancePage />} />
             <Route path="/channel/plans/new" element={<PublishDraftPage key={draftScope} />} />
             <Route path="/channel/plans/:planId" element={<ChannelPlanResultPage />} />

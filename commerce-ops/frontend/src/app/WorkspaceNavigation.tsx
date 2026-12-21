@@ -54,6 +54,11 @@ export function workspaceIdentity() {
   return { actor, role, roleLabel: role ? ROLE_LABELS[role] : "身份未确认" };
 }
 
+export function canManageGrants() {
+  return workspaceIdentity().role === "admin" &&
+    document.querySelector<HTMLMetaElement>('meta[name="app-grants-enabled"]')?.content === "1";
+}
+
 export function readWorkspaceCapabilities(): WorkspaceCapabilities {
   const enabled = (name: string) => document.querySelector<HTMLMetaElement>(`meta[name="${name}"]`)?.content.trim() === "1";
   return {
@@ -98,6 +103,7 @@ export function WorkspaceNavigation({ capabilities = readWorkspaceCapabilities()
         {primaryLinks.map((item) => <Link key={item.to} to={item.to} aria-current={isCurrentPath(location.pathname, item) ? "page" : undefined}>{item.label}</Link>)}
       </nav> : <p className="workspace-nav__locked" role="status">身份未确认，业务入口已隐藏。</p>}
       <div className="workspace-identity" aria-label="当前身份">
+        {canManageGrants() && <Link to="/settings/authorizations" aria-current={location.pathname === "/settings/authorizations" ? "page" : undefined}>应用授权</Link>}
         {identity.actor && <span className="workspace-identity__actor">{identity.actor}</span>}
         <span className="workspace-identity__role">{identity.roleLabel}</span>
       </div>

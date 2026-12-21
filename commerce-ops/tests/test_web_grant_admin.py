@@ -1,0 +1,82 @@
+from contextlib import closing
+import pytest
+from fastapi.testclient import TestClient
+from commerce_ops.application.contracts import Role, Source, ExecutionContext, Capability, PermissionDeniedError
+from commerce_ops.application.system.grant_admin import WebGrantAdmin
+from commerce_ops.web.app import create_app
+from commerce_ops.web.security.roles import FixedUserAccessResolver
+from test_machine_grants import env, identity_runtime
+from test_machine_catalog_api import MACHINE_HEADERS, CSRF_SECRET
+
+API = "/api/v1/admin/authorizations"
+PAGE = "/preview/react/settings/authorizations"
+BODY = dict(name="运营助手", owner="owner", scopes=["catalog.read"], days=30)
+
+
+def make_client(env):
+    roles = {role.value: role for role in Role}
+    with closing(env.db.connect()) as db:
+        db.executemany("INSERT INTO users VALUES(?,?,1,'2026','admin','2026','admin')",
+                       [(name, role.value) for name, role in roles.items()])
+    return TestClient(create_app(resolve_user_role=FixedUserAccessResolver(roles), csrf_secret=CSRF_SECRET,
+        trusted_proxy_hosts={"testclient"}, allowed_hosts={"testserver","machine.internal"},
+        machine_identity=env.service))
+
+
+def headers(client, name="admin", key="create-1234"):
+    return {"X-Authenticated-User":name, "Idempotency-Key":key,
+            "X-CSRF-Token":client.app.state.csrf.issue(actor=name,host="testserver")}
+
+
+@pytest.mark.parametrize("actor",["viewer","editor","publisher"])
+def test_page_and_all_apis_forbidden(env,actor):
+    client=make_client(env)
+    h=headers(client,actor)
+    for url in [PAGE,API]:
+        assert client.get(url,headers=h).status_code==403
+    for url in [API,API+"/any/revoke"]:
+        assert client.post(url,headers=h,json=BODY).status_code==403
+    assert not env.api.store.grants()
+
+
+def test_machine_and_unauthenticated(env):
+    client=make_client(env)
+    assert client.get(API).status_code==401
+    assert client.get(API,headers={**headers(client),**MACHINE_HEADERS}).status_code in (401,403)
+    with pytest.raises(PermissionDeniedError):
+        WebGrantAdmin(env.api).overview(ExecutionContext("machine:admin",Source.WEB,frozenset({Capability.ADMIN})))
+    assert client.post(API,headers={"X-Authenticated-User":"admin"},json=BODY).status_code==403
+
+
+def test_issue_once_and_revoke(env):
+    client=make_client(env)
+    h={**headers(client),"Authorization":"Basic synthetic"}
+    result=client.get(API,headers=h)
+    assert result.status_code==200 and result.headers["cache-control"]=="no-store"
+    assert "owner" in [item["name"] for item in result.json()["data"]["owners"]]
+    assert client.post(API,headers=h,json={**BODY,"role":"admin"}).status_code==400
+    assert client.post(API,headers=h,json={**BODY,"scopes":["catalog.manage"]}).status_code==403
+    assert client.post(API,headers=h,json={**BODY,"scopes":["sales.read"]}).status_code==400
+    response=client.post(API,headers=h,json=BODY)
+    assert response.status_code==200 and response.headers["cache-control"]=="no-store"
+    data=response.json()["data"]
+    assert data["grant"]["role"]=="viewer"
+    session=env.api.refresh(data["token"])
+    assert session and env.service.authenticate(session.access_token)
+    retry=client.post(API,headers=h,json=BODY)
+    assert retry.status_code==409 and data["token"] not in retry.text
+    rows=client.get(API,headers=h)
+    assert data["token"] not in rows.text and len(rows.json()["data"]["grants"])==1
+    url=API+"/"+data["grant"]["grant_id"]+"/revoke"
+    for _ in range(2):
+        assert client.post(url,headers=headers(client,key="revoke-1234")).status_code==200
+    assert not env.service.authenticate(session.access_token) and not env.api.refresh(session.refresh_token)
+    assert client.get(API,headers=h).json()["data"]["grants"][0]["revoked"]
+
+
+def test_stale_admin_resolver_cannot_grant(env):
+    client=make_client(env)
+    with closing(env.db.connect()) as db:
+        db.execute("UPDATE users SET enabled=0 WHERE username='admin'")
+    assert client.post(API,headers=headers(client),json=BODY).status_code==403
+    assert client.get(API,headers=headers(client)).status_code==403

@@ -4620,6 +4620,13 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         """CREATE TRIGGER grant_event_keep BEFORE DELETE ON machine_grant_events
            BEGIN SELECT RAISE(ABORT,'immutable grant audit'); END""",
     )),
+    SchemaMigration(version=64, name="web-grant-requests", statements=(
+        """CREATE TABLE web_grant_requests(
+            actor TEXT NOT NULL, request_key TEXT NOT NULL, action TEXT NOT NULL,
+            grant_id TEXT NOT NULL REFERENCES machine_grants(grant_id) DEFERRABLE INITIALLY DEFERRED,
+            PRIMARY KEY(actor,request_key)
+        ) STRICT""",
+    )),
 )
 
 

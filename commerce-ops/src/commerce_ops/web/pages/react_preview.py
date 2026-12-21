@@ -15,6 +15,9 @@ router = APIRouter()
 @router.get("/preview/react", include_in_schema=False, name="react_preview")
 @router.get("/preview/react/{path:path}", include_in_schema=False)
 def react_preview(request: Request, path: str = "") -> HTMLResponse:
+    from ..api.grant_admin import browser_admin
+    if path.strip("/") == "settings/authorizations":
+        browser_admin(request)
     try:
         assets = frontend_entry()
         status_code = 200
@@ -34,6 +37,7 @@ def react_preview(request: Request, path: str = "") -> HTMLResponse:
              "intake": bool(getattr(request.app.state, "intake_pages_enabled", False)),
              "channel": bool(getattr(request.app.state, "channel_pages_enabled", False)),
              "sales": bool(getattr(request.app.state, "sales_pages_enabled", False)),
+             "grants": bool(getattr(request.app.state, "grants_enabled", False) and request.state.role.value == "admin"),
              "finance": bool(getattr(request.app.state, "finance_pages_enabled", False)),
              "promotions": bool(getattr(request.app.state, "promotions_pages_enabled", False)),
              "ads": bool(getattr(request.app.state, "ads_pages_enabled", False)),

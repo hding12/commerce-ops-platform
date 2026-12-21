@@ -4,8 +4,9 @@ import hmac
 import json
 
 from commerce_ops.application.contracts import Role
-from commerce_ops.application.contracts.errors import NotFoundError, PermissionDeniedError
+from commerce_ops.application.contracts.errors import ConflictError, NotFoundError, PermissionDeniedError
 from commerce_ops.application.system.machine_grants import Grant
+from commerce_ops.application.contracts.capabilities import ROLE_ORDER
 from .database import SQLiteDatabase
 
 
@@ -20,12 +21,40 @@ def _audit(db, key, event, actor, reason, now):
                (key, event, actor, reason, now))
 
 
+def _web_admin(db, actor):
+    if not db.execute("SELECT 1 FROM users WHERE username=? AND enabled=1 AND role='admin'", (actor,)).fetchone():
+        raise PermissionDeniedError("管理员身份已失效")
+
+
+def _claim(db, actor, web_key, action, grant_id):
+    if web_key is None:
+        return
+    _web_admin(db, actor)
+    previous = db.execute("SELECT action,grant_id FROM web_grant_requests WHERE actor=? AND request_key=?",
+                          (actor, web_key)).fetchone()
+    if previous:
+        if action == "revoke" and tuple(previous) == (action, grant_id):
+            return
+        raise ConflictError("请求已处理，请刷新列表核对。凭证不能重复领取。")
+    db.execute("INSERT INTO web_grant_requests VALUES(?,?,?,?)", (actor, web_key, action, grant_id))
+
+
 class SQLiteGrantStore:
     def __init__(self, database: SQLiteDatabase):
         self.database = database
 
-    def create(self, grant, digest, actor, reason, guard):
+    def overview(self, actor):
+        with closing(self.database.connect()) as db:
+            db.execute("BEGIN")
+            _web_admin(db, actor)
+            owners = [dict(name=row[0], level=ROLE_ORDER.index(Role(row[1]))) for row in
+                      db.execute("SELECT username,role FROM users WHERE enabled=1 ORDER BY username")]
+            grants = [_decode(row) for row in db.execute("SELECT * FROM machine_grants ORDER BY issued DESC")]
+            return owners, grants
+
+    def create(self, grant, digest, actor, reason, guard, *, web_key=None):
         with closing(self.database.connect()) as db, self.database.transaction(db):
+            _claim(db, actor, web_key, "create", grant.grant_id)
             guard(db)
             owner = db.execute("SELECT role FROM users WHERE username=? AND enabled=1",
                                (grant.owner,)).fetchone()
@@ -41,8 +70,9 @@ class SQLiteGrantStore:
         with closing(self.database.connect()) as db:
             return tuple(_decode(row) for row in db.execute("SELECT * FROM machine_grants ORDER BY issued DESC"))
 
-    def revoke(self, key, actor, reason, now):
+    def revoke(self, key, actor, reason, now, *, web_key=None):
         with closing(self.database.connect()) as db, self.database.transaction(db):
+            _claim(db, actor, web_key, "revoke", key)
             if db.execute("UPDATE machine_grants SET revoked=? WHERE grant_id=? AND revoked IS NULL",
                           (now, key)).rowcount:
                 _audit(db, key, "revoke", actor, reason, now)
