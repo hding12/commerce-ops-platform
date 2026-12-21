@@ -1,0 +1,34 @@
+﻿方法,机器路径,授权范围,操作或分组,最低授权角色,限制或依赖
+GET,/machine/v1/products,catalog.read,分类与目录,Viewer,
+GET,/machine/v1/catalog/classifications,catalog.read,分类与目录,Viewer,
+GET,/machine/v1/catalog/classification-suggestion,catalog.read,分类与目录,Viewer,
+POST,/machine/v1/catalog/classifications,catalog.classify,分类与目录,Editor,
+POST,/machine/v1/catalog/categories,catalog.manage,分类与目录,Admin,
+GET,/machine/v1/products/{product_key}/media-workspace,channel.read,media.workspace,Viewer,依赖渠道读权限
+GET,/machine/v1/products/{product_key}/gallery,channel.read,media.gallery_list,Viewer,依赖渠道读权限
+GET,/machine/v1/products/{product_key}/gallery/{sha256},channel.read,media.gallery_read,Viewer,依赖渠道读权限
+POST,/machine/v1/products/{product_key}/gallery,product.media.write,media.gallery_upload,Admin,
+GET,/machine/v1/products/{product_key}/hero-versions,channel.read,media.hero_list,Viewer,依赖渠道读权限
+GET,/machine/v1/products/{product_key}/hero-versions/{hero_version_id},channel.read,media.hero_get,Viewer,依赖渠道读权限
+GET,/machine/v1/products/{product_key}/structure/options,product.structure.read,products.structure_options,Viewer,
+GET,/machine/v1/products/{product_key}/structure/facts,product.facts.read,products.facts,Admin,
+POST,/machine/v1/products/{product_key}/structure/configure-sizes,product.sizes.write,products.configure_sizes,Editor,
+GET,/machine/v1/products/{product_key}/sales-packagings,product.packaging.read,products.sales_packagings,Viewer,
+PUT,/machine/v1/products/{product_key}/sales-packagings,product.packaging.write,products.sales_packaging_save,Editor,
+PATCH,/machine/v1/products/{product_key}/sales-packagings/{packaging_id}/active,product.packaging.write,products.sales_packaging_active,Editor,
+POST,/machine/v1/products/{product_key}/structure,product.structure.write,products.structure_create,Admin,新增款式或变体
+GET,/machine/v1/products/{product_key}/source-description,product.source.read,products.source_description,Admin,仅内部使用
+POST,/machine/v1/products/{product_key}/source-description,product.source.write,products.source_description_update,Admin,
+POST,/machine/v1/products/{product_key}/structure/facts,product.facts.write,products.facts_update,Admin,商品或款式单个白名单字段
+POST,/machine/v1/products/{product_key}/variants/{variant_id}/dimensions,product.dimensions.write,products.variant_dimensions_update,Admin,颜色或尺码
+POST,/machine/v1/products/{product_key}/text-fields,product.text.write,products.text_fields_update,Admin,已存在的商品级 TEXT 字段
+GET,/machine/v1/products/{product_key}/management,product.archive,products.management_get,Admin,
+POST,/machine/v1/products/{product_key}/management,product.archive,products.management_archive,Admin,仅 archive
+POST,/machine/v1/products/{product_key}/hero-versions/actions,product.media.write,media.hero_actions,Admin,create_draft / set_binding / promote
+POST,/machine/v1/intake/sessions,intake.write,intake.create,Admin,
+GET,/machine/v1/intake/sessions/{session_id},intake.read,intake.get,Admin,可能包含原始输入
+GET,/machine/v1/intake/sessions/{session_id}/media/{media_id},intake.read,intake.media_read,Admin,可能包含原始输入
+POST,/machine/v1/intake/sessions/{session_id}/review/actions,intake.write,intake.review,Admin,create_manual_proposal / edit_field / edit_variant_color / edit_variant_size / assign_media / assign_detail_media_batch
+POST,/machine/v1/intake/sessions/{session_id}/validate,intake.write,intake.validate,Admin,
+POST,/machine/v1/intake/sessions/{session_id}/apply,intake.write,intake.apply,Admin,
+GET,/machine/v1/products/catalog,channel.read,products.catalog,Viewer,依赖渠道读权限
