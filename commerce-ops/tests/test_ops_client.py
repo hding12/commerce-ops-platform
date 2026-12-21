@@ -102,6 +102,7 @@ def _install_registry(monkeypatch: pytest.MonkeyPatch, *operations: SimpleNamesp
     package.__path__ = []  # type: ignore[attr-defined]
     module = types.ModuleType(package_name + ".machine_operations")
     module.MACHINE_OPERATIONS = operations  # type: ignore[attr-defined]
+    module.PRODUCT_QUERY_OPERATIONS = ()  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, package_name, package)
     monkeypatch.setitem(sys.modules, package_name + ".machine_operations", module)
 
@@ -609,3 +610,24 @@ def test_larger_schema_limit_does_not_expand_other_operations(service, monkeypat
     client = ops_client._HttpClient(f"http://127.0.0.1:{service.server_port}", "synthetic-token")
     with pytest.raises(ops_client._ClientError, match="超过大小限制"):
         client.request(method, path)
+
+
+def test_product_query_operations_and_stdio(monkeypatch):
+    from commerce_ops.cli import mcp_stdio
+    ops = ops_client._load_operations()
+    for name, query in (("search", {"q":"sample"}), ("details", {"keys":"sample","include":"cost"}),
+                        ("preview", {"product_key":"sample","sha256":"a"*64})):
+        method,path,_,_,binary = ops_client._operation_request(ops["products."+name], {}, query, None)
+        assert method=="GET" and path=="/machine/v1/product-query/"+name
+        assert binary == (name=="preview")
+    monkeypatch.setattr(sys, "argv", ["mcp", "--base-url","http://127.0.0.1:8081","--token-file","synthetic"])
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b'{"id":1}\n{"id":2}\n')))
+    def forward(base, path, line):
+        if json.loads(line)["id"]==2:
+            raise ValueError("sensitive")
+        return {"id":1,"result":{}}
+    monkeypatch.setattr(mcp_stdio,"forward",forward)
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        mcp_stdio.main()
+    assert "sensitive" not in out.getvalue()
+    assert [json.loads(s)["id"] for s in out.getvalue().splitlines()]==[1,2]

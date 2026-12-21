@@ -513,4 +513,45 @@ def _check_product_query(client, identity, headers):
     assert item["product"]["source_description"] == "Lamina decorativa de prueba"
     assert "business" not in item
     assert get("details", keys=key, period="2099-12").status_code == 400
+    _check_mcp(client, identity, headers, key, digest)
     identity.role = Role.ADMIN
+
+
+def _check_mcp(client, identity, headers, key, digest):
+    import httpx
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    path = "/machine/v1/mcp"
+    assert client.post(path, json={}).status_code == 401
+    assert client.get(path, headers=headers).status_code == 405
+    assert client.post(path, headers={**headers, "Origin":"https://invalid.example"}, json={}).status_code == 403
+    assert client.post(path, headers=headers, content=b"x"*32769).status_code == 413
+    identity.scopes = frozenset({"channel.read"})
+    assert client.post(path, headers=headers, json={}).status_code == 403
+    identity.scopes = frozenset({"product.read"})
+
+    async def exercise():
+        transport = httpx.ASGITransport(app=client.app, client=("testclient", 1))
+        async with httpx.AsyncClient(transport=transport, headers=headers) as http:
+            async with streamable_http_client("http://machine.internal"+path, http_client=http,
+                                              terminate_on_close=False) as (rx, tx, _):
+                async with ClientSession(rx, tx) as session:
+                    await session.initialize()
+                    tools = (await session.list_tools()).tools
+                    assert {t.name for t in tools} == {"product_search","product_get","product_batch_get","product_image"}
+                    assert all(t.annotations.readOnlyHint for t in tools)
+                    result = await session.call_tool("product_search", {"query":"lamina"})
+                    assert not result.isError and result.structuredContent["items"][0]["product_key"] == key
+                    result = await session.call_tool("product_get", {"product_key":key, "include":["cost"]})
+                    assert result.structuredContent == {"product_key":key,"revision_id":result.structuredContent["revision_id"],
+                                                        "cost":{"status":"forbidden"}}
+                    result = await session.call_tool("product_batch_get", {"product_keys":[key]})
+                    assert "source_description" not in result.structuredContent["items"][0]["product"]
+                    result = await session.call_tool("product_image", {"product_key":key, "sha256":digest})
+                    assert result.content[0].type=="image" and result.content[0].mimeType=="image/webp"
+                    assert (await session.call_tool("product_get", {"product_key":"absent"})).isError
+                    assert (await session.call_tool("product_batch_get", {"product_keys":[key,key]})).isError
+                    assert (await session.call_tool("product_search", {"limit":101})).isError
+
+    client.portal.call(exercise)

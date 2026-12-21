@@ -139,10 +139,10 @@ def _read_json_file(path: str) -> object:
 def _load_operations() -> dict[str, Any]:
     """Load the shared explicit operation allowlist only when invoke/discover runs."""
     try:
-        from commerce_ops.application.system.machine_operations import MACHINE_OPERATIONS
+        from commerce_ops.application.system.machine_operations import MACHINE_OPERATIONS, PRODUCT_QUERY_OPERATIONS
     except (ImportError, AttributeError):
         raise _ClientError("机器操作注册表不可用。", 3) from None
-    return {operation.name: operation for operation in MACHINE_OPERATIONS}
+    return {operation.name: operation for operation in (*MACHINE_OPERATIONS, *PRODUCT_QUERY_OPERATIONS)}
 
 
 def _read_optional_object(path: str | None, label: str) -> dict[str, object]:

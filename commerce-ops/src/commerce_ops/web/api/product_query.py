@@ -7,6 +7,8 @@ from fastapi.concurrency import run_in_threadpool
 
 from commerce_ops.application.contracts import InvalidArgumentError
 from commerce_ops.application.product.query import ProductQuery
+from commerce_ops.application.product.selection import selected_details, Section
+from typing import get_args
 from ..deps import web_execution_context
 from ..security.machine import PREFIX
 
@@ -14,7 +16,7 @@ QUERY_SCHEMA = {
     "search": {"q": "名称或商品键", "category_id": "含下级，未分类用 __unclassified__",
                "status": "active|stopping|stopped|archived", "sku": "精确内部 SKU",
                "limit": "1..100，默认 100", "offset": "整数，默认 0"},
-    "details": {"period": "新版经营数据可选 YYYY-MM，默认智利当月", "keys": "1..20 个不重复的商品键，逗号分隔，按输入顺序返回"},
+    "details": {"include": ",".join(get_args(Section)), "period": "新版经营数据可选 YYYY-MM，默认智利当月", "keys": "1..20 个不重复的商品键，逗号分隔，按输入顺序返回"},
     "preview": {"product_key": "商品键", "sha256": "图库 SHA256，仅返回 WebP 缩略图"},
 }
 
@@ -59,9 +61,8 @@ def create_product_query_router(service: ProductQuery, business):
                 or any(not key or len(key) > 256 or key.strip() != key for key in keys)):
             raise _invalid()
         from fastapi.responses import JSONResponse
-        data = business.enrich(service.details(keys, ctx), ctx,
-                               scopes=request.state.machine_scopes, owner=request.state.grant_owner,
-                               admin_owner=request.state.grant_owner_admin, period=params.get("period"))
+        data = selected_details(service, business, keys, ctx, request.state, params.get("period"),
+                                params["include"].split(",") if "include" in params else None)
         return JSONResponse({"data": data}, headers={"Cache-Control": "private, no-store"})
 
     @router.get("/preview")

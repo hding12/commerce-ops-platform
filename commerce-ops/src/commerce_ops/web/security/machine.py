@@ -9,7 +9,7 @@ from urllib.parse import parse_qsl
 from commerce_ops.application.system.machine_grants import Session
 from commerce_ops.application.contracts import Capability, ErrorCode, PermissionDeniedError
 from commerce_ops.application.contracts.capabilities import capabilities_for_role
-from commerce_ops.application.system.machine_operations import MachineOperation, match_machine_operation
+from commerce_ops.application.system.machine_operations import MachineOperation, match_machine_operation, PRODUCT_QUERY_OPERATIONS
 
 from .gate import ErrorResult, GateState, _single_header, _IDEMPOTENCY_RE
 
@@ -18,10 +18,9 @@ REFRESH = PREFIX + "/identity/refresh"
 TRANSPORT_HEADER = "x-commerce-machine-transport"
 TRANSPORT_VALUE = "loopback-proxy-v1"
 MACHINE_HOST = "machine.internal"
-PRODUCT_QUERIES = {
-    ("GET", PREFIX + "/product-query/" + action): ("product.read", Capability.READ)
-    for action in ("search", "details", "preview")
-}
+MCP_PATH = PREFIX + "/mcp"
+PRODUCT_QUERIES = {(op.method, op.path): ("product.read", Capability.READ) for op in PRODUCT_QUERY_OPERATIONS}
+
 OPERATIONS = {
     **PRODUCT_QUERIES,
     ("GET", PREFIX + "/capabilities"): (None, Capability.READ),
@@ -35,6 +34,7 @@ OPERATIONS = {
 
 class MachineSecurityGate:
     def __init__(self, service: Any, trusted_proxy_hosts: frozenset[str]) -> None:
+        self.mcp = None
         self.service = service
         self.trusted_proxy_hosts = trusted_proxy_hosts
         self.operations: tuple[MachineOperation, ...] = ()
@@ -92,6 +92,10 @@ class MachineSecurityGate:
         if isinstance(raw_path, bytes) and b"%" in raw_path:
             return reject(400, "machine_path_invalid")
         operation = OPERATIONS.get((scope.get("method"), scope.get("path")))
+        if scope.get("path") == MCP_PATH and self.mcp is not None:
+            if scope["method"] not in {"GET", "POST"} or scope.get("query_string"):
+                return reject(403, "machine_operation_not_allowed")
+            operation = ("product.read", Capability.READ)
         if operation is None:
             machine_operation = self.operation_for(scope)
             if machine_operation is None:
@@ -117,7 +121,7 @@ class MachineSecurityGate:
                 or not required_capabilities <= capabilities_for_role(identity.role)):
             return reject(403, "machine_scope_denied")
         idem = None
-        if scope.get("method") in {"POST", "PUT", "PATCH"}:
+        if scope.get("path") != MCP_PATH and scope.get("method") in {"POST", "PUT", "PATCH"}:
             idem = _single_header(headers, "idempotency-key")
             if idem is None or _IDEMPOTENCY_RE.fullmatch(idem) is None:
                 return reject(400, "invalid_idempotency_key")

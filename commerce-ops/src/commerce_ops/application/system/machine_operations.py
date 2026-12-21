@@ -454,3 +454,16 @@ def with_route_contract(
 
 
 __all__ = ["BodyActionRule", "MachineOperation", "MACHINE_OPERATIONS", "get_machine_operation", "match_machine_operation", "with_route_contract"]
+
+
+PRODUCT_QUERY_OPERATIONS = tuple(
+    _op("products." + action, "GET", "/product-query/" + action, "product-query:" + action,
+        "product.read", Capability.READ, query_fields=fields,
+        response_kind="binary" if action == "preview" else "json",
+        content_types=("image/webp",) if action == "preview" else ())
+    for action, fields in (
+        ("search", ("q", "sku", "status", "category_id", "limit", "offset")),
+        ("details", ("keys", "period", "include")),
+        ("preview", ("product_key", "sha256")),
+    )
+)
