@@ -11,7 +11,7 @@ from commerce_ops.application.contracts.capabilities import capabilities_for_rol
 from commerce_ops.application.contracts.errors import ConfigurationError, InvalidArgumentError
 from .machine_identity import MachineIdentity, validate_name, validate_scopes
 
-from .product_access import READ_V2, check_bundle
+from .product_access import MCP_EDITS, READ_V2, check_bundle
 
 ACCESS_SECONDS = 900
 MAX_GRANT_SECONDS = 365 * 86400
@@ -128,7 +128,7 @@ class GrantService:
         key = _key("a2", token)
         grant = key and self.store.access(key, _hash(token), self._now)
         if grant:
-            effective = grant.scopes | {"product.read"} if READ_V2 in grant.scopes else grant.scopes
+            effective = grant.scopes | {"product.read"} if READ_V2 in grant.scopes or grant.scopes.intersection(MCP_EDITS) else grant.scopes
             return MachineIdentity(grant.actor, grant.role, effective, grant.grant_id, grant.owner, grant.owner_admin)
         return None
 

@@ -291,3 +291,24 @@ def test_product_operating_scopes_are_explicit_and_shop_bound(env):
     with closing(env.db.connect()) as db:
         db.execute("UPDATE users SET enabled=0 WHERE username='owner'")
     assert env.service.authenticate(session.access_token) is None
+
+
+def test_mcp_edit_requires_new_continuous_admin_grant(env):
+    from commerce_ops.application.system.product_access import MCP_EDITS
+    from commerce_ops.application.system.machine_identity import validate_scopes
+    for scope in MCP_EDITS:
+        for role in Role:
+            with pytest.raises(InvalidArgumentError):
+                validate_scopes([scope], role)
+            if role != Role.ADMIN:
+                with pytest.raises(InvalidArgumentError):
+                    validate_scopes([scope], role, continuous=True)
+    with closing(env.db.connect()) as conn:
+        conn.execute("INSERT INTO users VALUES('editadmin','admin',1,'2026','admin','2026','admin')")
+    grant = issue(env, owner="editadmin", role="admin", scopes=list(MCP_EDITS))
+    session = env.api.refresh(grant.token)
+    identity = env.service.authenticate(session.access_token)
+    assert identity.scopes == set(MCP_EDITS) | {"product.read"}
+    assert identity.owner == "editadmin"
+    env.api.revoke(context=_admin(), credential_id=grant.credential.grant_id, reason="stop")
+    assert not env.service.authenticate(session.access_token)

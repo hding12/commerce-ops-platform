@@ -1,6 +1,6 @@
 """仅供已登录的网页管理员管理自营应用；不注册为机器操作。"""
 from .machine_identity import validate_scopes
-from .product_access import GLOBAL, SCOPED, READ_V2, SHOP, shop_scope
+from .product_access import MCP_EDITS, GLOBAL, SCOPED, READ_V2, SHOP, shop_scope
 from ..contracts import Capability, InvalidArgumentError, PermissionDeniedError, Source
 from ..contracts.capabilities import ROLE_ORDER
 
@@ -10,12 +10,13 @@ GROUPS = {
         READ_V2: "查看商品（含来源备注）", "product.read": "查看商品（不含备注）", "catalog.read": "查询商品目录", "catalog.classify": "商品分类", "catalog.manage": "管理类目",
         "product.structure.read": "查看结构", "product.structure.write": "修改结构",
         "product.facts.read": "查看商品资料", "product.facts.write": "修改商品资料",
-        "product.dimensions.write": "修改尺寸", "product.sizes.write": "修改尺码",
-        "product.media.write": "管理图片", "product.text.write": "修改文案",
+        "product.dimensions.write": "修改变体颜色和尺码", "product.sizes.write": "修改尺码",
+        "product.media.write": "管理图片", "product.text.write": "修改文本属性",
         "product.source.read": "查看内部备注", "product.source.write": "修改内部备注",
         "product.packaging.read": "查看包装", "product.packaging.write": "修改包装",
         "product.archive": "归档商品", "intake.read": "查看入库", "intake.write": "操作入库",
     },
+    "MCP 商品编辑（含基础查询）": MCP_EDITS,
     "商品经营": {**GLOBAL, **SCOPED},
     "渠道": {
         "channel.read": "查询刊登", "channel.sync": "同步渠道", "channel.ai": "调用 AI",

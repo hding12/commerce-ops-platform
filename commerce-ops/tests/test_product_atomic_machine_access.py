@@ -300,6 +300,9 @@ def test_machine_intake_multipart_manual_validate_apply_and_cas(tmp_path):
     from commerce_ops.cli.structure_composition import build_product_structure_service
 
     def build_machine_app(runtime, transport):
+        from commerce_ops.cli.product_fact_mutations_composition import build_product_fact_mutation_services
+        from commerce_ops.cli.product_management_composition import build_product_management_service
+        facts, dimensions = build_product_fact_mutation_services(runtime, settings.product_types)
         services = build_default_intake_api_services(runtime, settings=settings, transport=transport)
         return create_app(
             resolve_user_role=FixedUserAccessResolver({"bob": Role.EDITOR}),
@@ -307,6 +310,8 @@ def test_machine_intake_multipart_manual_validate_apply_and_cas(tmp_path):
             trusted_proxy_hosts={HOST, "testclient", "127.0.0.1"},
             allowed_hosts={HOST, MACHINE_HOST},
             intake_services=services,
+            product_facts_write=facts, product_variant_dimensions=dimensions,
+            product_management=build_product_management_service(runtime, settings.product_types),
             product_catalog=runtime.product_catalog_query,
             catalog_classification=runtime.catalog_classification,
             product_structure=build_product_structure_service(runtime, settings.product_types),
@@ -397,10 +402,10 @@ def test_machine_intake_multipart_manual_validate_apply_and_cas(tmp_path):
         assert applied.json()["data"]["status"] == "applied"
         assert applied.json()["data"]["product_key"] == "lamina-machine-manual"
 
+        assert_single_durable_apply(stack.runtime.database)
         _check_product_query(client, identity, machine_headers)
 
     assert stack.transport.calls == []
-    assert_single_durable_apply(stack.runtime.database)
 
     maintenance_root = tmp_path / "maintenance"
     maintenance_root.mkdir()
@@ -553,5 +558,37 @@ def _check_mcp(client, identity, headers, key, digest):
                     assert (await session.call_tool("product_get", {"product_key":"absent"})).isError
                     assert (await session.call_tool("product_batch_get", {"product_keys":[key,key]})).isError
                     assert (await session.call_tool("product_search", {"limit":101})).isError
+
+                    identity.role = Role.ADMIN
+                    identity.scopes |= {"product.read.v2", "product.mcp.copy"}
+                    assert len((await session.list_tools()).tools) == 6
+                    detail = (await session.call_tool("product_get", {"product_key":key})).structuredContent
+                    proposal = dict(product_key=key, expected_revision_id=detail["revision_id"],
+                                    change_reason="Corrección", changes=[dict(kind="name",value="Lámina nueva")])
+                    preview = await session.call_tool("product_edit_preview", {"proposal":proposal})
+                    assert not preview.isError, preview
+                    code = preview.structuredContent["confirmation_id"]
+                    async def apply(body):
+                        return await session.call_tool("product_edit_apply", {"proposal": body, "confirmation_id":code})
+                    assert (await apply(dict(proposal,change_reason="Otra"))).isError
+                    identity.scopes -= {"product.mcp.copy"}
+                    assert (await apply(proposal)).isError
+                    identity.scopes |= {"product.mcp.copy"}
+                    saved = await apply(proposal)
+                    assert not saved.isError, saved
+                    assert (await apply(proposal)).structuredContent["replayed"]
+                    new = (await session.call_tool("product_get", {"product_key":key})).structuredContent
+                    assert new["revision_id"] == saved.structuredContent["revision_id"] != detail["revision_id"]
+                    assert (await session.call_tool("product_edit_preview", {"proposal":proposal})).isError
+                    identity.scopes |= {"product.mcp.status"}
+                    for action in ("archive", "restore", "resume"):
+                        body = dict(proposal, expected_revision_id=new["revision_id"],
+                                    changes=[dict(kind="status", action=action)])
+                        preview = await session.call_tool("product_edit_preview", {"proposal":body})
+                        assert not preview.isError, (action, preview)
+                        code = preview.structuredContent["confirmation_id"]
+                        response = await apply(body)
+                        assert not response.isError, (action, response)
+                        new = response.structuredContent
 
     client.portal.call(exercise)

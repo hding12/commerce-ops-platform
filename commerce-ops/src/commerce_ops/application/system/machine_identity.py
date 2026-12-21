@@ -23,7 +23,7 @@ from commerce_ops.application.contracts.errors import (
     PermissionDeniedError,
 )
 
-from .product_access import EXTRA, READ_V2, PRIVILEGED, shop_scope
+from .product_access import MCP_EDITS, EXTRA, READ_V2, PRIVILEGED, shop_scope
 
 MACHINE_SCOPES = frozenset({
     "channel.family_append.read", "channel.family_append.draft", "channel.family_append.execute",
@@ -77,6 +77,8 @@ def validate_scopes(values: object, role: Role, *, continuous=False) -> frozense
     extra = frozenset()
     if continuous:
         extra = EXTRA | {READ_V2} | {s for s in scopes if shop_scope(s)}
+        if role is Role.ADMIN:
+            extra |= frozenset(MCP_EDITS)
         if role is Role.VIEWER:
             extra -= PRIVILEGED
     if not scopes or any(not isinstance(scope, str) for scope in scopes) or not scopes <= MACHINE_SCOPES | extra:

@@ -571,6 +571,11 @@ class ProductManagementService:
         )
 
     def update(self, command: ProductManagementCommand, context: ExecutionContext) -> ProductManagementResult:
+        _, updated, request, checker, factory = self.prepare_edit(command, context)
+        mutation = factory(checker).execute(request)
+        return ProductManagementResult(mutation, updated.product_key, updated.status.value, updated.name.value, _description(updated))
+
+    def prepare_edit(self, command, context):
         if not isinstance(command, ProductManagementCommand):
             raise _invalid("command", "invalid_type", "command must be a ProductManagementCommand")
         if not isinstance(context, ExecutionContext) or not context.has_capability(Capability.PRODUCT_WRITE):
@@ -639,8 +644,7 @@ class ProductManagementService:
             media_evidence=self._media_evidence,
             reference_blockers=self._reference_blockers,
         )
-        mutation = self._executor_factory(precondition).execute(request)
-        return ProductManagementResult(mutation, updated.product_key, updated.status.value, updated.name.value, _description(updated))
+        return current, updated, request, precondition, self._executor_factory
 
 
 __all__ = [

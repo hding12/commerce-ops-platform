@@ -121,6 +121,11 @@ class VariantDimensionsService:
             raise _invalid("dependencies", "dependency_invalid", "dimensions dependencies are not configured")
         self.reader,self.metadata,self.snapshots,self.executor_factory,self.intents,self.heroes=product_reader,revision_metadata,snapshot_repository,executor_factory,intent_repository,hero_repository
     def update(self, command: VariantDimensionsCommand, context: ExecutionContext):
+        _, _, request, checker, factory = self.prepare_edit(command, context)
+        result = factory(checker).execute(request)
+        return VariantDimensionsResult(result, command.variant_id, checker.proposed.dimensions.color, checker.proposed.dimensions.size)
+
+    def prepare_edit(self, command, context):
         if not isinstance(command,VariantDimensionsCommand): raise _invalid("command","invalid_type","invalid command")
         if not isinstance(context,ExecutionContext) or not context.has_capability(Capability.PRODUCT_WRITE): raise PermissionDeniedError("product.write required",details={"reason":"product_write_required"})
         md=self.metadata.get(command.expected_revision_id)
@@ -154,5 +159,5 @@ class VariantDimensionsService:
         try: snapshot=self.snapshots.make_snapshot(changed,rid)
         except (CoreInvalidArgumentError,CoreValidationFailedError): raise _invalid("dimensions","domain_rule_violation","variant dimensions violate Product domain rules") from None
         req=MutationRequest(mutation_id=mutation_id,operation=OPERATION,context=context,snapshot=snapshot,revision_number=md.revision_number+1,parent_revision_id=command.expected_revision_id,change_reason=command.change_reason,restored_from_revision_id=None)
-        result=self.executor_factory(Precondition(self.reader,command.expected_revision_id,old.variant_id,old,updated,self.heroes)).execute(req)
-        return VariantDimensionsResult(result,old.variant_id,dimensions.color,dimensions.size)
+        checker = Precondition(self.reader, command.expected_revision_id, old.variant_id, old, updated, self.heroes)
+        return product, changed, req, checker, self.executor_factory

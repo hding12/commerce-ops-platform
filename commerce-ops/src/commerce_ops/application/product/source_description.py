@@ -214,6 +214,11 @@ class SourceDescriptionService:
         return SourceDescriptionView(key, metadata.revision_id, product.source_description)
 
     def update(self, command: SourceDescriptionCommand, context: ExecutionContext) -> SourceDescriptionResult:
+        _, updated, request, checker, factory = self.prepare_edit(command, context)
+        result = factory(checker).execute(request)
+        return SourceDescriptionResult(result, updated.source_description)
+
+    def prepare_edit(self, command, context):
         if not isinstance(command, SourceDescriptionCommand):
             raise _invalid("command", "invalid_type", "command must be a SourceDescriptionCommand")
         if not isinstance(context, ExecutionContext) or not context.has_capability(Capability.PRODUCT_WRITE):
@@ -253,12 +258,9 @@ class SourceDescriptionService:
             change_reason=command.change_reason,
             restored_from_revision_id=None,
         )
-        result = self._executor_factory(
-            SourceDescriptionPrecondition(reader=self._reader,
-                                          expected_revision_id=command.expected_revision_id,
-                                          expected_value=product.source_description)
-        ).execute(request)
-        return SourceDescriptionResult(result, updated.source_description)
+        checker = SourceDescriptionPrecondition(reader=self._reader, expected_revision_id=command.expected_revision_id,
+                                                expected_value=product.source_description)
+        return product, updated, request, checker, self._executor_factory
 
 
 __all__ = [

@@ -1,4 +1,4 @@
-"""商品查询 MCP。传输身份已由 MachineSecurityGate 逐请求验证。"""
+"""商品查询与编辑 MCP。传输身份已由 MachineSecurityGate 逐请求验证。"""
 import asyncio
 from contextlib import asynccontextmanager
 import json
@@ -23,7 +23,16 @@ READ = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
 audit = logging.getLogger("commerce_ops.mcp")
 
 
+def _safe_validation_log(record):
+    # FastMCP 的校验错误默认包含原始入参，可能含授权确认编号和内部备注。
+    if str(record.msg).startswith("Invalid arguments for tool"):
+        record.msg = "MCP 工具参数无效"
+        record.args = ()
+    return True
+
+
 def install(app, gate, query, business):
+    logging.getLogger("fastmcp.server.server").addFilter(_safe_validation_log)
     server = FastMCP("Commerce Ops", mask_error_details=True)
 
     def call(name, fn):
@@ -38,7 +47,7 @@ def install(app, gate, query, business):
             outcome = "ok"
             return result
         except CommerceOpsError as exc:
-            raise ToolError("商品查询失败：" + exc.code.value) from None
+            raise ToolError("商品操作失败：" + exc.code.value) from None
         finally:
             audit.info("tool=%s actor=%s request=%s result=%s", name, ctx.actor, ctx.request_id, outcome)
 
@@ -74,6 +83,8 @@ def install(app, gate, query, business):
         raw = call("product_image", lambda ctx, _: query.preview(product_key, sha256, ctx))
         return Image(data=raw, format="webp")
 
+    from .edit import register
+    register(server, app, call)
     transport = server.http_app(path=MCP_PATH, stateless_http=True, json_response=True,
                                 allowed_hosts=["machine.internal"])
     previous = app.router.lifespan_context

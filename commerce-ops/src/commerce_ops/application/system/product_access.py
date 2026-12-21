@@ -5,6 +5,15 @@ import re
 from ..contracts import ExecutionContext, Capability, Source, InvalidArgumentError
 
 READ_V2 = "product.read.v2"
+# 新持续授权专用。旧 HTTP 写权限不自动获得 MCP 写能力。
+MCP_EDITS = {
+    "product.mcp.copy": "名称、主描述与文本属性",
+    "product.mcp.facts": "商品、款式与补充事实",
+    "product.mcp.dimensions": "变体颜色和尺码",
+    "product.mcp.source": "修改内部来源备注",
+    "product.mcp.type": "纠正未分类商品类型",
+    "product.mcp.status": "归档、取消归档与恢复运营",
+}
 SHOP = "product.shop:"
 GLOBAL = {"product.stock.read": "库存", "product.cost.read": "成本"}
 SCOPED = {
