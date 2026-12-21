@@ -909,7 +909,7 @@ function MonthlyBill({
   expanded: boolean;
 }) {
   const status = {
-    missing: "待同步",
+    missing: "无独立账单记录",
     incomplete: "字段不全",
     mismatch: "账单不平",
     open: "尚未结清",
@@ -928,11 +928,11 @@ function MonthlyBill({
       style={{ paddingBlock: 12, borderBottom: "1px solid #ddd" }}
     >
       <summary style={{ cursor: "pointer" }}>
-        {b.month} · {b.account_key} · <strong>{status[b.state]}</strong>·
-        剩余应付 {money(b.total_debt)}
+        {b.month} · {b.account_key} · <strong>{status[b.state]}</strong>
+        {b.state !== "missing" && <> · 剩余应付 {money(b.total_debt)}</>}
       </summary>
       {b.state === "missing" ? (
-        <p>此快照尚无月账单，请按店铺和月份更新结算。</p>
+        <p>当前快照没有独立账单，订单流水仍按实际收支统计。</p>
       ) : (
         <>
           <p>

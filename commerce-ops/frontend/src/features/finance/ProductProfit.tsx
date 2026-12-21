@@ -24,6 +24,7 @@ const dayTotals = z.object({
   gaps: z.array(z.object({ day: z.string(), difference: amount })),
   days: z.number(),
   observed: z.number(),
+  campaign_days: z.number().optional(),
   aligned: z.number(),
   items: amount,
   campaigns: amount,
@@ -301,8 +302,7 @@ function Panel({
               </p>
             )}
             <p>
-              自然月刊登消耗 {money(m.natural.items)} · 广告活动{" "}
-              {money(m.natural.campaigns)} · 逐日一致 {m.natural.aligned} /{" "}
+              已采刊登消耗 {money(m.natural.items)} · 逐日一致 {m.natural.aligned} /{" "}
               {m.natural.days} 天 · 未归属 {money(m.unmatched)} · 未绑定活动另列{" "}
               {money(m.excluded)}
             </p>
@@ -336,48 +336,7 @@ function Panel({
                 {money(m.low)} 至 {money(m.high)}。
               </p>
             )}
-            {m.bill ? (
-              <>
-                <p>
-                  账期 {m.start} 至 {m.end} · 账单广告费 {money(m.billed)}
-                  {m.modeled !== null && (
-                    <>
-                      {" "}
-                      · 含税试算 {money(m.modeled)} · 余差{" "}
-                      {money(m.model_delta)}
-                    </>
-                  )}
-                </p>
-                {Number(m.recovered) > 0 && (
-                  <p>
-                    已计入经账单核对的未分组消耗 {money(m.recovered ?? null)}
-                    （未税）
-                  </p>
-                )}
-                {m.modeled !== null ? (
-                  <details>
-                    <summary>
-                      {m.billing_gaps?.length
-                        ? m.billing_gaps.length + " 天明细有差异"
-                        : "查看试算口径"}
-                    </summary>
-                    {m.billing_gaps?.map((g) => (
-                      <p key={g.day}>
-                        {g.day} · 账单减试算 {money(g.difference)} CLP
-                      </p>
-                    ))}
-                    <p>
-                      以每个活动前一天的消耗乘
-                      1.19，逐项取整数后合计。仅用于核对，不向商品分摊差额。
-                    </p>
-                  </details>
-                ) : (
-                  <p>缺少完整的逐日投放或账单明细，无法试算。</p>
-                )}
-              </>
-            ) : (
-              <p>未取得平台账期</p>
-            )}
+            <AdBill month={m} />
             <p>平台票据净 IVA {money(m.invoice_iva)}，未重复扣入订单。</p>
           </article>
         ))}
@@ -728,4 +687,37 @@ function ExpenseMix({ x }: { x: Product }) {
       </div>
     </section>
   );
+}
+
+export function AdBill({month: m}: {month: Pick<Report["months"][number],
+  "bill" | "start" | "end" | "billed" | "modeled" | "model_delta" | "billing_gaps" | "recovered" | "natural">}) {
+  const days = m.natural.campaign_days;
+  const gaps = m.billing_gaps ?? [];
+  const covered = days !== undefined && days === m.natural.days;
+  return <section className="pnl-ad-bill" aria-label="广告支出核对">
+    <div>
+      <span>账期广告费</span>
+      <strong>{m.billed === null ? (m.bill ? "缺少广告账单金额" : "无独立账单记录") : money(m.billed) + " CLP"}</strong>
+      {m.start && m.end && <small>{m.start} 至 {m.end}</small>}
+    </div>
+    <div>
+      <span>自然月广告消耗 · 未税</span>
+      <strong>{m.natural.campaigns === null || days === 0 ? "无逐日记录" :
+        (covered ? "" : "已采部分 ") + money(m.natural.campaigns) + " CLP"}</strong>
+      {days !== undefined && <small>已采 {days} / {m.natural.days} 天{!covered && "，缺失日期不计为零"}</small>}
+    </div>
+    {Number(m.recovered) > 0 && <p>已计入经账单核对的未分组消耗 {money(m.recovered ?? null)}（未税）</p>}
+    {m.billed !== null && m.modeled !== null && m.model_delta !== null ? (
+      <details open={Number(m.model_delta) !== 0 || gaps.length > 0}>
+        <summary>账单与含税试算相差 {money(m.model_delta)} CLP{gaps.length > 0 && " · " + gaps.length + " 天明细有差异"}</summary>
+        <p>账单 {money(m.billed)} − 试算 {money(m.modeled)} = {money(m.model_delta)} CLP</p>
+        {gaps.map(g => {
+          const day = new Date(g.day + "T00:00:00Z");
+          day.setUTCDate(day.getUTCDate() - 1);
+          return <p key={g.day}>{Number.isFinite(day.getTime()) && day.toISOString().slice(0,10) + " 投放 → "}{g.day} 计费 · 差额 {money(g.difference)} CLP</p>;
+        })}
+        <p>试算按前一天各活动消耗乘 1.19 后逐项取整。账期支出以账单为准，差额不另扣、不分摊到商品。</p>
+      </details>
+    ) : m.billed !== null ? <p>逐日依据不足，未计算账单差额。</p> : <p>无法核对账期，未将广告费认定为零。</p>}
+  </section>;
 }

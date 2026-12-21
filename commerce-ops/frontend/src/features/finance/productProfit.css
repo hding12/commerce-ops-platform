@@ -313,3 +313,17 @@
     white-space: nowrap;
   }
 }
+.pnl-ad-bill {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
+  gap: 10px 20px;
+  margin-block: 12px;
+  padding: 12px;
+  background: var(--surface-muted, #f5f7fa);
+  border-radius: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.pnl-ad-bill > div { display: grid; gap: 3px; align-content: start; }
+.pnl-ad-bill strong { font-size: 16px; }
+.pnl-ad-bill > details, .pnl-ad-bill > p { grid-column: 1 / -1; }
+.pnl-ad-bill summary { cursor: pointer; }
