@@ -38,6 +38,9 @@ class FinanceService:
 
     @staticmethod
     def _identity(context: ExecutionContext, *, sync: bool = False) -> None:
+        from ..system.product_access import ProductReadContext
+        if not sync and isinstance(context, ProductReadContext) and context.permits("product.profit.read"):
+            return
         if (not isinstance(context, ExecutionContext) or context.source not in (Source.WEB, Source.CLI)
                 or context.actor.startswith("machine:")):
             raise PermissionDeniedError("Finance requires an interactive identity", details={"reason": "finance_identity_denied"})

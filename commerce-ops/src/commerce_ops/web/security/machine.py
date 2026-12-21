@@ -122,5 +122,7 @@ class MachineSecurityGate:
             if idem is None or _IDEMPOTENCY_RE.fullmatch(idem) is None:
                 return reject(400, "invalid_idempotency_key")
         scope.setdefault("state", {})["machine_scopes"] = identity.scopes
+        scope["state"]["grant_owner_admin"] = getattr(identity, "owner_admin", False)
+        scope["state"]["grant_owner"] = getattr(identity, "owner", None)
         scope["state"]["machine_credential_id"] = getattr(identity, "credential_id", None)
         return GateState(identity.actor, identity.role, MACHINE_HOST, uuid.uuid4().hex, idem), None

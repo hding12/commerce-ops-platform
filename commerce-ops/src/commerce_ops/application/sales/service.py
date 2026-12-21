@@ -1105,6 +1105,13 @@ class SalesService:
             raise PermissionDeniedError("Sales user operations require an interactive web or CLI context", details={"reason": "unsupported_source"})
         if action == "labels" and context.source is not Source.WEB:
             raise PermissionDeniedError("Shipment labels are web only", details={"reason": "web_only"})
+        from ..system.product_access import ProductReadContext, sales_reader
+        if isinstance(context, ProductReadContext):
+            if action != "read" or not sales_reader(context, account_key):
+                raise PermissionDeniedError("商品查询未获该店铺读取授权")
+            if self._authorize is not None:
+                self._authorize(context, account_key or "", action)
+            return
         if context.actor.startswith("machine:"):
             if action != "read":
                 raise PermissionDeniedError("Machine credentials cannot perform this Sales action", details={"reason": "machine_action_forbidden"})

@@ -81,9 +81,14 @@ def require_ads_access(
             "Ads user operations require a web or CLI context",
             details={"reason": "unsupported_source"},
         )
-    # MachineSecurityGate also creates Source.WEB contexts. Its actor namespace is the
-    # explicit marker available in ExecutionContext; Ads remains unavailable to machine
-    # identities even if a future machine credential receives a broad role or scopes.
+    # 仅在商品只读投影内允许指定店铺的本地指标。写入和通用机器入口继续拒绝。
+    from ..system.product_access import ProductReadContext
+    if isinstance(ctx, ProductReadContext):
+        if (action == "read" and any(ctx.permits(section, account_key) for section in
+                ("product.metrics.read", "product.ads.read", "product.profit.read"))
+                and (ctx.admin_owner or grants.can_access(ctx.owner, account_key) is True)):
+            return
+        raise PermissionDeniedError("无此店铺的广告读取权限")
     if ctx.actor.startswith("machine:"):
         raise PermissionDeniedError(
             "Ads operations are not available to machine identities",

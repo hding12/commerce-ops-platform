@@ -289,10 +289,13 @@ def test_machine_intake_multipart_manual_validate_apply_and_cas(tmp_path):
         scopes = frozenset({"catalog.read"})
 
         def authenticate(self, token):
+            if "product.read.v2" in self.scopes:
+                return SimpleNamespace(actor="machine:grant:mg_test", role=self.role, scopes=self.scopes, owner="operator")
             return SimpleNamespace(actor="machine:manual-intake", role=self.role, scopes=self.scopes)
 
     identity = Identity()
 
+    from commerce_ops.cli.source_description_composition import build_source_description_service
     from commerce_ops.cli.media_composition import build_media_api_services
     from commerce_ops.cli.structure_composition import build_product_structure_service
 
@@ -309,6 +312,7 @@ def test_machine_intake_multipart_manual_validate_apply_and_cas(tmp_path):
             product_structure=build_product_structure_service(runtime, settings.product_types),
             media_services=build_media_api_services(runtime),
             sales_packaging=runtime.sales_packaging,
+            source_description=build_source_description_service(runtime),
             machine_identity=identity,
         )
 
@@ -500,4 +504,13 @@ def _check_product_query(client, identity, headers):
     assert get("details", keys=key + ",missing").status_code == 404
     for invalid in (dict(limit=101), dict(offset=-1), dict(status="any"), dict(q=["a", "b"])):
         assert get("search", **invalid).status_code == 400
+    identity.scopes = frozenset({"product.read", "product.read.v2"})
+    identity.role = Role.VIEWER
+    response = get("details", keys=key)
+    assert response.status_code == 200, response.text
+    assert "no-store" in response.headers["cache-control"]
+    item = response.json()["data"]["items"][0]
+    assert item["product"]["source_description"] == "Lamina decorativa de prueba"
+    assert "business" not in item
+    assert get("details", keys=key, period="2099-12").status_code == 400
     identity.role = Role.ADMIN

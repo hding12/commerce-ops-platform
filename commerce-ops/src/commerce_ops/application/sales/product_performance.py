@@ -272,7 +272,8 @@ def _order_warning(account, start, now):
 
 
 def report(ctx, product, start: date, end: date, *, sales, channels, media, external, analytics, hero=None, finance=None, versions=None):
-    if ctx.actor.startswith("machine:"):
+    from ..system.product_access import sales_reader
+    if ctx.actor.startswith("machine:") and not sales_reader(ctx):
         raise PermissionDeniedError("Interactive access required")
     if not 0 <= (end-start).days <= 365 or end > datetime.now(ZONE).date() or start.year < 2000:
         raise InvalidArgumentError("Invalid date range")

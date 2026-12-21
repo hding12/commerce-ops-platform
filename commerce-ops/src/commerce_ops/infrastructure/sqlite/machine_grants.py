@@ -13,7 +13,8 @@ from .database import SQLiteDatabase
 def _decode(row):
     return Grant(row["grant_id"], row["name"], row["owner"], Role(row["role"]),
                  frozenset(json.loads(row["scopes_json"])), row["issued"], row["expires"],
-                 row["revoked"], row["generation"])
+                 row["revoked"], row["generation"],
+                 "current_role" in row.keys() and row["current_role"] == "admin")
 
 
 def _audit(db, key, event, actor, reason, now):

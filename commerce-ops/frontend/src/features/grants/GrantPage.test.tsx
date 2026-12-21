@@ -30,3 +30,40 @@ it("新授权只展示统一商品查询，历史授权仍保留原权限名称"
   fireEvent.click(dialog.getByLabelText("查看商品"));
   expect(dialog.getByText("创建授权")).toBeEnabled();
 });
+
+it("新版商品读取包含来源，店铺数据需显式选择账号，切换用户清空权限", async () => {
+  Object.assign(HTMLDialogElement.prototype, {
+    showModal(this: HTMLDialogElement) { this.open = true; },
+    close(this: HTMLDialogElement) { this.open = false; },
+  });
+  const option = (scope: string, label: string, level = 0) => ({ scope, label, level });
+  const data = {
+    owners: [{ name: "viewer", level: 0 }, { name: "editor", level: 1 }],
+    groups: [
+      { label: "商品", options: [option("product.read.v2", "查看商品（含来源备注）"),
+        option("product.source.read", "查看内部备注"), option("product.read", "旧版查询")] },
+      { label: "商品经营", options: [option("product.stock.read", "库存"), option("product.profit.read", "利润", 1)] },
+      { label: "授权店铺", options: [option("product.shop:test", "测试店铺")] },
+    ], grants: [],
+  };
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data })));
+  render(<GrantPage />);
+  await screen.findByText("暂无应用授权");
+  fireEvent.click(screen.getByText("新建授权"));
+  const dialog = within(screen.getByRole("dialog"));
+  const change = (value: string) => fireEvent.change(dialog.getByLabelText("所属用户"), { target: { value } });
+  change("editor");
+  fireEvent.click(dialog.getByLabelText("查看商品（含来源备注）"));
+  expect(dialog.queryByText("查看内部备注")).toBeNull();
+  expect(dialog.queryByText("旧版查询")).toBeNull();
+  fireEvent.click(dialog.getByLabelText("利润"));
+  expect(dialog.getByText("创建授权")).toBeDisabled();
+  fireEvent.click(dialog.getByLabelText("测试店铺"));
+  expect(dialog.getByText("创建授权")).toBeEnabled();
+  change("viewer");
+  expect(dialog.getByText("创建授权")).toBeDisabled();
+  fireEvent.click(dialog.getByLabelText("查看商品（含来源备注）"));
+  expect(dialog.queryByText("利润")).toBeNull();
+  fireEvent.click(dialog.getByLabelText("库存"));
+  expect(dialog.getByText("创建授权")).toBeEnabled();
+});

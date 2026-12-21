@@ -271,3 +271,23 @@ def test_cli_to_web_refresh_and_discovery(env,monkeypatch,capsys):
     assert routes == [REFRESH,"/machine/v1/capabilities","/machine/v1/capabilities"]
     output = capsys.readouterr().out
     assert grant.credential.actor in output and "r2." not in output and "a2." not in output
+
+
+def test_product_operating_scopes_are_explicit_and_shop_bound(env):
+    base = "product.read.v2"
+    scopes = {base, "product.profit.read", "product.shop:test-1"}
+    for invalid in (scopes - {base}, scopes - {"product.shop:test-1"}, {base, "product.shop:test-1"}):
+        with pytest.raises(InvalidArgumentError):
+            issue(env, role="editor", scopes=invalid)
+    with pytest.raises(InvalidArgumentError):
+        issue(env, scopes=scopes)
+    grant = issue(env, role="editor", scopes=scopes)
+    session = env.api.refresh(grant.token)
+    identity = env.service.authenticate(session.access_token)
+    assert identity.owner == "owner" and not identity.owner_admin
+    assert identity.scopes == scopes | {"product.read"}
+    assert "sales.read" not in identity.scopes and "channel.read" not in identity.scopes
+    assert "owner_admin" not in grant.credential.to_public()
+    with closing(env.db.connect()) as db:
+        db.execute("UPDATE users SET enabled=0 WHERE username='owner'")
+    assert env.service.authenticate(session.access_token) is None

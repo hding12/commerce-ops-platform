@@ -30,6 +30,20 @@ function GrantDialog({ action, data, close, saved }: {
   const [token, setToken] = useState("");
   const [copied, setCopied] = useState(false);
   const [uncertain, setUncertain] = useState(false);
+  const v2 = data.groups.some(g => g.options.some(o => o.scope === "product.read.v2"));
+  const business = data.groups.find(g => g.label === "商品经营")?.options ?? [];
+  const storeScopes = business.filter(o => !["product.stock.read", "product.cost.read"].includes(o.scope));
+  const needsStore = storeScopes.some(o => scopes.includes(o.scope));
+  const missingStore = needsStore && !scopes.some(s => s.startsWith("product.shop:"));
+  function toggle(scope: string, checked: boolean) {
+    const next = checked ? [...scopes, scope] : scopes.filter(s => s !== scope);
+    if (!next.includes("product.read.v2")) {
+      setScopes(next.filter(s => !business.some(o => o.scope === s) && !s.startsWith("product.shop:")));
+    } else {
+      const keep = storeScopes.some(o => next.includes(o.scope));
+      setScopes(next.filter(s => keep || !s.startsWith("product.shop:")));
+    }
+  }
   const level = data.owners.find(item => item.name === owner)?.level ?? -1;
   useEffect(() => {
     const node = dialog.current!;
@@ -97,20 +111,24 @@ function GrantDialog({ action, data, close, saved }: {
           <div>业务权限{scopes.length > 0 && <small>已选 {scopes.length} 项</small>}</div>
           {!owner ? <span className="grant-muted">请先选择所属用户</span> : <div className="grant-groups">
             {data.groups.map(group => {
-              const available = group.options.filter(o => o.level <= level);
-              const unified = available.some(o => o.scope === "product.read");
+              if (group.label === "商品经营" && !scopes.includes("product.read.v2")) return null;
+              if (group.label === "授权店铺" && !needsStore) return null;
+              const available = group.options.filter(o => o.level <= level &&
+                !(v2 && ["product.read", "product.source.read"].includes(o.scope)));
+              const unified = available.some(o => ["product.read", "product.read.v2"].includes(o.scope));
               const options = available.filter(o => !unified || !legacyProductReads.has(o.scope));
               const count = options.filter(o => scopes.includes(o.scope)).length;
               return options.length > 0 && <details key={group.label} name="scope-group">
                 <summary>{group.label}{count > 0 && <small>已选 {count} 项</small>}</summary>
                 <div>{options.map(o => <label key={o.scope}>
                   <input type="checkbox" checked={scopes.includes(o.scope)} onChange={e =>
-                    setScopes(e.target.checked ? [...scopes, o.scope] : scopes.filter(s => s !== o.scope))} />
+                    toggle(o.scope, e.target.checked)} />
                   {o.label}
                 </label>)}</div>
               </details>;
             })}
           </div>}
+          {missingStore && <small>请选择至少一家授权店铺</small>}
         </fieldset>
       </> : <>
         <h2 id="grant-title">撤销「{action.name}」的授权？</h2>
@@ -120,7 +138,7 @@ function GrantDialog({ action, data, close, saved }: {
         {uncertain ? <button type="button" onClick={() => location.reload()}>刷新列表</button> : <>
           <button type="button" disabled={busy} onClick={close}>取消</button>
           <button className={action === "create" ? "button-primary" : "grant-confirm"}
-            disabled={busy || (action === "create" && !scopes.length)}>
+            disabled={busy || (action === "create" && (!scopes.length || missingStore))}>
             {busy ? "处理中…" : action === "create" ? "创建授权" : "确认撤销"}
           </button>
         </>}

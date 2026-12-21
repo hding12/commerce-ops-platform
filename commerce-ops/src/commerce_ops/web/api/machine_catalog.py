@@ -39,7 +39,17 @@ def create_machine_capabilities_router(*, catalog_enabled: bool) -> APIRouter:
         schemas: dict[str, object] = {}
         if has_query and "product.read" in scopes and Capability.READ in context.capabilities:
             from .product_query import QUERY_SCHEMA
-            schemas["product_query"] = QUERY_SCHEMA
+            from commerce_ops.application.system.product_access import READ_V2, EXTRA, SHOP
+            query_schema = {key: dict(value) for key, value in QUERY_SCHEMA.items()}
+            if READ_V2 in scopes:
+                schemas["product_read_access"] = {
+                    "includes_source_description": True,
+                    "sections": sorted(scopes & EXTRA),
+                    "shops": sorted(s[len(SHOP):] for s in scopes if s.startswith(SHOP)),
+                }
+            else:
+                query_schema["details"].pop("period")
+            schemas["product_query"] = query_schema
         if catalog_enabled and "catalog.read" in scopes and Capability.READ in context.capabilities:
             schemas["products_query"] = {
                 "q": "optional search text", "category_id": "optional node id (includes descendants) or __unclassified__",

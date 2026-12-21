@@ -23,6 +23,8 @@ from commerce_ops.application.contracts.errors import (
     PermissionDeniedError,
 )
 
+from .product_access import EXTRA, READ_V2, PRIVILEGED, shop_scope
+
 MACHINE_SCOPES = frozenset({
     "channel.family_append.read", "channel.family_append.draft", "channel.family_append.execute",
     "product.read", "catalog.read", "catalog.classify", "catalog.manage",
@@ -65,14 +67,19 @@ def validate_reason(value: object) -> str:
     return reason
 
 
-def validate_scopes(values: object, role: Role) -> frozenset[str]:
+def validate_scopes(values: object, role: Role, *, continuous=False) -> frozenset[str]:
     if isinstance(values, (str, bytes)):
         raise _invalid("invalid_scopes", "machine scopes are invalid")
     try:
         scopes = frozenset(values)  # type: ignore[arg-type]
     except TypeError:
         raise _invalid("invalid_scopes", "machine scopes are invalid") from None
-    if not scopes or any(not isinstance(scope, str) for scope in scopes) or not scopes <= MACHINE_SCOPES:
+    extra = frozenset()
+    if continuous:
+        extra = EXTRA | {READ_V2} | {s for s in scopes if shop_scope(s)}
+        if role is Role.VIEWER:
+            extra -= PRIVILEGED
+    if not scopes or any(not isinstance(scope, str) for scope in scopes) or not scopes <= MACHINE_SCOPES | extra:
         raise _invalid("invalid_scopes", "machine scopes are invalid")
     allowed: dict[Role, frozenset[str]] = {
         Role.VIEWER: frozenset({
@@ -103,7 +110,7 @@ def validate_scopes(values: object, role: Role) -> frozenset[str]:
         }),
         Role.ADMIN: MACHINE_SCOPES,
     }
-    if not scopes <= allowed[role]:
+    if not scopes <= allowed[role] | extra:
         raise _invalid("role_scope_mismatch", "machine scopes exceed the role grant")
     return scopes
 
@@ -114,6 +121,8 @@ class MachineIdentity:
     role: Role
     scopes: frozenset[str]
     credential_id: str
+    owner: str | None = None
+    owner_admin: bool = False
 
 
 @dataclass(frozen=True, slots=True)

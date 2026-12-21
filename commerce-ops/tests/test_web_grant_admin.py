@@ -83,3 +83,26 @@ def test_stale_admin_resolver_cannot_grant(env):
         db.execute("UPDATE users SET enabled=0 WHERE username='admin'")
     assert client.post(API,headers=headers(client),json=BODY).status_code==403
     assert client.get(API,headers=headers(client)).status_code==403
+
+
+def test_product_scopes_selected_by_admin_and_only_enabled_shop(env):
+    from types import SimpleNamespace as NS
+    from commerce_ops.application.contracts import InvalidArgumentError
+    make_client(env)
+    ctx = ExecutionContext("admin", Source.WEB, frozenset({Capability.ADMIN, Capability.READ}),
+                           idempotency_key="synthetic-product-read")
+    accounts = [NS(channel_account_key=key, status=NS(value=status), channel=NS(value="mercado_libre"),
+                   display_name="synthetic") for key,status in (("a","enabled"),("b","disabled"))]
+    manager = WebGrantAdmin(env.api, NS(list_accounts=lambda context: accounts))
+    options = {o["scope"]:o["level"] for g in manager.overview(ctx)["groups"] for o in g["options"]}
+    assert options["product.read.v2"] == 0 and options["product.profit.read"] == 1
+    assert "product.shop:a" in options and "product.shop:b" not in options
+    base = ["product.read.v2", "product.profit.read"]
+    for extra in ([], ["product.shop:b"], ["product.shop:unknown"]):
+        with pytest.raises(InvalidArgumentError):
+            manager.create(ctx, {**BODY, "scopes":base+extra})
+    issued = manager.create(ctx, {**BODY, "scopes":base+["product.shop:a"]})
+    session = env.api.refresh(issued.token)
+    identity = env.service.authenticate(session.access_token)
+    assert identity.role is Role.EDITOR
+    assert identity.scopes == {*base, "product.read", "product.shop:a"}

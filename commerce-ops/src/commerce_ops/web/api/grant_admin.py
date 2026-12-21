@@ -20,8 +20,8 @@ def _private(data):
     return JSONResponse({"data": data}, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
 
-def router_for(grants):
-    service = WebGrantAdmin(grants)
+def router_for(grants, channels=None):
+    service = WebGrantAdmin(grants, channels)
     router = APIRouter(prefix="/api/v1/admin/authorizations")
 
     @router.get("")

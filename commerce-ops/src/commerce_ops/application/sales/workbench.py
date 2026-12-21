@@ -65,7 +65,9 @@ class SalesWorkbenchService:
 
     def _accounts_for(self, context: ExecutionContext, channel: str | None = None,
                       account_key: str | None = None) -> list[dict[str, str]]:
-        if context.actor.startswith("machine:") and channel == "paris":
+        from ..system.product_access import sales_reader
+        legacy_machine = context.actor.startswith("machine:") and not sales_reader(context)
+        if legacy_machine and channel == "paris":
             raise PermissionDeniedError("Machine credentials cannot read Paris Sales")
         self._sales._require_identity(context,"read",None)
         result=[]
@@ -76,7 +78,7 @@ class SalesWorkbenchService:
             if account_channel not in {Channel.MERCADO_LIBRE.value,Channel.PARIS.value}: continue
             if account.status is not ChannelAccountStatus.ENABLED: continue
             normalized=account_channel
-            if context.actor.startswith("machine:") and normalized=="paris": continue
+            if legacy_machine and normalized=="paris": continue
             if channel and channel != normalized: continue
             if account_key and account_key != key: continue
             try: self._sales._require_identity(context,"read",key)
@@ -125,6 +127,11 @@ class SalesWorkbenchService:
         return cases, covered
 
     def feedback_snapshots(self, context, key, resources):
+        from ..system.product_access import sales_reader
+        if sales_reader(context, key) and set(resources) <= {"returns", "return_links", "historical_return_lines_v1"}:
+            if not self._accounts_for(context, account_key=key):
+                raise PermissionDeniedError("Sales account access changed")
+            return self.feedback.read(key, resources) if self.feedback else {}
         if context.source.value not in ("web","cli") or context.actor.startswith("machine:"):
             raise PermissionDeniedError("Interactive access required")
         if not self._accounts_for(context, account_key=key):

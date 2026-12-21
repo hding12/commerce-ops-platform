@@ -847,7 +847,7 @@ def create_app(
     app.state.grants_enabled = grants is not None
     if grants is not None:
         from .api.grant_admin import router_for
-        app.include_router(router_for(grants))
+        app.include_router(router_for(grants, getattr(channel_services, "query", None)))
     machine_gate = MachineSecurityGate(machine_identity, gate.trusted_proxy_hosts)
     app.add_middleware(SecurityMiddleware, gate=gate, machine_gate=machine_gate)
     if public_derived_media_service is not None:
@@ -928,7 +928,11 @@ def create_app(
             query = ProductQuery(product_catalog, catalog_classification, product_structure,
                                  sales_packaging, media_services.workspace_query,
                                  media_services.gallery_query, media_services.hero_query)
-            app.include_router(create_product_query_router(query))
+            from commerce_ops.application.product.operating_data import OperatingData
+            business = OperatingData(source_description, inventory_services, channel_services,
+                                     media_services.workspace_query, sales_workbench,
+                                     getattr(ads_services, "analytics", None), finance_service)
+            app.include_router(create_product_query_router(query, business))
             app.state.product_query_enabled = True
     app.mount("/static", FrontendStaticFiles(directory=str(STATIC_DIR), check_dir=False), name="static")
 

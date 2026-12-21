@@ -14,7 +14,7 @@ QUERY_SCHEMA = {
     "search": {"q": "名称或商品键", "category_id": "含下级，未分类用 __unclassified__",
                "status": "active|stopping|stopped|archived", "sku": "精确内部 SKU",
                "limit": "1..100，默认 100", "offset": "整数，默认 0"},
-    "details": {"keys": "1..20 个不重复的商品键，逗号分隔，按输入顺序返回"},
+    "details": {"period": "新版经营数据可选 YYYY-MM，默认智利当月", "keys": "1..20 个不重复的商品键，逗号分隔，按输入顺序返回"},
     "preview": {"product_key": "商品键", "sha256": "图库 SHA256，仅返回 WebP 缩略图"},
 }
 
@@ -33,7 +33,7 @@ def _params(request, action):
     return dict(params)
 
 
-def create_product_query_router(service: ProductQuery):
+def create_product_query_router(service: ProductQuery, business):
     router = APIRouter(prefix=PREFIX + "/product-query", tags=["machine-product-query"])
     slots = asyncio.Semaphore(2)
 
@@ -53,11 +53,16 @@ def create_product_query_router(service: ProductQuery):
 
     @router.get("/details")
     def details(request: Request, ctx=Depends(web_execution_context)):
-        keys = _params(request, "details").get("keys", "").split(",")
+        params = _params(request, "details")
+        keys = params.get("keys", "").split(",")
         if (len(keys) > 20 or len(set(keys)) != len(keys)
                 or any(not key or len(key) > 256 or key.strip() != key for key in keys)):
             raise _invalid()
-        return {"data": service.details(keys, ctx)}
+        from fastapi.responses import JSONResponse
+        data = business.enrich(service.details(keys, ctx), ctx,
+                               scopes=request.state.machine_scopes, owner=request.state.grant_owner,
+                               admin_owner=request.state.grant_owner_admin, period=params.get("period"))
+        return JSONResponse({"data": data}, headers={"Cache-Control": "private, no-store"})
 
     @router.get("/preview")
     async def preview(request: Request, ctx=Depends(web_execution_context)):

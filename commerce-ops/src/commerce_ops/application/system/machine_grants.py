@@ -11,6 +11,8 @@ from commerce_ops.application.contracts.capabilities import capabilities_for_rol
 from commerce_ops.application.contracts.errors import ConfigurationError, InvalidArgumentError
 from .machine_identity import MachineIdentity, validate_name, validate_scopes
 
+from .product_access import READ_V2, check_bundle
+
 ACCESS_SECONDS = 900
 MAX_GRANT_SECONDS = 365 * 86400
 KEY = r"mg_[a-z0-9]{32}"
@@ -41,17 +43,21 @@ class Grant:
     expires: float
     revoked: float | None = None
     generation: int = 0
+    owner_admin: bool = field(default=False, repr=False, compare=False)
 
     @property
     def actor(self):
         return "machine:grant:" + self.grant_id
 
     def allowed(self, owner_role):
-        validate_scopes(self.scopes, self.role)
+        validate_scopes(self.scopes, self.role, continuous=True)
+        check_bundle(self.scopes)
         return capabilities_for_role(self.role) <= capabilities_for_role(owner_role)
 
     def to_public(self):
-        return {**asdict(self), "role": self.role.value, "scopes": sorted(self.scopes)}
+        data = asdict(self)
+        data.pop("owner_admin")
+        return {**data, "role": self.role.value, "scopes": sorted(self.scopes)}
 
 
 @dataclass(frozen=True)
@@ -95,7 +101,8 @@ class GrantService:
         if not isinstance(name, str) or not re.fullmatch(r"\w[\w .-]{0,63}", name.strip()):
             raise InvalidArgumentError("应用名称须为 1 至 64 个字，支持文字、数字、空格、点、横线和下划线")
         role = parse_role(role)
-        scopes = validate_scopes(scopes, role)
+        scopes = validate_scopes(scopes, role, continuous=True)
+        check_bundle(scopes)
         if scopes.intersection({"sales.read", "sales.export"}):
             raise InvalidArgumentError("销售需独立店铺授权，持续授权暂不支持")
         if type(expires_in_seconds) is not int or not 1 <= expires_in_seconds <= MAX_GRANT_SECONDS:
@@ -121,7 +128,8 @@ class GrantService:
         key = _key("a2", token)
         grant = key and self.store.access(key, _hash(token), self._now)
         if grant:
-            return MachineIdentity(grant.actor, grant.role, grant.scopes, grant.grant_id)
+            effective = grant.scopes | {"product.read"} if READ_V2 in grant.scopes else grant.scopes
+            return MachineIdentity(grant.actor, grant.role, effective, grant.grant_id, grant.owner, grant.owner_admin)
         return None
 
     def refresh(self, token):
