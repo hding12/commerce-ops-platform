@@ -788,9 +788,7 @@ class SQLiteExistingListingBindingRepository:
                         for ordinal,(component_sku,quantity) in enumerate(components,1):
                             conn.execute("INSERT INTO existing_listing_binding_batch_components VALUES(?,?,?,?)",
                                          (binding_id,component_sku,quantity,ordinal))
-                            proven = int(member.proven_confirmed_base_units or 0)
-                            retained_sets = proven // member.frozen_units_per_sale
-                            sets = max(retained_sets, remote_fact.remote_sets)
+                            sets = request.binding_sets(member, remote_fact.remote_sets)
                             new_units = sets * quantity
                             conn.execute(
                                 """INSERT INTO existing_listing_binding_batch_occupancy

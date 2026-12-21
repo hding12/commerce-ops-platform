@@ -180,3 +180,27 @@ def test_idempotency_fingerprint_is_bound_to_actor(tmp_path):
         pass
     else:
         raise AssertionError("cross-actor idempotency replay unexpectedly succeeded")
+
+
+def test_manual_category_tracks_new_children_without_reassigning(tmp_path):
+    service = _service(tmp_path)
+
+    def ctx(key):
+        return ExecutionContext(actor="admin", source=Source.WEB, idempotency_key=key,
+                                capabilities=frozenset({Capability.READ, Capability.PRODUCT_WRITE, Capability.ADMIN}))
+
+    def assign(category, version):
+        return service.apply_classifications(
+            updates=[dict(product_key="p1", category_id=category, expected_version=version)],
+            change_reason="test", context=ctx(f"assign-{version}"))["items"][0]
+
+    version = service.list_classifications(ctx("read"))["taxonomy_version"]
+    service.update_category(category_id="test-belts", parent_id=None, label="腰带", sort_order=1,
+                            expected_taxonomy_version=version, context=ctx("root"))
+    before = assign("test-belts", 0)
+    assert before["needs_refinement"] is False
+    service.update_category(category_id="test-belts-men", parent_id="test-belts", label="男士腰带",
+                            sort_order=1, expected_taxonomy_version=version + 1, context=ctx("child"))
+    assert service.list_classifications(ctx("read"))["items"][0] == {**before, "needs_refinement": True}
+    assert assign("test-belts", 1)["needs_refinement"] is True
+    assert assign("test-belts-men", 2)["needs_refinement"] is False

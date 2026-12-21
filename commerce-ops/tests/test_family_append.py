@@ -123,3 +123,31 @@ def test_full_app_denies_invalid_machine_requests(tmp_path,kind):
     c=TestClient(app(s,identity));r=c.post(PATH+'/preview',headers=headers,json=body)
     assert r.status_code in {400,403,422},r.text
     assert not any(x[0]=='PUT' for x in t.calls)
+
+def test_merged_belt_design():
+    parents={'MODEL':[{'name':'Casual'}]}
+    s=dict(source_family='1',target_family='2',sku='s',source_members=['i'],item_id='i',
+           sold=0,status='active',catalog_listing=False,source_name='B',target_name='B',
+           source_domain='MLC-BELTS',target_domain='MLC-BELTS',source_parents=parents,
+           target_all_parents=parents,source_ups=['u'],user_product_id='u',target_design='Liso',
+           design_schema=dict(hierarchy='CHILD_PK',value_type='string',tags=dict(allow_variations=True)))
+    changes=FamilyAppendService._changes(s,'2','s','Granulado')
+    assert changes==[dict(id='FABRIC_DESIGN',value_name='Granulado')]
+    for override in [dict(sold=1),dict(source_ups=['u','v']),dict(design='Liso'),dict(design_schema={})]:
+        with pytest.raises(InvalidStateError):
+            FamilyAppendService._changes(s|override,'2','s','Granulado')
+    row=dict(snapshot=s,after=changes)
+    observed=dict(s,source_family='2',target_ups=['u'])
+    assert not FamilyAppendService._matches(row,observed,'2')
+    assert FamilyAppendService._matches(row,dict(observed,design='Granulado'),'2')
+
+
+def test_changed_binding_rejects_confirmation_before_put(tmp_path, monkeypatch):
+    service, transport, _ = setup(tmp_path)
+    versions = iter(("v1", "v2"))
+    monkeypatch.setattr(FamilyAppendService, "_local", lambda *args: ("SKU1", next(versions)))
+    plan = preview(service)
+    assert plan["rows"][0]["binding_version"] == "v1"
+    result = service.confirm(context("confirm"), "synthetic", plan["plan_id"], 1)
+    assert result["status"] != "SUCCEEDED"
+    assert not any(call[0] == "PUT" for call in transport.calls)

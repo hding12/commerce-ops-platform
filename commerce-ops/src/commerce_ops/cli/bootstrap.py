@@ -265,6 +265,7 @@ def revalidate_writable_startup(
             config=runtime.config, release_root=release_root
         ),
         health_source=RuntimeHealthSource(
+            startup=True,
             database=runtime.database,
             lock_path=paths.db_path + _LOCK_SUFFIX,
             managed_dirs=paths.managed_dirs,

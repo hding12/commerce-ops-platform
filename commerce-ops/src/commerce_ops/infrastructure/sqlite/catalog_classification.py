@@ -40,7 +40,9 @@ class SQLiteCatalogClassificationStore:
                 raise InvalidStateError("catalog taxonomy is not initialized", details={"reason": "taxonomy_unavailable"})
             categories = self._read_categories(conn)
             tree = TaxonomyTree(TaxonomyNode(c.category_id, c.parent_id, c.label, c.sort_order) for c in categories)
-            query = "SELECT product_key, category_id, classification_source, classification_version, needs_refinement FROM catalog_classifications"
+            # A previously assigned leaf can gain children without an assignment write.
+            parents = {c.parent_id for c in categories if c.parent_id is not None}
+            query = "SELECT product_key, category_id, classification_source, classification_version FROM catalog_classifications"
             params: tuple[Any, ...] = ()
             if keys:
                 placeholders = ",".join("?" for _ in keys)
@@ -55,7 +57,7 @@ class SQLiteCatalogClassificationStore:
                 assignments[str(row["product_key"])] = CatalogClassification(
                     product_key=str(row["product_key"]), category_id=None if category_id is None else str(category_id),
                     category_path=path, classification_source=str(row["classification_source"]),
-                    classification_version=int(row["classification_version"]), needs_refinement=bool(row["needs_refinement"]),
+                    classification_version=int(row["classification_version"]), needs_refinement=category_id is None or category_id in parents,
                 )
             result = (int(state[0]), categories, assignments)
             conn.execute("COMMIT")
@@ -88,6 +90,7 @@ class SQLiteCatalogClassificationStore:
                 # All current rows and category checks happen inside the write transaction.
                 categories = self._read_categories(conn)
                 tree = TaxonomyTree(TaxonomyNode(c.category_id, c.parent_id, c.label, c.sort_order) for c in categories)
+                parents = {c.parent_id for c in categories if c.parent_id is not None}
                 for update in updates:
                     category_id = update["category_id"]
                     if category_id is not None and tree.get(category_id) is None:
@@ -99,7 +102,7 @@ class SQLiteCatalogClassificationStore:
                 for update in updates:
                     category_id = update["category_id"]
                     source = "manual"
-                    needs = 1 if category_id is None else 0
+                    needs = int(category_id is None or category_id in parents)
                     current = conn.execute("SELECT classification_version FROM catalog_classifications WHERE product_key = ?", (update["product_key"],)).fetchone()
                     version = 1 if current is None else int(current[0]) + 1
                     conn.execute(
@@ -111,7 +114,7 @@ class SQLiteCatalogClassificationStore:
                     {"product_key": update["product_key"], "category_id": update["category_id"],
                      "category_path": [] if update["category_id"] is None else list(tree.path(update["category_id"])),
                      "classification_source": "manual", "classification_version": update["expected_version"] + 1,
-                     "needs_refinement": update["category_id"] is None}
+                     "needs_refinement": update["category_id"] is None or update["category_id"] in parents}
                     for update in updates
                 ]}
                 self._audit.append_locked(conn, event)

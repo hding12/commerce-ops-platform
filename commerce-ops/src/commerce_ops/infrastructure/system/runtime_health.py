@@ -31,6 +31,8 @@ import fcntl
 import os
 import stat
 
+from . import startup_integrity
+
 from commerce_ops.application.contracts.errors import CommerceOpsError
 from commerce_ops.application.system.write_authorization import (
     RuntimeHealth,
@@ -93,6 +95,7 @@ class RuntimeHealthSource:
         database: SQLiteDatabase,
         lock_path: str,
         managed_dirs: tuple[str, ...],
+        startup: bool = False,
     ) -> None:
         if not isinstance(database, SQLiteDatabase):
             raise TypeError("database must be a SQLiteDatabase instance")
@@ -100,6 +103,7 @@ class RuntimeHealthSource:
             raise TypeError("lock_path must be a non-empty string")
         if not isinstance(managed_dirs, tuple) or not managed_dirs:
             raise TypeError("managed_dirs must be a non-empty tuple")
+        self._startup = startup
         self._database = database
         self._lock_path = lock_path
         self._managed_dirs = managed_dirs
@@ -121,7 +125,10 @@ class RuntimeHealthSource:
             database_version=db_version,
             registry_version=registry,
             layout_safe=layout_safe,
-            integrity_ok=None if db_missing else self._integrity_ok(),
+            integrity_ok=None if db_missing else (
+                startup_integrity.scan(self._database.path, self._integrity_ok)
+                if self._startup else self._integrity_ok()
+            ),
             foreign_keys_ok=None if db_missing else self._foreign_keys_ok(),
             pending_journal_count=None if db_missing else self._journal_count("pending"),
             needs_review_journal_count=None if db_missing else self._journal_count("needs_review"),
@@ -156,7 +163,7 @@ class RuntimeHealthSource:
             issues = self._database.integrity_check()
         except CommerceOpsError:
             return None
-        return all(str(issue.detail) == "ok" for issue in issues)
+        return len(issues) == 1 and issues[0].detail == "ok"
 
     def _foreign_keys_ok(self) -> bool | None:
         try:

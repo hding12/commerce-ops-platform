@@ -78,6 +78,27 @@ class HeroShopCatalog:
                 return row
         raise NotFoundError('商品刊登关联不存在')
 
+    def merged_binding(self, ctx, product_key, listing):
+        if listing.product_key == product_key:
+            return None
+        if listing.channel.value != 'mercado_libre' or len(listing.members) != 1:
+            blocked('rebound_listing_requires_review')
+        member = listing.members[0]
+        rows = [r for r in self.query.effective_listing_bindings(ctx, product_key)
+                if r['channel_account_key'] == listing.channel_account_key
+                and r['listing_key'] == listing.listing_key]
+        expected = dict(member_key=member.member_key, origin_product_key=listing.product_key,
+                        source_plan_id=listing.created_from_plan_id, source_variant_key=member.variant_key,
+                        source_internal_sku=member.internal_sku, target_product_key=product_key,
+                        target_kind='single', source_units_per_sale=1, target_units_per_sale=1)
+        if (len(rows) != 1 or any(rows[0].get(k) != v for k, v in expected.items())
+                or not rows[0].get('binding_version_id') or not rows[0].get('target_internal_sku')
+                or not rows[0].get('target_variant_key') or rows[0].get('components')
+                or rows[0].get('target_packaging_id') or member.components
+                or member.product_key != listing.product_key):
+            blocked('rebound_listing_requires_review')
+        return rows[0]
+
     def targets(self, ctx, product_key, hero_id, account_key):
         hero = self.media.hero_query.get(product_key, hero_id, ctx).to_public()
         if hero['status'] != 'ready':
@@ -100,7 +121,8 @@ class HeroShopCatalog:
             if listing.channel_account_key != account_key:
                 continue
             try:
-                if listing.product_key != product_key:
+                binding = self.merged_binding(ctx, product_key, listing)
+                if binding and packaging_id is not None:
                     blocked('rebound_listing_requires_review')
                 if not listing.external_listing_id or listing.lifecycle_status.value != 'active':
                     blocked('listing_not_active')
@@ -109,7 +131,7 @@ class HeroShopCatalog:
                         for s in unresolved(ctx, account_key, listing.listing_key)):
                     blocked('channel_work_unresolved')
                 plan = self.query.get_plan(ctx, listing.created_from_plan_id)
-                if plan.product_key != product_key or plan.channel_account_key != account_key:
+                if plan.product_key != listing.product_key or plan.channel_account_key != account_key:
                     blocked('listing_mapping_invalid')
                 if listing.channel.value == 'mercado_libre' and plan.listing_mode.value != 'one_listing_per_sku':
                     blocked('traditional_listing_excluded')
@@ -118,12 +140,13 @@ class HeroShopCatalog:
                 images = {}
                 for member in listing.members:
                     source = next((m for m in plan.members if m.sale_key == member.sale_key), None)
-                    variant = variants.get(member.variant_key)
+                    variant = variants.get(binding['target_variant_key'] if binding else member.variant_key)
+                    expected_sku = binding['target_internal_sku'] if binding else member.internal_sku
                     if (source is None or source.packaging_kind == 'fixed_bundle' or not variant
                             or source.internal_sku != member.internal_sku
                             or source.variant_key != member.variant_key
                             or source.effective_seller_sku != member.effective_seller_sku
-                            or variant['internal_sku'] != member.internal_sku):
+                            or variant['internal_sku'] != expected_sku):
                         blocked('sku_mapping_incomplete')
                     expected_units = bound_packages[0]['units_per_sale'] if bound_packages else 1
                     if source.units_per_sale != expected_units:
@@ -136,7 +159,8 @@ class HeroShopCatalog:
                     blocked('sku_mapping_incomplete')
                 result.append({'listing': listing, 'images': images,
                     'local_fingerprint': digest({'listing': listing.to_public(), 'images': images,
-                        'revision': workspace['revision_id'], 'hero': hero, 'packaging': bound_packages})})
+                        'revision': workspace['revision_id'], 'hero': hero, 'packaging': bound_packages,
+                        **({'binding_version': binding['binding_version_id']} if binding else {})})})
             except (InvalidStateError, NotFoundError) as exc:
                 skipped.append({'listing_key': listing.listing_key, 'item_id': listing.external_listing_id,
                                 'reason': exc.details.get('reason', 'listing_mapping_incomplete')})
@@ -171,7 +195,8 @@ class HeroShopCatalog:
                 result.append({'listing': listing, 'images': {member['internal_sku']: sha},
                     'source_kind': 'external_association',
                     'local_fingerprint': digest({'association': provenance, 'images': {member['internal_sku']: sha},
-                        'revision': workspace['revision_id'], 'hero': hero, 'packaging': bound_packages})})
+                        'revision': workspace['revision_id'], 'hero': hero, 'packaging': bound_packages,
+                        **({'binding_version': binding['binding_version_id']} if binding else {})})})
             except (InvalidStateError, NotFoundError) as exc:
                 skipped.append({'listing_key': listing.listing_key, 'item_id': listing.external_listing_id,
                                 'reason': exc.details.get('reason', 'listing_mapping_incomplete')})
@@ -359,8 +384,14 @@ class HeroShopUpdateService:
     def usage(self, ctx, product_key):
         self.authorize(ctx)
         reader = getattr(self.catalog, 'listings', self.query.list_listings_for_product)
-        valid = {(x.channel_account_key, x.listing_key): x.external_listing_id
-                 for x in reader(ctx, product_key) if x.product_key == product_key}
+        valid = {}
+        for x in reader(ctx, product_key):
+            if x.product_key != product_key:
+                try:
+                    self.catalog.merged_binding(ctx, product_key, x)
+                except (InvalidStateError, NotFoundError):
+                    continue
+            valid[x.channel_account_key, x.listing_key] = x.external_listing_id
         rows = []
         checked_accounts = set()
         for plan in self.store.hero_plans(product_key):
@@ -408,3 +439,33 @@ class HeroShopUpdateService:
             return media
         except Exception:
             raise NotFoundError('主图不存在') from None
+
+
+class MergedHeroAdmin(HeroShopUpdateService):
+    """CLI Admin only, one explicitly selected migrated ML single per plan."""
+
+    @staticmethod
+    def authorize(ctx, write=False):
+        if (not isinstance(ctx, ExecutionContext) or ctx.source != Source.CLI
+                or not {Capability.ADMIN, Capability.READ, Capability.CHANNEL_PUBLISH} <= ctx.capabilities
+                or not ctx.idempotency_key):
+            raise PermissionDeniedError('合并款主图操作仅限 CLI Admin')
+
+    def _check_selection(self, ctx, product_key, account_key, keys):
+        self.authorize(ctx, True)
+        if not isinstance(keys, list) or len(keys) != 1:
+            blocked('single_merged_listing_required')
+        item = self.catalog.resolve_listing(ctx, product_key, account_key, keys[0])
+        if not self.catalog.merged_binding(ctx, product_key, item):
+            blocked('single_merged_listing_required')
+
+    def preview(self, ctx, product_key, hero_id, account_key, *, listing_keys=None):
+        self._check_selection(ctx, product_key, account_key, listing_keys)
+        return super().preview(ctx, product_key, hero_id, account_key, listing_keys=listing_keys)
+
+    def confirm(self, ctx, product_key, plan_id, expected_version):
+        plan = self.get(ctx, product_key, plan_id)
+        if len(plan['rows']) != 1 or plan.get('hero_recovery_source'):
+            blocked('single_merged_listing_required')
+        self._check_selection(ctx, product_key, plan['account_key'], plan['rows'][0]['listing_keys'])
+        return super().confirm(ctx, product_key, plan_id, expected_version)

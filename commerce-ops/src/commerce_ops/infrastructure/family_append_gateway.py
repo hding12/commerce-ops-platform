@@ -68,7 +68,12 @@ class MercadoFamilyAppendGateway:
             values = a.get(ATTRIBUTE, [])
             return str(values[0]["id"]) if len(values)==1 and values[0].get("id") is not None else None
         ia = {a["id"]:a for a in item.get("attributes",[])}
-        return {"item_id":item_id,"user_product_id":user_product_id,"seller_id":seller,"site_id":item.get("site_id"),
+        designs = [a for a in schema if a.get("id") == "FABRIC_DESIGN"]
+        design = designs[0] if len(designs) == 1 else {}
+        return {"design_schema":{k:design.get(k) for k in ("hierarchy","tags","value_type","value_max_length")},
+            "design":ia.get("FABRIC_DESIGN",{}).get("value_name"),
+            "target_design":next((a.get("value_name") for a in target_item.get("attributes",[]) if a.get("id")=="FABRIC_DESIGN"),None),
+            "item_id":item_id,"user_product_id":user_product_id,"seller_id":seller,"site_id":item.get("site_id"),
             "source_family":str(up["family_id"]), "source_parents":source_attrs, "target_all_parents":target_attrs,
             "parent_schema":{a["id"]:{"tags":a.get("tags",{}),"hierarchy":a.get("hierarchy")} for a in schema if a.get("id") in target_attrs},"target_family":str(target["family_id"]),
             "source_ups":source_ups,"target_ups":target_ups,"source_members":sorted(ids),

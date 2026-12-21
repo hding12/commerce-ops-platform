@@ -622,3 +622,30 @@ def test_batch_transaction_fixed_components_replay_and_rollback(tmp_path):
     assert binding.target_kind == 'fixed_bundle'
     assert binding.target_internal_sku is None
     assert ledger.get_balance('sku-4').on_hand == 130
+
+
+def test_channel_stock_merge_preserves_proven_units_and_checks_unknown():
+    from dataclasses import replace
+    req = FixedBundleBindingBatchRequest.create(
+        target_product_key="dst", expected_target_revision_id="rev-d",
+        source_products=(BatchSourceProduct("src", "rev-s"),),
+        sku_targets=(BatchSkuTarget("old", "single", "new"), BatchSkuTarget("keep", "single", "keep")),
+        channel_stock_primary=True)
+    members = tuple(BindingMemberFact("ml", k, k, p, k, k, k, 1, 1, 2, "link_ledger", "a"*64)
+                    for k,p in (("old","src"), ("keep","dst")))
+    remote = tuple(BatchRemoteLinkFact("ml", k, k, "b"*64, 50) for k in ("old","keep"))
+    facts = BatchBindingLocalFacts((("src","rev-s"), ("dst","rev-d")), members,
+        tuple(SkuBalanceFact(k,0,1) for k in ("new","keep")),
+        tuple(AllocationFact("ml",k,2,0) for k in ("old","keep")), 0,0,"c"*64,
+        (("new","v1"), ("keep","keep")), ())
+    assert build_batch_binding_preview(req, remote, facts).binding_count == 2
+    assert req.binding_sets(members[0], 50) == 2
+    legacy = replace(req, channel_stock_primary=False)
+    assert req.fingerprint() != legacy.fingerprint()
+    with pytest.raises(InvalidArgumentError):
+        build_batch_binding_preview(legacy, remote, facts)
+    with pytest.raises(InvalidArgumentError):
+        build_batch_binding_preview(req, remote, replace(facts, allocations=(
+            AllocationFact("ml","old",2,1), facts.allocations[1])))
+    with pytest.raises(InvalidArgumentError):
+        build_batch_binding_preview(req, remote, replace(facts, unresolved_jobs=1))

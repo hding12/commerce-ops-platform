@@ -38,7 +38,7 @@ class FamilyAppendService:
         if self.products.get_product(pk,ctx).revision_id!=request['expected_revision_id']:
             raise ConflictError('商品 Revision 已变化')
         plan=self.query.get_plan(ctx,request['source_plan_id'])
-        if plan.channel_account_key!=account_key or plan.product_key!=pk or str(plan.status)!='confirmed':
+        if plan.channel_account_key!=account_key or str(plan.status)!='confirmed':
             raise InvalidStateError('需要该账号、商品的已确认原发布计划')
         listings=self.query.list_listings_for_product(ctx,pk)
         source=[x for x in listings if x.channel_account_key==account_key and x.external_listing_id==request['source_item_id'] and x.created_from_plan_id==request['source_plan_id']]
@@ -46,11 +46,28 @@ class FamilyAppendService:
         if len(source)!=1 or len(target)!=1 or len(source[0].members)!=1:
             raise InvalidStateError('来源或目标刊登没有唯一的本地关联')
         member=source[0].members[0]
+        if 'fabric_design' in request and (ctx.source!=Source.CLI or plan.product_key==pk):
+            raise InvalidStateError('仅支持 CLI 已合并来源')
+        binding_version = None
+        if plan.product_key!=pk:
+            if 'fabric_design' not in request or source[0].product_key!=plan.product_key or target[0].product_key!=pk:
+                raise InvalidStateError('原计划商品不匹配')
+            keys=dict(channel_account_key=account_key,listing_key=source[0].listing_key,
+                      member_key=member.member_key,origin_product_key=plan.product_key,
+                      source_internal_sku=member.internal_sku,source_plan_id=request['source_plan_id'],
+                      target_product_key=pk,target_kind='single',source_units_per_sale=1,target_units_per_sale=1)
+            bindings=[b for b in self.query.effective_listing_bindings(ctx,pk)
+                      if all(b.get(k)==v for k,v in keys.items())]
+            if len(bindings)!=1 or not bindings[0].get('target_internal_sku') or bindings[0].get('components'):
+                raise InvalidStateError('缺少唯一单件合并关联')
+            binding_version = bindings[0].get('binding_version_id')
+            if not binding_version or bindings[0].get('target_packaging_id'):
+                raise InvalidStateError('合并关联版本或包装不符合要求')
         if member.internal_sku is None or member.components or getattr(member,'units_per_sale',1)!=1:
             raise InvalidStateError('首版仅支持单件实物 SKU')
         if not any(m.internal_sku==member.internal_sku and m.units_per_sale==1 for m in plan.members):
             raise InvalidStateError('发布计划的单件 SKU 不匹配')
-        return member.effective_seller_sku
+        return member.effective_seller_sku, binding_version
 
     def _inspect(self,account,request):
         from commerce_ops.infrastructure.published_content_gateway import ContentGatewayError
@@ -60,7 +77,7 @@ class FamilyAppendService:
                 if attempt or exc.reason not in {'request_failed','response_unknown'}:raise
 
     @staticmethod
-    def _changes(s,target_family,sku):
+    def _changes(s,target_family,sku,design=None):
         if s['target_family']!=target_family or s['sku']!=sku or s['source_members']!=[s['item_id']]:
             raise InvalidStateError('Family、SKU 或 UP 关联刊登不匹配')
         if s['source_family']==target_family:return []
@@ -71,6 +88,16 @@ class FamilyAppendService:
         source,target=s['source_parents'],s['target_all_parents']
         if any(k not in target or target[k]!=v for k,v in source.items()):
             raise InvalidStateError('已有父属性冲突，不自动改写')
+        if design is not None:
+            spec=s.get('design_schema') or {}
+            tags=spec.get('tags') or {}
+            if not (design=='Granulado' and s['source_domain']=='MLC-BELTS' and source==target and source
+                    and s['source_ups']==[s['user_product_id']] and s.get('design') is None
+                    and s.get('target_design') and spec.get('hierarchy')=='CHILD_PK'
+                    and spec.get('value_type')=='string' and tags.get('allow_variations')
+                    and not any(tags.get(k) for k in ('fixed','read_only','hidden'))):
+                raise InvalidStateError('腰带花纹或家族不符合追加条件')
+            return [dict(id='FABRIC_DESIGN',value_name=design)]
         changes=[]
         for key,values in target.items():
             if key in source:continue
@@ -89,16 +116,20 @@ class FamilyAppendService:
     def preview(self,ctx,account_key,request):
         self._authorize(ctx,True)
         required={'product_key','expected_revision_id','source_plan_id','source_item_id','target_item_id','target_family_id'}
+        if ctx.source==Source.CLI and isinstance(request,dict) and 'fabric_design' in request:
+            required.add('fabric_design')
         if not isinstance(request,dict) or set(request)!=required or any(not isinstance(v,str) or not v.strip() for v in request.values()):
             raise InvalidArgumentError('无效的 Family 追加请求')
-        sku=self._local(ctx,account_key,request)
+        sku,binding_version=self._local(ctx,account_key,request)
         snap=self._inspect(self._account(ctx,account_key),request)
-        changes=self._changes(snap,request['target_family_id'],sku)
+        changes=self._changes(snap,request['target_family_id'],sku,request.get('fabric_design'))
         now=self.clock()
         row={'row_id':uuid.uuid4().hex,'item_id':request['source_item_id'],'field':'family_append','api_field':'attributes',
              'content_identity':'title:family:'+snap['source_family'],'status':'READY' if changes else 'UNCHANGED',
              'before':snap['source_parents'],'after':changes,'snapshot':snap,'fingerprint':fingerprint(snap),
              'affected_item_ids':[request['source_item_id']],'sku':sku}
+        if binding_version:
+            row['binding_version'] = binding_version
         plan={'schema':SCHEMA,'channel':'mercado_libre','plan_id':'family-append-'+uuid.uuid4().hex,'account_key':account_key,
               'product_key':request['product_key'],'request':dict(request),'status':'PREVIEW' if changes else 'SUCCEEDED',
               'version':1,'created_at':now.isoformat(),'expires_at':(now+timedelta(minutes=15)).isoformat(),'rows':[row]}
@@ -114,6 +145,9 @@ class FamilyAppendService:
     @staticmethod
     def _matches(row,observed,target):
         preserved=('item_id','user_product_id','seller_id','site_id','sku','price','quantity','status','pictures','sold','category_id','source_members','source_name','source_domain','target_name','target_domain','target_all_parents')
+        if any(x['id']=='FABRIC_DESIGN' for x in row.get('after',[])):
+            if observed.get('design')!='Granulado' or observed['user_product_id'] not in observed.get('target_ups',[]):
+                return False
         return (observed['source_family']==target and observed['source_parents']==row['snapshot']['target_all_parents']
                 and all(observed.get(k)==row['snapshot'].get(k) for k in preserved))
 
@@ -128,9 +162,11 @@ class FamilyAppendService:
             if claim is None:return self.get(ctx,account_key,plan_id)
             row=claim['row'];request=p['request'];account=self._account(ctx,account_key)
             try:
-                sku=self._local(ctx,account_key,request)
+                sku,binding_version=self._local(ctx,account_key,request)
+                if binding_version != row.get('binding_version'):
+                    raise ConflictError('合并关联已变化，请重新预览')
                 fresh=self._inspect(account,request)
-                if self._changes(fresh,request['target_family_id'],sku)!=row['after'] or fingerprint(fresh)!=row['fingerprint']:
+                if self._changes(fresh,request['target_family_id'],sku,request.get('fabric_design'))!=row['after'] or fingerprint(fresh)!=row['fingerprint']:
                     raise ConflictError('预览快照已变化')
             except Exception:
                 return self.store.finish_row(ctx,plan_id,row['row_id'],status='STALE',reason='预检未通过，未发送',observed=None,

@@ -599,6 +599,9 @@ def test_incomplete_closed_peer_propagation_keeps_unknown_and_reconcile_only_rea
 def test_usage_projection_cold_upgrade_and_write_equivalence(tmp_path, monkeypatch):
     from contextlib import closing
     import sqlite3
+    from commerce_ops.infrastructure.sqlite import migrations
+    # Exercise the historical 57 -> 60 upgrade without creating post-60 tables first.
+    monkeypatch.setattr(migrations, 'MIGRATIONS', tuple(m for m in migrations.MIGRATIONS if m.version <= 60))
 
     e = setup(tmp_path)
     p = preview(e)
@@ -674,3 +677,39 @@ def test_bad_legacy_plan_aborts_projection_upgrade_atomically(tmp_path):
     with closing(e.db.connect()) as c:
         assert not c.execute("SELECT 1 FROM sqlite_master WHERE name='hero_usage_plans'").fetchone()
         assert c.execute("SELECT plan_json FROM published_content_plans WHERE plan_id='bad'").fetchone()[0] == malformed
+
+
+def test_merged_ml_single_requires_exact_current_binding(tmp_path):
+    e = setup(tmp_path)
+    cat = association_catalog(e, [])
+    item = listing('l', 'MLC1', members=[ListingMember('m', 'old', 'orig', 'OLD')])
+    item.product_key = 'old'
+    e.query.list_listings_for_product = lambda *args: [item]
+    e.query.get_plan = lambda *args: NS(product_key='old', channel_account_key='acct', packaging_id=None,
+        listing_mode=NS(value='one_listing_per_sku'), members=[PlanMember('OLD','orig',7990)])
+    row = dict(channel_account_key='acct', listing_key='l', member_key='m', origin_product_key='old',
+               source_plan_id='publish-plan', source_variant_key='orig', source_internal_sku='OLD',
+               target_product_key='product', target_kind='single', source_units_per_sale=1, target_units_per_sale=1,
+               binding_version_id='v1', target_internal_sku='SKU-0', target_variant_key='v0')
+    def lookup(rows):
+        e.query.effective_listing_bindings = lambda *args: rows
+        return cat.targets(ctx(), 'product', 'new', 'acct')[0]
+    original = lookup([row])[0]
+    assert original['images'] == {'OLD': SHA}
+    assert lookup([dict(row,binding_version_id='v2')])[0]['local_fingerprint'] != original['local_fingerprint']
+    assert not lookup([]) and not lookup([row,row])
+    for field in ('source_plan_id','source_variant_key','target_internal_sku','target_variant_key',
+                  'target_product_key','source_internal_sku','target_kind','source_units_per_sale','channel_account_key'):
+        assert not lookup([{**row,field:'wrong'}])
+
+
+def test_merged_admin_rejects_non_admin_and_bulk():
+    from commerce_ops.application.channel.hero_shop_update import MergedHeroAdmin
+    with pytest.raises(PermissionDeniedError):
+        MergedHeroAdmin.authorize(ctx())
+    cli = ExecutionContext('admin', Source.CLI, frozenset({Capability.READ, Capability.CHANNEL_PUBLISH}), idempotency_key='test')
+    with pytest.raises(PermissionDeniedError):
+        MergedHeroAdmin.authorize(cli)
+    admin = ExecutionContext('admin', Source.CLI, cli.capabilities | {Capability.ADMIN}, idempotency_key='test')
+    with pytest.raises(InvalidStateError):
+        MergedHeroAdmin._check_selection(MergedHeroAdmin.__new__(MergedHeroAdmin), admin, 'p', 'a', ['1','2'])

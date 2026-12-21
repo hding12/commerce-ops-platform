@@ -98,6 +98,10 @@ sudo python3 "$TOOLS/frontend-release.py" recover --root /opt/commerce-ops --exe
 4. 验证healthz、deploy doctor、system status；按风险进行启动授权复验，恢复Worker、广告和销售等原先启用的任务。
 5. 任一步失败，优先恢复原实际release、原证据及服务状态；不恢复旧数据库覆盖新订单/库存。恢复正常后再排查。
 
+Linux 上同时启动 Web 和 Worker 时，同一服务账号可在两次完整性检查重叠期间共用一次成功的 SQLite 完整性扫描。只有主库文件身份与修改信息一致且未检测到 WAL 或回滚日志时才共用。通过本机抽象 Unix 套接字通知，检查结束后不留可供下次启动使用的结果。通信失败、扫描异常或文件变化会回到独立检查。外键、授权绑定、锁和待处理记录仍逐进程核验。
+
+部署预检和恢复写入之间存在业务写入及模式切换，仍分别检查。复测维护时间时分别记录恢复写入和服务启动的耗时，不能将并发减少一次扫描直接换算为节省一次完整扫描的墙钟时间。
+
 **SQLite锁竞争处理**：维护审计或授权遇到`database is locked`时，先暂停调度、等待业务任务安全结束，再停止占锁的Web/Worker，经原维护/授权入口重试。deploy自动启动进程可能与授权检查竞争，必要时暂停这些启动进程，完成enable-writes后再启动。不得删除journal/WAL、修改数据库模式或跳过门禁。systemd显示active不代表HTTP就绪，必须等healthz成功，并核对启动后的write_enabled；完整性检查期间可能尚未监听端口。
 
 `release-evidence.py`仅组装和验证操作者提供的真实13维材料，不跑测试、不自行填passed、不切换服务、不直接启用写入；旧bundle永不覆盖。命令输入与例子见该工具`--help`及下方证据说明。

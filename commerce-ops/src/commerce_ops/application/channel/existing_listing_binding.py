@@ -62,10 +62,16 @@ class FixedBundleBindingBatchRequest:
     expected_target_revision_id: str
     source_products: tuple[BatchSourceProduct, ...]
     sku_targets: tuple[BatchSkuTarget, ...]
+    channel_stock_primary: bool = False
+
+    def binding_sets(self, member, remote_sets: int) -> int:
+        retained = member.proven_confirmed_base_units // member.frozen_units_per_sale
+        # 单件归并只转移有证明的历史占用，远端可售量不生成新本地占用。
+        return retained if self.channel_stock_primary else max(retained, remote_sets)
 
     @classmethod
     def create(cls, *, target_product_key: object, expected_target_revision_id: object,
-               source_products: object, sku_targets: object) -> "FixedBundleBindingBatchRequest":
+               source_products: object, sku_targets: object, channel_stock_primary: bool = False) -> "FixedBundleBindingBatchRequest":
         target = _token(target_product_key, "target_product_key")
         revision = _token(expected_target_revision_id, "expected_target_revision_id")
         if not isinstance(source_products, tuple) or not source_products or any(
@@ -100,7 +106,11 @@ class FixedBundleBindingBatchRequest:
                 raise InvalidArgumentError("target kind must be explicit", details={"field": "target_kind", "reason": "invalid_value"})
         if len({row.source_internal_sku for row in normalized}) != len(normalized):
             raise InvalidArgumentError("source SKU targets must be unique", details={"field": "sku_targets", "reason": "duplicate_mapping"})
-        return cls(target, revision, sources, tuple(normalized))
+        if type(channel_stock_primary) is not bool or (channel_stock_primary and (
+                any(row.target_kind != "single" for row in normalized)
+                or len({row.target_internal_sku for row in normalized}) != len(normalized))):
+            raise InvalidArgumentError("channel stock requires one-to-one single SKUs", details={"reason":"invalid_channel_stock_mapping"})
+        return cls(target, revision, sources, tuple(normalized), channel_stock_primary)
 
     def fingerprint(self) -> str:
         body = {
@@ -110,6 +120,8 @@ class FixedBundleBindingBatchRequest:
             "sku_targets": [[row.source_internal_sku, row.target_kind, row.target_internal_sku,
                              row.packaging_id, row.packaging_version] for row in self.sku_targets],
         }
+        if self.channel_stock_primary:
+            body["channel_stock_primary"] = True
         encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -226,8 +238,10 @@ def build_batch_binding_preview(request: FixedBundleBindingBatchRequest,
                 or not isinstance(member.occupancy_proof_fingerprint, str)
                 or not _FINGERPRINT.fullmatch(member.occupancy_proof_fingerprint)):
             raise InvalidArgumentError("source occupancy lacks exact local proof", details={"reason": "legacy_occupancy_unproven"})
-        retained_sets = proven // member.frozen_units_per_sale
-        sets = max(retained_sets, remote.remote_sets)
+        if request.channel_stock_primary and (member.frozen_units_per_sale != 1 or package_units != 1
+                or (member.source_product_key == request.target_product_key and target_sku != member.source_internal_sku)):
+            raise InvalidArgumentError("channel stock cannot change units or remap target members", details={"reason":"invalid_channel_stock_mapping"})
+        sets = request.binding_sets(member, remote.remote_sets)
         old_key = (member.channel_account_key, member.source_internal_sku)
         old_by_account_sku[old_key] = old_by_account_sku.get(old_key, 0) + proven
         for sku, quantity in components:
@@ -263,6 +277,10 @@ def build_batch_binding_preview(request: FixedBundleBindingBatchRequest,
         if balance is None:
             raise InvalidArgumentError("target SKU inventory balance is missing", details={"reason": "missing_target_balance"})
         used = other + added
+        if request.channel_stock_primary:
+            if other:
+                raise InvalidArgumentError("unrelated target allocation", details={"reason":"aggregate_only_exposure"})
+            continue
         if used > balance.on_hand:
             raise InvalidArgumentError("target SKU inventory capacity is insufficient", details={"reason": "target_capacity_exceeded"})
         capacity.append((sku, used, balance.on_hand))
@@ -710,7 +728,7 @@ class FixedBundleBindingBatchService:
             target_product_key=request.target_product_key,
             expected_target_revision_id=request.expected_target_revision_id,
             source_products=request.source_products,
-            sku_targets=request.sku_targets,
+            sku_targets=request.sku_targets, channel_stock_primary=request.channel_stock_primary,
         )
 
     def preview(self, context: object, *, request: object) -> BatchBindingPreview:
