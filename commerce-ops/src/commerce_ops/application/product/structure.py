@@ -400,6 +400,11 @@ class ProductStructureService:
         return {"revision_id": metadata.revision_id, "styles": styles,
                 "dimensions": dimensions, "fields": fields}
 
+    def find_sku(self, sku: str, context: ExecutionContext) -> tuple[str, str] | None:
+        self._require_read(context)
+        assignment = self._sku.get_by_internal_sku(sku)
+        return (assignment.product_key, assignment.variant_id) if assignment else None
+
     def facts(self, product_key: str, context: ExecutionContext) -> dict[str, Any]:
         """读取当前正式 Product/Style/Variant 事实；不公开来源备注或历史。"""
         self._require_read(context)

@@ -122,8 +122,9 @@ def test_new_product_operation_scopes_are_admin_only_and_old_grants_stay_narrow(
     for role in (Role.VIEWER, Role.EDITOR, Role.PUBLISHER):
         with pytest.raises(Exception):
             validate_scopes({"intake.write"}, role)
+        assert validate_scopes({"product.facts.read"}, role) == {"product.facts.read"}
         with pytest.raises(Exception):
-            validate_scopes({"product.facts.read"}, role)
+            validate_scopes({"product.source.read"}, role)
     assert validate_scopes({"inventory.write"}, Role.EDITOR) == {"inventory.write"}
     assert "product.facts.read" not in validate_scopes({"product.structure.read"}, Role.VIEWER)
 
@@ -284,12 +285,16 @@ def test_machine_intake_multipart_manual_validate_apply_and_cas(tmp_path):
         "INTAKE_AI_CREDENTIAL_REF": "machine-manual-test-credential",
     })
     class Identity:
+        role = Role.ADMIN
         scopes = frozenset({"catalog.read"})
 
         def authenticate(self, token):
-            return SimpleNamespace(actor="machine:manual-intake", role=Role.ADMIN, scopes=self.scopes)
+            return SimpleNamespace(actor="machine:manual-intake", role=self.role, scopes=self.scopes)
 
     identity = Identity()
+
+    from commerce_ops.cli.media_composition import build_media_api_services
+    from commerce_ops.cli.structure_composition import build_product_structure_service
 
     def build_machine_app(runtime, transport):
         services = build_default_intake_api_services(runtime, settings=settings, transport=transport)
@@ -300,6 +305,10 @@ def test_machine_intake_multipart_manual_validate_apply_and_cas(tmp_path):
             allowed_hosts={HOST, MACHINE_HOST},
             intake_services=services,
             product_catalog=runtime.product_catalog_query,
+            catalog_classification=runtime.catalog_classification,
+            product_structure=build_product_structure_service(runtime, settings.product_types),
+            media_services=build_media_api_services(runtime),
+            sales_packaging=runtime.sales_packaging,
             machine_identity=identity,
         )
 
@@ -384,6 +393,8 @@ def test_machine_intake_multipart_manual_validate_apply_and_cas(tmp_path):
         assert applied.json()["data"]["status"] == "applied"
         assert applied.json()["data"]["product_key"] == "lamina-machine-manual"
 
+        _check_product_query(client, identity, machine_headers)
+
     assert stack.transport.calls == []
     assert_single_durable_apply(stack.runtime.database)
 
@@ -434,3 +445,59 @@ def test_machine_intake_multipart_manual_validate_apply_and_cas(tmp_path):
         )
         assert denied.status_code == 403
         assert denied.json()["error"]["details"]["reason"] == "maintenance_read_only"
+
+
+def _check_product_query(client, identity, headers):
+    root = "/machine/v1/product-query/"
+    key = "lamina-machine-manual"
+
+    def get(path, **params):
+        return client.get(root + path, params=params, headers=headers)
+
+    for old in ("catalog.read", "channel.read", "product.facts.read", "product.packaging.read"):
+        identity.scopes = frozenset({old})
+        assert get("details", keys=key).status_code == 403
+        assert "product_query" not in client.get("/machine/v1/capabilities", headers=headers).json()["data"]["schemas"]
+    identity.scopes = frozenset({"product.read"})
+    baseline = None
+    for role in Role:
+        identity.role = role
+        assert validate_scopes(identity.scopes, role) == identity.scopes
+        discovery = client.get("/machine/v1/capabilities", headers=headers).json()["data"]
+        assert set(discovery["schemas"]["product_query"]) == {"search", "details", "preview"}
+        response = get("details", keys=key)
+        assert response.status_code == 200, response.text
+        detail = response.json()["data"]["items"][0]
+        assert baseline is None or baseline == detail
+        baseline = detail
+        for forbidden in ("source_description", "Lamina decorativa de prueba", "created_by",
+                          "account_key", "cost", "filename", "publish_readiness"):
+            assert forbidden not in response.text
+        for path in ("source-description", "gallery", "management"):
+            assert client.get(f"/machine/v1/products/{key}/{path}", headers=headers).status_code == 403
+        assert client.post(f"/machine/v1/products/{key}/management", headers=headers,
+                           json={"action": "archive"}).status_code == 403
+        identity.scopes = frozenset({"product.facts.read"})
+        facts = client.get(f"/machine/v1/products/{key}/structure/facts", headers=headers)
+        assert facts.status_code == 200 and "source_description" not in facts.text
+        identity.scopes = frozenset({"product.read"})
+    variant = detail["styles"][0]["variants"][0]
+    sku = variant["internal_sku"]
+    assert sku and detail["hero_versions"] and variant["detail_sha256s"]
+    found = get("search", sku=sku, status="active", q="LAMINA", limit=1)
+    assert found.status_code == 200, found.text
+    assert found.json()["data"]["items"][0]["matched_variant_id"] == variant["variant_id"]
+    assert get("search", status="archived").json()["data"]["total"] == 0
+    assert get("search", sku="missing-sku").json()["data"]["items"] == []
+    digest = detail["gallery"][0]["sha256"]
+    preview = get("preview", product_key=key, sha256=digest)
+    assert preview.status_code == 200, preview.content[:150]
+    assert preview.headers["content-type"] == "image/webp" and preview.content[8:12] == b"WEBP"
+    assert get("preview", product_key="missing", sha256=digest).status_code == 404
+    assert get("preview", product_key=key, sha256=digest, rendition="original").status_code == 400
+    for keys in ("", key + "," + key, ",".join(map(str, range(21)))):
+        assert get("details", keys=keys).status_code == 400
+    assert get("details", keys=key + ",missing").status_code == 404
+    for invalid in (dict(limit=101), dict(offset=-1), dict(status="any"), dict(q=["a", "b"])):
+        assert get("search", **invalid).status_code == 400
+    identity.role = Role.ADMIN

@@ -8,7 +8,7 @@ from fastapi.concurrency import run_in_threadpool
 
 from commerce_ops.application.contracts import Capability, ExecutionContext, InvalidArgumentError
 from ..deps import web_execution_context
-from ..security.machine import OPERATIONS, PREFIX
+from ..security.machine import OPERATIONS, PREFIX, PRODUCT_QUERIES
 
 
 def _normalize(value: str) -> str:
@@ -21,10 +21,12 @@ def create_machine_capabilities_router(*, catalog_enabled: bool) -> APIRouter:
     @router.get("/capabilities")
     async def capabilities(request: Request, context: ExecutionContext = Depends(web_execution_context)) -> dict:
         scopes = frozenset(request.state.machine_scopes)
+        has_query = getattr(request.app.state, "product_query_enabled", False)
         operations = [
             {"method": method, "path": path, "scope": scope, "capability": capability.value}
             for (method, path), (scope, capability) in OPERATIONS.items()
             if (catalog_enabled or path == PREFIX + "/capabilities")
+            and (has_query or (method, path) not in PRODUCT_QUERIES)
             and capability in context.capabilities and (scope is None or scope in scopes)
         ]
         operation_contracts = []
@@ -35,6 +37,9 @@ def create_machine_capabilities_router(*, catalog_enabled: bool) -> APIRouter:
                     available_scopes=scopes, capabilities=context.capabilities,
                 ))
         schemas: dict[str, object] = {}
+        if has_query and "product.read" in scopes and Capability.READ in context.capabilities:
+            from .product_query import QUERY_SCHEMA
+            schemas["product_query"] = QUERY_SCHEMA
         if catalog_enabled and "catalog.read" in scopes and Capability.READ in context.capabilities:
             schemas["products_query"] = {
                 "q": "optional search text", "category_id": "optional node id (includes descendants) or __unclassified__",

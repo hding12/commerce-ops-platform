@@ -6,7 +6,7 @@ from ..contracts.capabilities import ROLE_ORDER
 # 显式清单。新增 scope 必须单独审查后才可在网页授予。
 GROUPS = {
     "商品": {
-        "catalog.read": "查询商品", "catalog.classify": "商品分类", "catalog.manage": "管理类目",
+        "product.read": "查看商品", "catalog.read": "查询商品目录", "catalog.classify": "商品分类", "catalog.manage": "管理类目",
         "product.structure.read": "查看结构", "product.structure.write": "修改结构",
         "product.facts.read": "查看商品资料", "product.facts.write": "修改商品资料",
         "product.dimensions.write": "修改尺寸", "product.sizes.write": "修改尺码",

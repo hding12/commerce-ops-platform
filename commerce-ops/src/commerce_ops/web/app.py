@@ -920,6 +920,16 @@ def create_app(
         from .api.machine_catalog import create_machine_catalog_router
         app.include_router(create_catalog_classification_router(catalog_classification, prefix="/machine/v1/catalog"))
         app.include_router(create_machine_catalog_router(product_catalog, catalog_classification))
+        if (media_services is not None and sales_packaging is not None
+                and callable(getattr(product_structure, "find_sku", None))
+                and callable(getattr(product_structure, "facts", None))):
+            from .api.product_query import create_product_query_router
+            from commerce_ops.application.product.query import ProductQuery
+            query = ProductQuery(product_catalog, catalog_classification, product_structure,
+                                 sales_packaging, media_services.workspace_query,
+                                 media_services.gallery_query, media_services.hero_query)
+            app.include_router(create_product_query_router(query))
+            app.state.product_query_enabled = True
     app.mount("/static", FrontendStaticFiles(directory=str(STATIC_DIR), check_dir=False), name="static")
 
     # -- S3-04D3：Intake 显式组合装配（校验已在 FastAPI 构造前完成） --------

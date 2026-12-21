@@ -18,7 +18,12 @@ REFRESH = PREFIX + "/identity/refresh"
 TRANSPORT_HEADER = "x-commerce-machine-transport"
 TRANSPORT_VALUE = "loopback-proxy-v1"
 MACHINE_HOST = "machine.internal"
+PRODUCT_QUERIES = {
+    ("GET", PREFIX + "/product-query/" + action): ("product.read", Capability.READ)
+    for action in ("search", "details", "preview")
+}
 OPERATIONS = {
+    **PRODUCT_QUERIES,
     ("GET", PREFIX + "/capabilities"): (None, Capability.READ),
     ("GET", PREFIX + "/products"): ("catalog.read", Capability.READ),
     ("GET", PREFIX + "/catalog/classifications"): ("catalog.read", Capability.READ),

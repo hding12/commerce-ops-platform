@@ -48,7 +48,9 @@ def test_machine_and_unauthenticated(env):
     assert client.post(API,headers={"X-Authenticated-User":"admin"},json=BODY).status_code==403
 
 
-def test_issue_once_and_revoke(env):
+@pytest.mark.parametrize("scope", ["catalog.read", "product.read"])
+def test_issue_once_and_revoke(env, scope):
+    body = {**BODY, "scopes": [scope]}
     client=make_client(env)
     h={**headers(client),"Authorization":"Basic synthetic"}
     result=client.get(API,headers=h)
@@ -57,13 +59,14 @@ def test_issue_once_and_revoke(env):
     assert client.post(API,headers=h,json={**BODY,"role":"admin"}).status_code==400
     assert client.post(API,headers=h,json={**BODY,"scopes":["catalog.manage"]}).status_code==403
     assert client.post(API,headers=h,json={**BODY,"scopes":["sales.read"]}).status_code==400
-    response=client.post(API,headers=h,json=BODY)
+    response=client.post(API,headers=h,json=body)
     assert response.status_code==200 and response.headers["cache-control"]=="no-store"
     data=response.json()["data"]
     assert data["grant"]["role"]=="viewer"
     session=env.api.refresh(data["token"])
     assert session and env.service.authenticate(session.access_token)
-    retry=client.post(API,headers=h,json=BODY)
+    assert env.service.authenticate(session.access_token).scopes == {scope}
+    retry=client.post(API,headers=h,json=body)
     assert retry.status_code==409 and data["token"] not in retry.text
     rows=client.get(API,headers=h)
     assert data["token"] not in rows.text and len(rows.json()["data"]["grants"])==1

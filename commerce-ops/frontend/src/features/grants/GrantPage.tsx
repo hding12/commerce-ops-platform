@@ -13,6 +13,10 @@ type Overview = {
   groups: { label: string; options: { scope: string; label: string; level: number }[] }[];
   grants: Grant[];
 };
+// 旧授权仍逐项显示。仅在服务端提供统一查询时收起旧选项。
+const legacyProductReads = new Set([
+  "catalog.read", "product.structure.read", "product.packaging.read", "product.facts.read",
+]);
 type Action = "create" | Grant;
 
 function GrantDialog({ action, data, close, saved }: {
@@ -93,7 +97,9 @@ function GrantDialog({ action, data, close, saved }: {
           <div>业务权限{scopes.length > 0 && <small>已选 {scopes.length} 项</small>}</div>
           {!owner ? <span className="grant-muted">请先选择所属用户</span> : <div className="grant-groups">
             {data.groups.map(group => {
-              const options = group.options.filter(o => o.level <= level);
+              const available = group.options.filter(o => o.level <= level);
+              const unified = available.some(o => o.scope === "product.read");
+              const options = available.filter(o => !unified || !legacyProductReads.has(o.scope));
               const count = options.filter(o => scopes.includes(o.scope)).length;
               return options.length > 0 && <details key={group.label} name="scope-group">
                 <summary>{group.label}{count > 0 && <small>已选 {count} 项</small>}</summary>

@@ -1,6 +1,6 @@
 # S1 商品管理开放清单
 
-2026-12-21 · 基线 `99124035` · 当前讨论 [S1.1 商品查询](s1-query-access.md)。后续逐项记录决策，保留原编号。以下是代码核查快照，未改变权限。
+2026-12-21 · 基线 `99124035` · 当前进展见 [S1.1 商品查询](s1-query-access.md)。后续逐项记录决策，保留原编号。下表保留首次核查结果。S1.1 的变更单独记录，不覆盖原始基线。
 
 [33 个机器接口及最低授权角色](s1-routes.csv)中，27 个使用商品组的 18 个 scope，其余 6 个依赖 channel.read。条目按运营动作拆分，跨场景可重复，不能按条目数计算接口覆盖率。
 
@@ -11,6 +11,8 @@
 依据包括[授权清单](../../commerce-ops/src/commerce_ops/application/system/grant_admin.py)、[操作注册表](../../commerce-ops/src/commerce_ops/application/system/machine_operations.py)、[目录路由](../../commerce-ops/src/commerce_ops/web/security/machine.py)、[商品原子操作合同](2026-10-09-product-operations-v1.md)、[尺码合同](2026-10-07-product-sizes-v1.md)和[正式事实合同](2026-11-27-product-facts-dimensions-write.md)。
 
 ## S1.1 商品查询
+
+2026-12-21 本地实现 01–10、12–15。新授权“查看商品”仅包含普通查询。11 保留原独立授权，16、17 暂缓，18–20 按各业务模块授权。生产未切换。
 
 | 编号 | 能力 | 基线 | 范围或缺口 |
 |---|---|---|---|

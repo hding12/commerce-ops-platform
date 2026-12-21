@@ -7,7 +7,8 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
-from commerce_ops.application.contracts import ExecutionContext, InvalidArgumentError
+from commerce_ops.application.contracts import ExecutionContext, InvalidArgumentError, Role
+from commerce_ops.application.product.query import ordinary_product
 from commerce_ops.application.product.structure import (
     ProductStructureService, ArchiveVariantCommand, SizeVariantsCommand, SizeConfigurationCommand, StructureCreateCommand,
 )
@@ -139,8 +140,11 @@ def create_product_structure_router(service: ProductStructureApiService) -> APIR
     facts = getattr(service, "facts", None)
     if callable(facts):
         @router.get("/facts", name="product-structure:facts")
-        async def get_facts(product_key: str, ctx: ExecutionContext = Depends(web_execution_context)) -> dict[str, Any]:
-            return {"data": await run_in_threadpool(facts, product_key, ctx)}
+        async def get_facts(product_key: str, request: Request, ctx: ExecutionContext = Depends(web_execution_context)) -> dict[str, Any]:
+            data = await run_in_threadpool(facts, product_key, ctx)
+            if getattr(request.state, "machine_scopes", None) is not None and request.state.role != Role.ADMIN:
+                data = {**data, "product": ordinary_product(data["product"])}
+            return {"data": data}
 
     @router.post("", name="product-structure:create")
     async def create(

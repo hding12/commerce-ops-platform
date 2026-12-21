@@ -25,7 +25,7 @@ from commerce_ops.application.contracts.errors import (
 
 MACHINE_SCOPES = frozenset({
     "channel.family_append.read", "channel.family_append.draft", "channel.family_append.execute",
-    "catalog.read", "catalog.classify", "catalog.manage",
+    "product.read", "catalog.read", "catalog.classify", "catalog.manage",
     "channel.read", "channel.sync", "channel.ai", "channel.draft",
     "channel.price", "channel.publish", "inventory.read",
     "inventory.write", "inventory.allocate", "inventory.closed_release", "size_grid.read",
@@ -76,13 +76,13 @@ def validate_scopes(values: object, role: Role) -> frozenset[str]:
         raise _invalid("invalid_scopes", "machine scopes are invalid")
     allowed: dict[Role, frozenset[str]] = {
         Role.VIEWER: frozenset({
-            "catalog.read", "channel.read", "channel.sync", "inventory.read", "size_grid.read",
+            "product.facts.read", "product.read", "catalog.read", "channel.read", "channel.sync", "inventory.read", "size_grid.read",
             "product.structure.read",
             "product.packaging.read",
             "channel.content.read", "channel.hero.read", "channel.stock.read",
         }),
         Role.EDITOR: frozenset({
-            "catalog.read", "catalog.classify", "channel.read", "channel.sync",
+            "product.facts.read", "product.read", "catalog.read", "catalog.classify", "channel.read", "channel.sync",
             "channel.ai", "channel.draft", "channel.price", "inventory.read",
             "inventory.write", "inventory.allocate", "size_grid.read", "size_grid.draft",
             "product.structure.read", "product.sizes.write", "sales.read", "sales.export",
@@ -91,7 +91,7 @@ def validate_scopes(values: object, role: Role) -> frozenset[str]:
             "channel.stock.read", "channel.stock.draft",
         }),
         Role.PUBLISHER: frozenset({
-            "catalog.read", "catalog.classify", "channel.read", "channel.sync",
+            "product.facts.read", "product.read", "catalog.read", "catalog.classify", "channel.read", "channel.sync",
             "channel.ai", "channel.draft", "channel.price", "channel.publish",
             "inventory.read", "inventory.write", "inventory.allocate", "size_grid.read",
             "size_grid.draft", "size_grid.publish", "inventory.sync",
