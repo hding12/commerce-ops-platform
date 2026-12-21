@@ -581,6 +581,13 @@ class SecurityMiddleware:
             await response(scope, receive, send)
             return
         assert state is not None
+        from commerce_ops.application.system.machine_grants import Session
+        if isinstance(state, Session):
+            response = JSONResponse(content={"access_token": state.access_token,
+                "refresh_token": state.refresh_token, "expires_at": state.expires_at},
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+            await response(scope, receive, send)
+            return
         # 展开到 scope state：FastAPI ``request.state`` 据此提供 actor/role/host 等。
         flattened = {
             "gate": state,

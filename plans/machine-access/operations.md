@@ -164,3 +164,7 @@ AI 默认最多等待 180 秒，其他操作默认 20 秒，可通过 `--timeout
 ## 主图更新（2026-11-25）
 
 独立 `hero-ops` 入口使用 Publisher 的 `channel.hero.read/draft/execute`，旧共享凭证不扩权。操作、权限及界面对照见 [主图更新机机接口](2026-11-25-hero-shop-update.md)。先 discover，再按商品与主图版本查询可更新店铺、preview、明确 confirm；只读 reconcile 不重发。
+
+## 自营机器授权
+
+持续授权的 CLI、轮换及撤销见[持续授权合同](continuous-identity.md)。当前仅用于隔离验收，原凭证和正式操作入口保持不变。

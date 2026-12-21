@@ -6,13 +6,15 @@ import uuid
 from typing import Any
 from urllib.parse import parse_qsl
 
-from commerce_ops.application.contracts import Capability, ErrorCode
+from commerce_ops.application.system.machine_grants import Session
+from commerce_ops.application.contracts import Capability, ErrorCode, PermissionDeniedError
 from commerce_ops.application.contracts.capabilities import capabilities_for_role
 from commerce_ops.application.system.machine_operations import MachineOperation, match_machine_operation
 
 from .gate import ErrorResult, GateState, _single_header, _IDEMPOTENCY_RE
 
 PREFIX = "/machine/v1"
+REFRESH = PREFIX + "/identity/refresh"
 TRANSPORT_HEADER = "x-commerce-machine-transport"
 TRANSPORT_VALUE = "loopback-proxy-v1"
 MACHINE_HOST = "machine.internal"
@@ -42,7 +44,7 @@ class MachineSecurityGate:
         operation = self.operation_for(scope)
         return bool(operation and operation.body_actions)
 
-    def inspect(self, scope: dict[str, Any], body: object = None) -> tuple[GateState | None, ErrorResult | None]:
+    def inspect(self, scope: dict[str, Any], body: object = None) -> tuple[GateState | Session | None, ErrorResult | None]:
         def reject(status: int, reason: str) -> tuple[None, ErrorResult]:
             code = {400: ErrorCode.INVALID_ARGUMENT, 401: ErrorCode.UNAUTHORIZED, 403: ErrorCode.FORBIDDEN}[status]
             return None, ErrorResult(status, code, reason)
@@ -60,6 +62,21 @@ class MachineSecurityGate:
         auth = _single_header(headers, "authorization")
         if not auth or not re.fullmatch(r"Bearer [A-Za-z0-9._~-]{32,512}", auth):
             return reject(401, "machine_credential_invalid")
+        if scope.get("path") == REFRESH:
+            if (scope.get("method") != "POST" or scope.get("query_string")
+                    or scope.get("raw_path", REFRESH.encode()) != REFRESH.encode()
+                    or any(k.lower() == b"transfer-encoding" or
+                           (k.lower() == b"content-length" and v != b"0") for k,v in headers)):
+                return reject(400, "invalid_refresh_request")
+            try:
+                session = self.service.grants.refresh(auth[7:])
+            except PermissionDeniedError:
+                return reject(403, "machine_refresh_blocked")
+            except Exception:
+                return reject(401, "machine_refresh_unavailable")
+            if session is None:
+                return reject(401, "machine_grant_invalid")
+            return session, None
         try:
             identity = self.service.authenticate(auth[7:]) if self.service is not None else None
         except Exception:

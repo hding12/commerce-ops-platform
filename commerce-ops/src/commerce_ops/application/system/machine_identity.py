@@ -188,13 +188,17 @@ class MachineIdentityStore(Protocol):
 class MachineIdentityService:
     """机器身份签发、吊销和无缓存认证应用服务。"""
 
-    def __init__(self, store: MachineIdentityStore, clock=time.time) -> None:
+    def __init__(self, store: MachineIdentityStore, clock=time.time, *, gate=None) -> None:
         if not isinstance(store, MachineIdentityStore):
             raise TypeError("store must implement MachineIdentityStore")
         if not callable(clock):
             raise TypeError("clock must be callable")
         self._store = store
         self._clock = clock
+        self.grants = None
+        if hasattr(store, "grant_store"):
+            from .machine_grants import GrantService
+            self.grants = GrantService(store.grant_store, clock, gate, self._require_admin)
 
     @staticmethod
     def _require_admin(context: ExecutionContext, reason: object) -> tuple[str, str]:
@@ -251,6 +255,8 @@ class MachineIdentityService:
     def authenticate(self, token: object) -> MachineIdentity | None:
         if not isinstance(token, str) or len(token) > 256:
             return None
+        if token.startswith("a2.") and self.grants is not None:
+            return self.grants.authenticate(token)
         pieces = token.split(".")
         if len(pieces) != 3 or pieces[0] != "m1" or _CREDENTIAL_ID_RE.fullmatch(pieces[1]) is None:
             return None

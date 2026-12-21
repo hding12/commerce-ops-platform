@@ -4584,6 +4584,42 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         "ALTER TABLE sales_feedback ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0 CHECK(failure_count>=0)",
         "UPDATE sales_feedback SET failure_count=1,last_error_code='legacy_unknown' WHERE failed=1",
     )),
+    SchemaMigration(version=63, name="machine-grants", statements=(
+        """CREATE TABLE machine_grants(
+            grant_id TEXT PRIMARY KEY, name TEXT NOT NULL, owner TEXT NOT NULL REFERENCES users(username),
+            role TEXT NOT NULL CHECK(role IN ('viewer','editor','publisher','admin')),
+            scopes_json TEXT NOT NULL, issued REAL NOT NULL, expires REAL NOT NULL CHECK(expires>issued),
+            revoked REAL, generation INTEGER NOT NULL DEFAULT 0,
+            refresh_hash TEXT NOT NULL UNIQUE CHECK(length(refresh_hash)=64),
+            access_hash TEXT, access_start REAL, access_end REAL CHECK(access_end<=expires)
+        ) STRICT""",
+        """CREATE TABLE machine_refresh_history(
+            grant_id TEXT NOT NULL REFERENCES machine_grants(grant_id),
+            digest TEXT NOT NULL CHECK(length(digest)=64), PRIMARY KEY(grant_id,digest)
+        ) STRICT""",
+        """CREATE TABLE machine_grant_events(
+            id INTEGER PRIMARY KEY, grant_id TEXT NOT NULL REFERENCES machine_grants(grant_id),
+            event TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL, at REAL NOT NULL
+        ) STRICT""",
+        """CREATE TRIGGER grant_fixed BEFORE UPDATE ON machine_grants
+           WHEN OLD.revoked IS NOT NULL OR NEW.grant_id IS NOT OLD.grant_id
+             OR NEW.owner IS NOT OLD.owner OR NEW.name IS NOT OLD.name OR NEW.role IS NOT OLD.role
+             OR NEW.scopes_json IS NOT OLD.scopes_json OR NEW.expires IS NOT OLD.expires
+             OR NEW.issued IS NOT OLD.issued
+           BEGIN SELECT RAISE(ABORT,'immutable grant'); END""",
+        """CREATE TRIGGER grant_owner_change AFTER UPDATE OF role,enabled ON users
+           WHEN NEW.role<>OLD.role OR NEW.enabled<>OLD.enabled
+           BEGIN
+             INSERT INTO machine_grant_events(grant_id,event,actor,reason,at)
+             SELECT grant_id,'owner_change',NEW.updated_by,'授权人角色或状态变更',unixepoch()
+             FROM machine_grants WHERE owner=NEW.username AND revoked IS NULL;
+             UPDATE machine_grants SET revoked=unixepoch() WHERE owner=NEW.username AND revoked IS NULL;
+           END""",
+        """CREATE TRIGGER grant_event_fixed BEFORE UPDATE ON machine_grant_events
+           BEGIN SELECT RAISE(ABORT,'immutable grant audit'); END""",
+        """CREATE TRIGGER grant_event_keep BEFORE DELETE ON machine_grant_events
+           BEGIN SELECT RAISE(ABORT,'immutable grant audit'); END""",
+    )),
 )
 
 

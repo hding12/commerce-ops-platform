@@ -1,0 +1,132 @@
+"""自营机器身份的持续授权，不转换旧凭证，不增加业务 scope。"""
+from dataclasses import asdict, dataclass, field
+from functools import partial
+import hashlib
+import math
+import re
+import secrets
+
+from commerce_ops.application.contracts import ExecutionContext, Role, Source, parse_role
+from commerce_ops.application.contracts.capabilities import capabilities_for_role
+from commerce_ops.application.contracts.errors import ConfigurationError, InvalidArgumentError
+from .machine_identity import MachineIdentity, validate_name, validate_scopes
+
+ACCESS_SECONDS = 900
+MAX_GRANT_SECONDS = 365 * 86400
+KEY = r"mg_[a-z0-9]{32}"
+
+
+def _token(kind, key):
+    return f"{kind}.{key}.{secrets.token_urlsafe(32)}"
+
+
+def _hash(value):
+    return hashlib.sha256(value.encode("ascii")).hexdigest()
+
+
+def _key(kind, value):
+    if isinstance(value, str) and re.fullmatch(kind + rf"\.({KEY})\.[A-Za-z0-9_-]{{43}}", value):
+        return value.split(".")[1]
+    return None
+
+
+@dataclass(frozen=True)
+class Grant:
+    grant_id: str
+    name: str
+    owner: str
+    role: Role
+    scopes: frozenset[str]
+    issued: float
+    expires: float
+    revoked: float | None = None
+    generation: int = 0
+
+    @property
+    def actor(self):
+        return "machine:grant:" + self.grant_id
+
+    def allowed(self, owner_role):
+        validate_scopes(self.scopes, self.role)
+        return capabilities_for_role(self.role) <= capabilities_for_role(owner_role)
+
+    def to_public(self):
+        return {**asdict(self), "role": self.role.value, "scopes": sorted(self.scopes)}
+
+
+@dataclass(frozen=True)
+class IssuedGrant:
+    credential: Grant
+    token: str = field(repr=False)
+
+    def to_public(self):
+        return self.credential.to_public()
+
+
+@dataclass(frozen=True)
+class Session:
+    access_token: str = field(repr=False)
+    refresh_token: str = field(repr=False)
+    expires_at: float
+
+
+class GrantService:
+    def __init__(self, store, clock, gate, require_admin):
+        self.store, self.clock, self.gate = store, clock, gate
+        self.require_admin = require_admin
+
+    def _now(self):
+        now = float(self.clock())
+        if not math.isfinite(now) or now < 0:
+            raise ConfigurationError("授权时钟异常")
+        return now
+
+    def _check(self, context, connection):
+        if self.gate is None:
+            raise ConfigurationError("缺少维护门禁")
+        self.gate.require_write_allowed_in_transaction(context, "machine.grant", connection)
+
+    def issue(self, *, context, name, owner, role, scopes, expires_in_seconds, reason):
+        actor, reason = self.require_admin(context, reason)
+        role = parse_role(role)
+        scopes = validate_scopes(scopes, role)
+        if scopes.intersection({"sales.read", "sales.export"}):
+            raise InvalidArgumentError("销售需独立店铺授权，持续授权暂不支持")
+        if type(expires_in_seconds) is not int or not 1 <= expires_in_seconds <= MAX_GRANT_SECONDS:
+            raise InvalidArgumentError("授权期限须为 1 秒至 365 天")
+        now = self._now()
+        grant = Grant("mg_" + secrets.token_hex(16), validate_name(name), validate_name(owner),
+                      role, scopes, now, now + expires_in_seconds)
+        token = _token("r2", grant.grant_id)
+        self.store.create(grant, _hash(token), actor, reason, partial(self._check, context))
+        return IssuedGrant(grant, token)
+
+    def list(self, *, context):
+        self.require_admin(context, "list grants")
+        return self.store.grants()
+
+    def revoke(self, *, context, credential_id, reason):
+        actor, reason = self.require_admin(context, reason)
+        if not isinstance(credential_id, str) or not re.fullmatch(KEY, credential_id):
+            raise InvalidArgumentError("授权 ID 无效")
+        return self.store.revoke(credential_id, actor, reason, self._now())
+
+    def authenticate(self, token):
+        key = _key("a2", token)
+        grant = key and self.store.access(key, _hash(token), self._now)
+        if grant:
+            return MachineIdentity(grant.actor, grant.role, grant.scopes, grant.grant_id)
+        return None
+
+    def refresh(self, token):
+        key = _key("r2", token)
+        if not key:
+            return None
+        access, refresh = _token("a2", key), _token("r2", key)
+
+        def guard(connection, grant):
+            self._check(ExecutionContext(grant.actor, Source.WEB, capabilities_for_role(grant.role)), connection)
+
+        end = self.store.rotate(key, _hash(token), _hash(refresh), _hash(access),
+                                ACCESS_SECONDS, self._now, guard)
+        return Session(access, refresh, end) if end else None

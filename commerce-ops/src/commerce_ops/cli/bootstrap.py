@@ -1176,7 +1176,7 @@ class Runtime:
             intake_notes=intake_notes,
             catalog_classification=catalog_classification,
             sales_packaging=sales_packaging,
-            machine_identity=MachineIdentityService(SQLiteMachineIdentityStore(self.database)),
+            machine_identity=MachineIdentityService(SQLiteMachineIdentityStore(self.database), gate=self.maintenance_gate),
             public_derived_media_service=public_derived,
             public_publish_media_service=public_publish,
         )

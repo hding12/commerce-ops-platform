@@ -141,6 +141,18 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
     issue.add_argument("--expires-in-seconds", type=int, required=True)
     issue.add_argument("--reason", required=True)
     issue.add_argument("--token-file", required=True)
+    grant = commands.add_parser("grant", help="为自营应用签发持续授权")
+    grant.add_argument("--owner", required=True)
+    grant.add_argument("--name", required=True)
+    grant.add_argument("--role", choices=_ROLE_CHOICES, required=True)
+    grant.add_argument("--scope", action="append", required=True, dest="scopes")
+    grant.add_argument("--expires-in-seconds", type=int, required=True)
+    grant.add_argument("--reason", required=True)
+    grant.add_argument("--token-file", required=True)
+    commands.add_parser("grants", help="查看持续授权")
+    cancel = commands.add_parser("revoke-grant", help="撤销持续授权")
+    cancel.add_argument("--grant-id", dest="credential_id", required=True)
+    cancel.add_argument("--reason", required=True)
     listing = commands.add_parser("list", help="列出机器身份凭证")
     listing.add_argument("--json", action="store_true")
     revoke = commands.add_parser("revoke", help="吊销机器身份凭证")
@@ -163,7 +175,7 @@ def build_default_context() -> MachineIdentityCommandContext:
     runtime = bootstrap.open_runtime(runtime_config)
     authorization = SystemOperatorAuthorization()
     return MachineIdentityCommandContext(
-        service=MachineIdentityService(SQLiteMachineIdentityStore(runtime.database)),
+        service=MachineIdentityService(SQLiteMachineIdentityStore(runtime.database), gate=runtime.maintenance_gate),
         authorization=authorization,
         actor=authorization.principal_username,
     )
@@ -181,8 +193,13 @@ def _execute(args: argparse.Namespace, context_factory: Callable[[], MachineIden
         context.authorization.require_system_operator()
         actor = context.actor()
     execution_context = _admin_context(actor)
-    if args.action == "issue":
-        issued = context.service.issue(
+    sustained = args.action in {"grant", "grants", "revoke-grant"}
+    service = context.service.grants if sustained else context.service
+    if service is None:
+        raise _config_error("grant_unavailable", "持续授权不可用")
+    if args.action in {"issue", "grant"}:
+        issued = service.issue(
+            **({"owner": args.owner} if sustained else {}),
             context=execution_context,
             name=args.name,
             role=args.role,
@@ -190,33 +207,35 @@ def _execute(args: argparse.Namespace, context_factory: Callable[[], MachineIden
             expires_in_seconds=args.expires_in_seconds,
             reason=args.reason,
         )
+        identifier = issued.credential.grant_id if sustained else issued.credential.credential_id
         try:
             write_token_file(args.token_file, issued.token)
         except BaseException as write_error:
             try:
-                context.service.revoke(
+                service.revoke(
                     context=execution_context,
-                    credential_id=issued.credential.credential_id,
+                    credential_id=identifier,
                     reason="automatic revoke after token file write failure",
                 )
             except BaseException:
                 raise ConfigurationError(
-                    f"token file write failed; revoke machine credential {issued.credential.credential_id}",
+                    f"token file write failed; revoke machine credential {identifier}",
                     details={
                         "reason": "credential_revoke_required",
-                        "credential_id": issued.credential.credential_id,
+                        "credential_id": identifier,
                     },
                 ) from None
             raise write_error
         result: Any = {"schema_version": 1, "command": "machine-identity issue", "credential": issued.to_public()}
-    elif args.action == "list":
-        credentials = context.service.list(context=execution_context)
+    elif args.action in {"list", "grants"}:
+        credentials = service.list(context=execution_context)
         result = {"schema_version": 1, "command": "machine-identity list", "credentials": [item.to_public() for item in credentials]}
-    elif args.action == "revoke":
-        revoked = context.service.revoke(context=execution_context, credential_id=args.credential_id, reason=args.reason)
+    elif args.action in {"revoke", "revoke-grant"}:
+        revoked = service.revoke(context=execution_context, credential_id=args.credential_id, reason=args.reason)
         result = {"schema_version": 1, "command": "machine-identity revoke", "credential": revoked.to_public()}
     else:
         raise InvalidArgumentError("unknown machine identity action", details={"reason": "unknown_action"})
+    result["command"] = "machine-identity " + args.action
     sys.stdout.write(json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")
     return int(ExitCode.OK)
 

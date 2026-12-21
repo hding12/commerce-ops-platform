@@ -33,6 +33,10 @@ class _ClientError(Exception):
         self.exit_code = exit_code
 
 
+class _RefreshBlocked(_ClientError):
+    """服务端明确拒绝本次轮换，未消费刷新凭证。"""
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
         return None
@@ -304,6 +308,10 @@ class _HttpClient:
                 raw = error.read(_MAX_RESPONSE_BYTES + 1)
             except (OSError, http.client.HTTPException):
                 raw = b""
+            if path == "/machine/v1/identity/refresh":
+                if error.code == 403:
+                    raise _RefreshBlocked("续期被门禁阻止，请检查维护状态。", 3) from None
+                raise _ClientError("续期被拒绝，请检查持续授权状态。", 3) from None
             self._emit_error(raw, error.code, self.token)
             message = "服务错误 envelope 已输出。"
             if method in {"POST", "PATCH"} and (error.code >= 500 or 300 <= error.code < 400):
@@ -389,10 +397,81 @@ def _configure(parser: argparse.ArgumentParser) -> None:
     invoke.add_argument("--timeout", type=float, help="覆盖等待时间，限 1 到 600 秒")
 
 
+def _session_token(base_url: str, path: str) -> str:
+    """共享凭证文件的进程锁定同一目录，锁内重读并原子替换。"""
+    import fcntl
+    import tempfile
+    import time
+
+    initial = _read_token(path)
+    if not initial.startswith("r2."):
+        return initial
+    parent = os.path.dirname(os.path.abspath(path))
+    try:
+        if os.path.realpath(parent) != parent:
+            raise _ClientError("持续授权目录不允许符号链接。", 3)
+        directory = os.open(parent, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+        try:
+            info = os.fstat(directory)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise _ClientError("持续授权要求当前用户独占目录。", 3)
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            value = _read_token(path)
+            fields = value.split("~")
+            refresh = fields[0]
+            if fields[-1] == "pending":
+                raise _ClientError("上次续期结果未知，请管理员核对并重新授权。", 3)
+            if not re.fullmatch(r"r2\.mg_[a-f0-9]{32}\.[A-Za-z0-9_-]{43}", refresh):
+                raise _ClientError("授权格式无效。", 3)
+            key = refresh.split(".")[1]
+            pattern = rf"a2\.{key}\.[A-Za-z0-9_-]{{43}}"
+            if len(fields) == 3 and re.fullmatch(pattern, fields[1]) and fields[2].isdigit():
+                if time.time() + 60 < int(fields[2]):
+                    return fields[1]
+            # 先持久化未决标记。断线或进程退出后不再次消费同一凭证。
+            def persist(content):
+                fd, temp = tempfile.mkstemp(dir=parent, prefix=".grant-")
+                try:
+                    with os.fdopen(fd, "w") as stream:
+                        stream.write(content + "\n")
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(temp, path)
+                    os.fsync(directory)
+                finally:
+                    try:
+                        os.unlink(temp)
+                    except FileNotFoundError:
+                        pass
+
+            persist(refresh + "~pending")
+            try:
+                response = _HttpClient(base_url, refresh).request("POST", "/machine/v1/identity/refresh")
+            except _RefreshBlocked:
+                persist(value)
+                raise
+            if not isinstance(response, dict):
+                raise _ClientError("续期响应无效。", 3)
+            access = response.get("access_token")
+            successor = response.get("refresh_token")
+            expires = response.get("expires_at")
+            if (not isinstance(access, str) or not re.fullmatch(pattern, access)
+                    or not isinstance(successor, str) or successor == refresh
+                    or not re.fullmatch(rf"r2\.{key}\.[A-Za-z0-9_-]{{43}}", successor)
+                    or type(expires) not in (int, float) or not math.isfinite(expires)):
+                raise _ClientError("续期响应无效，请核对授权。", 3)
+            persist(f"{successor}~{access}~{int(expires)}")
+            return access
+        finally:
+            os.close(directory)
+    except (OSError, ValueError, OverflowError):
+        raise _ClientError("持续授权文件不可用，请检查授权状态和目录权限。", 3) from None
+
+
 def _handler(args: argparse.Namespace) -> int:
     try:
         base_url = _validate_base_url(args.base_url)
-        token = _read_token(args.token_file)
+        token = _session_token(base_url, args.token_file)
         client = _HttpClient(base_url, token)
         action = args.action
         if action == "discover":

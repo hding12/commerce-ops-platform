@@ -77,6 +77,8 @@ class SQLiteMachineIdentityStore:
     def __init__(self, database: SQLiteDatabase) -> None:
         if not isinstance(database, SQLiteDatabase):
             raise TypeError("database must be a SQLiteDatabase instance")
+        from .machine_grants import SQLiteGrantStore
+        self.grant_store = SQLiteGrantStore(database)
         self._database = database
 
     @staticmethod
