@@ -95,6 +95,9 @@ def install(app, gate, query, business):
     if getattr(query, "classification", None) is not None:
         from .catalog import register as register_catalog
         register_catalog(server, query.classification, call)
+    if getattr(query, "structure", None) is not None:
+        from .structure import register as register_structure
+        register_structure(server, query.structure, call)
     transport = server.http_app(path=MCP_PATH, stateless_http=True, json_response=True,
                                 allowed_hosts=["machine.internal"])
     previous = app.router.lifespan_context

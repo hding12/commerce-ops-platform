@@ -598,4 +598,34 @@ def _check_mcp(client, identity, headers, key, digest):
                         assert not response.isError, (action, response)
                         new = response.structuredContent
 
+                    identity.scopes |= {"product.structure.read", "product.structure.write", "product.sizes.write"}
+                    async def structure(tool, **params):
+                        result = await session.call_tool("structure_" + tool, params)
+                        assert not result.isError, result
+                        return result.structuredContent
+                    opts = await structure("options", product_key=key)
+                    assert all(opts["permissions"].values())
+                    source = opts["styles"][0]["variants"][0]
+                    size_body = dict(product_key=key, expected_revision_id=opts["revision_id"], kind="sizes",
+                                     sizes=["M"], source_variant_ids=[source["variant_id"]], hero_version_id="sample")
+                    check = await structure("preview", proposal=size_body)
+                    assert check["retiring"] == ([source] if source["size"] is None else [])
+                    body = dict(product_key=key, expected_revision_id=opts["revision_id"], kind="style",
+                                name_es="Nuevo", variant_name_es="Nueva", change_reason="Prueba",
+                                dimensions={"color":"Azul"},media_sha256=[digest])
+                    preview = await structure("preview", proposal=body)
+                    args = dict(proposal=body, confirmation_id=preview["confirmation_id"])
+                    identity.scopes -= {"product.structure.write"}
+                    assert (await session.call_tool("structure_apply", args)).isError
+                    identity.scopes |= {"product.structure.write"}
+                    created = await structure("apply", **args)
+                    assert created["internal_sku"]
+                    assert (await structure("apply", **args))["replayed"]
+                    addition = dict(product_key=key, expected_revision_id=created["revision_id"], kind="variant",
+                                    style_id=created["style_id"], name_es="Verde", dimensions={"color":"Verde"},
+                                    media_sha256=[digest], change_reason="Prueba")
+                    check = await structure("preview", proposal=addition)
+                    added = await structure("apply", proposal=addition, confirmation_id=check["confirmation_id"])
+                    assert added["internal_sku"] != created["internal_sku"]
+
     client.portal.call(exercise)

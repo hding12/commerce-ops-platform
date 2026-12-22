@@ -8,6 +8,7 @@ class Guide(BaseModel):
     workflow: list[str] = Field(description="按顺序执行的操作步骤")
     permissions: dict[str, bool] = Field(description="当前凭证是否明确包含各项编辑权限")
     catalog_permissions: dict[str, bool] = Field(description="导航分类读取、归类和树维护权限")
+    structure_permissions: dict[str, bool] = Field(description="结构读取、追加及尺码配置权限")
     rules: list[str] = Field(description="本主题的业务约束")
     examples: list[dict] = Field(description="合成参数示例，商品键和版本必须替换")
 
@@ -35,6 +36,11 @@ RULES = {
         "预览返回 differences 和 confirmation_id，有效5分钟，仅当前进程有效，最多缓存512项。确认绑定授权身份和完整原始提案。",
         "人工确认由客户端落实。提交时 proposal 必须与预览一致，同级传 confirmation_id。成功返回 revision_id、replayed，应回读核对。",
     ],
+    "structure": [
+        "structure_options 读取版本、活动款式、变体和字段。style 新增款式并创建首个变体，variant 在已有款式新增变体，自动分配 SKU。",
+        "sizes 从 product_get 的 media 选择就绪主图，按来源变体和尺码组合复用或新增 SKU。无尺码来源自动归档，其他旧尺码由 retire_variant_ids 显式指定。",
+        "structure_preview 展示意图和归档清单，运营确认后用相同 proposal 和 confirmation_id 调用 structure_apply，再回读。禁止独立归档、删除、重编码和跨商品合并。",
+    ],
     "catalog": [
         "catalog_list 分页查看导航树、商品归属和权限。catalog_suggest 只给建议，人工分类优先。",
         "catalog_preview 后展示差异并等待确认，再用相同 proposal 和 confirmation_id 调用 catalog_apply。",
@@ -53,18 +59,25 @@ RULES = {
 
 def register(server):
     @server.tool(annotations={"readOnlyHint":True,"destructiveHint":False,"openWorldHint":False})
-    def product_help(topic: Literal["query","edit","catalog","recovery","all"] = "all") -> Guide:
-        """首次使用商品 MCP 时读取。提供 S1.1 查询、S1.2 编辑和 S1.3 导航分类的业务规则、当前编辑授权和调用示例。
+    def product_help(topic: Literal["query","edit","catalog","structure","recovery","all"] = "all") -> Guide:
+        """首次使用商品 MCP 时读取。提供 S1.1 查询、S1.2 编辑、S1.3 导航分类和 S1.4 结构追加及尺码的业务规则、当前编辑授权和调用示例。
         topic 可选 query、edit、recovery、all。此工具不读取商品数据。"""
         from .catalog import permissions
         state = get_http_request().state
         scopes = state.machine_scopes
+        from .structure import permissions as structure_permissions
+        if topic == "structure":
+            return Guide(workflow=["structure_options", "structure_preview", "运营确认", "structure_apply", "product_get"],
+                         permissions={k:k in scopes for k in MCP_EDITS}, catalog_permissions=permissions(state),
+                         structure_permissions=structure_permissions(state), rules=RULES["structure"],
+                         examples=[{"proposal":dict(kind="variant",product_key="sample",expected_revision_id="replace",
+                             style_id="replace",name_es="Negro",dimensions={"color":"Negro"},change_reason="Nuevo color")}])
         if topic == "catalog":
             return Guide(
                 workflow=["catalog_list 核对权限和版本", "catalog_preview 展示变更，等待运营确认",
                           "catalog_apply 提交原提案和预览编号，再用 catalog_list 回读"],
                 permissions={k:k in scopes for k in MCP_EDITS}, catalog_permissions=permissions(state),
-                rules=RULES["catalog"],
+                structure_permissions=structure_permissions(state), rules=RULES["catalog"],
                 examples=[{"proposal":{"kind":"classify","updates":[{"product_key":"sample",
                            "category_id":"example","expected_version":0}],"change_reason":"人工归类"}},
                           {"proposal":{"kind":"category","category_id":"example","label":"Ejemplo",
@@ -76,6 +89,7 @@ def register(server):
                       "product_edit_apply 提交相同提案和 confirmation_id","product_get 回读验证"],
             permissions={k:k in scopes for k in MCP_EDITS},
             catalog_permissions=permissions(state),
+            structure_permissions=structure_permissions(state),
             rules=[s for k,v in RULES.items() if topic in ("all",k) for s in v],
             examples=[{"product_key":"sample","include":["details","media"]},
                       {"proposal":{"product_key":"sample","expected_revision_id":"replace-with-current-revision",
