@@ -29,3 +29,14 @@ Agent 首次使用先调用 `product_help`，核对查询、编辑权限和操�
 本次开放范围为已发布 S1.1 商品查询和 S1.2 商品编辑。永久删除、历史版本恢复、渠道发布和库存写入不属于这一组 MCP 工具。网页仍使用原 Basic Auth，其他机器 API 沿用原凭证。
 
 管理员通过原“应用授权”界面撤销对应授权。身份映射、认证边界和配置维护见 [原生 OAuth 合同](oauth-component-review.md)。
+
+## S1.3 导航分类（候选，39–47）
+
+原商品 MCP 入口需要有效 product.read，分类读取另需 catalog.read。用 product_help(topic="catalog") 核对 catalog_permissions 和示例。catalog_list 返回树、树版本和分页归属，可按 product_keys 筛选。catalog_suggest 根据名称和可选商品类型给出建议，不保存。
+
+写入需要持续授权。Editor 或 Admin 另有 catalog.classify 可归类，Admin 另有 catalog.manage 可维护类目树。先 catalog_preview 展示变更，运营确认后用原 proposal 和 confirmation_id 调用 catalog_apply。编号绑定身份和提案，5 分钟内有效，重启后失效。超时先回读，不能换编号盲目重试。
+
+- classify 每批 1–100 个不同商品，expected_version 取各自 classification_version。null 表示人工待分类。
+- category 按 ID 新建或完整更新名称、上级、排序，expected_taxonomy_version 取 taxonomy_version。未改字段保留原值。树最多三级，同级名称唯一，不允许循环。最终由应用服务校验。
+
+48–53 均未开放。原 OAuth 授权不会自动增加分类权限。

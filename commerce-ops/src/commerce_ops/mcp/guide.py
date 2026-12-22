@@ -7,6 +7,7 @@ from ..application.system.product_access import MCP_EDITS
 class Guide(BaseModel):
     workflow: list[str] = Field(description="按顺序执行的操作步骤")
     permissions: dict[str, bool] = Field(description="当前凭证是否明确包含各项编辑权限")
+    catalog_permissions: dict[str, bool] = Field(description="导航分类读取、归类和树维护权限")
     rules: list[str] = Field(description="本主题的业务约束")
     examples: list[dict] = Field(description="合成参数示例，商品键和版本必须替换")
 
@@ -34,6 +35,12 @@ RULES = {
         "预览返回 differences 和 confirmation_id，有效5分钟，仅当前进程有效，最多缓存512项。确认绑定授权身份和完整原始提案。",
         "人工确认由客户端落实。提交时 proposal 必须与预览一致，同级传 confirmation_id。成功返回 revision_id、replayed，应回读核对。",
     ],
+    "catalog": [
+        "catalog_list 分页查看导航树、商品归属和权限。catalog_suggest 只给建议，人工分类优先。",
+        "catalog_preview 后展示差异并等待确认，再用相同 proposal 和 confirmation_id 调用 catalog_apply。",
+        "classify 每批 1–100 个不同商品，expected_version 取 classification_version，category_id 为 null 表示人工待分类。",
+        "category 按 ID 新建或完整更新，保留未改字段，expected_taxonomy_version 取 taxonomy_version。最多三级，同级名称唯一。禁止删除和合并。",
+    ],
     "recovery": [
         "未授权时核对当前授权范围，不能尝试其他接口绕过。",
         "参数错误时根据 inputSchema 修正；商品类型不允许的字段或状态需要运营决策。",
@@ -46,15 +53,29 @@ RULES = {
 
 def register(server):
     @server.tool(annotations={"readOnlyHint":True,"destructiveHint":False,"openWorldHint":False})
-    def product_help(topic: Literal["query","edit","recovery","all"] = "all") -> Guide:
-        """首次使用商品 MCP 时读取。提供 S1.1 查询、S1.2 编辑的业务规则、当前编辑授权和调用示例。
+    def product_help(topic: Literal["query","edit","catalog","recovery","all"] = "all") -> Guide:
+        """首次使用商品 MCP 时读取。提供 S1.1 查询、S1.2 编辑和 S1.3 导航分类的业务规则、当前编辑授权和调用示例。
         topic 可选 query、edit、recovery、all。此工具不读取商品数据。"""
-        scopes = get_http_request().state.machine_scopes
+        from .catalog import permissions
+        state = get_http_request().state
+        scopes = state.machine_scopes
+        if topic == "catalog":
+            return Guide(
+                workflow=["catalog_list 核对权限和版本", "catalog_preview 展示变更，等待运营确认",
+                          "catalog_apply 提交原提案和预览编号，再用 catalog_list 回读"],
+                permissions={k:k in scopes for k in MCP_EDITS}, catalog_permissions=permissions(state),
+                rules=RULES["catalog"],
+                examples=[{"proposal":{"kind":"classify","updates":[{"product_key":"sample",
+                           "category_id":"example","expected_version":0}],"change_reason":"人工归类"}},
+                          {"proposal":{"kind":"category","category_id":"example","label":"Ejemplo",
+                           "sort_order":0,"parent_id":None,"expected_taxonomy_version":1}}])
+
         return Guide(
             workflow=["先 product_help 核对权限与规则","product_search 找商品，product_get 取得 revision_id",
                       "product_edit_capabilities 获取当前商品可编辑字段与类型，再 product_edit_preview 预览修改","向运营展示提案和差异并取得确认",
                       "product_edit_apply 提交相同提案和 confirmation_id","product_get 回读验证"],
             permissions={k:k in scopes for k in MCP_EDITS},
+            catalog_permissions=permissions(state),
             rules=[s for k,v in RULES.items() if topic in ("all",k) for s in v],
             examples=[{"product_key":"sample","include":["details","media"]},
                       {"proposal":{"product_key":"sample","expected_revision_id":"replace-with-current-revision",
