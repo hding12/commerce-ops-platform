@@ -544,8 +544,11 @@ def _check_mcp(client, identity, headers, key, digest):
                 async with ClientSession(rx, tx) as session:
                     await session.initialize()
                     tools = (await session.list_tools()).tools
-                    assert {t.name for t in tools} == {"product_search","product_get","product_batch_get","product_image"}
+                    assert {t.name for t in tools} == {"product_search","product_get","product_batch_get","product_image","product_help"}
                     assert all(t.annotations.readOnlyHint for t in tools)
+                    guide = await session.call_tool("product_help", {})
+                    assert not guide.isError and not any(guide.structuredContent["permissions"].values())
+                    assert next(t for t in tools if t.name == "product_get").outputSchema["required"] == ["product_key","revision_id"]
                     result = await session.call_tool("product_search", {"query":"lamina"})
                     assert not result.isError and result.structuredContent["items"][0]["product_key"] == key
                     result = await session.call_tool("product_get", {"product_key":key, "include":["cost"]})
@@ -561,7 +564,11 @@ def _check_mcp(client, identity, headers, key, digest):
 
                     identity.role = Role.ADMIN
                     identity.scopes |= {"product.read.v2", "product.mcp.copy"}
-                    assert len((await session.list_tools()).tools) == 6
+                    assert len((await session.list_tools()).tools) == 8
+                    capabilities = await session.call_tool("product_edit_capabilities", {"product_key":key})
+                    assert not capabilities.isError, capabilities
+                    assert capabilities.structuredContent["permissions"]["product.mcp.copy"]
+                    assert all(f["required_scope"] == "product.mcp.copy" for f in capabilities.structuredContent["fields"])
                     detail = (await session.call_tool("product_get", {"product_key":key})).structuredContent
                     proposal = dict(product_key=key, expected_revision_id=detail["revision_id"],
                                     change_reason="Corrección", changes=[dict(kind="name",value="Lámina nueva")])

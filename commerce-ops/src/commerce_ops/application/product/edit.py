@@ -17,6 +17,7 @@ from ..contracts import (Capability, ConflictError, InvalidArgumentError,
 from ..contracts._tokens import clean_free_text, clean_required_token
 from ..intake.generic_adapter import GENERIC_FACT_PRIMARY_FIELDS
 from ..mutation.contracts import MutationRequest
+from ..system.product_access import MCP_EDITS
 from .management import ProductManagementCommand
 from .source_description import SourceDescriptionCommand
 from .type_correction import corrected_product, TypeCorrectionPrecondition, OPERATION
@@ -267,3 +268,63 @@ class ProductEdits:
                                   revision_number=meta.revision_number+1, parent_revision_id=revision,
                                   change_reason=reason, restored_from_revision_id=None)
         return product, updated, request, checker, f.executor_factory
+
+    def capabilities(self, ctx, scopes, key):
+        """按当前 Revision 返回允许构造的字段动作；提交仍需预览及锁内校验。"""
+        if not ctx.has_capability(Capability.READ):
+            raise PermissionDeniedError("需要商品读取权限")
+        key = clean_required_token(key, field="product_key")
+        meta = self.facts.metadata.latest(key)
+        if meta is None:
+            raise InvalidArgumentError("商品不存在")
+        product = self.facts.reader.get(key, meta.revision_id)
+        registry = self.facts.product_types
+        definition = registry.get(product.product_type_key, product.adapter_version)
+        fields = []
+        editable = product.status is not ProductStatus.ARCHIVED
+        if definition and editable:
+            for entity, style_id, scope in [(product, None, FieldScope.PRODUCT)] + [
+                (s, s.style_id, FieldScope.STYLE) for s in product.styles if s.status is ItemStatus.ACTIVE
+            ]:
+                for entry in definition.fields:
+                    policy = next((p for p in entry.scope_policies if p.scope is scope), None)
+                    if not policy:
+                        continue
+                    c = dict(kind="field", key=entry.field_key, style_id=style_id)
+                    permission = "product.mcp." + scope_for(c, definition)
+                    if permission not in scopes:
+                        continue
+                    actions = []
+                    present = entry.field_key in entity.fields or entry.field_key in FACT_KEYS or entry.field_key == "descripcion_factual"
+                    if present and entry.field_type is FieldType.TEXT and isinstance(entry.constraints, TextConstraint):
+                        actions.append("set")
+                    inherited = not style_id and any(
+                        s.fields.get(entry.field_key) and s.fields[entry.field_key].state is FieldState.INHERIT
+                        for s in product.styles)
+                    if present and FieldState.UNSET in policy.allowed_states and not policy.required and not inherited:
+                        actions.append("clear")
+                    parent = product.fields.get(entry.field_key)
+                    if style_id and FieldState.INHERIT in policy.allowed_states and parent and parent.state is FieldState.VALUE:
+                        actions.append("inherit")
+                    if actions:
+                        fields.append(dict(key=entry.field_key, style_id=style_id, type=entry.field_type.value,
+                                           actions=actions, required_scope=permission,
+                                           max_length=getattr(entry.constraints, "max_length", None)))
+        targets = []
+        if editable and "product.mcp.type" in scopes:
+            for target in registry.type_keys():
+                for version in registry.versions(target):
+                    try:
+                        corrected_product(product, registry, target, version)
+                    except (InvalidStateError, DomainError):
+                        continue
+                    targets.append(dict(target_key=target, target_version=version))
+        # 状态仅声明候选动作，引用、完整性等条件交由原服务预览检查。
+        states = {"active":["archive"], "stopped":["archive","resume"], "archived":["restore"]}
+        return dict(product_key=key, revision_id=meta.revision_id,
+                    product_type_key=product.product_type_key, adapter_version=product.adapter_version,
+                    fields=fields, type_targets=targets,
+                    status_candidates=states.get(product.status.value, []) if "product.mcp.status" in scopes else [],
+                    permissions={k:k in scopes for k in MCP_EDITS},
+                    editable=editable, definition_available=definition is not None,
+                    note="动作清单不代表提交已获准。先预览，按当时版本、引用及维护状态检查。")

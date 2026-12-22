@@ -47,3 +47,14 @@ CLI invoke 补充 products.search、products.details、products.preview。HTTP /
 每进程最多 4 个并发 MCP 请求，请求体上限 32 KiB，工具超时 25 秒，工具结果序列化前的 JSON 数据或图片原始字节限 512 KiB，超限请缩小批量或减少字段。日志仅记录操作名、调用身份、请求 ID 和结果状态。无额外持久审计表。
 
 本地合成数据经 MCP Python SDK 与 ASGI 传输验证初始化、工具发现、四工具调用、越权、错误来源和超限。正式发布需验证 Linux 锁定依赖、容量、真实 HTTPS 反代、授权续期及 Agent 接入。若生产尚无持续授权迁移 63、64，沿用 D 类发布合同。不得以本地测试代替生产验收。
+
+## Agent 自描述与能力发现
+
+先调用 product_help 获取 S1.1–S1.2 的操作规则、当前编辑权限和示例。编辑前调用 product_edit_capabilities(product_key)，从当前版本的字段动作、类型目标和状态候选构造提案。该结果不替代预览及提交时校验。普通只读应用可发现五个工具，编辑应用可发现八个。图片仍返回 MCP ImageContent，其他业务工具提供 outputSchema。
+
+输入参数说明、编辑 kind 联合类型、结果 schema、错误恢复提示随 MCP 服务发布。错误不返回内部异常或路径。预览绑定完整提案和身份，5分钟或进程重启后失效。
+
+设计参考 MCP 2025-11-25 工具规范、AWS MCP 工具定义建议和 GitHub MCP 上下文发现方式，核对日期 2026-12-22。
+- https://modelcontextprotocol.io/specification/2025-11-25/server/tools
+- https://docs.aws.amazon.com/prescriptive-guidance/latest/mcp-strategies/mcp-tool-strategy-definitions.html
+- https://github.com/github/github-mcp-server

@@ -139,3 +139,17 @@ def test_preview_expiry_owner_and_maintenance(tmp_path, monkeypatch):
                         SimpleNamespace(monotonic=lambda: time.monotonic()+301))
     with pytest.raises(ConflictError):
         svc.edit(ctx, MCP_EDITS, proposal, code)
+
+
+def test_discovery_matches_field_actions(tmp_path, monkeypatch):
+    rt, f, p, reader = _fixture(tmp_path, monkeypatch)
+    svc = editor(rt)
+    caps = svc.capabilities(_ctx("read"), {"product.mcp.facts"}, p.product_key)
+    assert caps["revision_id"] == "facts-source"
+    assert caps["type_targets"] == [] and caps["status_candidates"] == []
+    assert all(row["required_scope"] == "product.mcp.facts" for row in caps["fields"])
+    for row in caps["fields"]:
+        assert "inherit" not in row["actions"]
+    assert svc.capabilities(_ctx("read"), set(), p.product_key)["fields"] == []
+    targets = svc.capabilities(_ctx("read"), {"product.mcp.type"}, p.product_key)["type_targets"]
+    assert {"target_key":"alfombras","target_version":"0.3.0"} in targets
