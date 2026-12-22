@@ -172,3 +172,9 @@ AI 默认最多等待 180 秒，其他操作默认 20 秒，可通过 `--timeout
 ## 原生 OAuth 接入（2026-12-22 已发布验收）
 
 已切换原生 OAuth 版本 `62366e55`，健康、可写及真实 MCP SDK 验收通过。固定原 MCP URL，无额外网关转发。Auth0 负责登录与续期，平台按 issuer + subject 的显式映射复查原应用授权。OAuth 仅开放 MCP，不给其它机器 API 增加认证方式，不改变网页 Basic Auth 或旧凭证。配置示例见 [Agent 对接指导](agent-mcp-oauth.md)，配置维护与边界见 [OAuth 合同](oauth-component-review.md)，结果见 [发布证据](../evidence/2026-12-22-mcp-native-oauth.md)。
+
+## 2026-12-22 S1.3 和 S1.4 指定能力上线
+
+生产 bd8fcde9 已启用 39–47、55–57、61–62。原 Auth0 身份替换为同一所有者、原店铺范围及原到期上限的持续授权，新增 catalog.read、catalog.classify、catalog.manage、product.structure.read、product.structure.write、product.sizes.write。旧绑定对应的授权已撤销。后续如回退代码，保留当前有效身份映射，不恢复已撤销授权。
+
+79 项定向测试通过。13 维报告 s14-bd8fcde9，部署耗时 341 秒，维护至健康恢复 335 秒。重启后 write_enabled、健康检查、deploy doctor 和调度恢复通过。真实 OAuth 续期与公网 SDK 验收发现 15 项工具，验证原权限、分类与结构权限、分类归属、建议和结构选项。商品写入只使用合成数据测试。用法见 [Agent 对接](agent-mcp-oauth.md)。
