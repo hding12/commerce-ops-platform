@@ -63,6 +63,7 @@ def web_execution_context(request: Request) -> ExecutionContext:
             "product.packaging.write": frozenset({Capability.PRODUCT_WRITE}),
             "intake.write": frozenset({Capability.PRODUCT_WRITE}),
             "product.structure.write": frozenset({Capability.PRODUCT_WRITE}),
+            "product.mcp.measurements": frozenset({Capability.READ, Capability.PRODUCT_WRITE}),
             "product.media.write": frozenset({Capability.PRODUCT_WRITE}),
             "product.source.write": frozenset({Capability.PRODUCT_WRITE, Capability.ADMIN}),
             "product.text.write": frozenset({Capability.PRODUCT_WRITE, Capability.ADMIN}),

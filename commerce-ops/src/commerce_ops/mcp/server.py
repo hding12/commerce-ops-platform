@@ -33,7 +33,7 @@ def _safe_validation_log(record):
     return True
 
 
-def install(app, gate, query, business):
+def install(app, gate, query, business, *, media=None, intake=None):
     logging.getLogger("fastmcp.server.server").addFilter(_safe_validation_log)
     server = FastMCP("Commerce Ops", mask_error_details=True, instructions="首次调用请使用 product_help 获取商品能力、权限和流程。修改须先预览并取得运营确认。")
 
@@ -98,6 +98,8 @@ def install(app, gate, query, business):
     if getattr(query, "structure", None) is not None:
         from .structure import register as register_structure
         register_structure(server, query.structure, call)
+    from .operations import register as register_operations
+    register_operations(server, app, call, media, intake)
     transport = server.http_app(path=MCP_PATH, stateless_http=True, json_response=True,
                                 allowed_hosts=["machine.internal"])
     previous = app.router.lifespan_context

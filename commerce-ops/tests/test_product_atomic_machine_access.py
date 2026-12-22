@@ -303,6 +303,7 @@ def test_machine_intake_multipart_manual_validate_apply_and_cas(tmp_path):
         from commerce_ops.cli.product_fact_mutations_composition import build_product_fact_mutation_services
         from commerce_ops.cli.product_management_composition import build_product_management_service
         facts, dimensions = build_product_fact_mutation_services(runtime, settings.product_types)
+        from commerce_ops.cli.size_measurements_composition import build_size_measurements_service
         services = build_default_intake_api_services(runtime, settings=settings, transport=transport)
         return create_app(
             resolve_user_role=FixedUserAccessResolver({"bob": Role.EDITOR}),
@@ -317,6 +318,7 @@ def test_machine_intake_multipart_manual_validate_apply_and_cas(tmp_path):
             product_structure=build_product_structure_service(runtime, settings.product_types),
             media_services=build_media_api_services(runtime),
             sales_packaging=runtime.sales_packaging,
+            size_measurements=build_size_measurements_service(runtime),
             source_description=build_source_description_service(runtime),
             machine_identity=identity,
         )
@@ -627,5 +629,72 @@ def _check_mcp(client, identity, headers, key, digest):
                     check = await structure("preview", proposal=addition)
                     added = await structure("apply", proposal=addition, confirmation_id=check["confirmation_id"])
                     assert added["internal_sku"] != created["internal_sku"]
+                    await _check_operations(session, identity, key, digest)
 
     client.portal.call(exercise)
+
+
+async def _check_operations(session, identity, key, digest):
+    import base64
+    from hashlib import sha256
+    from test_intake_production_composition import _png
+
+    async def tool(name, **args):
+        result = await session.call_tool(name, args)
+        assert not result.isError, (name, result)
+        return result.structuredContent
+
+    async def change(name, **args):
+        preview = await tool(name, **args)
+        return await tool(name, **args, confirmation_id=preview["confirmation_id"])
+
+    assert (await session.call_tool("image_original", dict(product_key=key, digest=digest))).isError
+    identity.scopes |= {"product.mcp.media.read", "product.media.write", "product.mcp.measurements",
+                        "product.packaging.read", "product.packaging.write", "intake.read", "intake.write"}
+    for topic in ("media", "measurements", "packaging", "intake"):
+        assert all((await tool("product_help", topic=topic))["operation_permissions"].values())
+    raw = await tool("image_original", product_key=key, digest=digest)
+    assert sha256(base64.b64decode(raw["data"])).hexdigest() == digest
+    picture = _png(color=(70, 20, 101))
+    img = dict(sha256=sha256(picture).hexdigest(), mime="image/png")
+    for start in range(0, len(picture), 3000):
+        staged = await tool("image_stage", digest=img["sha256"], total=len(picture), offset=start,
+                            data=base64.b64encode(picture[start:start+3000]).decode())
+    assert staged["complete"]
+    upload = await change("gallery_upload", product_key=key, images=[img])
+    assert upload["completed"] == 1, upload
+    workspace = await tool("media_workspace", product_key=key)
+    version = workspace["heroes"][0]["hero_version_id"]
+    await tool("media_workspace", product_key=key, hero_version_id=version)
+    await change("hero_change", product_key=key, proposal=dict(action="create_draft", version_name="Nueva"))
+    w = workspace["workspace"]
+    await change("detail_change", product_key=key, proposal=dict(action="set_ordered",
+                 source_revision_id=w["revision_id"], source_revision_number=w["revision_number"],
+                 variant_id=w["styles"][0]["variants"][0]["variant_id"], sha256s=[digest]))
+    options = await tool("measurement_options", product_key=key)
+    sku = options["sku_options"][0]["internal_sku"]
+    record = dict(record_key="sample", sku_refs=[sku], size_label="M", measurement_type="flat",
+                  values=[dict(dimension="width", label_es="Ancho", unit="cm", minimum="30", maximum="31")])
+    await change("measurement_change", product_key=key, expected_revision_id=options["revision_id"],
+                 change_reason="Medición", records=[record])
+    packs = await tool("packaging_list", product_key=key)
+    await change("packaging_change", product_key=key, proposal=dict(kind="uniform", units_per_sale=2,
+                 internal_skus=[sku], hero_version_id=version, expected_version=0,
+                 expected_product_revision_id=packs["current_product_revision_id"], base_unit_confirmed=True))
+    created = await tool("intake_create", request_id="manual1", description="Lámina de prueba", images=[img])
+    sid = created["session_id"]
+    draft = await tool("intake_get", session_id=sid)
+    mid = draft["media"]["assets"][0]["media_id"]
+    assert (await tool("intake_image", session_id=sid, media_id=mid))["sha256"] == img["sha256"]
+    assert (await session.call_tool("intake_review", dict(session_id=sid, expected_version=draft["version"],
+            request_id="denied", action="switch_product_type", params={}))).isError
+    draft = await tool("intake_review", session_id=sid, expected_version=draft["version"], request_id="manual2",
+                       action="create_manual_proposal", params=dict(name_es="Lámina de prueba",
+                       product_key_candidate="lamina-mcp-test", style_name="Unico", variant_name="Unica",
+                       product_type_key="ai-unclassified"))
+    for role in ("hero", "detail"):
+        draft = await tool("intake_review", session_id=sid, expected_version=draft["version"], request_id=role,
+                           action="assign_media", params=dict(media_id=mid, variant_id="manual-variant", role=role))
+    validated = await tool("intake_validate", session_id=sid, expected_version=draft["version"], request_id="manual3")
+    applied = await change("intake_apply", session_id=sid, expected_version=validated["version"], warnings_confirmed=True)
+    assert applied["product_key"] == "lamina-mcp-test"

@@ -9,9 +9,11 @@ class Guide(BaseModel):
     permissions: dict[str, bool] = Field(description="当前凭证是否明确包含各项编辑权限")
     catalog_permissions: dict[str, bool] = Field(description="导航分类读取、归类和树维护权限")
     structure_permissions: dict[str, bool] = Field(description="结构读取、追加及尺码配置权限")
+    operation_permissions: dict[str, bool] = Field(description="媒体、测量、包装和手工入库授权")
     rules: list[str] = Field(description="本主题的业务约束")
     examples: list[dict] = Field(description="合成参数示例，商品键和版本必须替换")
 
+CONFIRM = "图库保存、主图和详情图变更、测量、包装和正式入库先省略 confirmation_id 预览，运营确认后 5 分钟内原样重传并附编号。超时先回读。"
 RULES = {
     "query": [
         "product_search 按 query、精确 sku、category_id、status 筛选，limit 默认20且不超过100，使用 next_offset 翻页。",
@@ -47,7 +49,18 @@ RULES = {
         "classify 每批 1–100 个不同商品，expected_version 取 classification_version，category_id 为 null 表示人工待分类。",
         "category 按 ID 新建或完整更新，保留未改字段，expected_taxonomy_version 取 taxonomy_version。最多三级，同级名称唯一。禁止删除和合并。",
     ],
-    "recovery": [
+    "media": [
+        "image_original 按 next_offset 读取原图，逐块解码后核对 SHA256。product_image 只返回缩略图。",
+        "image_stage 将原图按最多 18432 字节分块，逐块 Base64 编码。整图不超过 20 MiB，暂存池共 64 MiB，空闲 15 分钟过期。",
+        "gallery_upload 逐图处理，核对 completed 和 items，失败后先回读。hero_change 操作主图版本，detail_change 操作详情图。共享组使用组动作。"],
+    "measurements": ["measurement_options 查询 SKU 与版本，measurement_change 按 record_key 新增或更新整行，保留其他行。正式标签使用 es-CL。"],
+    "packaging": ["packaging_list 查询基础单位和版本，packaging_change 创建或更新多件装、固定组合或启停。新建版本为 0。不得猜测单件基础。"],
+    "intake": [
+        "intake_create 接收来源描述及 image_stage 暂存图片。仅创建时传图。intake_get 读取会话，intake_image 读取素材。每次独立写操作使用新 request_id。",
+        "intake_review 的 create_manual_proposal 传 name_es、product_key_candidate、style_name、variant_name、product_type_key。edit_field 传 field_key、value_json 字符串、scope 和相应 style_id 或 variant_id。",
+        "edit_variant_color 和 edit_variant_size 传 variant_id 和 current（code、label_es 或 null）。assign_media 用 media_id、variant_id、role。assign_detail_media_batch 用 media_id、variant_ids。",
+        "intake_validate 检查 diagnostics，按最新 version 调 intake_apply。仅运营接受警告时 warnings_confirmed=true。无 AI、追加素材、恢复或切换类型。"],
+    "recovery": [CONFIRM,
         "未授权时核对当前授权范围，不能尝试其他接口绕过。",
         "参数错误时根据 inputSchema 修正；商品类型不允许的字段或状态需要运营决策。",
         "版本冲突后重新查询、预览并确认。预览过期或服务重启后同样重新预览。",
@@ -59,21 +72,31 @@ RULES = {
 
 def register(server):
     @server.tool(annotations={"readOnlyHint":True,"destructiveHint":False,"openWorldHint":False})
-    def product_help(topic: Literal["query","edit","catalog","structure","recovery","all"] = "all") -> Guide:
-        """首次使用商品 MCP 时读取。提供 S1.1 查询、S1.2 编辑、S1.3 导航分类和 S1.4 结构追加及尺码的业务规则、当前编辑授权和调用示例。
-        topic 可选 query、edit、recovery、all。此工具不读取商品数据。"""
+    def product_help(topic: Literal["query","edit","catalog","structure","media","measurements","packaging","intake","recovery","all"] = "all") -> Guide:
+        """查询商品操作指南、授权和示例。topic 选择具体模块，all 查看全部。"""
         from .catalog import permissions
         state = get_http_request().state
         scopes = state.machine_scopes
         from .structure import permissions as structure_permissions
+        from .operations import permits
+        extra = {k: permits(state, k) for k in ("product.mcp.media.read", "product.media.write",
+                 "product.mcp.measurements", "product.packaging.read", "product.packaging.write", "intake.read", "intake.write")}
+        flows = {"media": ["media_workspace", "image_stage", "gallery_upload / hero_change / detail_change"],
+                 "measurements": ["measurement_options", "measurement_change"],
+                 "packaging": ["packaging_list", "packaging_change"],
+                 "intake": ["intake_create", "intake_get", "intake_review", "intake_validate", "intake_apply"]}
+        if topic in flows:
+            return Guide(operation_permissions=extra, permissions={k:k in scopes for k in MCP_EDITS},
+                         catalog_permissions=permissions(state), structure_permissions=structure_permissions(state),
+                         workflow=flows[topic], rules=RULES[topic]+[CONFIRM], examples=[])
         if topic == "structure":
-            return Guide(workflow=["structure_options", "structure_preview", "运营确认", "structure_apply", "product_get"],
+            return Guide(operation_permissions=extra, workflow=["structure_options", "structure_preview", "运营确认", "structure_apply", "product_get"],
                          permissions={k:k in scopes for k in MCP_EDITS}, catalog_permissions=permissions(state),
                          structure_permissions=structure_permissions(state), rules=RULES["structure"],
                          examples=[{"proposal":dict(kind="variant",product_key="sample",expected_revision_id="replace",
                              style_id="replace",name_es="Negro",dimensions={"color":"Negro"},change_reason="Nuevo color")}])
         if topic == "catalog":
-            return Guide(
+            return Guide(operation_permissions=extra,
                 workflow=["catalog_list 核对权限和版本", "catalog_preview 展示变更，等待运营确认",
                           "catalog_apply 提交原提案和预览编号，再用 catalog_list 回读"],
                 permissions={k:k in scopes for k in MCP_EDITS}, catalog_permissions=permissions(state),
@@ -83,7 +106,7 @@ def register(server):
                           {"proposal":{"kind":"category","category_id":"example","label":"Ejemplo",
                            "sort_order":0,"parent_id":None,"expected_taxonomy_version":1}}])
 
-        return Guide(
+        return Guide(operation_permissions=extra,
             workflow=["先 product_help 核对权限与规则","product_search 找商品，product_get 取得 revision_id",
                       "product_edit_capabilities 获取当前商品可编辑字段与类型，再 product_edit_preview 预览修改","向运营展示提案和差异并取得确认",
                       "product_edit_apply 提交相同提案和 confirmation_id","product_get 回读验证"],
