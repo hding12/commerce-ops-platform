@@ -19,6 +19,7 @@ TRANSPORT_HEADER = "x-commerce-machine-transport"
 TRANSPORT_VALUE = "loopback-proxy-v1"
 MACHINE_HOST = "machine.internal"
 MCP_PATH = PREFIX + "/mcp"
+MCP_METADATA_PATH = "/.well-known/oauth-protected-resource" + MCP_PATH
 PRODUCT_QUERIES = {(op.method, op.path): ("product.read", Capability.READ) for op in PRODUCT_QUERY_OPERATIONS}
 
 OPERATIONS = {
@@ -35,6 +36,7 @@ OPERATIONS = {
 class MachineSecurityGate:
     def __init__(self, service: Any, trusted_proxy_hosts: frozenset[str]) -> None:
         self.mcp = None
+        self.native_oauth = None
         self.service = service
         self.trusted_proxy_hosts = trusted_proxy_hosts
         self.operations: tuple[MachineOperation, ...] = ()
@@ -49,23 +51,43 @@ class MachineSecurityGate:
         operation = self.operation_for(scope)
         return bool(operation and operation.body_actions)
 
-    def inspect(self, scope: dict[str, Any], body: object = None) -> tuple[GateState | Session | None, ErrorResult | None]:
+    def transport_error(self, scope):
+        headers = scope.get("headers", [])
+        peer = scope.get("client")
+        if not peer or str(peer[0]).lower() not in self.trusted_proxy_hosts:
+            return ErrorResult(401, ErrorCode.UNAUTHORIZED, "untrusted_source")
+        if (_single_header(headers, "host") != MACHINE_HOST
+                or _single_header(headers, TRANSPORT_HEADER) != TRANSPORT_VALUE):
+            return ErrorResult(401, ErrorCode.UNAUTHORIZED, "machine_transport_required")
+        if any(k.lower() in (b"origin", b"cookie", b"x-authenticated-user") for k, _ in headers):
+            return ErrorResult(403, ErrorCode.FORBIDDEN, "machine_ambient_identity_forbidden")
+        return None
+
+    async def oauth_grant_for(self, scope):
+        if (self.native_oauth is None or scope.get("path") != MCP_PATH
+                or scope.get("raw_path", MCP_PATH.encode()) != MCP_PATH.encode()
+                or scope.get("query_string") or scope.get("method") not in {"GET", "POST"}
+                or self.transport_error(scope) is not None):
+            return None
+        auth = _single_header(scope.get("headers", []), "authorization")
+        if not auth or not re.fullmatch(r"Bearer [A-Za-z0-9._~-]{32,16384}", auth):
+            return None
+        if auth[7:].startswith(("m1.", "a2.", "r2.")):
+            return None
+        return await self.native_oauth.grant_for(auth[7:])
+
+    def inspect(self, scope: dict[str, Any], body: object = None, oauth_grant: str | None = None) -> tuple[GateState | Session | None, ErrorResult | None]:
         def reject(status: int, reason: str) -> tuple[None, ErrorResult]:
             code = {400: ErrorCode.INVALID_ARGUMENT, 401: ErrorCode.UNAUTHORIZED, 403: ErrorCode.FORBIDDEN}[status]
             return None, ErrorResult(status, code, reason)
 
         headers = scope.get("headers", [])
-        peer = scope.get("client")
-        if not peer or str(peer[0]).lower() not in self.trusted_proxy_hosts:
-            return reject(401, "untrusted_source")
-        if (_single_header(headers, "host") != MACHINE_HOST
-                or _single_header(headers, TRANSPORT_HEADER) != TRANSPORT_VALUE):
-            return reject(401, "machine_transport_required")
-        # Even empty/duplicate ambient credentials are forbidden; no browser fallback.
-        if any(k.lower() in (b"origin", b"cookie", b"x-authenticated-user") for k, _ in headers):
-            return reject(403, "machine_ambient_identity_forbidden")
+        error = self.transport_error(scope)
+        if error is not None:
+            return None, error
         auth = _single_header(headers, "authorization")
-        if not auth or not re.fullmatch(r"Bearer [A-Za-z0-9._~-]{32,512}", auth):
+        maximum = 16384 if self.native_oauth is not None and scope.get("path") == MCP_PATH else 512
+        if not auth or not re.fullmatch(r"Bearer [A-Za-z0-9._~-]{32," + str(maximum) + "}", auth):
             return reject(401, "machine_credential_invalid")
         if scope.get("path") == REFRESH:
             if (scope.get("method") != "POST" or scope.get("query_string")
@@ -83,7 +105,14 @@ class MachineSecurityGate:
                 return reject(401, "machine_grant_invalid")
             return session, None
         try:
-            identity = self.service.authenticate(auth[7:]) if self.service is not None else None
+            if oauth_grant is not None:
+                if self.native_oauth is None or scope.get("path") != MCP_PATH:
+                    return reject(403, "oauth_scope_denied")
+                identity = self.service.grants.external_identity(oauth_grant)
+                if identity is None:
+                    return reject(403, "oauth_identity_not_authorized")
+            else:
+                identity = self.service.authenticate(auth[7:]) if self.service is not None else None
         except Exception:
             return reject(401, "machine_credential_invalid")
         if identity is None:

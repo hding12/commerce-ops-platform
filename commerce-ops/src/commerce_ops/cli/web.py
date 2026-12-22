@@ -525,6 +525,7 @@ def serve(
     config: RuntimeConfig,
     *,
     host: str = DEFAULT_HOST,
+    native_oauth_config: str | None = None,
     port: int = DEFAULT_PORT,
     csrf_secret: str | bytes | None = None,
     csrf_secret_provider: Callable[[], str | bytes] | None = None,
@@ -747,6 +748,9 @@ def serve(
         (app_kwargs["product_facts_write"], app_kwargs["product_variant_dimensions"]) = (
             build_product_fact_mutation_services(runtime, intake_settings.product_types)
         )
+    if native_oauth_config is not None:
+        from commerce_ops.mcp.oauth import load_native_oauth
+        app_kwargs["native_oauth"] = load_native_oauth(native_oauth_config)
     app = app_factory(**app_kwargs)
     # 真实生产 Runtime 上装配图片命名建议；注入的非 Web 测试 runner 保持窄 seam。
     if is_production_runtime and isinstance(app, FastAPI) and intake_settings is not None:
@@ -961,6 +965,8 @@ def dispatch(
             )
         serve(
             config,
+            **({"native_oauth_config": _effective_environ(environ)["COMMERCE_OPS_MCP_OAUTH_CONFIG"]}
+               if "COMMERCE_OPS_MCP_OAUTH_CONFIG" in _effective_environ(environ) else {}),
             host=host,
             port=port,
             csrf_secret=csrf_secret,

@@ -506,6 +506,15 @@ class SecurityMiddleware:
         if not self._gate.should_apply(scope):
             await self.app(scope, receive, send)
             return
+        from .security.machine import MCP_METADATA_PATH as METADATA_PATH
+        if scope.get("path") == METADATA_PATH:
+            gate = self._machine_gate
+            if gate is None or gate.native_oauth is None:
+                return await JSONResponse(status_code=404, content={"error": "not_found"})(scope, receive, send)
+            error = gate.transport_error(scope)
+            if error is not None:
+                return await JSONResponse(status_code=error.status, content=error.to_envelope())(scope, receive, send)
+            return await gate.native_oauth.metadata(scope, receive, send)
         if scope.get("path", "").startswith("/public/channel-media"):
             err = self._gate.inspect_public_media(scope)
             if err is not None:
@@ -554,7 +563,7 @@ class SecurityMiddleware:
 
                 receive = replay_body
             inspect = machine_gate.inspect
-            options = {"body": machine_body}
+            options = {"body": machine_body, "oauth_grant": await machine_gate.oauth_grant_for(scope)}
         else:
             inspect = self._gate.inspect
             options = {}
@@ -577,7 +586,12 @@ class SecurityMiddleware:
             if scope.get("path", "").startswith("/api/v1/channel/inventory/"):
                 logging.getLogger("commerce_ops.inventory_read").warning(
                     "inventory_security_rejected status=%s reason=%s", err.status, err.reason)
-            response = JSONResponse(status_code=err.status, content=err.to_envelope())
+            headers = {}
+            if (err.status == 401 and scope.get("path") == "/machine/v1/mcp"
+                    and self._machine_gate and self._machine_gate.native_oauth):
+                headers["WWW-Authenticate"] = self._machine_gate.native_oauth.challenge
+                headers["Cache-Control"] = "no-store"
+            response = JSONResponse(status_code=err.status, content=err.to_envelope(), headers=headers)
             await response(scope, receive, send)
             return
         assert state is not None
@@ -661,6 +675,7 @@ def create_app(
     catalog_classification: Any | None = None,
     sales_packaging: Any | None = None,
     machine_identity: Any | None = None,
+    native_oauth: Any | None = None,
     hero_shop_service: Any | None = None,
     closed_listing_release_service: Any | None = None,
     family_append_service: Any | None = None,
@@ -852,6 +867,9 @@ def create_app(
         from .api.grant_admin import router_for
         app.include_router(router_for(grants, getattr(channel_services, "query", None)))
     machine_gate = MachineSecurityGate(machine_identity, gate.trusted_proxy_hosts)
+    if native_oauth is not None and grants is None:
+        raise ConfigurationError("OAuth 必须使用现有应用授权服务")
+    machine_gate.native_oauth = native_oauth
     app.add_middleware(SecurityMiddleware, gate=gate, machine_gate=machine_gate)
     if public_derived_media_service is not None:
         from .api.public_derived import create_public_derived_router

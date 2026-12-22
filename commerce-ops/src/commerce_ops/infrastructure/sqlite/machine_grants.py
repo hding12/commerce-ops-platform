@@ -91,6 +91,11 @@ class SQLiteGrantStore:
             return row
         return None
 
+    def current(self, key, now):
+        with closing(self.database.connect()) as db:
+            row = self._current(db, key, now)
+            return _decode(row) if row else None
+
     def access(self, key, digest, clock):
         with closing(self.database.connect()) as db:
             now = clock()

@@ -37,3 +37,5 @@ Paris 新内容计划和正常发布图片的官方 API 切换遵循 [2026-11-21
 - 执行范围、证据复用、扩大回归的条件及浏览器验收统一遵循根 AGENTS.md。V2 阶段合同指定检查仍必须完成。
 
 按业务主题查阅[运营决策与平台包补充](../plans/operating-decisions.md)，核对适用合同和后续修订。
+
+MCP 原生 OAuth 按 [Auth0 合同](../plans/machine-access/oauth-component-review.md) 实施：外部 access token 只在原 MCP 路径验签，显式绑定既有应用授权并逐请求复查，不增加转发网关、不兑换第二套令牌、不扩大旧 scope；元数据仅开放精确标准路径。

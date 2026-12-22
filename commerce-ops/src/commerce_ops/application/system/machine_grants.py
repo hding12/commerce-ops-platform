@@ -132,6 +132,16 @@ class GrantService:
             return MachineIdentity(grant.actor, grant.role, effective, grant.grant_id, grant.owner, grant.owner_admin)
         return None
 
+    def external_identity(self, grant_id):
+        """仅供已验证外部身份的适配器使用；每次复查原授权与后台用户。"""
+        if not isinstance(grant_id, str) or not re.fullmatch(KEY, grant_id):
+            return None
+        grant = self.store.current(grant_id, self._now())
+        if grant is None:
+            return None
+        effective = grant.scopes | {"product.read"} if READ_V2 in grant.scopes or grant.scopes.intersection(MCP_EDITS) else grant.scopes
+        return MachineIdentity(grant.actor, grant.role, effective, grant.grant_id, grant.owner, grant.owner_admin)
+
     def refresh(self, token):
         key = _key("r2", token)
         if not key:

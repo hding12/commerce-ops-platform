@@ -1001,6 +1001,7 @@ def check_caddy_literals(text: str) -> tuple[str, ...]:
     problems: list[str] = []
     # 唯一批准的明文 URL 字面量只用于回环机器 listener；其它地址仍拒绝。
     lower = text.replace("http://127.0.0.1:8081 {", "127.0.0.1:8081 {").lower()
+    lower = lower.replace("/.well-known/oauth-protected-resource/machine/v1/mcp", "/mcp-resource-metadata")
     for banned in _BANNED_LITERALS:
         if banned in lower:
             problems.append(f"配置含被禁止的配置面字面量：{banned}")

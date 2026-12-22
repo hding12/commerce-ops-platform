@@ -16,7 +16,7 @@ __CADDY_PUBLIC_ADDR__ {
 			header_up -X-Commerce-Machine-Transport
 		}
 	}
-	@machine path /machine /machine/*
+	@machine path /machine /machine/* /.well-known/oauth-protected-resource/machine/v1/mcp
 	handle @machine {
 		respond 404
 	}
@@ -37,7 +37,7 @@ __CADDY_PUBLIC_ADDR__ {
 # 仅供受限 SSH permitopen=127.0.0.1:8081；禁止直接转发到 FastAPI。
 http://127.0.0.1:8081 {
 	bind 127.0.0.1
-	@machine path /machine/v1/*
+	@machine path /machine/v1/* /.well-known/oauth-protected-resource/machine/v1/mcp
 	handle @machine {
 		reverse_proxy __CADDY_UPSTREAM__ {
 			header_up Host machine.internal
