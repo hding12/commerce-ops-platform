@@ -169,6 +169,6 @@ AI 默认最多等待 180 秒，其他操作默认 20 秒，可通过 `--timeout
 
 持续授权的 CLI、轮换及撤销见[持续授权合同](continuous-identity.md)。当前仅用于隔离验收，原凭证和正式操作入口保持不变。
 
-## 原生 OAuth 接入（待发布验收）
+## 原生 OAuth 接入（2026-12-22 已发布验收）
 
-用户批准自动登录方案，固定原 MCP URL，无额外网关转发。Auth0 负责登录与续期，平台按 issuer + subject 的显式映射复查原应用授权。配置、端点、安全边界、撤销及 C/I 发布要求见 [OAuth 合同](oauth-component-review.md)。此段是实施说明，不代表已上线。OAuth 仅开放 MCP，不给其它机器 API 增加认证方式，不改变网页 Basic Auth 或旧凭证。
+已切换原生 OAuth 版本 `62366e55`，健康、可写及真实 MCP SDK 验收通过。固定原 MCP URL，无额外网关转发。Auth0 负责登录与续期，平台按 issuer + subject 的显式映射复查原应用授权。OAuth 仅开放 MCP，不给其它机器 API 增加认证方式，不改变网页 Basic Auth 或旧凭证。配置示例见 [Agent 对接指导](agent-mcp-oauth.md)，配置维护与边界见 [OAuth 合同](oauth-component-review.md)，结果见 [发布证据](../evidence/2026-12-22-mcp-native-oauth.md)。
