@@ -12,6 +12,7 @@ export type WorkspaceCapabilities = {
   promotions: boolean;
   ads: boolean;
   finance?: boolean;
+  market?: boolean;
 };
 
 export type WorkspaceRole = "admin" | "publisher" | "editor" | "viewer";
@@ -34,6 +35,7 @@ export const WORKSPACE_LINKS: WorkspaceLink[] = [
   { label: "成本核算", to: "/channel/costing", level: "secondary", capability: "channel" },
   { label: "销售", to: "/sales", level: "primary", capability: "sales" },
   { label: "活动", to: "/promotions", level: "primary", capability: "promotions" },
+  { label: "市场趋势", to: "/market", level: "primary", capability: "market" },
   { label: "广告", to: "/ads", level: "primary", capability: "ads" },
   { label: "财务", to: "/finance", level: "primary", capability: "finance" },
 ];
@@ -67,6 +69,7 @@ export function readWorkspaceCapabilities(): WorkspaceCapabilities {
     channel: enabled("app-channel-enabled"),
     sales: enabled("app-sales-enabled"),
     promotions: enabled("app-promotions-enabled"),
+    market: enabled("app-market-enabled"),
     ads: enabled("app-ads-enabled"),
     finance: enabled("app-finance-enabled"),
   };

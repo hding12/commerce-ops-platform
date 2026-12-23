@@ -1078,6 +1078,10 @@ def create_app(
         from .api.costing import create_costing_router
         from .costing_pages import create_costing_pages
         app.include_router(create_costing_router(costing_service))
+        if callable(getattr(costing_service, "market_trends", None)):
+            from .api.market_trends import create_trend_router
+            app.include_router(create_trend_router(costing_service))
+            app.state.market_enabled = True
         if UI_RELEASE_TYPE == "legacy":
             app.include_router(create_costing_pages())
     if hero_shop_service is not None:
@@ -1124,7 +1128,7 @@ _REACT_RELEASE_PATHS = (
     "/channel/size-grids/new", "/channel/content", "/channel/costing",
     "/channel/inventory", "/channel/plans/new", "/channel/plans/{planId}",
     "/channel/plans/{planId}/recovery", "/intake", "/intake/{sessionId}",
-    "/sales", "/sales/orders", "/sales/aftersales", "/promotions", "/ads", "/finance", "/settings/authorizations",
+    "/sales", "/sales/orders", "/sales/aftersales", "/promotions", "/ads", "/market", "/finance", "/settings/authorizations",
 )
 
 

@@ -281,6 +281,13 @@ class CostingService:
             raise InvalidArgumentError("item_id is invalid", details={"field": "item_ids", "reason": "invalid_value"})
         return value
 
+    def authorized_ml_account(self, context, account_key):
+        return self._account(context, account_key)
+
+    def market_trends(self):
+        from ..market_trends import MarketTrends
+        return MarketTrends(self, self._accounts, self._gateway)
+
     def _account(self, context: ExecutionContext, account_key: object) -> Any:
         self._interactive(context)
         key = _token(account_key, "channel_account_key")

@@ -1,0 +1,129 @@
+.mlmarket {
+  max-width: 1280px;
+  margin: auto;
+  padding: 22px;
+  color: #193742;
+  font-size: 14px;
+}
+.mlmarket .mtop,
+.mlmarket form {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mlmarket h1 {
+  font-size: 26px;
+}
+.mlmarket h2 {
+  font-size: 18px;
+  margin: 16px 0 10px;
+}
+.mlmarket small,
+.mlmarket p {
+  font-size: 13px;
+  color: #526876;
+  line-height: 1.7;
+}
+.mlmarket .mgrid {
+  display: grid;
+  grid-template-columns: 270px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.mlmarket :is(aside, section) {
+  background: white;
+  padding: 20px;
+  border: 1px solid #dfe7ec;
+  border-radius: 14px;
+  min-width: 0;
+}
+.mlmarket :is(button, select, input:not([type="checkbox"])) {
+  background: white;
+  border: 1px solid #d9e4e7;
+  border-radius: 8px;
+  padding: 9px;
+  color: inherit;
+  max-width: 100%;
+  font: inherit;
+}
+.mlmarket form input {
+  width: 150px;
+}
+.mlmarket button,
+.mlmarket summary {
+  cursor: pointer;
+}
+.mlmarket details {
+  padding: 12px;
+  background: #f3f7f9;
+  border-radius: 8px;
+}
+.mlmarket button:enabled:hover,
+.mlmarket button.sel {
+  background: #e0f4ef;
+  border-color: #158170;
+  color: #106559;
+}
+.mlmarket button:disabled {
+  cursor: default;
+}
+.mlmarket aside > button {
+  margin: 3px;
+  text-align: left;
+}
+.mlmarket aside > button:has(b) {
+  width: 100%;
+  margin: 3px 0;
+}
+.mlmarket button b {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.mlmarket .mbands {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.mlmarket .mbands button {
+  text-align: left;
+  padding: 15px;
+}
+.mlmarket .mbands b {
+  font-size: 21px;
+  color: #097568;
+  margin-bottom: 6px;
+}
+.mlmarket table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 14px;
+}
+.mlmarket :is(th, td) {
+  text-align: left;
+  padding: 12px 6px;
+  border-bottom: 1px solid #edf0f3;
+  overflow-wrap: anywhere;
+}
+.mlmarket a {
+  color: #096b83;
+}
+.mlmarket [role="alert"] {
+  color: #a63c1b;
+}
+@media (max-width: 760px) {
+  .mlmarket .mgrid,
+  .mlmarket .mbands {
+    grid-template-columns: 1fr;
+  }
+  .mlmarket {
+    padding: 8px;
+  }
+  .mlmarket aside {
+    max-height: 320px;
+    overflow: auto;
+  }
+}

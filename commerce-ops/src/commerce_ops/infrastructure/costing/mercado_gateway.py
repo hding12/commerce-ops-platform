@@ -32,6 +32,12 @@ class MercadoCostingGateway:
             raise TypeError("MercadoCostingGateway dependencies are invalid")
         self._tokens, self._transport = token_provider, transport
 
+    def trends(self, account, category):
+        if not isinstance(category, str) or not re.fullmatch(r"MLC[0-9]{1,12}", category):
+            raise MercadoCostingGatewayError("invalid_category")
+        token, _ = self._verified_token(account)
+        return self._get_json("/trends/MLC/" + category, token)
+
     def quote(self, account: object, inputs: dict[str, Any]) -> dict[str, Any]:
         token, seller = self._verified_token(account)
         price = self._price(inputs.get("price_clp"))

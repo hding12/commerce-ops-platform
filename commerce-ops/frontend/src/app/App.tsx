@@ -15,6 +15,7 @@ const PublishDraftPage = lazy(() => import("../features/publish-draft/PublishDra
 const GrantPage = lazy(() => import("../features/grants/GrantPage"));
 const FinancePage = lazy(() => import("../features/finance/FinancePage").then((module) => ({ default: module.FinancePage })));
 
+const Market = lazy(() => import("../features/market/Market"));
 const AdsAnalyticsPage = lazy(() => import("../features/ads-analytics/AdsAnalyticsPage").then((module) => ({ default: module.AdsAnalyticsPage })));
 
 const SalesPackagingPage = lazy(() => import("../features/sales-packaging/SalesPackagingPage").then((module) => ({ default: module.SalesPackagingPage })));
@@ -191,6 +192,7 @@ export function App() {
             <Route path="/sales/orders" element={<SalesPage view="orders" />} />
             <Route path="/sales/aftersales" element={<SalesPage view="aftersales" />} />
             <Route path="/promotions" element={<PromotionsPage />} />
+            <Route path="/market" element={<Market />} />
             <Route path="/ads" element={<AdsAnalyticsPage />} />
             {canManageGrants() && <Route path="/settings/authorizations" element={<GrantPage />} />}
             <Route path="/finance" element={<FinancePage />} />

@@ -40,6 +40,7 @@ def react_preview(request: Request, path: str = "") -> HTMLResponse:
              "grants": bool(getattr(request.app.state, "grants_enabled", False) and request.state.role.value == "admin"),
              "finance": bool(getattr(request.app.state, "finance_pages_enabled", False)),
              "promotions": bool(getattr(request.app.state, "promotions_pages_enabled", False)),
+             "market": bool(getattr(request.app.state, "market_enabled", False)),
              "ads": bool(getattr(request.app.state, "ads_pages_enabled", False)),
          }},
         status_code=status_code,
