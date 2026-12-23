@@ -76,3 +76,13 @@ await download(session, "original.png", product_key=key, digest=sha256_from_gall
 ```
 
 原图仅在授权下按商品或会话读取。传输走现有 MCP，不需要 S3、公开链接或外部图片托管。客户端分块发送，按摘要校验后短时暂存在当前服务进程。单张上限 20 MiB，暂存池共 64 MiB、128 个文件，空闲 15 分钟或进程重启后失效。图库每批最多 30 张，逐张提交，核查 completed 和 items，失败后先回读已成功项。手工入库首次最多 40 张，同时受暂存池容量限制。勿把 Base64 内容放入聊天记录。
+
+## 智利类目热词（候选工具）
+
+在 tools/list 可见 `category_trends` 时调用。需要已有商品 MCP 访问权限、管理员持续授权、已授权 ML 店铺和独立的 `market.trends.read`。不传店铺、令牌或任意 URL。一次查询一个智利站类目。
+
+```json
+{"name":"category_trends","arguments":{"category_id":"MLC161360"}}
+```
+
+返回 category_id、fetched_at（抓取时间）、count、grouping、explanation、heat_index 和 keywords。每词含西语原词 keyword、经校验的搜索链接 url、原始位置 position 和官方分组解释 signal。空链接不可自行补造。完整 50 条依次为增长最快（1–10）、最近一周搜索量最高（11–30）、最近一周比两周前搜索显著增长（31–50）。短榜 signal 为空，空榜不等于无需求。heat_index 始终为空，禁止将位置换算为搜索量或分数。仅提供当前结果，不含历史或商品数据。

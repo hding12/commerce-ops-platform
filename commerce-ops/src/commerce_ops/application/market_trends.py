@@ -64,3 +64,23 @@ class MarketTrends:
         if not isinstance(category, str) or not CATEGORY.fullmatch(category):
             raise InvalidArgumentError("无效的 MLC 类目")
         return interpret(category, self.gateway.trends(account, category))
+
+    def for_grant(self, context, category, *, scopes, owner, owner_admin):
+        from .channel.accounts import Channel, ChannelAccountStatus
+        from .contracts import Capability, PermissionDeniedError, Source
+        from .system.product_access import SHOP, shop_scope
+
+        if not (context.source == Source.WEB and context.actor.startswith("machine:grant:")
+                and context.has_capability(Capability.READ) and owner and owner_admin
+                and "market.trends.read" in scopes):
+            raise PermissionDeniedError("缺少市场趋势授权")
+        if not isinstance(category, str) or not CATEGORY.fullmatch(category):
+            raise InvalidArgumentError("无效的 MLC 类目")
+        for key in sorted(s[len(SHOP):] for s in scopes if shop_scope(s)):
+            account = self.channels.get_account(key)
+            if (account and account.channel_account_key == key
+                    and account.channel == Channel.MERCADO_LIBRE
+                    and account.status == ChannelAccountStatus.ENABLED
+                    and (account.config_profile or {}).get("site_id") in (None, "MLC")):
+                return interpret(category, self.gateway.trends(account, category))
+        raise PermissionDeniedError("当前授权没有可用的 MLC 店铺")

@@ -33,7 +33,7 @@ def _safe_validation_log(record):
     return True
 
 
-def install(app, gate, query, business, *, media=None, intake=None):
+def install(app, gate, query, business, *, media=None, intake=None, trends=None):
     logging.getLogger("fastmcp.server.server").addFilter(_safe_validation_log)
     server = FastMCP("Commerce Ops", mask_error_details=True, instructions="首次调用请使用 product_help 获取商品能力、权限和流程。修改须先预览并取得运营确认。")
 
@@ -89,6 +89,10 @@ def install(app, gate, query, business, *, media=None, intake=None):
         """使用 media 图库中的 sha256 查看该商品的 WebP 缩略图。"""
         raw = call("product_image", lambda ctx, _: query.preview(product_key, sha256, ctx))
         return Image(data=raw, format="webp")
+
+    if trends is not None:
+        from .market import register as register_market
+        register_market(server, trends, call)
 
     from .edit import register
     register(server, app, call)

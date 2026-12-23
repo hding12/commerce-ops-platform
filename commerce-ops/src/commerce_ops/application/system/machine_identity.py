@@ -78,7 +78,7 @@ def validate_scopes(values: object, role: Role, *, continuous=False) -> frozense
     if continuous:
         extra = EXTRA | {READ_V2} | {s for s in scopes if shop_scope(s)}
         if role is Role.ADMIN:
-            extra |= frozenset(MCP_EDITS) | {"product.mcp.media.read", "product.mcp.measurements"}
+            extra |= frozenset(MCP_EDITS) | {"product.mcp.media.read", "product.mcp.measurements", "market.trends.read"}
         if role is Role.VIEWER:
             extra -= PRIVILEGED
     if not scopes or any(not isinstance(scope, str) for scope in scopes) or not scopes <= MACHINE_SCOPES | extra:

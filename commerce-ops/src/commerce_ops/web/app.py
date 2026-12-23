@@ -956,7 +956,8 @@ def create_app(
             app.include_router(create_product_query_router(query, business))
             app.state.product_query_enabled = True
             from commerce_ops.mcp.server import install
-            install(app, machine_gate, query, business, media=media_services, intake=intake_services)
+            install(app, machine_gate, query, business, media=media_services, intake=intake_services,
+                    trends=costing_service.market_trends() if callable(getattr(costing_service, "market_trends", None)) else None)
     app.mount("/static", FrontendStaticFiles(directory=str(STATIC_DIR), check_dir=False), name="static")
 
     # -- S3-04D3：Intake 显式组合装配（校验已在 FastAPI 构造前完成） --------
