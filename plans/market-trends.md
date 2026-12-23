@@ -9,3 +9,7 @@ React /market 仅 Web。通过平台授权店铺调用既有凭证供应器并�
 ## 2026-12-23 生产验收
 
 版本 `84deea1f` 已按 C 类切换，报告 market-84deea1f，维护 362 秒，总计 368 秒。Web 与 Worker 正常，重启后 write_enabled，健康检查 200，维护解除，deploy doctor 通过。公网未登录访问 /market 与 /api/market/accounts 均为 401。切换前后通过授权 Application 查询已发布关联共 40 类，缺少类目 0 条。MLC47740、MLC47781、MLC179777、MLC174442、MLC457530、MLC161360 分别返回 17、50、21、40、1、50 条，179 条链接均通过域名校验。未执行生产登录浏览器验收或令牌过期演练。浏览器合成验收与前端 32 项、后端 56 项测试通过。后续部署应通过 AWS 现有实例标识核实当前地址和可信 SSH 主机密钥，不沿用历史公网 IP。
+
+## 2026-12-23 热词 MCP 验收
+
+生产 c7c6f6ff，报告 market-c7c6f6ff，维护 290 秒，切换 399 秒，健康检查 200，恢复可写。root OAuth 仅新增 market.trends.read，保留店铺范围和原到期上限，旧授权已撤销。刷新后 SDK 确认 32 个工具，原 S1.1–S1.8 权限和只读调用通过。category_trends 六类目共返回 179 条，完整榜两组、短榜四组，非法类目拒绝。未修改商品或渠道数据。接入见 [Agent 指南](machine-access/agent-mcp-oauth.md)。

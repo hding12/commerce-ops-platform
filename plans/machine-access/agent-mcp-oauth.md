@@ -77,7 +77,7 @@ await download(session, "original.png", product_key=key, digest=sha256_from_gall
 
 原图仅在授权下按商品或会话读取。传输走现有 MCP，不需要 S3、公开链接或外部图片托管。客户端分块发送，按摘要校验后短时暂存在当前服务进程。单张上限 20 MiB，暂存池共 64 MiB、128 个文件，空闲 15 分钟或进程重启后失效。图库每批最多 30 张，逐张提交，核查 completed 和 items，失败后先回读已成功项。手工入库首次最多 40 张，同时受暂存池容量限制。勿把 Base64 内容放入聊天记录。
 
-## 智利类目热词（候选工具）
+## 智利类目热词
 
 在 tools/list 可见 `category_trends` 时调用。需要已有商品 MCP 访问权限、管理员持续授权、已授权 ML 店铺和独立的 `market.trends.read`。不传店铺、令牌或任意 URL。一次查询一个智利站类目。
 
