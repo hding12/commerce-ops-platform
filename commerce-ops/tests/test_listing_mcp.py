@@ -119,3 +119,25 @@ def test_mlc_tools(env, allowed):
                     async with ClientSession(r,w) as session:
                         await exercise(session)
     asyncio.run(run())
+
+
+def test_family_context_rebound_sku_and_shop_isolation():
+    from commerce_ops.mcp.listing import _known_listings, _conflict
+    rows = [dict(channel_account_key=SHOP, external_listing_id="MLC01",
+                 members=[dict(internal_sku="origin", seller_sku="remote")],
+                 effective_members=[dict(internal_sku="bound", private="hidden")]),
+            dict(channel_account_key="other", external_listing_id="MLC02",
+                 members=[dict(internal_sku="new")])]
+    known = dict(listings=_known_listings(rows, SHOP), plans=[])
+    assert len(known["listings"]) == 1 and "private" not in str(known)
+    def blocked(sku, seller=None):
+        return _conflict(known, SimpleNamespace(internal_sku=sku, effective_seller_sku=seller or sku))
+    assert not blocked("new")
+    assert all(blocked(k) for k in ("bound", "origin", "remote"))
+    assert blocked("new", "remote")
+    known["plans"] = [dict(status="confirmed", skus=["old", "other-sku"])]
+    assert not blocked("new") and blocked("other-sku")
+    known["plans"].append(dict(status="draft", skus=["new"]))
+    assert not blocked("new")
+    known["listings"].append(dict(external_listing_id="MLC03"))
+    assert blocked("new")

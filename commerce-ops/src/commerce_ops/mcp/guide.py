@@ -96,7 +96,7 @@ def register(server):
                      "intake_validate 处理诊断 → intake_apply 预览 → 运营确认后正式入库 → product_get 回读 SKU 和版本。",
                      "核对 es-CL 文案、图片、测量、包装和渠道关联。按需查看 media、measurements、packaging、edit 帮助。",
                      "MCP 交接点。列出商品版本、SKU、店铺、售价与数量。下列操作限已授权 MLC 单 SKU 单件计划。",
-                     "listing_context 查重 → listing_category_search → listing_category_requirements → 按需 listing_price_set → listing_draft_save → listing_media_prepare 真实上传。上述写入省略 confirmation_id 预览，确认后原样重传并附编号。",
+                     "listing_context 按本店 SKU 查重，合并商品核对 effective_members。同族新增 SKU 沿用族名和父属性，保留不同子属性，发布后用 listing_status 核对 family_id。查重后 → listing_category_search → listing_category_requirements → 按需 listing_price_set → listing_draft_save → listing_media_prepare 真实上传。上述写入省略 confirmation_id 预览，确认后原样重传并附编号。",
                      "listing_preview 检查阻断项，明确授权后 listing_publish 传 confirmation_id 和 confirm_publish=true。listing_status 回读，UNKNOWN 仅 listing_reconcile 预览和确认对账。",
                  ],
                  "media": ["media_workspace", "image_stage", "gallery_upload / hero_change / detail_change"],

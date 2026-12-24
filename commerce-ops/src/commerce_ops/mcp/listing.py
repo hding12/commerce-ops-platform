@@ -68,6 +68,46 @@ def public_plan(plan):
         "source_revision_id", "status", "stale", "hero_version_refs", "content", "updated_at")}
 
 
+def _known_listings(rows, shop):
+    result = []
+    for row in rows:
+        if row["channel_account_key"] != shop or not row.get("external_listing_id"):
+            continue
+        # 原发布身份保留在 members，合并后另取 Application 已校验的有效身份。
+        allowed = ("listing_key", "channel_account_key", "external_listing_id", "product_key",
+                   "created_from_plan_id", "members", "lifecycle_status", "origin",
+                   "internal_sku", "seller_sku", "units_per_sale", "packaging_id",
+                   "channel", "listing_mode", "source_revision_id", "supersedes_listing_key",
+                   "created_by", "created_at", "association_id", "inventory_management_status")
+        public = {k: row[k] for k in allowed if k in row}
+        packaging = row.get("frozen_packaging") or {}
+        public["packaging_id"] = row.get("packaging_id") or packaging.get("packaging_id")
+        public["packaging_known"] = bool(packaging or row.get("frozen_plan_members") or
+                                          row.get("units_per_sale") == 1)
+        if "effective_members" in row:
+            public["effective_members"] = [
+                {k: m.get(k) for k in ("internal_sku", "variant_key", "units_per_sale", "packaging_id")}
+                for m in row["effective_members"]]
+        result.append(public)
+    return result
+
+
+def _conflict(known, member):
+    keys = {member.internal_sku, member.effective_seller_sku}
+    for row in known["listings"]:
+        for group in ("members", "effective_members"):
+            if group == "effective_members" and group not in row:
+                continue
+            members = row.get(group, [row])
+            if not members or any(not m.get("internal_sku") or
+                                  keys.intersection((m["internal_sku"], m.get("seller_sku")))
+                                  for m in members):
+                return True
+    return any(p["status"] not in ("draft", "canceled") and
+               (not p["skus"] or None in p["skus"] or keys.intersection(p["skus"]))
+               for p in known["plans"])
+
+
 def register(server, services, call):
     q, commands = services.query, services.commands
     cache = PreviewCache()
@@ -122,16 +162,17 @@ def register(server, services, call):
         return apply(replace(ctx, idempotency_key=key))
 
     def context(ctx, shop, product):
-        result = data(api._execute_publish_context(q, product_key=product,
-            channel_account_key=shop, ctx=ctx, association_service=services.external_listing_associations))
-        plans = [dict(plan_id=p.plan_id, status=p.status.value, own=p.created_by == ctx.actor)
+        result = data(api._execute_product_listings(q, product_key=product,
+            ctx=ctx, association_service=services.external_listing_associations))
+        plans = [dict(plan_id=p.plan_id, status=p.status.value, own=p.created_by == ctx.actor,
+                      skus=list(dict.fromkeys(k for m in p.members for k in (m.internal_sku, m.effective_seller_sku))))
                  for p in q.list_plans_for_account(ctx, shop)
                  if p.channel_account_key == shop and p.product_key == product]
-        return dict(plans=plans, listings=result["listings"], coverage="仅平台已知记录，未全店远端查重")
+        return dict(plans=plans, listings=_known_listings(result["listings"], shop), coverage="仅平台已知记录，未全店远端查重")
 
     @server.tool(**read)
     def listing_context(shop: Key, product_key: Key) -> dict:
-        """查本店已有计划和刊登。先用 product_get 查版本、SKU、价格和图片。查重不完整时先核实。"""
+        """查本店已有计划和刊登，合并商品同时返回有效成员。按 SKU 查重，同商品可追加不同 SKU。先用 product_get 查版本、SKU、价格和图片。查重不完整时先核实。"""
         return run("listing_context", shop, lambda c: context(c, shop, product_key))
 
     @server.tool(**sync)
@@ -193,8 +234,8 @@ def register(server, services, call):
                   if r.channel_account_key == shop and r.internal_sku == member.internal_sku
                   and r.packaging_id is None]
         blockers = []
-        if known["listings"] or any(x["status"] not in ("draft","canceled") for x in known["plans"]):
-            blockers.append("已有关联刊登或已提交计划，请核查")
+        if _conflict(known, member):
+            blockers.append("本店已有同 SKU 刊登或已提交计划，或关联身份不完整，请核查")
         if not media or not media["overall_ready"]:
             blockers.append("渠道图片未就绪")
         if not validation.all_ok:
