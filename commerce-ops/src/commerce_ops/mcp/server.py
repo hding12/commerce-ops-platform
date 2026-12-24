@@ -35,7 +35,7 @@ def _safe_validation_log(record):
 
 def install(app, gate, query, business, *, media=None, intake=None, trends=None, channels=None):
     logging.getLogger("fastmcp.server.server").addFilter(_safe_validation_log)
-    server = FastMCP("Commerce Ops", mask_error_details=True, instructions="入库到渠道刊登请先调用 product_help(topic='workflow') 查看全流程。按 tools/list 和当前授权执行，缺少渠道工具时停在交接点。修改须先预览并取得运营确认。")
+    server = FastMCP("Commerce Ops", mask_error_details=True, instructions="入库到渠道刊登请先调用 product_help(topic='workflow') 查看全流程。MLC 确定类目后、起草标题和描述前，用 category_trends 分析当周热词，仅采用符合商品事实的词。工具不可用时说明缺口，按已核实事实继续。按 tools/list 和当前授权执行，缺少渠道工具时停在交接点。修改须先预览并取得运营确认。")
 
     from .guide import register as register_guide
     register_guide(server)

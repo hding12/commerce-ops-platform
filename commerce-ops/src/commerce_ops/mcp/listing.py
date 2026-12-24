@@ -200,7 +200,7 @@ def register(server, services, call):
     @server.tool(**write)
     def listing_draft_save(shop: Key, draft: Draft, plan_id: Key | None = None,
                            confirmation_id: Code | None = None) -> dict:
-        """单 SKU es-CL 草稿。新建省略 plan_id，编辑传原 ID。省略确认编号预览，确认后原样重传。"""
+        """单 SKU es-CL 草稿。按 product_help 的 workflow 先分析类目 Trends，保持同族名称一致。新建省略 plan_id，编辑传原 ID。省略确认编号预览，确认后原样重传。"""
         def action(c):
             payload = draft.payload(shop)
             api._PlanDraftBody.model_validate(payload)

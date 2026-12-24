@@ -2,6 +2,12 @@
 
 首版覆盖单店、单款单 SKU、单件销售的新刊登。每款独立计划、独立提交和回读。现有商品 MCP 可查商品、图片、测量及包装。catalog_* 维护内部导航，category_trends 查热词，均不能确定 ML 刊登类目。下表为工具合同，权限列表示底层业务能力。
 
+## 标题与描述起草前的 Trends 分析
+
+1. 用 listing_category_search 确定目标类目，核实 listing_category_requirements，然后调用 category_trends(category_id=目标类目)。类目改变时重新查。无权限、服务失败或空榜时说明原因，按已核实事实继续，不新增发布门禁。
+2. 按 signal 解释完整榜的分组。短榜不推断分组。position 不代表绝对热度或搜索量。将官方趋势与竞品搜索词分开，排除无关品牌、未经证实的功能和规格。
+3. 标题自然表达品类和差异，描述补足场景与参数。同族追加保留原族名。listing_draft_save 前向运营展示类目、采集时间、采纳及排除理由，分析不进入买家文案。
+
 | 工具 | 输入和结果 | 权限依赖与影响 |
 |---|---|---|
 | listing_context | shop、product_key → 平台已知计划和关联刊登。版本、SKU、包装、售价和主图由 product_get 查询 | channel.read，注明查重覆盖范围，无法核实时返回未知 |
