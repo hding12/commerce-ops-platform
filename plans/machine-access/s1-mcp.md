@@ -1,5 +1,7 @@
 # S1.1 商品查询 MCP
 
+[商品入库到各渠道刊登总指南](product-to-listing.md)
+
 独立 FastMCP 的服务端发行包 fastmcp-slim[server] 3.4.16。与 FastAPI 同进程、同生命周期，直接调用商品 Application 服务。首版为无状态 Streamable HTTP，仅有四个只读工具。未开启开放注册、标准 OAuth、机器写操作或游客图片。
 
 S1.2 新授权可额外发现预览和确认提交工具，详见[商品编辑 MCP](s1-edit.md)。只读应用仍只显示原四项。

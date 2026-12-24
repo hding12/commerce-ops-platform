@@ -15,6 +15,12 @@ class Guide(BaseModel):
 
 CONFIRM = "图库保存、主图和详情图变更、测量、包装和正式入库先省略 confirmation_id 预览，运营确认后 5 分钟内原样重传并附编号。超时先回读。"
 RULES = {
+    "workflow": [
+        "流程仅供参考。当前版本的 MCP 支持商品阶段，尚未开放渠道刊登。不要调用规划工具或直接请求平台 API。",
+        "各渠道独立核对店铺、类目、属性、售价、数量和发布授权。缺失或冲突的事实交运营确认，内部来源备注不得导出。",
+        "MLC 使用渠道图片上传回执。Paris 仅按确认载荷授权精确图片。其他渠道先核实接入合同。",
+        "入库确认不授权发布。刊登数量不改本地库存。提交结果不明时先对账，禁止盲目重发。",
+    ],
     "query": [
         "product_search 按 query、精确 sku、category_id、status 筛选，limit 默认20且不超过100，使用 next_offset 翻页。",
         "product_get 返回一个商品，product_batch_get 接受1至20个不同商品键，保持输入顺序。",
@@ -72,8 +78,8 @@ RULES = {
 
 def register(server):
     @server.tool(annotations={"readOnlyHint":True,"destructiveHint":False,"openWorldHint":False})
-    def product_help(topic: Literal["query","edit","catalog","structure","media","measurements","packaging","intake","recovery","all"] = "all") -> Guide:
-        """查询商品操作指南、授权和示例。topic 选择具体模块，all 查看全部。"""
+    def product_help(topic: Literal["query","edit","catalog","structure","media","measurements","packaging","intake","recovery","workflow","all"] = "all") -> Guide:
+        """查询商品操作指南、授权和示例。workflow 查看入库到各渠道刊登的全流程，其他 topic 选择具体模块，all 查看全部。"""
         from .catalog import permissions
         state = get_http_request().state
         scopes = state.machine_scopes
@@ -81,7 +87,17 @@ def register(server):
         from .operations import permits
         extra = {k: permits(state, k) for k in ("product.mcp.media.read", "product.media.write",
                  "product.mcp.measurements", "product.packaging.read", "product.packaging.write", "intake.read", "intake.write")}
-        flows = {"media": ["media_workspace", "image_stage", "gallery_upload / hero_change / detail_change"],
+        flows = {
+                 "workflow": [
+                     "product_search 按型号或 SKU 查重。已有商品直接 product_get，跳过新建。",
+                     "新商品先看 product_help(topic='intake')。备齐全部图片后 image_stage → intake_create → intake_get / intake_image → intake_review。",
+                     "intake_validate 处理诊断 → intake_apply 预览 → 运营确认后正式入库 → product_get 回读 SKU 和版本。",
+                     "核对 es-CL 文案、图片、测量、包装和渠道关联。按需查看 media、measurements、packaging、edit 帮助。",
+                     "MCP 交接点。逐店列出商品键、版本、SKU、已确认售价与数量、缺项和下一步。以下为渠道参考流程。",
+                     "核查已有刊登和未决任务 → 匹配官方类目及必填属性 → 保存草稿 → 按渠道准备图片 → 预览并核对全部差异。",
+                     "取得对应店铺和商品的发布授权后提交。逐款回读任务、刊登 ID、链接、审核原因和实际可售状态。",
+                 ],
+                 "media": ["media_workspace", "image_stage", "gallery_upload / hero_change / detail_change"],
                  "measurements": ["measurement_options", "measurement_change"],
                  "packaging": ["packaging_list", "packaging_change"],
                  "intake": ["intake_create", "intake_get", "intake_review", "intake_validate", "intake_apply"]}

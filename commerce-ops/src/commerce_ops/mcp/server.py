@@ -35,7 +35,7 @@ def _safe_validation_log(record):
 
 def install(app, gate, query, business, *, media=None, intake=None, trends=None):
     logging.getLogger("fastmcp.server.server").addFilter(_safe_validation_log)
-    server = FastMCP("Commerce Ops", mask_error_details=True, instructions="首次调用请使用 product_help 获取商品能力、权限和流程。修改须先预览并取得运营确认。")
+    server = FastMCP("Commerce Ops", mask_error_details=True, instructions="入库到渠道刊登请先调用 product_help(topic='workflow') 查看全流程。按 tools/list 和当前授权执行，缺少渠道工具时停在交接点。修改须先预览并取得运营确认。")
 
     from .guide import register as register_guide
     register_guide(server)

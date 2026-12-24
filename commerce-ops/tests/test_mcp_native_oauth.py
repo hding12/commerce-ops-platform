@@ -107,7 +107,12 @@ def test_legacy_token_and_direct_oauth_mcp_sdk(setup):
    async with httpx.AsyncClient(transport=httpx.ASGITransport(setup.app,client=('testclient',1)),headers=headers(setup.mint())) as client:
     async with streamable_http_client(RESOURCE,http_client=client) as (r,w,_):
      async with ClientSession(r,w) as session:
-      await session.initialize()
+      init = await session.initialize()
+      assert "product_help(topic='workflow')" in init.instructions
+      flow = await session.call_tool('product_help', {'topic':'workflow'})
+      assert not flow.isError
+      assert '交接点' in ''.join(flow.structuredContent['workflow'])
+      assert '尚未开放渠道刊登' in ''.join(flow.structuredContent['rules'])
       names=[t.name for t in (await session.list_tools()).tools]
       assert 'product_help' in names and 'product_get' in names
       help_result=await session.call_tool('product_help',{'topic':'query'})
