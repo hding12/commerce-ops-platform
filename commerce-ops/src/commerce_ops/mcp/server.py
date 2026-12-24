@@ -33,7 +33,7 @@ def _safe_validation_log(record):
     return True
 
 
-def install(app, gate, query, business, *, media=None, intake=None, trends=None):
+def install(app, gate, query, business, *, media=None, intake=None, trends=None, channels=None):
     logging.getLogger("fastmcp.server.server").addFilter(_safe_validation_log)
     server = FastMCP("Commerce Ops", mask_error_details=True, instructions="入库到渠道刊登请先调用 product_help(topic='workflow') 查看全流程。按 tools/list 和当前授权执行，缺少渠道工具时停在交接点。修改须先预览并取得运营确认。")
 
@@ -90,6 +90,9 @@ def install(app, gate, query, business, *, media=None, intake=None, trends=None)
         raw = call("product_image", lambda ctx, _: query.preview(product_key, sha256, ctx))
         return Image(data=raw, format="webp")
 
+    if channels is not None:
+        from .listing import register as register_listing
+        register_listing(server, channels, call)
     if trends is not None:
         from .market import register as register_market
         register_market(server, trends, call)

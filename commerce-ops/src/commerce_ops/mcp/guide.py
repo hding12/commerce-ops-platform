@@ -9,14 +9,14 @@ class Guide(BaseModel):
     permissions: dict[str, bool] = Field(description="当前凭证是否明确包含各项编辑权限")
     catalog_permissions: dict[str, bool] = Field(description="导航分类读取、归类和树维护权限")
     structure_permissions: dict[str, bool] = Field(description="结构读取、追加及尺码配置权限")
-    operation_permissions: dict[str, bool] = Field(description="媒体、测量、包装和手工入库授权")
+    operation_permissions: dict[str, bool] = Field(description="媒体、测量、包装、手工入库和 MLC 刊登店铺授权")
     rules: list[str] = Field(description="本主题的业务约束")
     examples: list[dict] = Field(description="合成参数示例，商品键和版本必须替换")
 
 CONFIRM = "图库保存、主图和详情图变更、测量、包装和正式入库先省略 confirmation_id 预览，运营确认后 5 分钟内原样重传并附编号。超时先回读。"
 RULES = {
     "workflow": [
-        "流程仅供参考。当前版本的 MCP 支持商品阶段，尚未开放渠道刊登。不要调用规划工具或直接请求平台 API。",
+        "MLC 单件刊登仅对明确授权的店铺开放。先查 tools/list 和 operation_permissions 中的 mcp.mlc.listing:<shop>。没有对应工具或授权时停在交接点，禁止直接请求渠道 API。",
         "各渠道独立核对店铺、类目、属性、售价、数量和发布授权。缺失或冲突的事实交运营确认，内部来源备注不得导出。",
         "MLC 使用渠道图片上传回执。Paris 仅按确认载荷授权精确图片。其他渠道先核实接入合同。",
         "入库确认不授权发布。刊登数量不改本地库存。提交结果不明时先对账，禁止盲目重发。",
@@ -87,15 +87,17 @@ def register(server):
         from .operations import permits
         extra = {k: permits(state, k) for k in ("product.mcp.media.read", "product.media.write",
                  "product.mcp.measurements", "product.packaging.read", "product.packaging.write", "intake.read", "intake.write")}
+        from .listing import accounts
+        extra.update({"mcp.mlc.listing:" + key: True for key in accounts(state)})
         flows = {
                  "workflow": [
                      "product_search 按型号或 SKU 查重。已有商品直接 product_get，跳过新建。",
                      "新商品先看 product_help(topic='intake')。备齐全部图片后 image_stage → intake_create → intake_get / intake_image → intake_review。",
                      "intake_validate 处理诊断 → intake_apply 预览 → 运营确认后正式入库 → product_get 回读 SKU 和版本。",
                      "核对 es-CL 文案、图片、测量、包装和渠道关联。按需查看 media、measurements、packaging、edit 帮助。",
-                     "MCP 交接点。逐店列出商品键、版本、SKU、已确认售价与数量、缺项和下一步。以下为渠道参考流程。",
-                     "核查已有刊登和未决任务 → 匹配官方类目及必填属性 → 保存草稿 → 按渠道准备图片 → 预览并核对全部差异。",
-                     "取得对应店铺和商品的发布授权后提交。逐款回读任务、刊登 ID、链接、审核原因和实际可售状态。",
+                     "MCP 交接点。列出商品版本、SKU、店铺、售价与数量。下列操作限已授权 MLC 单 SKU 单件计划。",
+                     "listing_context 查重 → listing_category_search → listing_category_requirements → 按需 listing_price_set → listing_draft_save → listing_media_prepare 真实上传。上述写入省略 confirmation_id 预览，确认后原样重传并附编号。",
+                     "listing_preview 检查阻断项，明确授权后 listing_publish 传 confirmation_id 和 confirm_publish=true。listing_status 回读，UNKNOWN 仅 listing_reconcile 预览和确认对账。",
                  ],
                  "media": ["media_workspace", "image_stage", "gallery_upload / hero_change / detail_change"],
                  "measurements": ["measurement_options", "measurement_change"],

@@ -53,3 +53,13 @@ class ProductReadContext(ExecutionContext):
 
 def sales_reader(ctx, account=None):
     return isinstance(ctx, ProductReadContext) and any(ctx.permits(s, account) for s in PRIVILEGED)
+
+
+LISTING_PREFIX = "mcp.mlc.listing:"
+
+
+def listing_accounts(scopes):
+    """单独指定的 MLC 刊登店铺必须同时在现有商品店铺范围内。"""
+    return {s[len(LISTING_PREFIX):] for s in scopes if isinstance(s, str)
+            and s.startswith(LISTING_PREFIX) and shop_scope(SHOP + s[len(LISTING_PREFIX):])
+            and SHOP + s[len(LISTING_PREFIX):] in scopes}

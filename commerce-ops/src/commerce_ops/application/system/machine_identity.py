@@ -78,6 +78,8 @@ def validate_scopes(values: object, role: Role, *, continuous=False) -> frozense
     if continuous:
         extra = EXTRA | {READ_V2} | {s for s in scopes if shop_scope(s)}
         if role is Role.ADMIN:
+            from .product_access import LISTING_PREFIX, listing_accounts
+            extra |= {LISTING_PREFIX + key for key in listing_accounts(scopes)}
             extra |= frozenset(MCP_EDITS) | {"product.mcp.media.read", "product.mcp.measurements", "market.trends.read"}
         if role is Role.VIEWER:
             extra -= PRIVILEGED

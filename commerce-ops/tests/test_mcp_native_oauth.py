@@ -112,7 +112,7 @@ def test_legacy_token_and_direct_oauth_mcp_sdk(setup):
       flow = await session.call_tool('product_help', {'topic':'workflow'})
       assert not flow.isError
       assert '交接点' in ''.join(flow.structuredContent['workflow'])
-      assert '尚未开放渠道刊登' in ''.join(flow.structuredContent['rules'])
+      assert '没有对应工具或授权时停在交接点' in ''.join(flow.structuredContent['rules'])
       names=[t.name for t in (await session.list_tools()).tools]
       assert 'product_help' in names and 'product_get' in names
       help_result=await session.call_tool('product_help',{'topic':'query'})

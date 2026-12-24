@@ -2860,12 +2860,16 @@ def _execute_update_plan(
     plan_id: str,
     payload: dict[str, Any],
     ctx: ExecutionContext,
+    expected_plan: ListingPlan | None = None,
 ) -> Response:
     _require_read(ctx)
     body = _parse_body(_DRAFT_ADAPTER, payload)
     if not isinstance(body, _PlanDraftBody):
         raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
     existing = query_service.get_plan(ctx, plan_id)
+    if expected_plan is not None and existing != expected_plan:
+        raise InvalidStateError("listing preview changed")
+
     if existing.channel_account_key != body.channel_account_key:
         raise InvalidArgumentError(
             _MSG_PLAN_ACCOUNT_MISMATCH,
@@ -2895,6 +2899,8 @@ def _execute_update_plan(
         update_kwargs.update(
             packaging_id=body.packaging_id, packaging_version=body.packaging_version
         )
+    if expected_plan is not None:
+        update_kwargs["expected_plan"] = expected_plan
     plan = command_service.update_plan_draft(ctx, **update_kwargs)
     return _json_data({"plan": _project_plan(plan)})
 
@@ -2910,6 +2916,7 @@ def _execute_plan_action(
     plan_id: str,
     payload: dict[str, Any],
     ctx: ExecutionContext,
+    expected_plan: ListingPlan | None = None,
 ) -> Response:
     _require_read(ctx)
     body = _parse_body(_PLAN_ACTION_ADAPTER, payload)
@@ -2938,6 +2945,9 @@ def _execute_plan_action(
     # 时计划保持草稿，错误 ``checks_failed`` 与草稿上的校验行（含「库存不足」等
     # 安全消息）供页面复查展示。
     plan = query_service.get_plan(ctx, plan_id)
+    if expected_plan is not None and plan != expected_plan:
+        raise InvalidStateError("listing preview changed")
+
     recovery_confirmation = (
         body.recovery_confirmation.model_dump(exclude_none=True)
         if body.recovery_confirmation is not None else None
@@ -2949,10 +2959,13 @@ def _execute_plan_action(
         validation = checks_service.run(plan)
         if not isinstance(validation, PlanValidation):
             raise _invalid_state()
-        command_service.update_plan_draft(
+        validated = command_service.update_plan_draft(
             ctx, plan_id=plan_id, validation=validation,
+            **({"expected_plan": expected_plan} if expected_plan is not None else {}),
         )
-        plan = query_service.get_plan(ctx, plan_id)  # 以持久化后的计划继续
+        plan = query_service.get_plan(ctx, plan_id)
+        if expected_plan is not None and plan != validated:
+            raise InvalidStateError("listing preview changed")  # 以持久化后的计划继续
         if not plan.validation.all_ok:
             # 校验结果已经持久化；必须在生产 composer 前按 Web 合同阻断。
             raise InvalidStateError(
@@ -2967,6 +2980,8 @@ def _execute_plan_action(
     confirm_kwargs: dict[str, Any] = {"plan_id": plan_id, "payloads": payloads}
     if recovery_confirmation is not None:
         confirm_kwargs["recovery_confirmation"] = recovery_confirmation
+    if expected_plan is not None:
+        confirm_kwargs["expected_plan"] = plan
     result = command_service.confirm_plan(ctx, **confirm_kwargs)
     plan_result = getattr(result, "plan", None)
     submissions = getattr(result, "submissions", None)
@@ -2998,6 +3013,7 @@ def _execute_media_action(
     payload: dict[str, Any],
     ctx: ExecutionContext,
     machine_request: bool = False,
+    expected_plan: ListingPlan | None = None,
 ) -> Response:
     """计划媒体动作（S7-01o）：**唯一显式上传入口**（``action: prepare``）。
 
@@ -3039,6 +3055,9 @@ def _execute_media_action(
     plan = query_service.get_plan(ctx, plan_id)
     if not isinstance(plan, ListingPlan):
         raise _invalid_state()
+    if expected_plan is not None and plan != expected_plan:
+        raise InvalidStateError("listing preview changed")
+
     if plan.stale:
         raise InvalidStateError(
             _MSG_MEDIA_PREPARE_STALE,

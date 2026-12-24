@@ -751,6 +751,17 @@ class FixtureClock(_MonotonicClock):
 # ---------------------------------------------------------------------------
 
 
+class FixtureSkuEligibility:
+    """与合成商品目录一致的当前版本及 SKU 归属。"""
+    def require_product_skus(self, product_key, source_revision_id, sku_set):
+        active = {
+            (PRODUCT_ROJAS, REVISION_ROJAS): {SKU_STD, SKU_ROJ, SKU_RECOVERY, SKU_RECOVERY_QUEUED},
+            (PRODUCT_NEGRA, REVISION_NEGRA): {SKU_NEG},
+        }
+        if not sku_set or not set(sku_set) <= active.get((product_key, source_revision_id), set()):
+            raise NotFoundError("SKU outside fixture revision")
+
+
 class SqliteAvailabilityPort:
     """实现 ``InventoryAvailabilityPort``：on_hand − 该 SKU 全部账号占用合计。
 
@@ -1579,6 +1590,19 @@ class _SeedDriver:
         hero_refs: tuple[str, ...], version: tuple[str, str, str],
         listing_mode: ListingMode = ListingMode.ONE_LISTING_WITH_VARIATIONS,
     ) -> ListingPlan:
+        # 两个旧计划保留历史本地库存门禁，其余样例走新建直接刊登流程。
+        if plan_id in (PLAN_ML_BLOCKED, PLAN_NEGRA_DRAFT):
+            from commerce_ops.application.channel.plans import InventoryPolicy
+            legacy = ListingPlan(
+                plan_id=plan_id, channel=channel, channel_account_key=account_key,
+                product_key=product_key, source_revision_id=revision_id,
+                listing_mode=listing_mode, members=members, content=content,
+                account_config_snapshot=self._store.get_account(account_key).config_profile,
+                adapter_version=version[0], rules_version=version[1], schema_version=version[2],
+                created_by="bob", created_at=self._clock.now(), hero_version_refs=hero_refs,
+                inventory_policy=InventoryPolicy.LEGACY_LOCAL)
+            self._store.save_plan(legacy)
+            return legacy
         draft = self._commands.create_plan_draft(
             _ctx("bob", idempotency_key=f"seed-plan-{plan_id}"),
             plan_id=plan_id, channel_account_key=account_key,
@@ -1759,7 +1783,7 @@ class ChannelFixtureComposition:
         self.worker = ChannelWorker(
             store=self.store,
             adapters={channel: adapter for channel, adapter in self.adapters.items()},
-            availability=self.availability,
+            availability=self.availability, sku_eligibility=FixtureSkuEligibility(),
             write_gate=self.gate,
             clock=self.clock.now,
         )
@@ -1776,7 +1800,7 @@ class ChannelFixtureComposition:
         )
         self.plan_checks = ChannelPlanChecksService(
             accounts=checks_deps, prices=checks_deps, heroes=checks_deps,
-            inventory=checks_deps,
+            inventory=checks_deps, sku_eligibility=FixtureSkuEligibility(),
             resolver=_Resolver(self.adapters), clock=self.clock,
         )
         provider = FixtureAiProvider()

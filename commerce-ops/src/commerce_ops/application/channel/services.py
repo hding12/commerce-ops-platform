@@ -2277,6 +2277,7 @@ class ChannelCommandService:
         context: object,
         *,
         plan_id: object,
+        expected_plan: ListingPlan | None = None,
         content: object | None = None,
         members: object | None = None,
         hero_version_refs: object | None = None,
@@ -2320,6 +2321,8 @@ class ChannelCommandService:
                 "the listing plan does not exist",
                 details={"field": "plan_id", "reason": _REASON_NOT_FOUND},
             )
+        if expected_plan is not None and plan != expected_plan:
+            raise InvalidStateError("listing preview changed")
         if plan.status is not ListingPlanStatus.DRAFT:
             raise _state("plan", _REASON_PLAN_NOT_DRAFT, "only drafts may be edited")
         target_packaging_id = plan.packaging_id if packaging_id is ... else (
@@ -2695,6 +2698,7 @@ class ChannelCommandService:
         context: object,
         *,
         plan_id: object,
+        expected_plan: ListingPlan | None = None,
         payload_document: object | None = None,
         payloads: object | None = None,
         recovery_confirmation: object | None = None,
@@ -2713,6 +2717,8 @@ class ChannelCommandService:
             raise _state("store", _REASON_STORE_INVALID, "the store returned an invalid plan row")
         with self._product_write_scope(plan.product_key):
             self._assert_product_not_merged(plan.product_key)
+            if expected_plan is not None and self._store.get_plan(key) != expected_plan:
+                raise InvalidStateError("listing preview changed")
             return self._confirm_plan_locked(
                 checked,
                 plan_id=plan_id,

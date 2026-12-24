@@ -86,3 +86,7 @@ await download(session, "original.png", product_key=key, digest=sha256_from_gall
 ```
 
 返回 category_id、fetched_at（抓取时间）、count、grouping、explanation、heat_index 和 keywords。每词含西语原词 keyword、经校验的搜索链接 url、原始位置 position 和官方分组解释 signal。空链接不可自行补造。完整 50 条依次为增长最快（1–10）、最近一周搜索量最高（11–30）、最近一周比两周前搜索显著增长（31–50）。短榜 signal 为空，空榜不等于无需求。heat_index 始终为空，禁止将位置换算为搜索量或分数。仅提供当前结果，不含历史或商品数据。
+
+## S2.1 MLC 单 SKU 新刊登
+
+先调用 `product_help(topic="workflow")`。查看[完整流程](product-to-listing.md)与[刊登调用合同](mlc-listing-mcp.md)。按获授权店铺传入 shop，刊登数量使用 publish_quantity，价格单位 CLP。缺工具、未授权或渠道结果不明时禁止直接请求平台或重建计划。

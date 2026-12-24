@@ -1,19 +1,19 @@
-# MLC 新刊登 MCP 开放清单（待评审）
+# MLC 新刊登 MCP 开放清单（单件首版）
 
-首版覆盖单店、单款单 SKU、单件销售的新刊登。每款独立计划、独立提交和回读。现有商品 MCP 可查商品、图片、测量及包装。catalog_* 维护内部导航，category_trends 查热词，均不能确定 ML 刊登类目。下表为拟新增工具，权限列为已有渠道合同依赖。
+首版覆盖单店、单款单 SKU、单件销售的新刊登。每款独立计划、独立提交和回读。现有商品 MCP 可查商品、图片、测量及包装。catalog_* 维护内部导航，category_trends 查热词，均不能确定 ML 刊登类目。下表为工具合同，权限列表示底层业务能力。
 
 | 工具 | 输入和结果 | 权限依赖与影响 |
 |---|---|---|
-| listing_context | 账号、商品键 → 站点、当前 Revision、可选 SKU、包装、售价、主图版本、已有计划和关联刊登、待对账记录 | channel.read，注明查重覆盖范围，无法核实时返回未知 |
+| listing_context | shop、product_key → 平台已知计划和关联刊登。版本、SKU、包装、售价和主图由 product_get 查询 | channel.read，注明查重覆盖范围，无法核实时返回未知 |
 | listing_category_search | 账号、西语搜索词 → ML 类目候选及 ID | channel.sync，远端查询 |
 | listing_category_requirements | 账号、类目 ID → 必填属性、允许值、单位、变体要求、快照标识 | channel.sync，远端查询，缺值列出待补项 |
-| listing_price_set | 账号、SKU、适用包装、CLP 正整数 → 渠道售价记录 | channel.price，独立写入，仅需维护售价时调用 |
+| listing_price_set | 账号、SKU、CLP 正整数 → 渠道售价记录 | channel.price，独立写入，仅需维护售价时调用 |
 | listing_draft_save | 账号、商品版本、SKU、销售单位、CLP、publish_quantity、es-CL 文案、类目及属性、主图引用 → 计划 ID、版本、校验结果 | channel.draft，限新建及更新草稿，禁止克隆 |
-| listing_media_prepare | 计划 ID、版本、选定媒体 → 逐图状态和失败原因 | channel.publish，真实上传至 ML，禁止预览隐式触发 |
+| listing_media_prepare | 计划 ID、确认编号 → 媒体就绪及失败计数 | channel.publish，真实上传至 ML，禁止预览隐式触发 |
 | listing_preview | 计划 ID → 店铺、SKU、价格、数量、类目、文案、图片、阻断项、确认摘要 | channel.read，复用计划检查，上传前可看缺项，上传后重新检查 |
 | listing_publish | 计划 ID、当前确认摘要、明确确认、幂等键 → 提交和任务标识 | channel.publish，仅 confirm，进入真实发布流程 |
-| listing_status | 计划或提交 ID → 本地任务、渠道 ID、链接、审核原因、可售状态、查验时间 | channel.read，实时回读另需 channel.sync，查询失败保留未知 |
-| listing_reconcile | UNKNOWN 提交 ID → 渠道核查证据与本地对账结果 | channel.sync，允许记录对账结果，禁止重发 |
+| listing_status | shop、plan_id → 本地任务、渠道 ID、实时状态及可用的审核信息 | channel.read，实时回读另需 channel.sync，查询失败保留未知 |
+| listing_reconcile | shop、plan_id、UNKNOWN 提交 ID → 渠道核查证据与本地对账结果 | channel.sync，允许记录对账结果，禁止重发 |
 
 ## 接入与验收
 
@@ -24,4 +24,8 @@
 - 使用合成商品及模拟渠道验证正常流程、缺属性、跨账号、旧授权、版本漂移、图片失败、重复确认、响应丢失和审核拒绝。逐款返回结果，一款失败不重发另一款。
 - 暂缓多变体、组合销售、AI 辅助、克隆、取消、重发、存量刊登修改、调库存及跨店批量操作。需要尺码表或目录匹配等额外流程的类目明确阻断。
 
-当前仅为设计。现有 HTTP 能力可复用，仍需实现 MCP 封装、确认摘要、细粒度授权及验收。生产授权另行确认。
+## 调用约定
+
+仅持续授权 Admin 且所有者仍为管理员时开放。mcp.mlc.listing:<shop> 必须与 product.shop:<shop> 同时存在。每次按工具和店铺映射所需能力，原渠道 HTTP 权限不变。仅可继续当前授权创建的计划。不能据此推断生产已授权，先核对 tools/list 和 product_help 的 workflow。
+
+价格、草稿、媒体和对账先省略 confirmation_id 查看提案，授权后五分钟内按原参数加编号提交。listing_preview 有阻断项时不签发编号。发布须携带该预览的 confirmation_id 和 confirm_publish=true。重复提交或断线后优先 listing_status。查重范围限平台已知记录。
