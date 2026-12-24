@@ -85,6 +85,15 @@ def test_mlc_tools(env, allowed):
         assert (await invoke("preview", plan_id=plan_id))["blockers"]
         assert not h.media.prepare_calls
         await apply("media_prepare", plan_id=plan_id)
+        missing = "item.attribute.missing.seller.package.dimensions"
+        h.commands.validate_official_payloads = lambda *a, **kw: (dict(ok=False, cause_codes=[missing]),)
+        blocked = await invoke("preview", plan_id=plan_id)
+        assert blocked["official_cause_codes"] == [missing]
+        assert "SELLER_PACKAGE_WEIGHT" in blocked["blockers"][0]
+        assert "confirmation_id" not in blocked and not h.store.submissions
+        h.commands.validate_official_payloads = lambda *a, **kw: ()
+        assert "confirmation_id" not in await invoke("preview", plan_id=plan_id)
+        h.commands.validate_official_payloads = lambda *a, **kw: (dict(ok=True),)
         old = (await invoke("preview", plan_id=plan_id))["confirmation_id"]
         await apply("draft_save", plan_id=plan_id, draft=dict(draft, title="Modificado"))
         await invoke("publish", plan_id=plan_id, confirmation_id=old, confirm_publish=True, error=True)

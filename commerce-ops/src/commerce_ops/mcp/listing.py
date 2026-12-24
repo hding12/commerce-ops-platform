@@ -204,6 +204,21 @@ def register(server, services, call):
         body = dict(plan=public_plan(p), media=media, checks=[{k:v for k,v in row.items() if k != "checked_at"}
                     for row in validation.to_public()],
                     current_price_clp=prices[-1] if prices else None, blockers=blockers)
+        if not blockers and code is None:
+            # 仅在内存中使用刚得到的校验结果。提交时由原确认合同再次校验。
+            docs = services.payload_composer.compose(replace(p, validation=validation))
+            rows = commands.validate_official_payloads(c, plan_id=plan_id, payloads=docs)
+            if len(rows) != 1 or rows[0].get("ok") is not True:
+                codes = sorted({item for result in rows for item in result.get("cause_codes", ())})
+                body["official_cause_codes"] = codes
+                if "item.attribute.missing.seller.package.dimensions" in codes:
+                    blockers.append("请在 attributes 补齐单件发货包装尺寸 SELLER_PACKAGE_LENGTH、"
+                                    "SELLER_PACKAGE_WIDTH、SELLER_PACKAGE_HEIGHT（cm）和 "
+                                    "SELLER_PACKAGE_WEIGHT（g）。不得用裸机或整箱数值代替。")
+                else:
+                    blockers.append("ML 官方校验未通过或不可用，核对原因后重新预览。")
+            elif q.get_plan(c, plan_id) != p:
+                raise ToolError("校验期间草稿已变化，请重新预览")
         if blockers:
             if code is not None:
                 raise ToolError("发布条件已变化，请重新预览")
@@ -219,7 +234,7 @@ def register(server, services, call):
 
     @server.tool(**sync)
     def listing_preview(shop: Key, plan_id: Key) -> dict:
-        """只读检查计划、渠道图片和平台已知重复项。展示预览，核实未重复刊登，取得明确授权后才能提交。"""
+        """检查计划、图片和已知重复项，就绪后执行 ML 官方只读校验。展示预览，核实未重复刊登，取得明确授权后才能提交。"""
         return run("listing_preview", shop, lambda c: preview(c, shop, plan_id))
 
     @server.tool(**external)
