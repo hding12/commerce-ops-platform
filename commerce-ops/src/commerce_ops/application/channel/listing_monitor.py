@@ -30,7 +30,12 @@ def observations(ctx, account, listings, snapshots, now):
         status = values.get("status") or "unknown"
         forbidden = "forbidden" in str(values.get("sub_status", "")).split(",")
         count = values.get("moderation.count", 0)
-        flagged = forbidden or status == "under_review" or (isinstance(count, int) and count > 0)
+        flagged = forbidden or status == "under_review" or (
+            isinstance(count, int) and count > 0 and not (
+                status == "active" and values.get("moderation.is_stale")
+                and values.get("moderation.error_code") == "not_found"
+            )
+        )
         interval = 1 if flagged or now - row.created_at < timedelta(days=3) else 8
         result[key] = {
             "status": status, "alert": flagged, "forbidden": forbidden,
@@ -47,6 +52,7 @@ class ListingMonitor:
     def __init__(self, query, snapshots, live, clock):
         self.query, self.snapshots, self.live, self.clock = query, snapshots, live, clock
         self.retry = {}
+        self.urgent_streak = 0
 
     def tick(self):
         ctx = ExecutionContext("system:listing_monitor", Source.WORKER,
@@ -54,7 +60,7 @@ class ListingMonitor:
                                triggered_by="system:channel_worker")
         now = self.clock()
         self.retry = {k: v for k, v in self.retry.items() if v > now}
-        due = []
+        urgent, routine = [], []
         for account in self.query.list_accounts(ctx):
             if not mlc_account(account):
                 continue
@@ -64,16 +70,26 @@ class ListingMonitor:
             for row in rows:
                 state = states.get(row.listing_key)
                 if state and state["stale"] and (shop, row.listing_key) not in self.retry:
-                    due.append((state.get("observed_at", ""), account, row))
+                    priority = state.get("alert") or now - row.created_at < timedelta(days=3)
+                    queue = urgent if priority else routine
+                    queue.append((state.get("observed_at", ""), account, row))
+        expedite = urgent and (not routine or self.urgent_streak < 2)
+        due = urgent if expedite else routine
         if not due:
             return "idle"
+        self.urgent_streak = self.urgent_streak + 1 if expedite else 0
         _, account, row = min(due, key=lambda item: item[0])
         key = (account.channel_account_key, row.listing_key)
         self.retry[key] = now + timedelta(minutes=30)
         result = self.live.query(account, row)
         if not result.is_current:
+            if result.failure and result.failure.kind == "listing":
+                self.retry[key] = now + timedelta(hours=8)
+                return "unavailable"
             return "limited" if result.failure and result.failure.kind == "rate_limit" else "error"
         values = result.snapshot.values or {}
         if values.get("moderation.error_code") in ("rate_limit", "rate_limited", "429"):
             return "limited"
+        if values.get("moderation.error_code") in ("authentication", "unavailable"):
+            return "error"
         return "observed"

@@ -34,6 +34,8 @@ def test_cached_moderation_and_recovery():
     active = state({"status":"active","moderation.error_code":"not_found"})
     assert not active["alert"] and not active["stale"]
     assert state({"status":"active","moderation.count":1})["alert"]
+    assert not state({"status":"active","moderation.count":1, "moderation.is_stale":1,
+                      "moderation.error_code":"not_found"})["alert"]
     assert observations(ctx, account, [row], cache(listing(channel_account_key="other"), {}), now)["1"]["status"] == "unknown"
     with pytest.raises(PermissionDeniedError):
         observations(ExecutionContext("x", Source.CLI, frozenset({Capability.READ})), account, [row], None, now)
@@ -52,6 +54,19 @@ def test_monitor_single_lookup_and_failure_cooldown():
         calls.append(row.listing_key)
         return Stub(is_current=False, failure=Stub(kind="rate_limit"))
     monitor = ListingMonitor(query,Stub(get_many=get_many),Stub(query=lookup),lambda:now)
-    assert monitor.tick() == "limited" and calls == ["6"]
-    assert monitor.tick() == "limited" and calls == ["6","5"]
+    assert monitor.tick() == "limited" and calls == ["5"]
+    assert monitor.tick() == "limited" and calls == ["5","6"]
+    assert monitor.tick() == "idle"
+
+def test_urgent_lane_does_not_starve_regular_listing():
+    calls = []
+    rows = [listing("1")] + [listing(str(i), created_at=now) for i in (2,3,4)]
+    query = Stub(list_accounts=lambda ctx:[account], list_listings_for_account=lambda ctx,key:rows)
+    def lookup(acc, row):
+        calls.append(row.listing_key)
+        return Stub(is_current=False, failure=Stub(kind="listing"))
+    monitor = ListingMonitor(query, Stub(get_many=lambda *args:{}), Stub(query=lookup),lambda:now)
+    for _ in range(4):
+        assert monitor.tick() == "unavailable"
+    assert calls == ["2","3","1","4"]
     assert monitor.tick() == "idle"

@@ -6,7 +6,8 @@ import time
 
 
 class WeeklyMarket:
-    def __init__(self, observe):
+    def __init__(self, observe, *, interval=32):
+        self.interval = interval
         self.observe = observe
         self.executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="market-weekly"
@@ -30,7 +31,7 @@ class WeeklyMarket:
             if outcome in ("idle", "error", "limited", "auth"):
                 self.next_at = now + (1800 if outcome == "limited" else 300)
                 return
-        self.next_at = now + 32
+        self.next_at = now + self.interval
         self.active = self.executor.submit(self.observe)
 
     def close(self):

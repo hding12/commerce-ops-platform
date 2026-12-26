@@ -328,11 +328,14 @@ def build_channel_worker(
     from .channel_composition import _build_read_services
 
     monitor = None
-    listing_turn = False
+    turn = 0
+    market_due = 0.0
 
     def observe():
-        nonlocal monitor, listing_turn
-        listing_turn = not listing_turn
+        import time
+        nonlocal monitor, turn, market_due
+        turn = (turn + 1) % 5
+        listing_turn = turn != 0
         if listing_turn:
             if monitor is None:
                 monitor = ListingMonitor(
@@ -344,9 +347,12 @@ def build_channel_worker(
             outcome = monitor.tick()
             if outcome != "idle":
                 return outcome
+        if time.monotonic() < market_due:
+            return "waiting"
+        market_due = time.monotonic() + 32
         service = build_costing_service(bundle.runtime, credential_resolver=resolver, transport=mercado_transport)
         outcome = service.market_trends().monitor().tick(bundle.user_repository)
         # 无大盘任务时让出下一轮，两个队列都空才进入空闲退避。
         return "observed" if not listing_turn and outcome == "idle" else outcome
 
-    return ChannelPublishScheduler(worker, market=WeeklyMarket(observe))
+    return ChannelPublishScheduler(worker, market=WeeklyMarket(observe, interval=15))
