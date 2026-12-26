@@ -58,10 +58,11 @@ def _token(value: object, field: str) -> str:
 class CostingService:
     """Application boundary. Network quotes run before persistence transactions."""
 
-    __slots__ = ("_accounts", "_grants", "_gateway", "_store", "_write_gate", "_clock", "_resolver")
+    __slots__ = ("_accounts", "_grants", "_gateway", "_store", "_write_gate", "_clock", "_resolver", "_market_archive")
 
     def __init__(self, accounts: Any, grants: Any, gateway: Any, store: Any, write_gate: Any,
-                 clock: Callable[[], datetime] | None = None, source_resolver: Any = None) -> None:
+                 clock: Callable[[], datetime] | None = None, source_resolver: Any = None, market_archive=None) -> None:
+        self._market_archive = market_archive
         self._accounts, self._grants, self._gateway, self._store = accounts, grants, gateway, store
         self._write_gate, self._clock, self._resolver = write_gate, clock or (lambda: datetime.now(timezone.utc)), source_resolver
         required = ((accounts, ("list_accounts", "get_account")), (grants, ("can_access",)),
@@ -286,7 +287,7 @@ class CostingService:
 
     def market_trends(self):
         from ..market_trends import MarketTrends
-        return MarketTrends(self, self._accounts, self._gateway)
+        return MarketTrends(self, self._accounts, self._gateway, self._market_archive, self._clock)
 
     def _account(self, context: ExecutionContext, account_key: object) -> Any:
         self._interactive(context)

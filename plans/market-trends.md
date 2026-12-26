@@ -13,3 +13,12 @@ React /market 仅 Web。通过平台授权店铺调用既有凭证供应器并�
 ## 2026-12-23 热词 MCP 验收
 
 生产 c7c6f6ff，报告 market-c7c6f6ff，维护 290 秒，切换 399 秒，健康检查 200，恢复可写。root OAuth 仅新增 market.trends.read，保留店铺范围和原到期上限，旧授权已撤销。刷新后 SDK 确认 32 个工具，原 S1.1–S1.8 权限和只读调用通过。category_trends 六类目共返回 179 条，完整榜两组、短榜四组，非法类目拒绝。未修改商品或渠道数据。接入见 [Agent 指南](machine-access/agent-mcp-oauth.md)。
+
+## 2026-12-26 周榜与类目规模
+
+核对 [ML Trends](https://developers.mercadolibre.cl/es_cl/tendencias)、[类目结构](https://developers.mercadolibre.cl/es_cl/categoriza-productos)、[API 限流](https://developers.mercadolibre.cl/rate-limit-error-429) 和 [智利卖家中心](https://vendedores.mercadolibre.cl/nota/explora-oportunidades-de-venta-y-potencia-tus-resultados)。站点榜来自 /trends/MLC，按周更新，50 条是三组信号。类目榜可能短缺。/sites/MLC/categories 提供一级类目，/categories/{id} 按需补路径、下级与 total_items_in_this_category。该数只反映刊登供给。趋势 API 没有暴露跨类目成交总额或销售件数。卖家后台可查看成交数据并下载 Excel，仍需核对报表统计对象和期间。仅同一周期完整类目汇总可录入规模比较，页面本地计算并明确确认，不上传或生成虚构规模。
+
+- 入口 /market。默认在售类目，支持历史刊登、商品和刊登跳转。市场探索覆盖全站、已发现类目与任意合法 MLC 编号。我的关注按用户和账号分开。智利周一换周，近 8 周并支持选择过去 104 周。相邻非空周规范去重，缺口和空榜不算新增。缺少相邻完整榜时看点退回展示榜单构成。旧 localStorage 不静默导入。
+- Web GET /api/market/overview 只读已授权账号范围，POST /api/market/monitor 受现有 CSRF、身份、幂等与维护门禁控制。可访问账号的交互用户管理本人关注。仅 Admin 设置每周采集和单项刷新。沿用原 MCP 只读单类目合同及权限，优先复用同一智利周的公开结果，缺失时沿用实时读取。未添加机器权限。
+- 仅明确启用的店铺参与。Worker 空闲时调起一条后台任务，复核触发管理员和账号，按全站、在售、关注及一级类目顺序采集，按站点类目去重。不自动扫描整棵树。一次采样最多三次 GET，含卖家身份、榜单和目录。每 30 秒至多启动一次，手动成功冷却一小时，每周总预算 600 次采样，不包含原有实时查询。429 后全局至少暂停半小时，失败自动重试最多三次尝试，授权异常或缺榜不在本周自动重试该类。未确认官方具体配额。
+- D 类增量数据边界。平台自管数据根内独立 .market-v1/history.sqlite3，首次明确写入才建，版本 1。目录 0700，文件 0600，拒绝符号链接，使用主库 BEGIN IMMEDIATE 保护门禁，网络请求不跨事务。观察、尝试、目录与个人设置及变更记录由独立 SQLite 原子提交。无正式主库迁移，不读写商品、库存和订单。新建前无旧库，回滚保留新文件。后续介质恢复需单独纳入 SQLite 在线备份和完整性检验，不能把市场 JSON 导出当成完整备份。当前不自动删除历史。

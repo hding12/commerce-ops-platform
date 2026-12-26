@@ -319,4 +319,11 @@ def build_channel_worker(
         clock=clock.now,
         inventory_distribution_worker=inventory_worker,
     )
-    return ChannelPublishScheduler(worker)
+    from commerce_ops.worker.market import WeeklyMarket
+    from .costing_composition import build_costing_service
+
+    def observe():
+        service = build_costing_service(bundle.runtime, credential_resolver=resolver, transport=mercado_transport)
+        return service.market_trends().monitor().tick(bundle.user_repository)
+
+    return ChannelPublishScheduler(worker, market=WeeklyMarket(observe))

@@ -42,11 +42,11 @@ class ChannelPublishScheduler:
     __slots__ = (
         "_worker", "_executor", "_active", "_closed", "_limit",
         "_loaded_accounts", "_conclusions", "_known_empty_groups",
-        "_refreshed_blockers",
+        "_refreshed_blockers", "_market",
     )
 
     def __init__(
-        self, worker: object, *, max_paris_publish: int = PARIS_PUBLISH_CONCURRENCY
+        self, worker: object, *, max_paris_publish: int = PARIS_PUBLISH_CONCURRENCY, market=None
     ) -> None:
         if isinstance(max_paris_publish, bool) or not isinstance(max_paris_publish, int):
             raise TypeError("max_paris_publish must be an integer")
@@ -58,6 +58,7 @@ class ChannelPublishScheduler:
         store = getattr(worker, "_store", None)
         if not callable(getattr(store, "list_pending_jobs", None)):
             raise TypeError("worker store must provide list_pending_jobs(...)")
+        self._market = market
         self._worker = worker
         self._limit = max_paris_publish
         self._executor = ThreadPoolExecutor(
@@ -84,7 +85,10 @@ class ChannelPublishScheduler:
         return self._worker.recover()
 
     def run_once(self) -> bool:
-        return self._run_batch(max_paris_publish=PARIS_PUBLISH_CONCURRENCY)
+        busy = self._run_batch(max_paris_publish=PARIS_PUBLISH_CONCURRENCY)
+        if not busy and self._market is not None and not self._closed:
+            self._market.poll()
+        return busy
 
     def run_once_only(self) -> bool:
         """CLI ``--once`` behavior: dispatch at most one job, then drain on close."""
@@ -347,6 +351,8 @@ class ChannelPublishScheduler:
             return
         self._closed = True
         self._executor.shutdown(wait=True, cancel_futures=False)
+        if self._market is not None:
+            self._market.close()
         first_error: BaseException | None = None
         for future in tuple(self._active):
             try:

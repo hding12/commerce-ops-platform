@@ -37,11 +37,15 @@ def interpret(category, raw):
 
 
 class MarketTrends:
-    def __init__(self, access, channels, gateway):
+    def __init__(self, access, channels, gateway, archive=None, clock=None):
+        self.archive, self.clock = archive, clock
         self.access, self.channels, self.gateway = access, channels, gateway
 
     def published(self, context, account_key):
         self.access.authorized_ml_account(context, account_key)
+        return self.grouped(account_key)
+
+    def grouped(self, account_key):
         listings = self.channels.list_listings_for_account(account_key)
         plans = {p.plan_id: p.content for p in self.channels.list_plans_for_account(account_key)}
         groups, missing = {}, 0
@@ -59,11 +63,23 @@ class MarketTrends:
                 status=listing.lifecycle_status.value))
         return dict(groups=groups, missing=missing)
 
+    def monitor(self):
+        from .market_monitor import MarketMonitor
+        return MarketMonitor(self, self.archive, self.clock)
+
+    def _lookup(self, account, category):
+        if self.archive is not None:
+            from .market_monitor import weeks_at
+            cached = self.archive.current(category, weeks_at(self.clock())[-1])
+            if cached:
+                return cached
+        return interpret(category, self.gateway.trends(account, category))
+
     def read(self, context, account_key, category):
         account = self.access.authorized_ml_account(context, account_key)
         if not isinstance(category, str) or not CATEGORY.fullmatch(category):
             raise InvalidArgumentError("无效的 MLC 类目")
-        return interpret(category, self.gateway.trends(account, category))
+        return self._lookup(account, category)
 
     def for_grant(self, context, category, *, scopes, owner, owner_admin):
         from .channel.accounts import Channel, ChannelAccountStatus
@@ -82,5 +98,5 @@ class MarketTrends:
                     and account.channel == Channel.MERCADO_LIBRE
                     and account.status == ChannelAccountStatus.ENABLED
                     and (account.config_profile or {}).get("site_id") in (None, "MLC")):
-                return interpret(category, self.gateway.trends(account, category))
+                return self._lookup(account, category)
         raise PermissionDeniedError("当前授权没有可用的 MLC 店铺")

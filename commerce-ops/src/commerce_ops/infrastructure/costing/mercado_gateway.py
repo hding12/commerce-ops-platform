@@ -38,6 +38,20 @@ class MercadoCostingGateway:
         token, _ = self._verified_token(account)
         return self._get_json("/trends/MLC/" + category, token)
 
+    def market_sample(self, account, category):
+        if not isinstance(category, str) or (category != "MLC" and not re.fullmatch(r"MLC[0-9]{1,12}", category)):
+            raise MercadoCostingGatewayError("invalid_category")
+        token, _ = self._verified_token(account)
+        site = category == "MLC"
+        rows = self._get_json("/trends/MLC" + ("" if site else "/" + category), token)
+        try:
+            meta = self._get_json("/sites/MLC/categories" if site else "/categories/" + category, token)
+        except MercadoCostingGatewayError as exc:
+            if exc.status in (401, 403, 429):
+                raise
+            meta = None
+        return rows, meta
+
     def quote(self, account: object, inputs: dict[str, Any]) -> dict[str, Any]:
         token, seller = self._verified_token(account)
         price = self._price(inputs.get("price_clp"))

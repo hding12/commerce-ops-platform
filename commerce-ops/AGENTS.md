@@ -39,3 +39,5 @@ Paris 新内容计划和正常发布图片的官方 API 切换遵循 [2026-11-21
 按业务主题查阅[运营决策与平台包补充](../plans/operating-decisions.md)，核对适用合同和后续修订。
 
 MCP 原生 OAuth 按 [Auth0 合同](../plans/machine-access/oauth-component-review.md) 实施：外部 access token 只在原 MCP 路径验签，显式绑定既有应用授权并逐请求复查，不增加转发网关、不兑换第二套令牌、不扩大旧 scope；元数据仅开放精确标准路径。
+
+市场趋势周榜、受控采样与独立历史库见 [市场趋势](../plans/market-trends.md)。供给、搜索、成交口径分开，严禁用榜单词数或刊登数代替成交规模。
