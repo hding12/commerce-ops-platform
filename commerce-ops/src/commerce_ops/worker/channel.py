@@ -1138,9 +1138,8 @@ class ChannelWorker:
             and external_id == listing.external_listing_id
         )
 
-    @staticmethod
     def _forbidden_delete_effects(
-        submission: Submission, listing: ChannelListing, plan: ListingPlan | None
+        self, submission: Submission, listing: ChannelListing, plan: ListingPlan | None
     ) -> tuple[SkuOccupancyEffect, ...]:
         if plan is None or len(listing.members) != 1:
             raise InvalidStateError(
@@ -1151,7 +1150,7 @@ class ChannelWorker:
         replacement_member = next(
             (item for item in plan.members if item.internal_sku == old_member.internal_sku), None
         )
-        original_plan = None
+        original_plan = self._store.get_plan(listing.created_from_plan_id)
         # The deletion Submission is bound to the new plan. The old Listing retains
         # its immutable original plan id, which remains the release source of record.
         # Worker checks quantity equality before sending; SQLite repeats it in finalize.
@@ -1160,6 +1159,8 @@ class ChannelWorker:
                 "forbidden deletion SKU does not belong to replacement plan",
                 details={"field": "listing_key", "reason": "forbidden_delete_binding_invalid"},
             )
+        if original_plan is not None and original_plan.inventory_policy is InventoryPolicy.CHANNEL_DIRECT:
+            return ()
         return (SkuOccupancyEffect(
             internal_sku=old_member.internal_sku,
             channel_account_key=listing.channel_account_key,

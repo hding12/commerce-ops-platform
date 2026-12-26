@@ -322,8 +322,31 @@ def build_channel_worker(
     from commerce_ops.worker.market import WeeklyMarket
     from .costing_composition import build_costing_service
 
+    from commerce_ops.application.channel.listing_monitor import ListingMonitor
+    from commerce_ops.application.channel.services import ChannelQueryService
+    from commerce_ops.infrastructure.sqlite import SQLiteObservedSnapshotRepository
+    from .channel_composition import _build_read_services
+
+    monitor = None
+    listing_turn = False
+
     def observe():
+        nonlocal monitor, listing_turn
+        listing_turn = not listing_turn
+        if listing_turn:
+            if monitor is None:
+                monitor = ListingMonitor(
+                    ChannelQueryService(store=bundle.channel_store),
+                    SQLiteObservedSnapshotRepository(bundle.database),
+                    _build_read_services(bundle.runtime, reader=None, real_adapters=adapters, clock_now=clock.now),
+                    clock.now,
+                )
+            outcome = monitor.tick()
+            if outcome != "idle":
+                return outcome
         service = build_costing_service(bundle.runtime, credential_resolver=resolver, transport=mercado_transport)
-        return service.market_trends().monitor().tick(bundle.user_repository)
+        outcome = service.market_trends().monitor().tick(bundle.user_repository)
+        # 无大盘任务时让出下一轮，两个队列都空才进入空闲退避。
+        return "observed" if not listing_turn and outcome == "idle" else outcome
 
     return ChannelPublishScheduler(worker, market=WeeklyMarket(observe))

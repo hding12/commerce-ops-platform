@@ -800,7 +800,9 @@ def build_channel_api_services(
         from commerce_ops.application.contracts import InvalidStateError
         from core.v2 import ProductStatus
 
-        query = ChannelQueryService(store=runtime.channel_store)
+        from commerce_ops.infrastructure.sqlite import SQLiteObservedSnapshotRepository
+        query = ChannelQueryService(store=runtime.channel_store,
+                                    snapshots=SQLiteObservedSnapshotRepository(runtime.database))
         product_reader = ProductCoreRevisionAdapter(runtime.revision_files)
 
         def current_product_revision(product_key: str) -> str:

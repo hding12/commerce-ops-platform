@@ -4544,6 +4544,23 @@ def _store_occupancy_result_locked(
     return _change(OccupancyChangeStatus.SUCCEEDED), resulting
 
 
+def _direct_replacement(conn, original, replacement, member, source):
+    """直管刊登从未建立本地占用。发现混用或任何占用证据都停止替换。"""
+    if original.inventory_policy.value != "channel_direct":
+        return False
+    sku, account = member.internal_sku, original.channel_account_key
+    change, _ = _store_occupancy_change_id(source.submission_id, sku, account)
+    if (replacement.inventory_policy.value != "channel_direct"
+            or len(original.members) != 1 or len(replacement.members) != 1
+            or original.members != replacement.members or member.components
+            or original.source_revision_id != replacement.source_revision_id
+            or original.content.category_id == replacement.content.category_id
+            or _read_allocation_row(conn, sku, account) is not None
+            or conn.execute("SELECT 1 FROM occupancy_change_history WHERE change_id=?", (change,)).fetchone()):
+        raise _conflict("replacement_direct_binding_mismatch")
+    return True
+
+
 def _store_expected_occupancy_effects_locked(
     conn: sqlite3.Connection, submission: Submission
 ) -> tuple[SkuOccupancyEffect, ...]:
@@ -4635,6 +4652,8 @@ def _store_expected_occupancy_effects_locked(
         if (replacement_member is None or original_member is None
                 or replacement_member.required_base_units != original_member.required_base_units):
             raise _invalid_state("forbidden_delete_quantity_mismatch")
+        if _direct_replacement(conn, original_plan, replacement_plan, member, source):
+            return ()
         return (SkuOccupancyEffect(
             internal_sku=member.internal_sku,
             channel_account_key=old_listing.channel_account_key,
@@ -5658,13 +5677,15 @@ class SQLiteChannelStore:
                 "SELECT status FROM channel_jobs WHERE submission_id = ? ORDER BY created_at, job_id",
                 (source.submission_id,),
             ).fetchall()
-            if (hist is None or str(hist["status"]) != "succeeded"
+            direct = _direct_replacement(conn, source_plan, plan, old_member, source)
+            if not direct and (hist is None or str(hist["status"]) != "succeeded"
                     or int(hist["quantity_delta"]) != member.required_base_units
                     or allocation is None or allocation.confirmed_quantity != member.required_base_units
                     or allocation.unknown_exposure_quantity != 0 or writer is None
                     or str(writer["writer_type"]) != "change" or str(writer["writer_id"]) != change_id
-                    or str(writer["writer_state"]) != "succeeded"
-                    or not source_jobs
+                    or str(writer["writer_state"]) != "succeeded"):
+                raise _conflict("replacement_occupancy_source_mismatch")
+            if (not source_jobs
                     or any(str(job["status"]) != JobStatus.SUCCEEDED.value for job in source_jobs)
                     or not source.attempts or source.attempts[-1].kind is not AttemptKind.SEND
                     or source.attempts[-1].outcome is not AttemptOutcome.SUCCEEDED):
@@ -5674,8 +5695,8 @@ class SQLiteChannelStore:
                 "payload_sha256": source.payload.payload_sha256,
                 "attempt": source.attempts[-1].to_public(),
                 "jobs": [str(job["status"]) for job in source_jobs],
-                "change_id": change_id,
-                "allocation": {
+                "change_id": None if direct else change_id,
+                "allocation": None if direct else {
                     "confirmed": allocation.confirmed_quantity,
                     "unknown": allocation.unknown_exposure_quantity,
                     "writer_type": str(writer["writer_type"]),
@@ -5787,7 +5808,8 @@ class SQLiteChannelStore:
                     " WHERE internal_sku = ? AND channel_account_key = ?",
                     (old_member.internal_sku, old.channel_account_key),
                 ).fetchone()
-                if (allocation is None
+                direct = _direct_replacement(conn, original_plan, new_plan, old_member, source_submission)
+                if not direct and (allocation is None
                         or allocation.confirmed_quantity != source_member.required_base_units
                         or allocation.unknown_exposure_quantity != 0 or writer is None
                         or str(writer["writer_type"]) != "change"
@@ -7418,8 +7440,8 @@ class SQLiteChannelStore:
             return
         if (submission.status is not SubmissionStatus.SUCCEEDED or listing is None
                 or listing.lifecycle_status is not ListingLifecycleStatus.EXTERNAL_DELETED
-                or len(effects) != 1
-                or effects[0].kind is not OccupancyEffectKind.RELEASE_CONFIRMED_DELETE
+                or len(effects) > 1
+                or (effects and effects[0].kind is not OccupancyEffectKind.RELEASE_CONFIRMED_DELETE)
                 or not submission.attempts):
             return
         attempt = submission.attempts[-1]
@@ -7441,8 +7463,8 @@ class SQLiteChannelStore:
                 "submission_id": submission.submission_id,
                 "listing_key": listing.listing_key,
                 "external_listing_id": listing.external_listing_id,
-                "internal_sku": effects[0].internal_sku,
-                "released_units": effects[0].base_units,
+                "internal_sku": listing.members[0].internal_sku,
+                "released_units": effects[0].base_units if effects else 0,
             },
             reason="external listing deletion confirmed",
             occurred_at=attempt.finished_at,
@@ -7488,7 +7510,8 @@ class SQLiteChannelStore:
         expected_effects = _store_expected_occupancy_effects_locked(conn, submission)
         if tuple(effects) != expected_effects:
             raise _conflict("occupancy_effects_drift")
-        if any(effect.kind is OccupancyEffectKind.RELEASE_CONFIRMED_DELETE for effect in effects):
+        if (submission.payload.payload_schema_version == "mercado.forbidden-delete.v1"
+                and submission.status is SubmissionStatus.SUCCEEDED):
             if (listing is None or listing.listing_key != submission.listing_key
                     or listing.channel_account_key != submission.channel_account_key
                     or listing.lifecycle_status is not ListingLifecycleStatus.EXTERNAL_DELETED):

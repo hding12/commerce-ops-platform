@@ -1732,6 +1732,14 @@ def _execute_overview(
         )
         row = _project_account_row(account, check)
         row["local"] = _account_local_stats(plans, listings, submissions, jobs)
+        read_states = getattr(query_service, "listing_observations", None)
+        states = read_states(ctx, account, listings) if callable(read_states) else {}
+        if states:
+            row["local"]["listing_alerts"] = sum(bool(x.get("alert")) for x in states.values())
+            row["local"]["pending"] += row["local"]["listing_alerts"]
+            row["local"]["listings_active"] = sum(
+                x["status"] == "active" and not x["stale"] for x in states.values()
+            )
         rows.append(row)
     return _json_data({"fetched_at": clock.now().isoformat(), "accounts": rows})
 
@@ -1789,6 +1797,8 @@ def _execute_account_detail(
         query_service.list_prices_for_account(ctx, channel_account_key),
         ChannelPriceRecord, "price",
     )
+    read_states = getattr(query_service, "listing_observations", None)
+    states = read_states(ctx, account, listings) if callable(read_states) else {}
     row = _account_public(account)
     row["check"] = None  # 账号详情不做实时检查（V2 §15.5 本地运营数据）
     return _json_data(
@@ -1796,7 +1806,8 @@ def _execute_account_detail(
             "account": row,
             "products": _account_products(plans, listings),
             "plans": [_project_plan(plan) for plan in plans],
-            "listings": [_project_listing(listing) for listing in listings],
+            "listings": [dict(_project_listing(item), observation=states[item.listing_key])
+                         if item.listing_key in states else _project_listing(item) for item in listings],
             "submissions": [_project_submission(submission) for submission in submissions],
             "jobs": [_project_job(job) for job in jobs],
             "prices": [_project_price(record) for record in prices],

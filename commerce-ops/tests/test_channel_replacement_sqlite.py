@@ -25,7 +25,7 @@ from test_channel_store_sqlite import (
     ctx_writer,
     make_content,
     make_member,
-    make_worker,
+    make_worker, create_policy_fixture, InventoryPolicy, green_validation,
     per_sku_confirm_scenario,
     t,
 )
@@ -42,26 +42,32 @@ def _admin() -> ExecutionContext:
                             capabilities=capabilities_for_role(Role.ADMIN))
 
 
-def _prepare_fixture(tmp_path):
+def _prepare_fixture(tmp_path, *, direct=False, changed=False):
+    policy = InventoryPolicy.CHANNEL_DIRECT if direct else InventoryPolicy.LEGACY_LOCAL
     db, store = build_env(str(tmp_path / "replacement.db"), on_hand={_SKU: 20})
     commands = ChannelCommandService(store=store, write_gate=AllowWriteGate())
     member = make_member(_SKU, price=10990, quantity=5)
     old = per_sku_confirm_scenario(
-        store, commands, plan_id="plan-old", members=(member,),
+        store, commands, inventory_policy=policy, plan_id="plan-old", members=(member,),
         docs={_SKU: {"title": "Original", "price_clp": 10990, "quantity": 5}},
     )
     assert len(old.jobs) == 1
     worker_bundle = make_worker(db, store)
+    if direct:
+        class Eligibility:
+            def require_product_skus(self, product_key, source_revision_id, sku_set):
+                assert sku_set == frozenset({_SKU})
+        worker_bundle.worker._sku_eligibility = Eligibility()
     assert worker_bundle.worker.run_once() is True
     old_listing_key = old.submissions[0].listing_key
     old_listing = store.get_listing(_ACCOUNT, old_listing_key)
     assert old_listing is not None and old_listing.external_listing_id == "EXT-1"
 
-    commands.create_plan_draft(
-        ctx_writer(), plan_id="plan-new", channel_account_key=_ACCOUNT,
+    create_policy_fixture(
+        commands, ctx_writer(), inventory_policy=policy, plan_id="plan-new", channel_account_key=_ACCOUNT,
         product_key="pkey-1", source_revision_id="rev-1",
         listing_mode=ch.ListingMode.ONE_LISTING_PER_SKU, members=(member,),
-        content=make_content(title="Replacement"), adapter_version="mercado.adapter.v1",
+        content=make_content(title="Replacement", **({"category_id": "MLC76543"} if changed else {})), adapter_version="mercado.adapter.v1",
         rules_version="rules.v3", schema_version="mercado.publish.v1",
         hero_version_refs=("hero-v2",), created_at=t(50),
     )
@@ -272,3 +278,35 @@ def test_prepare_replay_after_first_delete_returns_the_original_two_jobs(tmp_pat
         ch.SubmissionStatus.QUEUED.value, ch.SubmissionStatus.SUCCEEDED.value,
     ]
     assert len(audit.list(limit=20)) == 2  # prepare + one confirmed deletion; replay adds neither
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_direct_replacement_zero_release(tmp_path, changed):
+    if not changed:
+        with pytest.raises(ConflictError) as exc:
+            _prepare_fixture(tmp_path, direct=True)
+        assert exc.value.details["reason"] == "replacement_direct_binding_mismatch"
+        return
+    db, store, commands, bundle, audit, service, preview, key = _prepare_fixture(
+        tmp_path, direct=True, changed=True)
+    worker = bundle.worker
+    adapter = _MultiAdapter()
+    adapter.publish_count = 1
+    worker._adapters[ch.Channel.MERCADO_LIBRE] = adapter
+    worker._clock = lambda: dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=1)
+    service.prepare_replacement(_admin(), plan_id="plan-new", previous_listing_keys=(key,),
+                                expected_fingerprint=preview["fingerprint"], reason="wrong category")
+    assert worker.run_once()
+    assert store.get_listing(_ACCOUNT, key).lifecycle_status.value == "external_deleted"
+    events = [e for e in audit.list(limit=20) if e.action == "channel.replacement.delete.confirm"]
+    assert len(events) == 1 and events[0].change_summary["released_units"] == 0
+
+    future = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=2)
+    commands.update_plan_draft(ctx_writer(), plan_id="plan-new", validation=green_validation(), at=future)
+    result = commands.confirm_plan(
+        ctx_writer(), plan_id="plan-new", at=future + dt.timedelta(seconds=10),
+        payloads=ch.ComposedPlanPayloads.per_sku([(_SKU, {"title":"Replacement","price_clp":10990,"quantity":5})]))
+    worker._clock = lambda: future + dt.timedelta(minutes=1)
+    assert worker.run_once()
+    link = store.get_listing(_ACCOUNT, result.submissions[0].listing_key)
+    assert link.external_listing_id == "EXT-2" and link.supersedes_listing_key == key

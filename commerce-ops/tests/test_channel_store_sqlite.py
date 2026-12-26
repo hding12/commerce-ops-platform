@@ -516,6 +516,7 @@ def per_sku_confirm_scenario(
     plan_id: str,
     members: tuple[ch.PlanMember, ...],
     docs: dict[str, dict[str, object]],
+    inventory_policy: InventoryPolicy = InventoryPolicy.LEGACY_LOCAL,
 ) -> svc_mod.PlanConfirmResult:
     """多成员 per-sku 确认：售价 → 草稿 → 全绿验证 → 逐 Listing payload 集确认。"""
     writer = ctx_writer()
@@ -526,7 +527,7 @@ def per_sku_confirm_scenario(
             amount=member.price_clp, occurred_at=t(5),
         )
     create_policy_fixture(
-        svc, writer,
+        svc, writer, inventory_policy=inventory_policy,
         plan_id=plan_id,
         channel_account_key=_ACCOUNT,
         product_key="pkey-1",

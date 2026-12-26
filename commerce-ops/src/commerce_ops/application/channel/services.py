@@ -1333,9 +1333,16 @@ class ChannelQueryService:
     与后续 Web 组合在各自边界内执行，本服务只提供本地持久状态的确定性读面。
     """
 
-    __slots__ = ("_store", "_binding_resolver")
+    __slots__ = ("_store", "_binding_resolver", "_snapshots")
 
-    def __init__(self, *, store: ChannelStore, binding_resolver: object | None = None) -> None:
+    def listing_observations(self, ctx, account, rows):
+        from .listing_monitor import observations
+        if self._snapshots is None or not ctx.has_capability(Capability.CHANNEL_SYNC):
+            return {}
+        return observations(ctx, account, rows, self._snapshots, _resolve_at(None))
+
+    def __init__(self, *, store: ChannelStore, binding_resolver: object | None = None, snapshots=None) -> None:
+        self._snapshots = snapshots
         _require_dependency(store, ChannelStore, "store")
         self._store = store
         if binding_resolver is None:

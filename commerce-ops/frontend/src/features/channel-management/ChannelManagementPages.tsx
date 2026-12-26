@@ -84,7 +84,7 @@ export function ChannelOverviewPage() {
   /* eslint-enable react-hooks/set-state-in-effect */
   const accounts = asRows(data?.accounts);
   return <main id="main" tabIndex={-1} className="main shell cm-page">
-    <header className="cm-heading"><div><h1>渠道总览</h1><p>按账号查看本地发布记录；Listing 状态在详情页查询。</p></div><button type="button" onClick={() => void load()} disabled={loading}>重新检查</button></header>
+    <header className="cm-heading"><div><h1>渠道总览</h1><p>按账号查看发布记录和渠道审核提醒。</p></div><button type="button" onClick={() => void load()} disabled={loading}>重新检查</button></header>
     {error && <ErrorState>{error}</ErrorState>}{loading && !data && <LoadingState>正在检查可见渠道账号…</LoadingState>}
     {!loading && data && accounts.length === 0 && <EmptyState>当前没有可见渠道账号。</EmptyState>}
     <section className="cm-account-grid" aria-label="渠道账号">
@@ -97,6 +97,7 @@ export function ChannelOverviewPage() {
           <div className="cm-stats">
             {[ ["草稿计划", local.plan_drafts], ["已确认计划", local.plans_confirmed], ["活动 Listing", local.listings_active], ["待处理", local.pending], ["运行中任务", local.jobs_running] ].map(([label, value]) => <div key={String(label)}><span>{String(label)}</span><strong>{Number.isInteger(value) ? String(value) : "未知"}</strong></div>)}
           </div>
+          {Number(local.listing_alerts) > 0 && <p className="cm-notice" role="alert">需核查 {String(local.listing_alerts)} 条刊登</p>}
           <Link className="cm-link-button" to={`/channel/accounts/${encodeURIComponent(key)}`}>查看账号详情 <span aria-hidden="true">→</span></Link>
         </article>;
       })}
@@ -126,6 +127,13 @@ export function ChannelAccountPage({ channelAccountKey }: { channelAccountKey: s
   useEffect(() => { void load(); return () => { controllerRef.current?.abort(); }; }, [load]);
   /* eslint-enable react-hooks/set-state-in-effect */
   const account = asRecord(data?.account); const plans = asRows(data?.plans); const listings = asRows(data?.listings); const submissions = asRows(data?.submissions); const jobs = asRows(data?.jobs); const prices = asRows(data?.prices); const products = asRows(data?.products);
+  useEffect(() => {
+    if (account.channel !== "mercado_libre" || loading || busy || priceEditor) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void load();
+    }, 300000);
+    return () => window.clearInterval(timer);
+  }, [account.channel, loading, busy, priceEditor, load]);
   const latestPrices = [...new Map(prices.filter((price) => typeof price.internal_sku === "string").map((price) => [String(price.internal_sku), price])).values()];
   const stats = useMemo(() => accountStats(data || {}), [data]);
   const relevantIntents = pendingIntents.filter((intent) => {
@@ -199,7 +207,14 @@ export function ChannelAccountPage({ channelAccountKey }: { channelAccountKey: s
     } else if (intent.action === "save-price" && canWrite()) void submitPrice(intent);
   };
   const jobsBySubmission = new Map<string, RecordValue[]>(); for (const job of jobs) { const id = text(job.submission_id, ""); if (!jobsBySubmission.has(id)) jobsBySubmission.set(id, []); jobsBySubmission.get(id)?.push(job); }
+  const alerts = listings.filter(row => asRecord(row.observation).alert === true);
   const pending = [
+    ...alerts.map(row => ({
+      kind: "刊登审核", id: row.external_listing_id, status: "needs_review",
+      href: `/channel/listings/${encodeURIComponent(channelAccountKey)}/${encodeURIComponent(text(row.listing_key))}`,
+      detail: text(row.product_key) + " · " + text(asRecord(row.observation).code, "查看渠道审核"),
+      time: asRecord(row.observation).observed_at,
+    })),
     ...plans.filter((plan) => plan.status === "blocked_price_changed").map((plan) => ({ kind: "计划", id: plan.plan_id, status: plan.status, href: `/channel/plans/${encodeURIComponent(text(plan.plan_id, ""))}`, detail: "确认后售价变化；原计划不会执行，请克隆为新草稿重新确认。", time: plan.updated_at || plan.created_at })),
     ...listings.filter((listing) => listing.lifecycle_status === "stopping").map((listing) => ({ kind: "Listing", id: listing.listing_key, status: listing.lifecycle_status, href: `/channel/listings/${encodeURIComponent(channelAccountKey)}/${encodeURIComponent(text(listing.listing_key, ""))}`, detail: "下架处理中；结果未知前仍可能在线。", time: listing.created_at })),
     ...submissions.filter((sub) => ["queued", "blocked", "sending", "unknown", "reconciling", "needs_review", "failed"].includes(String(sub.status))).map((sub) => ({ kind: "提交", id: sub.submission_id, status: sub.status, href: `/channel/listings/${encodeURIComponent(channelAccountKey)}/${encodeURIComponent(text(sub.listing_key, ""))}`, detail: pendingDescription(sub.status), time: sub.updated_at || sub.created_at })),
@@ -209,16 +224,28 @@ export function ChannelAccountPage({ channelAccountKey }: { channelAccountKey: s
     {error && <ErrorState>{error}</ErrorState>}{notice && <p className="cm-notice" role="status">{notice}</p>}
     {loading && !data ? <LoadingState>正在读取账号本地记录…</LoadingState> : data && <>
       <header className="cm-heading"><div><p className="cm-eyebrow">{channelLabel(account.channel)} · 账号</p><h1>{text(account.display_name, channelAccountKey)}</h1><code>{channelAccountKey}</code><div className="cm-account-status"><strong>账号状态：{accountStatusLabel(account.status)}</strong><span>{accountCheck(account.check).label}</span></div></div><div className="cm-toolbar"><button type="button" onClick={() => void load()} disabled={loading || !!busy}>刷新本地记录</button><Link to={`/channel/plans/new?channel_account_key=${encodeURIComponent(channelAccountKey)}`}>新建上架计划</Link><Link to={`/channel/costing?channel_account_key=${encodeURIComponent(channelAccountKey)}`}>店铺成本规则</Link></div></header>
-      <section className="cm-stats cm-card" aria-label="账号统计">{[["草稿计划", stats.drafts], ["已确认计划", stats.confirmed], ["活动 Listing", stats.active], ["待处理", stats.pending], ["运行中任务", stats.jobs]].map(([label, value]) => <div key={String(label)}><span>{label}</span><strong>{value}</strong></div>)}</section>
+      <section className="cm-stats cm-card" aria-label="账号统计">{[["草稿计划", stats.drafts], ["已确认计划", stats.confirmed], ["活动 Listing", stats.active], ["待处理", stats.pending + alerts.length], ["运行中任务", stats.jobs]].map(([label, value]) => <div key={String(label)}><span>{label}</span><strong>{value}</strong></div>)}</section>
+      {alerts.length > 0 && <section className="cm-card" role="alert">
+        <h2>刊登审核提醒 · {alerts.length}</h2>
+        {alerts.map(row => {
+          const state = asRecord(row.observation);
+          return <p key={text(row.listing_key)}>
+            <Link to={`/channel/listings/${encodeURIComponent(channelAccountKey)}/${encodeURIComponent(text(row.listing_key))}`}>{text(row.product_key)} · {text(row.external_listing_id)}</Link>
+            {" · "}{state.forbidden ? "已禁售" : "需核查"}
+            {" · "}{state.code === "DOMAIN_WRONG_CATEG_V2" ? "类目错误" : text(state.reason, text(state.code, "查看审核详情"))}
+            {" · "}{state.stale || state.reason_stale ? "历史记录，待复核 · " : ""}{dateText(state.observed_at)}
+          </p>;
+        })}
+      </section>}
       <PendingIntentRecovery intents={relevantIntents} reviewed={reviewedScopes} onReview={(intent) => void reviewIntent(intent)} onResume={resumeIntent} busy={!!busy || loading} />
       <div className="cm-tabs" role="tablist" aria-label="账号内容">{ACCOUNT_TABS.map((name, index) => <button ref={(node) => { tabRefs.current[index] = node; }} id={`account-tab-${index}`} role="tab" aria-controls={`account-panel-${index}`} aria-selected={tab === name} tabIndex={tab === name ? 0 : -1} key={name} onKeyDown={(event) => { let next = index; if (event.key === "ArrowRight") next = (index + 1) % ACCOUNT_TABS.length; else if (event.key === "ArrowLeft") next = (index - 1 + ACCOUNT_TABS.length) % ACCOUNT_TABS.length; else if (event.key === "Home") next = 0; else if (event.key === "End") next = ACCOUNT_TABS.length - 1; else return; event.preventDefault(); setTab(ACCOUNT_TABS[next]!); tabRefs.current[next]?.focus(); }} onClick={() => setTab(name)}>{name}</button>)}</div>
       {tab === "待处理" && <section id="account-panel-0" role="tabpanel" aria-labelledby="account-tab-0" tabIndex={0} className="cm-card"><h2>待处理事项</h2>{pending.length === 0 ? <EmptyState>目前没有需要关注的事项。</EmptyState> : <DataTable headers={["类型", "记录", "状态", "说明", "时间"]}>{pending.map((item, index) => <tr key={`${item.kind}-${String(item.id)}-${index}`}><td>{item.kind}</td><td><Link to={item.href}>{text(item.id)}</Link></td><td><Tone value={item.status} /></td><td>{item.detail}</td><td>{dateText(item.time)}</td></tr>)}</DataTable>}</section>}
       {tab === "计划" && <section id="account-panel-1" role="tabpanel" aria-labelledby="account-tab-1" tabIndex={0} className="cm-card"><h2>上架计划</h2>{plans.length === 0 ? <EmptyState>暂无上架计划。</EmptyState> : <DataTable headers={["计划 ID", "商品", "组合方式", "成员", "状态", "更新时间", "操作"]}>{plans.map((plan) => <tr key={text(plan.plan_id)}><td><code>{text(plan.plan_id)}</code></td><td><code>{text(plan.product_key)}</code></td><td>{listingModeLabel(plan.listing_mode)}</td><td>{asRows(plan.members).length}</td><td><Tone value={plan.status} /></td><td>{dateText(plan.updated_at || plan.created_at)}</td><td className="cm-actions">{plan.status === "draft" && <Link to={`/channel/plans/${encodeURIComponent(text(plan.plan_id, ""))}`}>{canWrite() ? "继续编辑" : "查看"}</Link>}{plan.status === "blocked_price_changed" && <Link to={`/channel/plans/${encodeURIComponent(text(plan.plan_id, ""))}`}>{canPublish() ? "克隆为新草稿并编辑" : "查看"}</Link>}{plan.status === "confirmed" && canPublish() && <button type="button" disabled={!!busy} onClick={() => void cancel(plan)}>取消计划</button>}{plan.status !== "draft" && plan.status !== "blocked_price_changed" && <Link to={`/channel/plans/${encodeURIComponent(text(plan.plan_id, ""))}`}>查看</Link>}</td></tr>)}</DataTable>}</section>}
-      {tab === "Listing" && <section id="account-panel-2" role="tabpanel" aria-labelledby="account-tab-2" tabIndex={0} className="cm-card"><h2>Listing</h2><p className="cm-muted">列表只显示本地身份；进入详情时才执行一次渠道查询。</p>{listings.length === 0 ? <EmptyState>暂无 Listing。</EmptyState> : <DataTable headers={["Listing", "商品", "组合方式", "成员", "外部 ID", "状态", "创建时间"]}>{listings.map((listing) => <tr key={text(listing.listing_key)}><td><Link to={`/channel/listings/${encodeURIComponent(channelAccountKey)}/${encodeURIComponent(text(listing.listing_key, ""))}`}>{text(listing.listing_key)}</Link></td><td><code>{text(listing.product_key)}</code></td><td>{listingModeLabel(listing.listing_mode)}</td><td>{asRows(listing.members).length}</td><td><code>{text(listing.external_listing_id)}</code></td><td><Tone value={listing.lifecycle_status} /></td><td>{dateText(listing.created_at)}</td></tr>)}</DataTable>}</section>}
+      {tab === "Listing" && <section id="account-panel-2" role="tabpanel" aria-labelledby="account-tab-2" tabIndex={0} className="cm-card"><h2>Listing</h2><p className="cm-muted">MLC 新刊登和异常每小时轮询，其他每 8 小时轮询。点击详情实时核查。</p>{listings.length === 0 ? <EmptyState>暂无 Listing。</EmptyState> : <DataTable headers={["Listing", "商品", "组合方式", "成员", "外部 ID", "状态", "创建时间"]}>{listings.map((listing) => <tr key={text(listing.listing_key)}><td><Link to={`/channel/listings/${encodeURIComponent(channelAccountKey)}/${encodeURIComponent(text(listing.listing_key, ""))}`}>{text(listing.listing_key)}</Link></td><td><code>{text(listing.product_key)}</code></td><td>{listingModeLabel(listing.listing_mode)}</td><td>{asRows(listing.members).length}</td><td><code>{text(listing.external_listing_id)}</code></td><td><ListingState row={listing} /></td><td>{dateText(listing.created_at)}</td></tr>)}</DataTable>}</section>}
       {tab === "提交与任务" && <section id="account-panel-3" role="tabpanel" aria-labelledby="account-tab-3" tabIndex={0} className="cm-card"><h2>提交与任务</h2><p className="cm-notice">UNKNOWN 只允许只读对账，不会显示重发动作。</p>{submissions.length === 0 ? <EmptyState>暂无提交记录。</EmptyState> : <DataTable headers={["提交", "动作", "Listing", "状态", "任务", "说明与诊断", "操作"]}>{submissions.map((sub) => { const relatedJobs = jobsBySubmission.get(text(sub.submission_id, "")) || []; const details = [...attemptDiagnostics(sub.latest_attempt), ...(!(asRecord(sub.latest_attempt).kind === "send") ? attemptDiagnostics(sub.latest_send_attempt) : [])]; return <tr key={text(sub.submission_id)}><td><code>{text(sub.submission_id)}</code></td><td>{text(sub.operation)}</td><td><Link to={`/channel/listings/${encodeURIComponent(channelAccountKey)}/${encodeURIComponent(text(sub.listing_key, ""))}`}>{text(sub.listing_key)}</Link></td><td><Tone value={sub.status} /></td><td>{relatedJobs.map((job) => <div key={text(job.job_id)}><Tone value={job.status} /> <code>{text(job.job_id)}</code></div>)}</td><td><div>{text(sub.blocked_reason || sub.needs_review_reason || sub.canceled_reason || sub.scheduler_reason, pendingDescription(sub.status))}</div>{details.map((detail) => <small className="cm-diagnostic" key={detail}>{detail}</small>)}</td><td><ActionButtons submission={sub} busy={busy === text(sub.submission_id, "")} onAction={(action, reason) => void submitAction(sub, action, reason)} /></td></tr>; })}</DataTable>}</section>}
       {tab === "渠道售价" && <section id="account-panel-4" role="tabpanel" aria-labelledby="account-tab-4" tabIndex={0} className="cm-card"><h2>渠道售价</h2><p className="cm-notice">CLP 正整数；保存会追加本地历史，不会自动推送渠道。</p>{latestPrices.length === 0 ? <EmptyState>尚无渠道售价记录。</EmptyState> : <DataTable headers={["内部 SKU", "最近售价 CLP", "设置者", "时间", "备注", "操作"]}>{latestPrices.map((price) => <tr key={text(price.internal_sku)}><td><code>{text(price.internal_sku)}</code></td><td>{text(price.amount)}</td><td>{text(price.set_by)}</td><td>{dateText(price.occurred_at)}</td><td>{text(price.note, "")}</td><td>{canWrite() && <button type="button" onClick={() => setPriceEditor({ sku: text(price.internal_sku, ""), amount: String(price.amount || ""), note: text(price.note, "") })}>修改售价</button>}</td></tr>)}</DataTable>}{canWrite() && priceEditor && <div className="cm-editor"><h3>设置新售价 · {priceEditor.sku}</h3><label>售价（CLP 正整数）<input type="number" min="1" step="1" value={priceEditor.amount} onChange={(event) => setPriceEditor({ ...priceEditor, amount: event.target.value })} /></label><label>备注（可选）<input maxLength={500} value={priceEditor.note} onChange={(event) => setPriceEditor({ ...priceEditor, note: event.target.value })} /></label><button type="button" disabled={!!busy} onClick={() => void submitPrice()}>保存售价</button><button type="button" disabled={!!busy} onClick={() => setPriceEditor(null)}>取消</button></div>}</section>}
       {products.length > 0 && <section className="cm-card"><h2>本账号商品</h2><div className="cm-product-list">{products.map((product) => <div key={text(product.product_key)}><code>{text(product.product_key)}</code><span>Listing {text(product.listing_count, "0")} · 草稿 {text(product.draft_plan_count, "0")}</span>{canWrite() && <Link to={`/channel/plans/new?channel_account_key=${encodeURIComponent(channelAccountKey)}&product_key=${encodeURIComponent(text(product.product_key, ""))}`}>新建上架计划</Link>}</div>)}</div></section>}
-      <p className="cm-footnote">账号详情是本地记录视图，不执行渠道同步。凭证引用与配置资料不提供给浏览器。</p>
+      <p className="cm-footnote">刷新只读本地记录。打开刊登详情可实时核查。</p>
     </>}
   </main>;
 }
@@ -296,4 +323,13 @@ export function ChannelListingPage({ channelAccountKey, listingKey }: { channelA
       })}</section>
     </>}
   </main>;
+}
+
+function ListingState({ row }: { row: RecordValue }) {
+  const obs = asRecord(row.observation);
+  if (!obs.status) return <Tone value={row.lifecycle_status} />;
+  const labels: Record<string, string> = { active: "在售", paused: "暂停", closed: "已关闭", under_review: "审核中", unknown: "待同步" };
+  return <>{obs.forbidden ? "已禁售" : labels[String(obs.status)] || text(obs.status)}
+    {!!obs.observed_at && <div className="cm-muted">{obs.stale ? "历史 · " : ""}{dateText(obs.observed_at)}</div>}
+  </>;
 }

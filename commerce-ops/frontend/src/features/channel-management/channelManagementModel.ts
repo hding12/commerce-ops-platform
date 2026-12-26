@@ -48,7 +48,7 @@ export function accountStats(data: RecordValue) {
   return {
     drafts: plans.filter((item) => item.status === "draft").length,
     confirmed: plans.filter((item) => item.status === "confirmed").length,
-    active: listings.filter((item) => item.lifecycle_status === "active").length,
+    active: listings.filter((item) => item.lifecycle_status === "active" && (!item.observation || (asRecord(item.observation).status === "active" && !asRecord(item.observation).stale))).length,
     pending: submissions.filter((item) => ["queued", "blocked", "sending", "unknown", "reconciling", "needs_review", "failed"].includes(String(item.status))).length + listings.filter((item) => item.lifecycle_status === "stopping").length,
     jobs: jobs.filter((item) => ["pending", "running"].includes(String(item.status))).length,
   };
