@@ -277,6 +277,8 @@ def test_pyproject_declares_direct_product_core_dependency() -> None:
         # S4-02D1：infrastructure.media.image_probe 显式直接依赖 Pillow（白名单
         # JPEG/PNG/WEBP 解码）；与 pyproject 已批准直接依赖保持一致。
         "pillow>=10.0",
+        # 141d7134 接入商品 MCP 时锁定的服务端直接依赖。
+        "fastmcp-slim[server]==3.4.16",
     ]
     # 四个本地 path source 精确锁定：product-core → product-core/tool-src、
     # product-ingest → ../product-ingest、mercado-ops → ../mercado-ops/tool-src、
