@@ -46,7 +46,11 @@ def _error_code(exc):
                 "seller_or_suborder_mismatch", "missing_return_evidence", "incomplete_returns",
                 "sync_budget_exhausted", "request_budget_exceeded", "upstream_read_failed"):
         return code
-    return "invalid_response" if isinstance(exc, (ValueError, KeyError, TypeError)) else "unexpected"
+    if isinstance(exc, ValueError):
+        reasons = {"review count changed":"review_count_changed", "review summary changed":"review_summary_changed",
+                   "review page overlap":"review_page_overlap", "review page limit":"review_page_limit"}
+        return reasons.get(str(exc), "invalid_response")
+    return "invalid_response" if isinstance(exc, (KeyError, TypeError)) else "unexpected"
 
 
 def _pause_until(now, retry_after, failures):
@@ -80,19 +84,20 @@ def sync_feedback(ctx, workbench, keys, paris_keys):
             continue
         now = datetime.now(timezone.utc)
         if paris:
-            last = store.read(key,["returns"]).get("returns")
+            last = store.read(key,["return_links"]).get("return_links")
             if last and last["attempted"] > (now-timedelta(minutes=30)).isoformat():
                 continue
-            resources = ["returns"]
+            resources = ["return_links"]
         else:
             resources, counts = store.queue(key, now.isoformat(), 12)
             report.setdefault("queue_at_start", {})[key] = counts
         for item in resources:
             if monotonic()>=deadline:
+                report["budget_exhausted"] = True
                 return report
             started = datetime.now(timezone.utc).isoformat()
             try:
-                data = (workbench._paris_label_reader.fetch_returns(account,deadline)
+                data = (workbench._paris_label_reader.fetch_return_links(account,deadline)
                         if paris else collect_reviews(sales._gateway,account,item,deadline))
             except Exception as exc:
                 code = _error_code(exc)
@@ -106,19 +111,14 @@ def sync_feedback(ctx, workbench, keys, paris_keys):
                 report["failed"] += 1
                 errors = report.setdefault("errors", {}).setdefault(key, {})
                 errors[code] = errors.get(code, 0) + 1
-                if paris and code == "http_404" and hasattr(workbench._paris_label_reader, "fetch_return_links"):
-                    try:
-                        links = workbench._paris_label_reader.fetch_return_links(account, deadline)
-                    except Exception as fallback_error:
-                        store.save(ctx, gate, key, "return_links", started, None,
-                                   error_code=_error_code(fallback_error))
-                    else:
-                        store.save(ctx, gate, key, "return_links", started, links)
-                        report.setdefault("return_links", {})[key] = sum(line["linked"] for line in links)
                 if code in ("http_401", "http_403", "http_429", "request_budget_exceeded", "sync_budget_exhausted"):
                     break
                 continue
             store.save(ctx,gate,key,item,started,data)
+            if paris:
+                linked = [line for line in data if line["linked"]]
+                report.setdefault("return_links", {})[key] = len(linked)
+                report.setdefault("return_suborders", {})[key] = len({line["sub"] for line in linked})
             report["saved"]+=1
     return report
 

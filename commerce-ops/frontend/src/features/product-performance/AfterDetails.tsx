@@ -37,6 +37,7 @@ export function AfterDetails({rows}:{rows:Rows}){
   const [bucket,setBucket]=useState("");
   const items=afterDetails(rows);
   if(!items.length)return null;
+  const showReason=rows.some(row=>row.platform==="ml");
   const selected=items.some(x=>x.bucket===bucket)?bucket:"";
   const subset=selected?items.filter(x=>x.bucket===selected):items;
   const counts=partition(subset,x=>x.category);
@@ -54,10 +55,10 @@ export function AfterDetails({rows}:{rows:Rows}){
     {selected==="product"&&<div className="af-filters">{[["",subset] as const,...counts].map(([key,list])=>
       <button key={key} aria-pressed={key===active} onClick={()=>setFilter(key)}>{key||"全部进度"} {list.length}</button>)}</div>}
     <div className="af-reasons">{grouped.map(([key,list])=><span key={key}>{key} <b>{list.length} 单</b></span>)}</div>
-    <div className="pp-scroll"><table><thead><tr><th>下单日 / 店铺</th><th>商品 SKU</th><th>类型 / 结果</th><th>原因</th><th>物流 / 退货</th></tr></thead>
+    <div className="pp-scroll"><table><thead><tr><th>下单日 / 店铺</th><th>商品 SKU</th><th>类型 / 结果</th>{showReason&&<th>原因</th>}<th>物流 / 退货</th></tr></thead>
     <tbody>{shown.map(x=><tr key={x.id}><td>{x.day}<small>{x.shop}</small></td><td>{x.sku}</td>
-      <td>{x.kind}<small>{x.status}</small></td><td>{x.reason}{x.detail&&Object.keys(x.detail).length>0&&<details><summary>取消记录</summary>
-        {(["group","code","requested_by"] as const).map(k=><small key={k}>{k} = {x.detail?.[k]??"—"}</small>)}</details>}</td><td>{x.progress}{x.partial&&<small>明细不完整</small>}</td></tr>)}</tbody></table></div>
+      <td>{x.kind}<small>{x.status}</small></td>{showReason&&<td>{x.reason}{x.detail&&Object.keys(x.detail).length>0&&<details><summary>取消记录</summary>
+        {(["group","code","requested_by"] as const).map(k=><small key={k}>{k} = {x.detail?.[k]??"—"}</small>)}</details>}</td>}<td>{x.progress}{x.partial&&<small>明细不完整</small>}</td></tr>)}</tbody></table></div>
     <p>按订单去重，取消与物流异常单独统计。— 表示暂无可核实记录。投诉和退款不一定伴随实物退回。未见退货记录表示当前未查到对应物流。</p>
   </div>;
 }

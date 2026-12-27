@@ -157,14 +157,20 @@ def dispatch(args, *, service=None, authorization=None, data_paths=None,
             try:
                 result = service.sync_account(ctx, key)
                 summary = {"account_key": key, "status": result.get("status", "unknown")}
+                if result.get("aftersales"):
+                    summary["aftersales"] = result["aftersales"]
                 if getattr(args, "include_history", False):
                     if history_service is None:
                         raise ConfigurationError("历史同步服务未配置", details={"reason": "missing_history_service"})
                     tasks = history_service.list(ctx, key)
-                    active = next((task for task in tasks if task.get("status") in {"pending", "running"}), None)
+                    active = next((task for task in tasks if task.get("status") in {"pending", "running"}
+                                   or (task.get("status") == "failed" and
+                                       task.get("last_error_code") == "upstream_rate_limited")), None)
                     if active:
                         history = history_service.run(ctx, key, active["task_id"], max_pages=1, budget_seconds=60)
                         summary["history_status"] = history.get("status")
+                        if history.get("last_error_code"):
+                            summary["history_error"] = history["last_error_code"]
                 if getattr(args, "reconcile_inventory", False):
                     if inventory_service is None:
                         raise ConfigurationError("库存核对服务未配置", details={"reason": "missing_inventory_service"})
@@ -196,8 +202,19 @@ def dispatch(args, *, service=None, authorization=None, data_paths=None,
                 output["feedback"] = sync_feedback(ctx,feedback_workbench,keys,selected)
             except Exception:
                 output["feedback"] = {"status":"failed"}
+    feedback = output.get("feedback", {})
+    failed = feedback.get("status") == "failed" or feedback.get("failed", 0) > 0
+    for row in results:
+        after = row.get("aftersales", {})
+        failed |= (row["status"] == "failed" or row.get("history_status") == "failed"
+                   or after.get("status") == "failed" or bool(after.get("last_error_code")))
+    partial = feedback.get("budget_exhausted") or any(
+        row.get("aftersales", {}).get("details_complete") is False or
+        row.get("aftersales", {}).get("status") in ("pending", "running", "unknown")
+        for row in results)
+    output["status"] = "failed" if failed else "partial" if partial else "complete"
     print(json.dumps(output, ensure_ascii=False))
-    return 1 if any(row["status"] == "failed" for row in results) else 0
+    return int(failed)
 
 
 def register(registrar):

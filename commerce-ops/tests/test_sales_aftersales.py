@@ -639,3 +639,50 @@ def test_request_spacing_and_redacted_endpoint(monkeypatch, caplog):
     assert now[0] == 11.0
     assert error.value.aftersales_endpoint == "returns"
     assert "endpoint=returns status=429" in caplog.text and "91001" not in caplog.text
+
+
+@pytest.mark.parametrize("linked,expected", [(False, ["92"]), (True, ["91","92"]), (None, ["91","92"])])
+def test_return_calls_follow_relationship_not_claim_type(repo, linked, expected):
+    _, store = repo
+    calls = []
+
+    class Gateway(_UnusedGateway):
+        def search_aftersales(self, account, *, offset, limit, deadline=None):
+            rows = [_case_summary("91"), _case_summary("92")]
+            for row, kind in zip(rows, ("cancel_purchase", "mediations")):
+                row.update(type=kind, status="closed")
+                row["projection"].update(type=kind, status="closed")
+            return {"items": rows, "paging": {"total": 2, "offset": 0}, "complete": True}
+
+        def get_aftersales_detail(self, account, claim_id):
+            return {"claim_id": claim_id, "fields": {}, "complete": True,
+                    "return_linked": linked if claim_id == "91" else True,
+                    "snapshot": {"account_key": "acct-1", "resource_kind": "claim_detail",
+                                 "resource_id": claim_id, "payload": {"id": claim_id}, "complete": True}}
+
+        def fetch_aftersales_returns(self, account, claim_id):
+            calls.append(claim_id)
+            return {"returns": [], "snapshots": [], "complete": True}
+
+    service = _sales_service(store, gateway=Gateway())
+    service.sync_aftersales_account(_context(), "acct-1")
+    assert calls == expected
+    counts = store.stage_counts("acct-1")
+    assert counts["detail_ok"] == 2 and counts["returns_ok"] == len(expected)
+    assert counts.get("returns_not_applicable", 0) == 2-len(expected)
+
+
+@pytest.mark.parametrize("identity", [0, "0"])
+def test_zero_return_id_cannot_overwrite_another_claim(identity):
+    claim = {"id": "91", "players": [{"user_id": 7, "role": "respondent"}]}
+    reader, _ = _reader([_response({"id": 7}), _response(claim), _response({"id": identity})])
+    with pytest.raises(MercadoSalesReaderError) as exc:
+        reader.fetch_aftersales_returns(_account(), "91")
+    assert exc.value.code == "invalid_return_identity"
+
+
+@pytest.mark.parametrize("entities,expected", [([],False),(["return"],True),(None,None),([{}],None)])
+def test_relation_evidence_comes_from_owner_checked_claim(entities, expected):
+    claim = {"id": "91", "players": [{"user_id": 7, "role": "respondent"}], "related_entities":entities}
+    reader, _ = _reader([_response({"id": 7}), _response(claim), _response({})])
+    assert reader.get_aftersales_detail(_account(), "91")["return_linked"] is expected

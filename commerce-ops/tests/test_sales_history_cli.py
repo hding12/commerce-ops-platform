@@ -2,6 +2,7 @@
 from argparse import Namespace
 from contextlib import contextmanager
 import json
+import pytest
 
 from commerce_ops.cli import sales
 from commerce_ops.application.contracts import Capability, Source
@@ -77,7 +78,9 @@ def test_aftersales_export_uses_application_service_and_writes_csv(capsys):
     assert capsys.readouterr().out == "case_id,status\r\nclaim:42,open\r\n"
 
 
-def test_sync_resumes_history_then_refreshes_each_inventory_candidate(monkeypatch, capsys):
+
+@pytest.mark.parametrize("history_state", ["running","failed"])
+def test_sync_resumes_history_then_refreshes_each_inventory_candidate(monkeypatch, capsys, history_state):
     events = []
 
     @contextmanager
@@ -97,7 +100,7 @@ def test_sync_resumes_history_then_refreshes_each_inventory_candidate(monkeypatc
 
     class History:
         def list(self, ctx, key):
-            return [{'task_id': 'history-1', 'status': 'running'}]
+            return [{'task_id': 'history-1', 'status': history_state, 'last_error_code':'upstream_rate_limited'}]
         def run(self, ctx, key, task_id, **kwargs):
             assert kwargs == {'max_pages': 1, 'budget_seconds': 60}
             events.append('history')
@@ -118,3 +121,31 @@ def test_sync_resumes_history_then_refreshes_each_inventory_candidate(monkeypatc
     result = json.loads(capsys.readouterr().out)
     assert result['accounts'][0]['history_status'] == 'running'
     assert result['accounts'][0]['inventory'] == []
+
+
+def test_sync_reports_aftersales_failure_separately(monkeypatch, capsys):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    monkeypatch.setattr(sales, "sync_lock", lambda paths: nullcontext())
+    service = SimpleNamespace(accounts=lambda ctx: [{"channel_account_key":"demo"}],
+        sync_account=lambda ctx,key: {"status":"complete","aftersales":{
+            "status":"running","last_error_code":"upstream_rate_limited"}})
+    code = sales.dispatch(Namespace(sales_action="sync",account_key=None), service=service,
+                          authorization=Authorization(), data_paths=object())
+    result = json.loads(capsys.readouterr().out)["accounts"][0]
+    assert code == 1 and result["status"] == "complete"
+    assert result["aftersales"]["last_error_code"] == "upstream_rate_limited"
+
+
+def test_sync_distinguishes_incomplete_details_from_failed_sweep(monkeypatch, capsys):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    monkeypatch.setattr(sales, "sync_lock", lambda paths: nullcontext())
+    service = SimpleNamespace(accounts=lambda ctx: [{"channel_account_key": "demo"}],
+        sync_account=lambda ctx, key: {"status": "complete", "aftersales": {
+            "status": "complete", "details_complete": False}})
+    code = sales.dispatch(Namespace(sales_action="sync", account_key=None), service=service,
+                          authorization=Authorization(), data_paths=object())
+    result = json.loads(capsys.readouterr().out)
+    assert code == 0 and result["status"] == "partial"
+    assert result["accounts"][0]["status"] == "complete"

@@ -26,10 +26,14 @@ class SQLiteSalesAftersalesRepository(SQLiteSalesRepository):
                        count(*) FILTER (WHERE coalesce(json_extract(projection_json,
                            '$.sync_stages.detail.ok'),fetch_status='complete')),
                        count(*) FILTER (WHERE coalesce(json_extract(projection_json,
-                           '$.sync_stages.returns.ok'),fetch_status='complete'))
+                           '$.sync_stages.returns.applicable'),1) AND coalesce(json_extract(projection_json,
+                           '$.sync_stages.returns.ok'),fetch_status='complete')),
+                       count(*) FILTER (WHERE json_extract(projection_json,
+                           '$.sync_stages.returns.applicable')=0)
                 FROM sales_aftersales_cases WHERE account_key=?
             """, (key,)).fetchone()
-            return dict(recorded=row[0], detail_ok=row[1], returns_ok=row[2])
+            return dict(recorded=row[0], detail_ok=row[1], returns_ok=row[2],
+                        **({"returns_not_applicable":row[3]} if row[3] else {}))
         finally:
             conn.close()
 

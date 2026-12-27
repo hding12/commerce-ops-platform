@@ -220,7 +220,14 @@ class MercadoSalesReader:
         fields.update({"status": _text(base.get("status")), "stage": _text(base.get("stage")),
                        "reason_id": _scalar_id(base.get("reason_id")),
                        "last_updated": _text(base.get("last_updated")) or None})
-        return {"claim_id": key, "fields": fields, "snapshot": snapshot_base,
+        entities = base.get("related_entities")
+        # The base claim and the display detail can have different completeness.
+        # Missing/malformed relationships must not be interpreted as an empty list.
+        linked = None
+        if base_status == 200 and isinstance(entities, list) and all(
+                isinstance(entity, str) and entity.strip() for entity in entities):
+            linked = any(entity.strip().lower() == "return" for entity in entities)
+        return {"claim_id": key, "fields": fields, "snapshot": snapshot_base, "return_linked": linked,
                 "complete": base_status == 200 and detail_status == 200}
 
     def fetch_aftersales_returns(self, account: object, claim_id: object, *, deadline: float | None = None) -> dict[str, Any]:
@@ -252,7 +259,11 @@ class MercadoSalesReader:
         for entry in source:
             if not isinstance(entry, Mapping):
                 raise MercadoSalesReaderError("invalid_aftersales_returns_response")
+            # Numeric 0 is not a unique reverse-shipment identity. Never persist it
+            # under a shared "0" key or let it roll back the other claims in a page.
             return_id = _scalar_id(entry.get("id"))
+            if return_id == "0":
+                raise MercadoSalesReaderError("invalid_return_identity")
             if return_id is None:
                 raise MercadoSalesReaderError("invalid_aftersales_returns_response")
             order_lines = []
@@ -683,12 +694,16 @@ class MercadoSalesReader:
             if endpoint not in ("search", "detail", "returns"):
                 endpoint = "claim"
             delay = run.get("next_claim_call", 0) - monotonic()
+            if endpoint == "returns":
+                delay = max(delay, run.get("next_return_call", 0) - monotonic())
             if delay > 0:
                 if monotonic() + delay >= run["deadline"]:
                     raise MercadoSalesReaderError("sync_budget_exhausted")
                 sleep(delay)
             started = monotonic()
             run["next_claim_call"] = started + 1.0
+            if endpoint == "returns":
+                run["next_return_call"] = started + 5.0
             status = None
             try:
                 response = self._request(self._transport, run, url)

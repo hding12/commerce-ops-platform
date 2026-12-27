@@ -73,3 +73,12 @@ it("counts an application without inferring physical shipment",()=>{
   expect(returnStats([row] as Data["rows"])).toMatchObject({requested:"1",shippingRate:"0.00%",returned:"0"});
   expect(returnStats([{...row,platform:"paris"}] as Data["rows"])).toMatchObject({requested:"1",shippingRate:"—"});
 });
+
+it("counts Paris requests by order without inferring handover or warehouse arrival",()=>{
+  const line={platform:"paris",after_order:"a",after:true,return_partial:true,
+    after_events:[{partial:false,logistics:["requested"]}]};
+  const rows=[line,line,{platform:"paris",after_order:"b",return_partial:true}] as Data["rows"];
+  expect(returnStats(rows)).toMatchObject({base:2,after:"1",requested:"1",requestRate:"50.00%",
+    shipped:"—",returned:"—",quantity:"—"});
+  expect(returnStats(rows.slice(2))).toMatchObject({requested:"0",shipped:"—",returned:"—"});
+});

@@ -364,6 +364,7 @@ class SalesService:
             settled = lookup(account.channel_account_key, [c["claim_id"] for c in claims]) if callable(lookup) else set()
             progress = getattr(self._store, "claim_progress", None)
             prior = progress(account.channel_account_key, [c["claim_id"] for c in claims]) if callable(progress) else {}
+            known_returns = {identity[0] for identity, saved in prior.items() if saved.get("returns")}
             hydrated = []
             skipped = 0
             calls_used = 0
@@ -387,10 +388,27 @@ class SalesService:
                 for name, fetch in (("detail", fetch_detail), ("returns", fetch_returns)):
                     if index >= detail_limit or not callable(fetch):
                         continue
+                    # Skip only with explicit relationship evidence. A mediation may
+                    # have a return. Never discard a known reverse shipment.
+                    if (name == "returns" and stages.get("detail", {}).get("return_linked") is False
+                            and case["type"] != "returns" and case["claim_id"] not in known_returns
+                            and projection.get("stage") not in ("return", "returns", "return_review")):
+                        stages[name] = {"at": _utc_text(now), "applicable": False}
+                        continue
                     old = previous.get("sync_stages", {}).get(name, {})
                     closed = case["status"] == "closed"
+                    retry_at = _parse_aware_timestamp(old.get("retry_at"))
+                    if retry_at is not None and retry_at > now:
+                        stages[name] = old
+                        case.update(fetch_status="partial", last_error_code=old["error"])
+                        continue
                     if old.get("ok"):
-                        ttl = timedelta(hours=24 if closed and name == "detail" else 1)
+                        ttl = timedelta(hours=24 if closed else 1)
+                        if name == "returns" and any(
+                            r.get("status") not in ("delivered", "cancelled", "canceled")
+                            for r in previous.get("returns", ())
+                        ):
+                            ttl = timedelta(hours=1)
                         if old["at"] > _utc_text(now - ttl):
                             stages[name] = old
                             fields = ("returns", "order_ids") if name == "returns" else (
@@ -417,6 +435,8 @@ class SalesService:
                         data = _call_aftersales_gateway(fetch, account, case["claim_id"], deadline=deadline)
                         if name == "detail":
                             _merge_aftersales_detail(case, data)
+                            if isinstance(data.get("return_linked"), bool):
+                                stage["return_linked"] = data["return_linked"]
                             stage["ok"] = case["fetch_status"] == "complete"
                         else:
                             _merge_aftersales_returns(case, data)
@@ -434,8 +454,17 @@ class SalesService:
                         case.update(fetch_status="failed" if name == "detail" else "partial",
                                     last_error_code=stage["error"])
                         if stage["error"] == "upstream_rate_limited":
+                            from .feedback import _pause_until
+                            failures = min(6, int(old.get("failures", 0)))
+                            stage["failures"] = failures + 1
+                            stage["retry_at"] = _pause_until(now, getattr(error, "retry_after", None), failures)
                             throttled = True
                             break
+                # A successful detail cannot turn a missing return stage into a success.
+                if not all(stages.get(n, {}).get("ok") or stages.get(n, {}).get("applicable") is False
+                           for n in ("search", "detail", "returns")):
+                    if case.get("fetch_status") == "complete":
+                        case["fetch_status"] = "partial"
                 calls_used += int(attempted)
                 action = str(projection.get("action_responsible") or "").lower()
                 return_attention = any(str(ret.get("status", "")).lower() in {"pending", "in_process", "unknown"}
@@ -448,11 +477,8 @@ class SalesService:
             self._store.upsert_aftersales_cases(account.channel_account_key, hydrated, now,
                                                 context=context, write_gate=self._write_gate)
             next_offset = offset + skipped + len(hydrated)
-            # A failed return has its own checkpoint. Resume the next claim after
-            # cooldown; revisit missing returns on the next scan.
-            if throttled and not (limited and len(hydrated) == 1) and not (
-                    hydrated[-1]["projection"]["sync_stages"].get("returns", {}).get("error")
-                    == "upstream_rate_limited"):
+            # Retry this claim once after cooldown, then let later claims progress.
+            if throttled and not (limited and len(hydrated) == 1):
                 next_offset -= 1
             all_claims_processed = skipped + len(hydrated) == len(claims)
             page_complete = state.get("window_complete", True) is True and response_complete
@@ -472,6 +498,7 @@ class SalesService:
             self._store.save_aftersales_sync_state(account.channel_account_key, state,
                                                    context=context, write_gate=self._write_gate)
             return {"status": state["status"], "claims_seen": len(hydrated), "next_offset": state["next_offset"],
+                    **({"last_error_code": state["last_error_code"]} if state["last_error_code"] else {}),
                     "budget_exhausted": not all_claims_processed}
         except PermissionDeniedError:
             raise
@@ -870,7 +897,19 @@ class SalesService:
                   "coverage": self._store.sync_coverage(account_key)}
         if callable(getattr(self._gateway, "search_aftersales", None)):
             # Keep aftersales failure isolated from the already completed order/shipment sync.
-            result["aftersales"] = self.sync_aftersales_account(context, account_key, page_size=20)
+            try:
+                sync = self.sync_aftersales_account(context, account_key, page_size=20)
+                counts = getattr(self._store, "stage_counts", None)
+                if callable(counts):
+                    stages = counts(account_key)
+                    sync["account_stages"] = stages
+                    sync["details_complete"] = (stages["recorded"] == stages["detail_ok"] ==
+                        stages["returns_ok"] + stages.get("returns_not_applicable", 0))
+                result["aftersales"] = sync
+            except PermissionDeniedError:
+                raise
+            except Exception as exc:
+                result["aftersales"] = {"status": "failed", "last_error_code": _safe_error_code(exc)}
         else:
             result["aftersales"] = {"status": "unknown", "last_error_code": "aftersales_not_configured"}
         return result

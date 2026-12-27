@@ -120,10 +120,12 @@ class SalesWorkbenchService:
         # A page currently refreshing does not invalidate a recent completed pass.
         try:
             last = datetime.fromisoformat(state["last_success_at"].replace("Z", "+00:00"))
-            covered = (state.get("status") in {"complete", "running"}
+            covered = (not state.get("last_error_code")
+                       and state.get("status") in {"complete", "running"}
                        and timedelta(0) <= self._clock() - last <= timedelta(hours=2))
         except (KeyError, TypeError, ValueError, AttributeError):
             covered = False
+        # Search coverage is distinct from per-order detail gaps.
         return cases, covered
 
     def feedback_snapshots(self, context, key, resources):

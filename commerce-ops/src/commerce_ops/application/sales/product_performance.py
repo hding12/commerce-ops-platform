@@ -159,7 +159,8 @@ def _sales(orders, listings, start, end, warnings, traffic):
 
 
 def _returns_pending(case):
-    return bool(case.get("_partial") and not case.get("sync_stages", {}).get("returns", {}).get("ok"))
+    stage = case.get("sync_stages", {}).get("returns", {})
+    return bool(case.get("_partial") and stage.get("applicable") is not False and not stage.get("ok"))
 
 
 def attach_returns(rows, account, cases, complete):
@@ -435,22 +436,21 @@ def attach_aftersales(ctx, sales, accounts, rows, now, warnings, start):
                 for event in snap["data"]:
                     paris_events[event["sub"], event["item"]].append(event)
                 requests = {(r["sub"], r["item"]) for r in snap["data"] if r["sub"] and r["item"]}
-            if not complete:
-                reason = "最近一次退货同步失败" if snap and snap["failed"] else (
-                    "退货数据已过期" if snap and snap["observed"] else "退货数据尚未同步")
-                issue = "退货接口不可用（404）" if snap and snap.get("error_code") == "http_404" else reason
-                if fallback and fallback.get("observed") and (
-                        not snap or not snap.get("observed") or fallback["observed"] > snap["observed"]):
-                    order_lines = {(i["sub"], i["item"]) for i in fallback["data"]}
-                    for item in fallback["data"]:
-                        identity = (item["sub"], item["item"])
-                        if item["linked"] and identity not in requests:
-                            requests.add(identity)
-                            paris_events[identity].append({"arrival": None})
-                    issue = "已从订单识别退货记录，寄回、到仓及原因未核实"
-                    if fallback["failed"] or not timedelta(0) <= now - datetime.fromisoformat(
-                            fallback["observed"]) < timedelta(hours=2):
-                        issue += "，订单退货记录待刷新"
+            if fallback and fallback.get("observed"):
+                # A complete order scan establishes requests, never warehouse arrivals.
+                order_lines = {(i["sub"], i["item"]) for i in fallback["data"]}
+                complete = not fallback["failed"] and timedelta(0) <= (
+                    now - datetime.fromisoformat(fallback["observed"])) < timedelta(hours=2)
+                for item in fallback["data"]:
+                    identity = (item["sub"], item["item"])
+                    if item["linked"] and identity not in requests:
+                        requests.add(identity)
+                        paris_events[identity].append({"arrival": None})
+                if not complete:
+                    issue = "订单退货标记未刷新"
+            elif not complete:
+                issue = "订单退货标记未同步"
+            if issue:
                 warnings.add(f"{key} {issue}，未按零值计算。")
         else:
             ids = {r["_oid"] for r in lines}
@@ -459,7 +459,8 @@ def attach_aftersales(ctx, sales, accounts, rows, now, warnings, start):
             for case in cases:
                 for order in case["order_ids"]:
                     by_order[str(order)].append(case)
-            claims = {str(oid) for case in cases for oid in case["order_ids"]}
+            claims = {str(oid) for case in cases if case.get("type") != "cancel_purchase"
+                      or case.get("returns") for oid in case["order_ids"]}
             refunds = sales.catalog_refunds(ctx, key, ids)
             if not complete:
                 issue = "售后同步未完成或已过期"
@@ -508,10 +509,14 @@ def attach_aftersales(ctx, sales, accounts, rows, now, warnings, start):
                         events.append(dict(reason=event.get("reason"), status=event.get("status"),
                                            partial=False, logistics=["arrived" if event["arrival"] else "requested"]))
                 row["after_events"] = events
-            row["after_partial"] = not complete or stale
+            missing_line = paris and order_lines is not None and (row["_sub"], row["_line"]) not in order_lines
+            row["after_partial"] = not complete or stale or missing_line
+            if not paris and any(_returns_pending(case) for case in by_order[oid]):
+                row["coverage_issue"] = "该订单的售后明细尚未补齐"
+                row["return_partial"] = True
             row["after_unavailable"] = unavailable and (
                 order_lines is None or (row["_sub"], row["_line"]) not in order_lines)
-            if paris and (not complete or row.get("returned") is None):
+            if paris and (order_lines is not None or not complete or row.get("returned") is None):
                 row.setdefault("returned", None)
                 row["return_partial"] = True
 

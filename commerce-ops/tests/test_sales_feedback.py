@@ -39,15 +39,8 @@ def pytest_gate():
     raise PermissionError()
 
 
-def test_paris_arrival_scoped_dedup_and_no_pii():
-    line=dict(id="line",sellerId="seller-synthetic",sku="A",skuSeller="B",subOrderNumber="s",arrivalDate="2026-11-01T12:00:00Z")
-    data={"count":1,"data":[dict(returnNumber="r",subOrderNumber="s",customerName="PRIVATE",items=[line])]}
-    def request(method,url,**kw):
-        assert method=="GET" and "/v2/returns?" in url
-        return NS(status=200,body_bytes=json.dumps(data).encode())
-    gateway=ParisSalesReader(NS(token_for=lambda a:"synthetic"),lambda a:"seller-synthetic",NS(request=request))
-    result=gateway.fetch_returns(None,float('inf'))
-    assert "PRIVATE" not in str(result)
+def test_legacy_paris_arrival_snapshot_remains_readable():
+    result=[dict(sub="s",item="line",sku="A",seller_sku="B",arrival="2026-11-01T12:00:00Z")]
     rows=[dict(account="p",platform="paris",_line="line",_sub="s",_sku="A",sku="B",seller="B",units=1)]
     attach_paris_returns(rows,"p",result*2)
     assert rows[0]["returned"]==1
@@ -55,9 +48,6 @@ def test_paris_arrival_scoped_dedup_and_no_pii():
     assert rows[0]["returned"]==0
     attach_paris_returns(rows,"p",[dict(result[0],item="unknown")])
     assert rows[0]["returned"] is None
-    line["sellerId"]="other"
-    with pytest.raises(ParisSalesReaderError):
-        gateway.fetch_returns(None,float('inf'))
 
 
 def test_review_pages():
@@ -81,9 +71,9 @@ def test_refresh_dispatch_and_read_from_store_only(monkeypatch):
     sales=NS(_write_gate=gate,_require_identity=lambda *args:None,_gateway=NS(fetch_reviews=fetch))
     wb=NS(feedback=NS(read=lambda *args:{},queue=lambda *args:(["MLC1","MLC2"],{}),save=save),_sales=sales,
           _accounts=NS(get_account=lambda k:NS(status=NS(value="enabled"),channel=NS(value=k))),
-          _paris_label_reader=NS(fetch_returns=lambda *args:[]))
-    assert sync_feedback(ctx,wb,["mercado_libre"],["paris"])=={"saved":3,"failed":0,"queue_at_start":{"mercado_libre":{}}}
-    assert saved["paris","returns"]["data"]==[]
+          _paris_label_reader=NS(fetch_return_links=lambda *args:[]))
+    assert sync_feedback(ctx,wb,["mercado_libre"],["paris"])=={"saved":3,"failed":0,"return_links":{"paris":0},"return_suborders":{"paris":0},"queue_at_start":{"mercado_libre":{}}}
+    assert saved["paris","return_links"]["data"]==[]
     wb.accounts=lambda ctx:[dict(channel_account_key="mercado_libre",channel="mercado_libre")]
     wb.feedback_snapshots=lambda ctx,k,items:{item:saved[k,item] for item in items}
     monkeypatch.setattr(perf,"_catalog",lambda *a:[dict(account="mercado_libre",platform="ml",item=i) for i in ["MLC1","MLC2"]])
@@ -209,7 +199,7 @@ def test_two_paris_failures_and_ml_rate_limit():
                         save=lambda *a,**kw:writes.append((a[2],a[5],kw))),
             _sales=NS(_write_gate=NS(require_write_allowed=lambda *a:None),
                       _require_identity=lambda *a:None, _gateway=NS(fetch_reviews=throttled)),
-            _paris_label_reader=NS(fetch_returns=unavailable),
+            _paris_label_reader=NS(fetch_return_links=unavailable),
             _accounts=NS(get_account=lambda k:NS(status=NS(value="enabled"),
                          channel=NS(value="mercado_libre" if k=="ml" else "paris"))))
     report = sync_feedback(ctx,wb,["ml"],["p1","p2"])
@@ -249,6 +239,9 @@ def test_recent_completed_sweep_survives_page_refresh():
     wb=SalesWorkbenchService(accounts=None,sales_service=sales,clock=lambda:now,
         repository=NS(performance_returns=lambda key,ids:[{"_partial":True,"order_ids":["a"]}]))
     assert wb.performance_returns(None,"shop",{"a"})[1]
+    state["last_error_code"]="upstream_rate_limited"
+    assert not wb.performance_returns(None,"shop",{"a"})[1]
+    state["last_error_code"]=None
     state["last_success_at"]=(now-timedelta(hours=3)).isoformat()
     assert not wb.performance_returns(None,"shop",{"a"})[1]
 
@@ -274,6 +267,15 @@ def test_paris_order_links_only_prove_request():
     assert row["after"] and not row["after_unavailable"] and row["return_partial"]
     assert row["returned"] is None and row["after_events"][0]["logistics"] == ["requested"]
     assert rows[1]["after_unavailable"]
+    data["data"][0]["items"].append(line)
+    with pytest.raises(ParisSalesReaderError):
+        gateway.fetch_return_links(None, float("inf"))
+    data["data"][0]["items"].pop()
+    del line["returnId"]
+    with pytest.raises(ParisSalesReaderError, match="missing_return_evidence"):
+        gateway.fetch_return_links(None, float("inf"))
+    line["returnId"] = None
+    assert gateway.fetch_return_links(None, float("inf")) == [dict(sub="s", item="line", linked=False)]
     line["sellerId"] = "other"
     with pytest.raises(ParisSalesReaderError):
         gateway.fetch_return_links(None, float("inf"))

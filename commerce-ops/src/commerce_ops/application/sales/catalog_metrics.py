@@ -102,7 +102,7 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
             daily[(datetime.fromisoformat(row["day"]).date()-start).days] += row["units"]
         result[product] = dict(daily=daily,units=sum(r["units"] for r in lines),
             ml=sum(r["units"] for r in lines if r["platform"]=="ml"),
-            after_base=order_count, after_ml_only=bool(covered and len(covered) < len(eligible)),
+            after_base=order_count, after_ml_only=bool(covered and len(covered) < len(eligible) and all(r["platform"]=="ml" for r in covered)),
             after=len(after) if after or not unavailable else None,
             returned=returned if returned or not (uncertain or unavailable) else None,
             stars=summary["stars"] if summary else None,

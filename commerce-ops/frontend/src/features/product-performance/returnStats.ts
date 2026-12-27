@@ -7,7 +7,7 @@ export function returnStats(rows:Data["rows"]){
   const count=(list:Data["rows"])=>new Set(list.map(r=>r.after_order)).size;
   const base=count(covered);
   const excluded=count(eligible)-base;
-  const mlOnly=excluded>0&&base>0;
+  const mlOnly=excluded>0&&base>0&&covered.every(r=>r.platform==="ml");
   const partial=eligible.some(r=>r.after_partial)||excluded>0;
   const returnPartial=partial||covered.some(r=>r.return_partial||r.returned==null);
   const after=count(covered.filter(r=>r.after||r.claim||r.refund||r.returned));
@@ -30,9 +30,9 @@ export function returnStats(rows:Data["rows"]){
   }
   const reached=(n:number)=>[...stages.values()].filter(stage=>stage>=n).length;
   const requested=reached(1), shipped=reached(2), returned=reached(3);
-  const stagePartial=returnPartial||uncertain;
-  // Paris reports arrival, but provides no handover evidence for outstanding requests.
-  const shippingPartial=stagePartial||covered.some(r=>r.platform==="paris"&&stages.get(r.after_order!)===1);
+  const stagePartial=partial||uncertain||covered.some(r=>r.platform==="ml"&&(r.return_partial||r.returned==null));
+  // An order link only establishes a request.
+  const shippingPartial=stagePartial||returnPartial||covered.some(r=>r.platform==="paris"&&stages.get(r.after_order!)===1);
   const pieces=covered.reduce((sum,r)=>sum+(r.returned??0),0);
   const ml=covered.filter(r=>r.platform==="ml");
   const mlPartial=ml.some(r=>r.after_partial);
