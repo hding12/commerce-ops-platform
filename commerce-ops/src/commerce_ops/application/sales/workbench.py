@@ -102,6 +102,20 @@ class SalesWorkbenchService:
         self._sales._require_account(context, key, "read")
         return self._repo.catalog_refunds(key, ids)
 
+    def catalog_stock(self, context, listings):
+        from ..channel.permissions import require_channel_read, require_channel_sync
+        from .catalog_stock import project
+        require_channel_read(context)
+        require_channel_sync(context)
+        allowed = {a["channel_account_key"] for a in self._accounts_for(context)
+                   if a["channel"] == "mercado_libre"}
+        members = [m for m in listings if m["account"] in allowed
+                   and str(m["item"]).startswith("MLC")]
+        if not members:
+            return {}
+        snapshots = self._repo.catalog_stock_snapshots({m["account"] for m in members})
+        return project(members, snapshots, self._clock())
+
     def catalog_members(self, context, keys):
         allowed = {a["channel_account_key"] for a in self._accounts_for(context)}
         if not set(keys) <= allowed:

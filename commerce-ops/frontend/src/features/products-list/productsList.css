@@ -52,3 +52,18 @@
 .pl-share-track{grid-column:1/-1;display:flex;height:4px;background:#e4eae8;border-radius:4px;overflow:hidden}
 .pl-share-track>span:first-child{background:#e9b942}
 .pl-share-track>span:last-child{background:#428bc9}
+
+.pl-stock-alarm{position:relative}
+.pl-stock-alarm::after{content:"";position:absolute;top:6px;right:-3px;width:8px;height:8px;border-radius:50%;background:#d83228}
+.pl-stock-badge,.pl-stock-line{font:600 12px/1.45 system-ui;border:0;cursor:pointer}
+.pl-stock-badge{position:absolute;top:9px;right:9px;max-width:calc(100% - 48px);padding:5px 8px;border-radius:6px;color:#40575a;background:#e8eded}
+.pl-stock-badge.empty{color:white;background:#b93829}
+.pl-stock-badge.few{color:#894506;background:#ffedc8}
+.pl-stock-line,.pl-stock-dialog section div{display:flex;justify-content:space-between;align-items:center;gap:6px}
+.pl-stock-line{width:100%;color:#435952;padding:2px 0;background:none;font-weight:400}
+.pl-stock-line strong{color:#076c5e}
+.pl-stock-dialog{width:min(450px,94vw);font-size:14px}
+.pl-stock-dialog section{border-top:1px solid #e5e8e6;margin-top:14px;padding-top:12px;overflow-wrap:anywhere}
+.pl-stock-dialog section div{margin-bottom:6px}
+.pl-stock-dialog strong,.pl-stock-dialog span{white-space:nowrap}
+.pl-stock-dialog small{color:#68736f}

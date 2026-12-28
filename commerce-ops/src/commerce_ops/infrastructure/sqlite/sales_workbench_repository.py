@@ -389,6 +389,22 @@ class SQLiteSalesWorkbenchRepository:
         finally:
             conn.close()
 
+    def catalog_stock_snapshots(self, keys):
+        conn = self._database.connect()
+        try:
+            rows = conn.execute("""
+                SELECT l.channel_account_key,l.listing_key,l.external_listing_id,
+                       s.observed_at,l.created_at,s.values_json
+                FROM channel_listings l LEFT JOIN channel_observed_snapshots s
+                  USING(channel_account_key,listing_key,channel,external_listing_id)
+                WHERE l.channel_account_key IN (SELECT value FROM json_each(?))
+                  AND l.channel='mercado_libre' AND l.lifecycle_status='active'
+                  AND l.external_listing_id LIKE 'MLC%'
+            """, (json.dumps(sorted(keys)),))
+            return {(a,k,i):(t,c,json.loads(v or '{}')) for a,k,i,t,c,v in rows}
+        finally:
+            conn.close()
+
     def catalog_members(self, keys, as_of):
 
         """Project only the fields required for authorized store sales attribution."""

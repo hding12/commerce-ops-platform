@@ -55,6 +55,12 @@ def catalog_metrics(ctx, sales, days, store=None, *, cache=None):
 def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
     from .return_attribution import historical
     listings = list(sales.catalog_members(ctx, selected))
+    stock = {}
+    if hasattr(sales, "catalog_stock") and listings:
+        try:
+            stock = sales.catalog_stock(ctx, listings)
+        except PermissionDeniedError:
+            pass
     listings.extend(historical(ctx,sales,selected,listings))
     groups = defaultdict(list)
     products = defaultdict(set)
@@ -109,6 +115,8 @@ def _aggregate(ctx, sales, days, now, start, end, accounts, selected):
             count=summary["count"] if summary else len(rollup["reviews"]),
             partial=rollup["rating_pending"])
         card = result[product]
+        if product in stock:
+            card["stock"] = stock[product]
         if len(selected) > 1:
             card["by_store"] = [dict(name=selected[k]["display_name"],
                 platform="Paris" if selected[k]["channel"]=="paris" else "ML", units=by_store[k])

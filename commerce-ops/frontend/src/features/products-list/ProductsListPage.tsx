@@ -1,3 +1,5 @@
+import { CatalogStock } from "./CatalogStock";
+import { stockSchema, stockRank } from "./catalogStockModel";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ImgHTMLAttributes, ReactNode } from "react";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
@@ -149,14 +151,14 @@ const metricSchema = z.object({ data: z.object({
   partial: z.boolean(), start: z.string(), end: z.string(),
   stores: z.array(z.object({key:z.string(), name:z.string(), channel:z.string()})),
   products: z.record(z.string(), z.object({
-    daily:z.array(z.number()), units:z.number(), ml:z.number(), after:z.number().nullable(), after_base:z.number().nonnegative().optional(), after_ml_only:z.boolean().optional(),
+    stock:stockSchema.optional(), daily:z.array(z.number()), units:z.number(), ml:z.number(), after:z.number().nullable(), after_base:z.number().nonnegative().optional(), after_ml_only:z.boolean().optional(),
     stars:z.number().nullable(), count:z.number(), partial:z.boolean(),
     after_missing:z.array(z.string()).optional(),
     by_store:z.array(z.object({name:z.string(),platform:z.string(),units:z.number()})).optional(),
   })),
 }) });
 type Metrics = z.infer<typeof metricSchema>["data"];
-const sorts = ["最新入库", "销量", "售后订单", "评价星级"];
+const sorts = ["最新入库", "销量", "售后订单", "评价星级", "库存"];
 function CopyKey({value}:{value:string}) {
   const [status,setStatus]=useState("");
   useEffect(()=>{
@@ -364,7 +366,7 @@ export function ProductsListPage() {
     if (!visible || !order || !metrics) return !visible || order || descending ? filtered : filtered.reverse();
     const value = (p:Product) => {
       const m = metrics.products[p.product_key];
-      return m ? [null,m.units,m.after,m.stars][order] : null;
+      return m ? [null,m.units,m.after,m.stars,stockRank(m.stock)][order] : null;
     };
     return filtered.sort((a,b)=>{
       const l=value(a), r=value(b);
@@ -372,6 +374,7 @@ export function ProductsListPage() {
       return (descending?r-l:l-r) || (order===3?(metrics.products[b.product_key]?.count??0)-(metrics.products[a.product_key]?.count??0):0);
     });
   }, [activeProducts, itemByKey, route.category, route.query, taxonomy, metrics,order,descending,visible]);
+  const shortage=shown.some(p=>stockRank(metrics?.products[p.product_key]?.stock)===0);
   const pageCount = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
   const currentPage = Math.min(route.page, pageCount);
   const pageStart = (currentPage - 1) * PAGE_SIZE;
@@ -612,7 +615,7 @@ export function ProductsListPage() {
     <section className="pl-tools" aria-label="商品搜索与分类操作">
       <label htmlFor="pl-search">搜索商品</label><input id="pl-search" type="search" value={route.query} placeholder="按名称或商品 key 搜索" onChange={(event) => setRouteValue({ query: event.currentTarget.value, page: 1 }, true)} />
       <span className="pl-count" role="status" aria-live="polite">{route.category && !taxonomyLoaded ? "正在读取分类筛选结果…" : `${shown.length} / ${activeProducts.length} 件商品`}</span>
-      <button className="pl-button pl-quiet" type="button" disabled={loading} onClick={() => { setLoading(true); setError(""); void load(undefined, true); }}>{loading && products.length > 0 ? "正在刷新…" : "刷新商品列表"}</button>
+      <button className="pl-button pl-quiet" type="button" disabled={loading} onClick={() => { setLoading(true); setError(""); setRetry(v=>v+1); void load(undefined, true); }}>{loading && products.length > 0 ? "正在刷新…" : "刷新商品列表"}</button>
       {taxonomy?.can_write && selected.length > 0 && <div className="pl-bulk"><strong>{selected.length} 件商品已选</strong><label htmlFor="pl-target">批量归类</label><select id="pl-target" value={targetCategory} onChange={(event) => setTargetCategory(event.target.value)}><option value="">选择类目</option><option value="__unclassified__">明确标记为待分类</option>{flatCategories.map((category) => <option key={category.category_id} value={category.category_id}>{categoryLabel(category.category_id, taxonomy.categories)}</option>)}</select><button className="pl-button pl-primary" disabled={writeLocked} onClick={applyClassification}>应用</button><button className="pl-button pl-quiet" onClick={() => setSelected([])}>清空选择</button></div>}
       {taxonomy?.can_write && !actorKey && <p className="pl-error" role="alert">当前页面缺少可信身份标识，分类写入已停用。</p>}
       {taxonomy?.can_manage && actorKey && <button className="pl-button pl-quiet" disabled={writeLocked} onClick={() => { setEditingId(""); setCategoryLabelValue(""); setCategoryParent(""); setCategoryOrder("0"); setEditorOpen(true); }}>管理类目</button>}
@@ -635,11 +638,11 @@ export function ProductsListPage() {
         {!loading && !error && route.category && !taxonomyLoaded && <p className="pl-loading" role="status">正在读取分类，稍后显示筛选结果…</p>}
         {!loading && !error && products.length > 0 && shown.length === 0 && (!route.category || (taxonomyLoaded && Boolean(taxonomy) && !taxonomyError)) && <section className="pl-empty"><h2>没有匹配商品</h2><p>调整搜索词或分类条件后再试。</p></section>}
         {visible && !result?.denied && <div className="pl-order">
-          {sorts.map((label,i)=><button type="button" key={label} disabled={i>0&&(!metrics||(i===3&&parisOnly))} aria-pressed={order===i} onClick={()=>{
-            setDescending(i!==order||!descending); setOrder(i); setRouteValue({page:1});
+          {sorts.map((label,i)=><button type="button" key={label} className={i===4&&shortage?"pl-stock-alarm":undefined} title={i===4?(shortage?"存在缺货商品，点击优先查看":"按在售库存从少到多排列"):undefined} disabled={i>0&&(!metrics||(i>=3&&parisOnly))} aria-pressed={order===i} onClick={()=>{
+            setDescending(i!==4&&(i!==order||!descending)); setOrder(i); setRouteValue({page:1});
           }}>{i===0&&order===0&&!descending?"最早入库":label}{order===i?(descending?" ↓":" ↑"):""}</button>)}
           <select aria-label="经营店铺" value={store} disabled={!metrics} onChange={e=>{
-            setStore(e.target.value); if(order===3&&metrics?.stores.find(s=>s.key===e.target.value)?.channel==="paris"){setOrder(0);setDescending(true);}setRouteValue({page:1});
+            setStore(e.target.value); if(order>=3&&metrics?.stores.find(s=>s.key===e.target.value)?.channel==="paris"){setOrder(0);setDescending(true);}setRouteValue({page:1});
           }}><option value="">全部店铺</option>{result?.data?.stores.map(s=><option key={s.key} value={s.key}>{s.name}</option>)}</select>
           <select aria-label="统计周期" value={days} onChange={e=>{setDays(Number(e.target.value));setRouteValue({page:1});}}><option value="7">近 7 天</option><option value="30">近 30 天</option></select>
           {metrics?<details><summary>{metrics.partial?"部分数据不完整 · ":""}统计口径</summary><p>{metrics.start} 至 {metrics.end}，按智利下单日统计已同步成交。售后率按有售后的订单数除以可统计订单数，同一店铺同一订单只计一次。缺少 Paris 数据时仅列 ML。* 表示数据不完整，— 表示暂无可靠数值。星级优先用 ML 官方汇总，共享评价去重，同分按评价数降序。缺失值排最后。</p></details>:result?.url===metricsUrl?<button onClick={()=>{setResult(undefined);setRetry(v=>v+1);}}>{order ? "暂按入库时间显示，重试读取经营数据" : "重试读取经营数据"}</button>:<span role="status">{waitingForSort ? `正在按${sorts[order]}排序…` : "正在汇总…"}</span>}
@@ -664,6 +667,7 @@ export function ProductsListPage() {
             {!preview && <div className="pl-card-body">
               <div className="pl-identity"><h2 aria-label={product.name}><Link className="pl-key" title={product.product_key} onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`}>{product.product_key}</Link></h2><CopyKey value={product.product_key}/></div>
               {visible&&!result?.denied&&<CardMetrics days={days} m={cardData} store={store} loading={result?.url!==metricsUrl} path={"/products/"+encodeURIComponent(product.product_key)}/>}
+              {!!cardData?.stock?.length&&metrics&&<CatalogStock rows={cardData.stock} stores={metrics.stores}/>}
               <div className="pl-brief" title={[classification ? categoryLabel(classification.category_id, taxonomy?.categories ?? []) : productType(product.product_type_key),statusName[product.status],formatTime(product.intake_created_at),"历史 SKU "+(product.variant_count-product.active_variant_count)].join(" · ")}><span>{product.style_count} 款 · {product.active_variant_count} SKU</span>{visible&&!result?.denied&&<Link to={"/products/"+encodeURIComponent(product.product_key)+"/inventory"}>库存</Link>}</div>
 
               <section className="pl-publication" aria-label="发布状态"><p>{publication ? publication.state === "published" ? "已发布" : publication.state === "uncertain" ? "发布结果待核实" : publication.pending_count ? `尚未发布 · 待发布 ${publication.pending_count}` : "尚未发布" : publicationError ? "发布信息暂不可用" : publicationLoaded ? "尚未发布" : "正在读取发布信息…"}</p>
