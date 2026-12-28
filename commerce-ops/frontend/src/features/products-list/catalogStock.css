@@ -1,0 +1,58 @@
+.pl-stock-dialog {
+  box-sizing:border-box; width:min(540px,calc(100vw - 24px)); max-height:min(86dvh,780px);
+  margin:auto; padding:0; border:0; border-radius:16px; background:#fff; color:#213832;
+  box-shadow:0 24px 90px #10282142; font:14px/1.45 system-ui,sans-serif; overflow:hidden;
+  --gutter:22px;
+}
+.pl-stock-dialog[open] { display:flex; flex-direction:column }
+.pl-stock-dialog::backdrop { background:#12292280 }
+.pl-stock-dialog button { font:inherit; cursor:pointer; color:inherit; border:0; background:none }
+.pl-stock-dialog small { display:block; color:#62736e; font-size:12px; line-height:1.5; font-variant-numeric:tabular-nums }
+.cs-heading,.cs-product,.cs-filters,.cs-state,.cs-foot { display:flex; align-items:center; gap:8px }
+.cs-heading,.cs-state,.cs-foot { justify-content:space-between }
+.cs-heading { padding:14px var(--gutter) 10px; font-size:18px }
+.cs-heading button { width:34px; height:34px; border-radius:50%; font:24px/1 system-ui; background:#f2f5f4 }
+.cs-heading button:hover,.cs-filters button:hover { background:#e2eeea }
+.cs-product { margin:0 var(--gutter) 16px; gap:12px; overflow-wrap:anywhere; max-height:20dvh; overflow:auto }
+.cs-product img { width:60px; height:60px; object-fit:contain; border-radius:8px; border:1px solid #e7ecea }
+.cs-product small { margin-top:4px }
+.cs-filters { padding:0 var(--gutter) 14px; flex-wrap:wrap; gap:6px }
+.cs-filters button { font-size:13px; border-radius:7px; padding:6px 10px; background:#f1f5f4 }
+.cs-filters button[aria-pressed=true] { background:#076c5e; color:white; font-weight:600 }
+.cs-list { overflow:auto; overscroll-behavior:contain; border-top:1px solid #dce5e2; outline-offset:-3px }
+.cs-row { margin:0 var(--gutter); padding:16px 0; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:9px 12px;
+  --ink:#126a56; --tint:#e7f5ef }
+.cs-row + .cs-row { border-top:1px solid #e4eae8 }
+.cs-row[data-status=empty] { --ink:#b52c20; --tint:#ffede9 }
+.cs-row[data-status=low] { --ink:#924d04; --tint:#fff1d7 }
+.cs-row:is([data-status=off],[data-status=unknown]) { --ink:#4b5c68; --tint:#edf1f4 }
+.cs-data { overflow-wrap:anywhere; color:#445c55; font-size:13px; display:grid; gap:3px }
+.cs-data b { font-size:16px; color:#20352f }
+.cs-count { color:var(--ink); font-weight:600; white-space:nowrap; font-size:13px }
+.cs-count strong { font-size:24px; line-height:1.1; font-variant-numeric:tabular-nums }
+.cs-state,.cs-note { grid-column:1/-1 }
+.cs-state { flex-wrap:wrap; gap:5px }
+.cs-state span { background:var(--tint); color:var(--ink); font-size:12px; font-weight:600; padding:3px 8px; border-radius:5px }
+.cs-foot { flex-wrap:wrap; font-size:12px; color:#51655f; padding:13px var(--gutter); background:#f5f8f7; border-top:1px solid #e3ebe8 }
+@media(max-width:480px) {
+  .pl-stock-dialog { --gutter:15px; max-height:92dvh }
+  .cs-filters button { padding:7px 8px }
+  .cs-foot { gap:3px 8px }
+}
+@media(max-height:500px) {
+  .pl-stock-dialog[open] { display:block; overflow:auto }
+  .cs-product { max-height:none }
+  .cs-heading { position:sticky; top:0; background:white }
+}
+.cs-product,.cs-heading,.cs-filters,.cs-foot { flex-shrink:0 }
+.cs-product { align-items:flex-start }
+.cs-product > div { align-self:center }
+.cs-data summary { width:fit-content; cursor:pointer; font-size:12px; color:#526e66; padding:2px 0 }
+.cs-data summary:hover { text-decoration:underline; color:#076c5e }
+.cs-data details[open] small { padding-block:3px }
+@media(min-height:501px) {
+  .pl-stock-dialog[data-long=true] { margin-top:max(7dvh,calc(50dvh - 390px)) }
+}
+@media(min-height:501px) and (max-width:480px) {
+  .pl-stock-dialog[data-long=true] { margin-top:4dvh }
+}

@@ -667,7 +667,7 @@ export function ProductsListPage() {
             {!preview && <div className="pl-card-body">
               <div className="pl-identity"><h2 aria-label={product.name}><Link className="pl-key" title={product.product_key} onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`}>{product.product_key}</Link></h2><CopyKey value={product.product_key}/></div>
               {visible&&!result?.denied&&<CardMetrics days={days} m={cardData} store={store} loading={result?.url!==metricsUrl} path={"/products/"+encodeURIComponent(product.product_key)}/>}
-              {!!cardData?.stock?.length&&metrics&&<CatalogStock rows={cardData.stock} stores={metrics.stores}/>}
+              {!!cardData?.stock?.length&&metrics&&<CatalogStock product={product} imageUrl={imageFailures[product.product_key] === -1 ? "" : imageUrl} rows={cardData.stock} stores={metrics.stores}/>}
               <div className="pl-brief" title={[classification ? categoryLabel(classification.category_id, taxonomy?.categories ?? []) : productType(product.product_type_key),statusName[product.status],formatTime(product.intake_created_at),"历史 SKU "+(product.variant_count-product.active_variant_count)].join(" · ")}><span>{product.style_count} 款 · {product.active_variant_count} SKU</span>{visible&&!result?.denied&&<Link to={"/products/"+encodeURIComponent(product.product_key)+"/inventory"}>库存</Link>}</div>
 
               <section className="pl-publication" aria-label="发布状态"><p>{publication ? publication.state === "published" ? "已发布" : publication.state === "uncertain" ? "发布结果待核实" : publication.pending_count ? `尚未发布 · 待发布 ${publication.pending_count}` : "尚未发布" : publicationError ? "发布信息暂不可用" : publicationLoaded ? "尚未发布" : "正在读取发布信息…"}</p>
