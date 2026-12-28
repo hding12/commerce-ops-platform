@@ -392,8 +392,12 @@ _LATER_ADDED_TABLES = (
     | _V46_ADDED_TABLES | _V47_ADDED_TABLES | _V48_ADDED_TABLES | _V49_ADDED_TABLES
     | _V50_ADDED_TABLES | _V51_ADDED_TABLES | _V52_ADDED_TABLES | _V53_ADDED_TABLES
     | _V54_ADDED_TABLES | _V55_ADDED_TABLES | _V56_ADDED_TABLES | _V57_ADDED_TABLES | _V58_ADDED_TABLES | _V59_ADDED_TABLES | {"product_visit_schedule"}
+    | {"sales_feedback", "machine_grants", "machine_refresh_history", "machine_grant_events", "web_grant_requests"}
+    | {"stock_refresh", "stock_cooldown", "stock_budget", "stock_requests", "stock_readback"}
 )
 _LATER_ADDED_TRIGGERS = {
+    "grant_fixed", "grant_owner_change", "grant_event_fixed", "grant_event_keep",
+    "stock_event_insert", "stock_event_update",
     "public_media_reference_no_update", "public_media_reference_no_delete",
     "hero_color_media_insert_draft", "hero_color_media_delete_draft", "hero_color_media_no_update",
     "finance_month_snapshots_no_update", "finance_month_snapshots_no_delete",
