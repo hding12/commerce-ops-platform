@@ -1502,6 +1502,7 @@ def _operational_domain_tables() -> tuple[str, ...]:
 #: 每张运营/渠道运行态域表的最小合法合成行（裸连接 FK 关闭；guard 只按行数/
 #: 归属判定，种子无需满足祖先链）。值 = (sql, params)。
 _NEW_DOMAIN_SEED: dict[str, tuple[str, tuple]] = {
+    "stock_requests": ("INSERT INTO stock_requests VALUES(?,?,?,?)", ("2026-01-01",1,1,1)),
     "inventory_balances": (
         "INSERT INTO inventory_balances (internal_sku, on_hand, revision,"
         " updated_at) VALUES (?, ?, ?, ?)",

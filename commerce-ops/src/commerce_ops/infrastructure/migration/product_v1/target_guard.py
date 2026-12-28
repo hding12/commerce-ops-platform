@@ -198,8 +198,19 @@ _ALLOWED_STAGING_NAME_SETS: Final[frozenset[frozenset[str]]] = frozenset(
 #: 三表全空，任何行 unknown_rows，见 ``_require_empty_media_rows``）；运营域表零行/归属性 →
 #: unknown_target_content——SKU 开户台账行在 MATCHING_RUN 允许 run 自行派生的
 #: 部分，其余运营域表两形态均必须零行）。
+# 当前已登记的 55–65 版本新增表。仅接受空表，两个离线迁移分支均不拥有这些行。
+_LATER_OPERATIONAL_TABLES: Final[tuple[str, ...]] = (
+    "hero_color_media_bindings", "paris_sales_suborders", "paris_sales_sync_state",
+    "finance_sync_jobs", "finance_month_snapshots", "finance_month_current",
+    "hero_usage_plans", "product_performance_cursor", "product_performance_days",
+    "product_visit_schedule", "sales_feedback", "machine_grants", "machine_grant_events",
+    "machine_refresh_history", "web_grant_requests", "stock_refresh", "stock_cooldown",
+    "stock_budget", "stock_requests", "stock_readback",
+)
+
 _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
     {
+        *_LATER_OPERATIONAL_TABLES,
         "schema_migrations",
         "mutation_journal",
         "product_revisions",
@@ -399,6 +410,7 @@ _INVENTORY_LEDGER_TABLES: Final[tuple[str, ...]] = (
 #: V1 离线迁移 run **永不写**这些域，
 #: NEW_EMPTY/MATCHING_RUN 均必须零行。
 _FOREIGN_OPERATIONAL_TABLES: Final[tuple[str, ...]] = (
+    *_LATER_OPERATIONAL_TABLES,
     # S5 成本 / 对账 / 再分配 / 占用历史
     "purchase_cost_records",
     "reconcile_evidence",
