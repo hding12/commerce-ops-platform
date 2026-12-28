@@ -1,6 +1,7 @@
 """Local-first, version-pinned Ads daily analytics and refresh orchestration."""
 
 from __future__ import annotations
+from commerce_ops.application.api_usage import metered, bind_usage
 
 import math
 import re
@@ -149,12 +150,14 @@ class AdsAnalyticsService:
                 break
         return scheduled
 
+    @metered("广告", "广告数据同步")
     def run_once(self, context: ExecutionContext) -> dict[str, Any] | None:
         _require_worker(context)
         now = _now(self._clock)
         run = self._store.claim_next(context, started_at=now, write_gate=self._write_gate)
         if run is None:
             return None
+        bind_usage(run["account_key"], run["run_id"], run.get("triggered_by") if run.get("trigger_kind")=="manual" else None)
         start, end = _date_range(run["date_from"], run["date_to"])
         try:
             account = self._active_account(run["account_key"])
@@ -222,6 +225,7 @@ class AdsAnalyticsService:
         day = now.astimezone(ZoneInfo(_SITE_ZONE)).date()
         return self._store.enqueue_products(context,groups,now.isoformat(),day.isoformat(),self._write_gate)
 
+    @metered("广告", "商品访问量")
     def collect_product(self, context):
         """One bounded visit read per tick, independent of campaign refreshes."""
         _require_worker(context)
@@ -235,6 +239,7 @@ class AdsAnalyticsService:
         if target is None:
             return False
         key,item,previous,last = target
+        bind_usage(key)
         account = self._active_account(key)
         span = min(90,max(7,(day-date.fromisoformat(last)).days+2)) if last else 90
         try:
@@ -338,6 +343,7 @@ class AdsAnalyticsService:
                 "coverage": {"expected_days": expected_days, "available_days": len(available_dates)},
                 "sync": run, "changes": changes}
 
+    @metered("广告", "诊断广告区间")
     def diagnose_segment(self, context: ExecutionContext, account_key: str,
                          date_from: str, date_to: str) -> dict[str, Any]:
         """Perform an Admin CLI-only, read-only collector probe without persistence."""

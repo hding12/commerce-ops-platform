@@ -1,5 +1,6 @@
 """Official item-image PUT (ML UP) and complete product PATCH (Paris). No write retries."""
 from __future__ import annotations
+from commerce_ops.application.api_usage import metered
 
 import copy
 import re
@@ -242,6 +243,7 @@ class HeroShopGateway:
                 'price', 'currency_id', 'available_quantity', 'status', 'condition', 'seller_custom_field', 'catalog_product_id')
         return {**{k: item.get(k) for k in keys}, 'pictures': [p['id'] for p in pictures]}
 
+    @metered("商品主图", "校验主图")
     def preflight(self, account, row, targets):
         if account.channel.value == 'paris':
             if digest(self._paris_read(account, targets[0]['listing'])) != row['fingerprint']:
@@ -281,6 +283,7 @@ class HeroShopGateway:
             blocked('hero_already_in_details')
         return {'picture_id': picture, 'pictures': [picture, *old[1:]]}
 
+    @metered("商品主图", "更新主图")
     def write(self, account, row, targets):
         # Upload may take time: read full scope again immediately before the item write.
         self.preflight(account, row, targets)
@@ -294,6 +297,7 @@ class HeroShopGateway:
             classify_rejection(exc)
             raise
 
+    @metered("商品主图", "核对主图")
     def verify(self, account, row, targets):
         if not row.get('prepared'):
             return {'matches': False}

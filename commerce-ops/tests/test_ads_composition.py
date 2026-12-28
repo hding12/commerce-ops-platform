@@ -19,7 +19,7 @@ def test_production_composition_get_read_cache_and_export_end_to_end(tmp_path):
     db = SQLiteDatabase(tmp_path / 'synthetic.db')
     db.migrate()
     _seed(db)
-    runtime = SimpleNamespace(database=db, channel_store=Accounts(_account()), maintenance_gate=SimpleNamespace(require_write_allowed_in_transaction=lambda *args: None))
+    runtime = SimpleNamespace(data_paths=SimpleNamespace(real_data_root=tmp_path), database=db, channel_store=Accounts(_account()), maintenance_gate=SimpleNamespace(require_write_allowed_in_transaction=lambda *args: None))
     resolver = Resolver()
     transport = FakeHttpTransport(responses=[
         response({'advertisers':[{'advertiser_id':7, 'site_id':'MLC'}]}),
@@ -54,7 +54,13 @@ def test_production_composition_get_read_cache_and_export_end_to_end(tmp_path):
         assert rows[0]['name']=="'=Untrusted title"
         assert client.get('/api/ads/report',params=query,headers={X_AUTHENTICATED_USER:'viewer'}).status_code==403
         assert client.get('/api/ads/accounts',headers={X_AUTHENTICATED_USER:'viewer'}).json()['data']==[]
-    assert len(transport.calls)==4
+    from commerce_ops.cli.usage_composition import usage_store
+    report = usage_store(runtime).report()
+    assert report["sent"] == len(transport.calls) == 4
+    assert report["count"] == 2 and report["cached"] == 1 and report["issueCount"] == 1
+    assert report["ranked"] == [["广告", 4]]
+    assert report["rows"][0]["source"] == "网页"
+    assert "Untrusted title" not in str(report)
     assert all(c['method']=='GET' and c['body'] is None for c in transport.calls)
 
 

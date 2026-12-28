@@ -16,7 +16,7 @@ router = APIRouter()
 @router.get("/preview/react/{path:path}", include_in_schema=False)
 def react_preview(request: Request, path: str = "") -> HTMLResponse:
     from ..api.grant_admin import browser_admin
-    if path.strip("/") == "settings/authorizations":
+    if path.strip("/") in ("settings/authorizations", "settings/api-usage"):
         browser_admin(request)
     try:
         assets = frontend_entry()

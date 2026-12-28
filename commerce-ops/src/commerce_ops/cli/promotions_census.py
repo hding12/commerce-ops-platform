@@ -38,9 +38,10 @@ def build_default_context(*, config: Any | None = None) -> CommandContext:
     from commerce_ops.infrastructure.promotions_census import MercadoPromotionsCensus
 
     runtime = open_runtime(config if config is not None else resolve_config())
+    from .usage_composition import meter
     resolver = _default_credential_resolver(runtime)
     gateway = MercadoPromotionsCensus(token_provider=MercadoStringTokenProvider(resolver),
-                                      transport=UrllibJsonTransport())
+                                      transport=meter(runtime, UrllibJsonTransport(), "促销诊断"))
     return CommandContext(PromotionsCensusService(accounts=runtime.channel_store, gateway=gateway),
                           authorization, authorization.principal_username)
 

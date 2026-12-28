@@ -4,6 +4,8 @@ Only account-owned MLC listings and the documented Promotions operations are
 exposed. Payloads are reduced to an explicit business-field allowlist.
 """
 from __future__ import annotations
+from commerce_ops.application.api_usage import usage_map
+from commerce_ops.application.api_usage import metered
 
 import json
 import re
@@ -74,6 +76,7 @@ class MercadoPromotionsGateway:
         self._tokens = token_provider
         self._transport = transport
 
+    @metered("促销", "同步促销")
     def catalog(self, account: object, cursor: str | None = None, limit: int = 20) -> dict[str, Any]:
         queried_at = _now()
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50:
@@ -117,7 +120,7 @@ class MercadoPromotionsGateway:
                         "error": _safe_error(exc)}
 
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix="promotions-catalog") as pool:
-            items = list(pool.map(inspect_one, item_ids))
+            items = list(usage_map(pool, inspect_one, item_ids))
         for result in items:
             item_error = result.get("error")
             if isinstance(item_error, dict):
@@ -141,6 +144,7 @@ class MercadoPromotionsGateway:
         return {"items": items, "next_cursor": next_cursor, "complete": complete,
                 "total": total, "queried_at": queried_at, "errors": errors}
 
+    @metered("促销", "查询促销")
     def inspect(self, account: object, item_id: str) -> dict[str, Any]:
         if not isinstance(item_id, str) or not _ITEM_ID.fullmatch(item_id):
             raise InvalidStateError("item identifier is invalid", details={"reason": "invalid_item_id"})
@@ -148,6 +152,7 @@ class MercadoPromotionsGateway:
         seller_id = self._seller_identity(account, headers)
         return self._inspect_with_headers(account, item_id, seller_id, headers)
 
+    @metered("促销", "提交促销")
     def write(self, account: object, item_id: str, action: str, promotion: dict[str, Any],
               parameters: dict[str, Any]) -> dict[str, int]:
         try:

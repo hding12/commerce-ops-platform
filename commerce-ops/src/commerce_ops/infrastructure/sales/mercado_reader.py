@@ -7,6 +7,7 @@ Application sync service; it is stripped before any public result. Safe errors
 never contain response bodies or buyer/contact data.
 """
 from __future__ import annotations
+from commerce_ops.application.api_usage import metered
 
 import json
 import logging
@@ -323,6 +324,7 @@ class MercadoSalesReader:
                 return
         raise MercadoSalesReaderError("claim_not_owned")
 
+    @metered("销售与售后", "查询订单")
     def fetch_orders(self, account: object, *, date_from: str, date_to: str, offset: int = 0,
                      limit: int = 50, updated_since: str | None = None) -> dict[str, Any]:
         self._validate_account(account)
@@ -366,6 +368,7 @@ class MercadoSalesReader:
             orders.append(row)
         return {"orders": orders, "paging": {"total": total, "offset": offset, "limit": limit}}
 
+    @metered("销售与售后", "查询订单详情")
     def get_order(self, account: object, order_id: object) -> dict[str, Any]:
         self._validate_account(account)
         order_id = _safe_numeric_id(order_id)
@@ -402,6 +405,7 @@ class MercadoSalesReader:
         return {"account_key": account.channel_account_key, "order_id": order_id,
                 "response": raw, "observed_at": None}
 
+    @metered("销售与售后", "查询物流")
     def fetch_shipment(self, account: object, shipment_id: object) -> dict[str, Any]:
         self._validate_account(account)
         shipment_id = _safe_numeric_id(shipment_id)
@@ -470,6 +474,7 @@ class MercadoSalesReader:
             result["warnings"] = warnings
         return result
 
+    @metered("销售与售后", "查询包裹明细")
     def fetch_shipment_items(self, account: object, shipment_id: object) -> list[dict[str, Any]]:
         """Read a complete, seller-scoped shipment manifest with no upstream payload leakage."""
         self._validate_account(account)
@@ -524,6 +529,7 @@ class MercadoSalesReader:
             result.append({"item_id": item_id, "variation_id": variation_id, "quantity": quantity})
         return result
 
+    @metered("销售与售后", "读取评价")
     def fetch_reviews(self, account, item, offset, *, deadline=None):
         from datetime import datetime
         self._validate_account(account)
@@ -572,6 +578,7 @@ class MercadoSalesReader:
                     incomplete=available < total or len(reviews) != len(batch) or (not batch and cursor < available),
                     next_offset=cursor if batch and cursor < available else None)
 
+    @metered("销售与售后", "读取商品图片")
     def fetch_item_picture(self, account: object, item_id: object, variation_id: object | None = None) -> dict[str, Any]:
         self._validate_account(account)
         item_id = _safe_id(item_id)

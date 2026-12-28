@@ -45,8 +45,9 @@ def build_default_context(*, config: Any | None = None) -> CommandContext:
     from commerce_ops.infrastructure.promotions_probe import MercadoPromotionsProbe
 
     runtime = open_runtime(config if config is not None else resolve_config())
+    from .usage_composition import meter
     resolver = _default_credential_resolver(runtime)
-    gateway = MercadoPromotionsProbe(token_provider=MercadoStringTokenProvider(resolver), transport=UrllibJsonTransport())
+    gateway = MercadoPromotionsProbe(token_provider=MercadoStringTokenProvider(resolver), transport=meter(runtime, UrllibJsonTransport(), "促销诊断"))
     return CommandContext(PromotionsProbeService(accounts=runtime.channel_store, gateway=gateway),
                           authorization, authorization.principal_username)
 

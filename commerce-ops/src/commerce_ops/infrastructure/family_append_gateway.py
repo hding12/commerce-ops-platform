@@ -1,4 +1,5 @@
 """Mercado User Product 缺失父属性归组网关；固定GET与单次PUT。"""
+from commerce_ops.application.api_usage import metered
 import json
 from commerce_ops.application.contracts.errors import InvalidStateError
 ATTRIBUTE = "AGE_GROUP"
@@ -7,6 +8,7 @@ class MercadoFamilyAppendGateway:
     def __init__(self, published_gateway):
         self.base = published_gateway
 
+    @metered("商品族", "查询商品族")
     def inspect(self, account, *, item_id, user_product_id=None, target_item_id):
         import re
         if user_product_id is not None and not re.fullmatch(r"MLCU[0-9]{1,24}", user_product_id):
@@ -90,6 +92,7 @@ class MercadoFamilyAppendGateway:
             "pictures":[p.get("id") for p in item.get("pictures",[])],
             "sku":ia.get("SELLER_SKU",{}).get("value_name"),"category_id":category}
 
+    @metered("商品族", "追加变体")
     def write(self, account, item_id, attributes):
         headers, seller = self.base._identity(account)
         self.base._item(item_id, headers, seller)

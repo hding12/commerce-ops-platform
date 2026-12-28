@@ -1,5 +1,6 @@
 """受控的 Mercado Libre 直接渠道可售库存修改。"""
 from __future__ import annotations
+from commerce_ops.application.api_usage import metered
 
 import hashlib
 import json
@@ -66,6 +67,7 @@ class DirectChannelStockService:
             if any(not callable(getattr(dep, method, None)) for method in methods):
                 raise InvalidArgumentError("Direct stock dependency is invalid", details={"reason": "dependency_invalid"})
 
+    @metered("渠道库存", "查询库存")
     def read(self, ctx: ExecutionContext, account_key: str, targets: list[dict[str, Any]]) -> dict[str, Any]:
         self._authorize(ctx, "read")
         account = self._account(ctx, account_key)
@@ -74,6 +76,7 @@ class DirectChannelStockService:
         self._group_targets([{**row, "quantity": 0, "expected_quantity": 0} for row in clean], rows)
         return {"rows": rows}
 
+    @metered("渠道库存", "预览库存")
     def preview(self, ctx: ExecutionContext, account_key: str, targets: list[dict[str, Any]], reason: str, *, paused_action=None) -> dict[str, Any]:
         self._authorize(ctx, "preview")
         key = ctx.idempotency_key
@@ -108,6 +111,7 @@ class DirectChannelStockService:
         self._write_gate.require_write_allowed(ctx, "channel.write")
         return self._store.save_preview(ctx, plan, actor=ctx.actor, idempotency_key=key, fingerprint=request_fingerprint, write_gate=self._write_gate)
 
+    @metered("渠道库存", "确认调整")
     def confirm(self, ctx: ExecutionContext, account_key: str, plan_id: str, expected_version: int, *, enqueue=None, paused_action=None) -> dict[str, Any]:
         self._authorize(ctx, "execute")
         idempotency_key = ctx.idempotency_key
@@ -133,6 +137,7 @@ class DirectChannelStockService:
                 return self._plan(ctx, account_key, plan_id)
             return self._execute(ctx, account_key, plan_id, plan)
 
+    @metered("渠道库存", "执行调整")
     def _run_claim(self, ctx, account_key, plan_id, row_id):
         # The task may only consume the single claim persisted by this confirmation.
         self._authorize(ctx, "execute")
@@ -208,6 +213,7 @@ class DirectChannelStockService:
         self._account(ctx, account_key)
         return self._store.list_plans(account_key, limit=limit)
 
+    @metered("渠道库存", "库存对账")
     def reconcile(self, ctx: ExecutionContext, account_key: str, plan_id: str) -> dict[str, Any]:
         self._authorize(ctx, "execute")
         self._account(ctx, account_key)

@@ -61,6 +61,7 @@
 """
 
 from __future__ import annotations
+from .usage_composition import meter
 
 from typing import TYPE_CHECKING
 
@@ -299,7 +300,7 @@ def build_channel_worker(
         repository=bundle.media_blob_files, probe=PillowGalleryImageProbe(),
     )
     adapters = build_channel_adapters(
-        resolver, mercado_transport=mercado_transport, **adapter_options
+        resolver, mercado_transport=meter(bundle.runtime, mercado_transport, "商品刊登"), **adapter_options
     )
     from commerce_ops.cli.bootstrap import SystemClock
     clock = SystemClock()

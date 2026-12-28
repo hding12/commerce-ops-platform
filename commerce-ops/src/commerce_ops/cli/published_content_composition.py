@@ -1,5 +1,6 @@
 """Web composition for Mercado Libre published Listing content operations."""
 from __future__ import annotations
+from .usage_composition import meter
 
 
 def build_published_content_services(runtime, *, credential_resolver=None, transport=None, clock=None):
@@ -17,7 +18,7 @@ def build_published_content_services(runtime, *, credential_resolver=None, trans
     resolver = credential_resolver if credential_resolver is not None else _default_credential_resolver(runtime)
     gateway = MercadoPublishedContentGateway(
         token_provider=MercadoStringTokenProvider(resolver),
-        transport=transport if transport is not None else UrllibJsonTransport(),
+        transport=meter(runtime, transport if transport is not None else UrllibJsonTransport(), "在售商品"),
     )
     accounts = ChannelQueryService(store=runtime.channel_store)
     service = PublishedContentService(

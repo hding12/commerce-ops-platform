@@ -1,5 +1,6 @@
 """Read-only Channel inventory catalog composition; imports are lazy."""
 from __future__ import annotations
+from .usage_composition import meter
 
 
 def build_channel_inventory_catalog_service(runtime, *, sales_service=None, clock=None):
@@ -44,7 +45,7 @@ def build_direct_channel_stock_service(runtime, *, credential_resolver=None, tra
         accounts=ChannelQueryService(store=runtime.channel_store),
         gateway=RoutedDirectStockGateway(MercadoDirectStockGateway(
             token_provider=MercadoStringTokenProvider(resolver),
-            transport=transport if transport is not None else UrllibJsonTransport()),
+            transport=meter(runtime, transport if transport is not None else UrllibJsonTransport(), "渠道库存")),
             ParisDirectStockGateway(resolver)),
         store=SQLiteDirectChannelStockRepository(runtime.database),
         write_gate=runtime.maintenance_gate, clock=clock,

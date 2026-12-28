@@ -1,5 +1,6 @@
 """广告只读生产组合：构造零网络、零凭证读取；请求时按账号解析。"""
 from __future__ import annotations
+from .usage_composition import meter
 
 from datetime import datetime, timezone
 
@@ -15,7 +16,7 @@ def build_ads_read_service(runtime, *, credential_resolver=None, transport=None,
     resolver = credential_resolver if credential_resolver is not None else _default_credential_resolver(runtime)
     gateway = MercadoAdsReader(
         token_provider=MercadoStringTokenProvider(resolver),
-        transport=transport if transport is not None else UrllibJsonTransport(),
+        transport=meter(runtime, transport if transport is not None else UrllibJsonTransport(), "广告"),
     )
     store = SQLiteAdsReadRepository(runtime.database)
     selected_clock = clock if clock is not None else lambda: datetime.now(timezone.utc)
@@ -30,7 +31,7 @@ def build_ads_read_service(runtime, *, credential_resolver=None, transport=None,
     from commerce_ops.infrastructure.ads.snapshot_exporter import MercadoAdsSnapshotExporter
     snapshot = AdsSnapshotService(accounts=runtime.channel_store, grants=store,
         exporter=MercadoAdsSnapshotExporter(token_provider=MercadoStringTokenProvider(resolver),
-            transport=transport if transport is not None else UrllibJsonTransport(), clock=selected_clock),
+            transport=meter(runtime, transport if transport is not None else UrllibJsonTransport(), "广告"), clock=selected_clock),
         clock=selected_clock, costing_service=costing_service)
     from commerce_ops.application.ads.analytics_service import AdsAnalyticsService
     from commerce_ops.infrastructure.ads.analytics_reader import MercadoAdsAnalyticsReader
@@ -38,6 +39,6 @@ def build_ads_read_service(runtime, *, credential_resolver=None, transport=None,
     analytics = AdsAnalyticsService(accounts=runtime.channel_store, grants=store,
         store=SQLiteAdsAnalyticsRepository(runtime.database),
         collector=MercadoAdsAnalyticsReader(token_provider=MercadoStringTokenProvider(resolver),
-            transport=transport if transport is not None else UrllibJsonTransport()),
+            transport=meter(runtime, transport if transport is not None else UrllibJsonTransport(), "广告")),
         write_gate=runtime.maintenance_gate, clock=selected_clock)
     return AdsServices(read, snapshot, analytics)

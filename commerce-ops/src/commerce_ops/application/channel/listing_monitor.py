@@ -1,4 +1,5 @@
 """MLC 刊登观测。复用详情页快照，绝不写回库存或刊登生命周期。"""
+from commerce_ops.application.api_usage import metered
 from datetime import timedelta
 
 from ..contracts import Capability, ExecutionContext, Source
@@ -54,6 +55,10 @@ class ListingMonitor:
         self.retry = {}
         self.urgent_streak = 0
 
+    @metered("商品刊登", "巡检刊登状态")
+    def _observe(self, ctx, account, row):
+        return self.live.query(account, row)
+
     def tick(self):
         ctx = ExecutionContext("system:listing_monitor", Source.WORKER,
                                frozenset({Capability.READ, Capability.CHANNEL_SYNC}),
@@ -81,7 +86,7 @@ class ListingMonitor:
         _, account, row = min(due, key=lambda item: item[0])
         key = (account.channel_account_key, row.listing_key)
         self.retry[key] = now + timedelta(minutes=30)
-        result = self.live.query(account, row)
+        result = self._observe(ctx, account, row)
         if not result.is_current:
             if result.failure and result.failure.kind == "listing":
                 self.retry[key] = now + timedelta(hours=8)

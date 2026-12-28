@@ -1,5 +1,6 @@
 """活动模块生产组合：构造时不读取凭证、不访问网络。"""
 from __future__ import annotations
+from .usage_composition import meter
 
 
 def build_promotions_service(runtime, *, credential_resolver=None, transport=None, clock=None):
@@ -14,7 +15,7 @@ def build_promotions_service(runtime, *, credential_resolver=None, transport=Non
     resolver = credential_resolver if credential_resolver is not None else _default_credential_resolver(runtime)
     gateway = MercadoPromotionsGateway(
         token_provider=MercadoStringTokenProvider(resolver),
-        transport=transport if transport is not None else UrllibJsonTransport(),
+        transport=meter(runtime, transport if transport is not None else UrllibJsonTransport(), "促销"),
     )
     return PromotionsService(
         accounts=runtime.channel_store,

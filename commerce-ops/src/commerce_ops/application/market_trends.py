@@ -1,4 +1,5 @@
 """MLC 类目趋势。只解释官方定义的完整 50 条榜单。"""
+from commerce_ops.application.api_usage import metered, bind_usage, cache_hit
 import re
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -68,22 +69,27 @@ class MarketTrends:
         return MarketMonitor(self, self.archive, self.clock)
 
     def _lookup(self, account, category):
+        bind_usage(account.channel_account_key)
         if self.archive is not None:
             from .market_monitor import weeks_at
             week = weeks_at(self.clock())[-1]
             cached = self.archive.current(category, week)
             if cached:
+                cache_hit(self.archive)
                 return cached
             if self.archive.no_public(category, week):
+                cache_hit(self.archive, no_public=True)
                 raise CostingGatewayError("no_public_trends")
         return interpret(category, self.gateway.trends(account, category))
 
+    @metered("市场趋势", "查询热词")
     def read(self, context, account_key, category):
         account = self.access.authorized_ml_account(context, account_key)
         if not isinstance(category, str) or not CATEGORY.fullmatch(category):
             raise InvalidArgumentError("无效的 MLC 类目")
         return self._lookup(account, category)
 
+    @metered("市场趋势", "查询热词")
     def for_grant(self, context, category, *, scopes, owner, owner_admin):
         from .channel.accounts import Channel, ChannelAccountStatus
         from .contracts import Capability, PermissionDeniedError, Source

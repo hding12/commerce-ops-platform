@@ -1,6 +1,7 @@
 """Authorized order/shipment query, synchronization, labels, and CSV export."""
 
 from __future__ import annotations
+from commerce_ops.application.api_usage import metered
 
 import csv
 import io
@@ -317,6 +318,7 @@ class SalesService:
             coverage["account_stages"] = counts(account.channel_account_key)
         return {**result, "coverage": coverage}
 
+    @metered("销售与售后", "售后同步")
     def sync_aftersales_account(self, context: ExecutionContext, account_key: str, *,
                                 page_size: int = 5, detail_limit: int = 5,
                                 budget_seconds: float = 20.0) -> dict[str, Any]:
@@ -711,6 +713,7 @@ class SalesService:
             writer.writerow({key: _csv_cell(row.get(key)) for key in columns})
         return output.getvalue()
 
+    @metered("销售与售后", "下载面单")
     def labels(self, context: ExecutionContext, account_key: str, shipment_ids: Sequence[str]) -> bytes:
         account = self._require_account(context, account_key, "labels")
         if context.source is not Source.WEB:
@@ -749,6 +752,7 @@ class SalesService:
         self._store.record_label_event(context, account_key, ids, True, now, event, write_gate=self._write_gate)
         return payload
 
+    @metered("销售与售后", "销售增量同步")
     def sync_account(self, context: ExecutionContext, account_key: str) -> dict[str, Any]:
         account = self._require_account(context, account_key, "sync")
         self._write_gate.require_write_allowed(context, "sales.sync")
@@ -914,6 +918,7 @@ class SalesService:
             result["aftersales"] = {"status": "unknown", "last_error_code": "aftersales_not_configured"}
         return result
 
+    @metered("销售与售后", "刷新订单")
     def refresh_order(self, context: ExecutionContext, account_key: str, order_id: str) -> dict[str, Any]:
         """Refresh one seller-owned detail before internal inventory reconciliation."""
         self._require_admin(context)

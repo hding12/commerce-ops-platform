@@ -1,6 +1,7 @@
 """Read-only Ads reports, account filtering and safe CSV export."""
 
 from __future__ import annotations
+from commerce_ops.application.api_usage import metered, mark_failure
 
 import csv
 import hashlib
@@ -77,6 +78,7 @@ class AdsReadService:
             visible.append({"channel_account_key": account.channel_account_key, "display_name": account.display_name})
         return visible
 
+    @metered("广告", "广告报表")
     def report(self, context: ExecutionContext, account_key: str, *, date_from: str,
                date_to: str, campaign_id: str | None = None) -> dict[str, Any]:
         observed_at = ensure_aware_datetime(self._clock(), field="clock")
@@ -108,6 +110,7 @@ class AdsReadService:
             require_ads_access(context, account_key, grants=self._store, action="read")
             explanation = _read_failure_message(exc)
             cached = self._store.load_snapshot(account_key, query_key)
+            mark_failure(fallback=cached is not None)
             if cached is not None:
                 stale = deepcopy(cached)
                 stale["status"] = "stale"

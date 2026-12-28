@@ -1,4 +1,5 @@
 """账户授权下的完整只读广告导出；无持久任务或业务写入。"""
+from commerce_ops.application.api_usage import metered
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -22,6 +23,7 @@ class AdsSnapshotService:
             raise NotFoundError("Ads account was not found", details={"reason": "account_not_found"})
         return account
 
+    @metered("广告", "广告快照")
     def collect(self, context, account_key, *, date_from, date_to, on_progress, cancelled):
         account = self.validate(context, account_key, date_from=date_from, date_to=date_to)
         binding = _query_key(date_from, date_to, None, account)

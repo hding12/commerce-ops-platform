@@ -86,6 +86,7 @@
 """
 
 from __future__ import annotations
+from .usage_composition import meter
 
 from typing import TYPE_CHECKING, Any, Callable
 from uuid import uuid4
@@ -777,7 +778,7 @@ def build_channel_api_services(
 
         # ---- 双渠道真实 Adapter 注册表（与 Worker 单一来源；构造零 IO） ----
         real_adapters = build_channel_adapters(
-            resolver, mercado_transport=mercado_transport
+            resolver, mercado_transport=meter(runtime, mercado_transport, "商品刊登")
         )
 
         # ---- 本地查询 / 命令（复用同一 channel_store 与维护门禁） ----------
@@ -884,7 +885,7 @@ def build_channel_api_services(
             reader=reader,
             clock_now=clock_now,
             upload_id_factory=factory,
-            mercado_transport=mercado_transport,
+            mercado_transport=meter(runtime, mercado_transport, "刊登图片"),
             plan_reader=query,
         )
 
@@ -981,7 +982,7 @@ def build_channel_api_services(
         from commerce_ops.infrastructure.sales import MercadoSalesTransport
         external_listing_reader = MercadoExternalListingReader(
             token_provider=MercadoStringTokenProvider(resolver),
-            transport=mercado_transport if mercado_transport is not None else MercadoSalesTransport(),
+            transport=meter(runtime, mercado_transport if mercado_transport is not None else MercadoSalesTransport(), "刊登关联"),
         )
 
         class _SafeExternalListingGateway:

@@ -1,5 +1,6 @@
 """Read-only verification for already-closed Mercado Libre listings."""
 from __future__ import annotations
+from commerce_ops.application.api_usage import metered
 
 import hashlib
 import json
@@ -25,6 +26,7 @@ class MercadoClosedListingGateway:
     def __init__(self, token_provider: object, transport: object) -> None:
         self._tokens, self._transport = token_provider, transport
 
+    @metered("刊登恢复", "核对关闭刊登")
     def inspect(self, account: object, external_listing_id: str, expected_seller_sku: str) -> dict[str, Any]:
         if not isinstance(external_listing_id, str) or not _ITEM.fullmatch(external_listing_id):
             raise ClosedListingGatewayError("invalid_listing_id")

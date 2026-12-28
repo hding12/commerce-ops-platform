@@ -8,6 +8,7 @@ inclusive. Replayed boundary orders are safe through the Sales upsert key.
 """
 
 from __future__ import annotations
+from commerce_ops.application.api_usage import metered
 
 import re
 import time
@@ -108,6 +109,7 @@ class SalesHistoryService:
         return [_public_progress(task, pages=0)
                 for task in self._history.list_tasks(account.channel_account_key)]
 
+    @metered("销售与售后", "销售历史补采")
     def run(self, context: ExecutionContext, account_key: str, task_id: str, *,
             max_pages: int = _MAX_PAGES_PER_RUN, budget_seconds: float = 180.0) -> dict[str, Any]:
         self._require_runner(context)

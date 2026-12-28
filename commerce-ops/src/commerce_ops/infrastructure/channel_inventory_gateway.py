@@ -4,6 +4,8 @@ This adapter changes only remote available stock. It deliberately does not
 resolve or infer local SKU, physical inventory, or allocation state.
 """
 from __future__ import annotations
+from commerce_ops.application.api_usage import usage_map, usage_context
+from commerce_ops.application.api_usage import metered
 
 import hashlib
 import json
@@ -59,10 +61,12 @@ class MercadoDirectStockGateway:
         self._tokens = token_provider
         self._transport = transport
 
+    @metered("渠道库存", "查询库存")
     def read(self, account: object, item_id: str,
              variation_id: str | None = None) -> dict[str, Any]:
         return self._read(account, item_id, variation_id, include_item=False)
 
+    @metered("渠道库存", "批量查询库存")
     def read_many(self, account: object, targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """一次只读请求内复用卖家身份及同 Listing 响应，不跨请求缓存库存。"""
         if not isinstance(targets, list) or not 1 <= len(targets) <= 100:
@@ -92,7 +96,7 @@ class MercadoDirectStockGateway:
 
         results: list[dict | None] = [None] * len(targets)
         with ThreadPoolExecutor(max_workers=min(3, len(groups))) as pool, ThreadPoolExecutor(max_workers=1) as spare:
-            for rows in pool.map(inspect, groups.items()):
+            for rows in usage_map(pool, inspect, groups.items()):
                 for index, row in rows:
                     results[index] = row
         return results
@@ -257,6 +261,7 @@ class MercadoDirectStockGateway:
             result["reason"] = "read_failed"
             return result
 
+    @metered("渠道库存", "提交库存")
     def write(self, account: object, item_id: str, variation_id: str | None,
               quantity: int, expected_fingerprint: str, *, authorize_snapshot=None, paused_action=None) -> dict[str, Any]:
         if not _valid_quantity(quantity):
@@ -452,7 +457,7 @@ class MercadoDirectStockGateway:
         # the second search. Discard its evidence if the searches disagree.
         if prefetch and first_pass == [prefetch[0]]:
             member, once, spare = prefetch
-            pending = spare.submit(once, ("member", user_product_id, member),
+            pending = spare.submit(usage_context().run, once, ("member", user_product_id, member),
                                    self._read_stock_model_endpoint, "related_items",
                                    "GET", f"/items/{member}", {}, headers)
             second_pass = self._fetch_user_product_item_ids_once(seller_id, user_product_id, headers)

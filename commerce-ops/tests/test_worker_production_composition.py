@@ -337,7 +337,11 @@ def test_production_composition_object_graph_from_worker_bundle(tmp_path) -> Non
     # 生产 transport = 渠道包冻结默认真实 transport（构造不连接网络）
     from mercado_ops.adapters.v2.client import UrllibJsonTransport
 
-    assert isinstance(mercado_adapter._client._transport, UrllibJsonTransport)
+    from commerce_ops.infrastructure.usage_transport import MeteredTransport
+    transport = mercado_adapter._client._transport
+    assert isinstance(transport, MeteredTransport)
+    assert isinstance(transport.delegate, UrllibJsonTransport)
+    assert str(transport.sink.root) == runtime.data_paths.real_data_root
 
 
 def test_default_resolver_construction_is_zero_io_without_secrets_root(

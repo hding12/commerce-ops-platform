@@ -1,5 +1,6 @@
 """Mercado Libre published copy gateway: fixed endpoints and field-only writes."""
 from __future__ import annotations
+from commerce_ops.application.api_usage import metered
 
 import copy
 from contextvars import ContextVar
@@ -111,6 +112,7 @@ class MercadoPublishedContentGateway:
             "variations": [{"id": str(v["id"]), "label": _variation_label(v), "thumbnail": _thumbnail_for(item, str(v["id"]))}
                 for v in variations if isinstance(v, dict) and v.get("id") is not None]}
 
+    @metered("在售商品", "查询在售商品")
     def catalog(self, account, cursor=None):
         headers, seller = self._identity(account)
         if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 4096 or not cursor or any(ord(c) < 32 for c in cursor)):
@@ -145,6 +147,7 @@ class MercadoPublishedContentGateway:
         with ThreadPoolExecutor(max_workers=4) as pool:
             return list(pool.map(fetch, ids))
 
+    @metered("在售商品", "查询商品列表")
     def catalog_items(self, account, item_ids):
         headers, seller = self._identity(account)
         if len(item_ids) > 1000:
@@ -152,6 +155,7 @@ class MercadoPublishedContentGateway:
         return {"rows": self._catalog_items(item_ids, headers, seller), "next_cursor": None,
                 "observed_at": datetime.now(timezone.utc).isoformat()}
 
+    @metered("在售商品", "批量读取刊登")
     def read_many(self, account, item_ids):
         cache_token = _READ_CACHE.set({})
         try:
@@ -165,6 +169,7 @@ class MercadoPublishedContentGateway:
         finally:
             _READ_CACHE.reset(cache_token)
 
+    @metered("在售商品", "读取商品")
     def read(self, account, item_id):
         headers, seller = self._identity(account)
         return self._read(item_id, headers, seller)
@@ -269,6 +274,7 @@ class MercadoPublishedContentGateway:
             title_reason=None if title_editable else ("链接当前状态不允许修改。" if not allowed else "无法完整确认 Family 成员或该家族不支持改名，请先核对平台商品组织。" if not scope_complete else "无法读取类目的标题长度限制，请重新查询。" if not max_length else "目录商品名称由平台管理，不能在此修改。" if any(s.get("catalog_listing") for s in siblings) else "该 User Product 的任一销售条件已有销量或销量状态无法确认，不能修改 Family 名称；描述仍可编辑。" if result["mode"] == "user_product" and not up_sales_clear else "传统链接已有销量或销量状态无法确认，不能修改标题；描述仍可编辑。"))
         return result
 
+    @metered("在售商品", "更新商品")
     def write(self, account, row):
         field = row.get("field")
         value = row.get("after")
@@ -296,6 +302,7 @@ class MercadoPublishedContentGateway:
             return {"status": "rejected" if type(exc.status) is int and 400 <= exc.status < 500 and exc.status not in {408, 429} else "unknown", "reason_code": exc.reason}
         return {"status": "accepted"}
 
+    @metered("在售商品", "校验商品")
     def verify(self, account, row):
         current = self.read(account, row["item_id"])
         if row["field"] == "description":

@@ -55,6 +55,7 @@ upload 执行边界（本模块 docstring 即契约）：
 """
 
 from __future__ import annotations
+from commerce_ops.application.api_usage import metered
 
 import hashlib
 import re
@@ -250,6 +251,7 @@ class MercadoMediaUploader:
 
     # -- ChannelMediaUploader Port -----------------------------------------
 
+    @metered("商品刊登", "上传图片")
     def upload(
         self,
         *,

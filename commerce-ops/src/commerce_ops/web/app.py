@@ -641,7 +641,9 @@ class SecurityMiddleware:
         from .security.machine import MCP_PATH
         if scope["path"] == MCP_PATH and self._machine_gate and self._machine_gate.mcp:
             return await self._machine_gate.mcp(scope, receive, timed_send)
-        await self.app(scope, receive, timed_send)
+        from commerce_ops.application.api_usage import web_actor
+        with web_actor(state.actor, "machine_scopes" in scope["state"]):
+            await self.app(scope, receive, timed_send)
 
 
 def create_app(
@@ -660,6 +662,7 @@ def create_app(
     ads_services: Any | None = None,
     promotions_service: Any | None = None,
     costing_service: Any | None = None,
+    api_usage_service: Any | None = None,
     sales_services: Any | None = None,
     sales_workbench: Any | None = None,
     finance_service: Any | None = None,
@@ -863,6 +866,9 @@ def create_app(
     from .security.machine import MachineSecurityGate
     grants = getattr(machine_identity, "grants", None)
     app.state.grants_enabled = grants is not None
+    if api_usage_service is not None:
+        from .api.api_usage import router_for as usage_router
+        app.include_router(usage_router(api_usage_service))
     if grants is not None:
         from .api.grant_admin import router_for
         app.include_router(router_for(grants, getattr(channel_services, "query", None)))
@@ -1129,7 +1135,7 @@ _REACT_RELEASE_PATHS = (
     "/channel/size-grids/new", "/channel/content", "/channel/costing",
     "/channel/inventory", "/channel/plans/new", "/channel/plans/{planId}",
     "/channel/plans/{planId}/recovery", "/intake", "/intake/{sessionId}",
-    "/sales", "/sales/orders", "/sales/aftersales", "/promotions", "/ads", "/market", "/finance", "/settings/authorizations",
+    "/sales", "/sales/orders", "/sales/aftersales", "/promotions", "/ads", "/market", "/finance", "/settings/authorizations", "/settings/api-usage",
 )
 
 
@@ -1155,7 +1161,7 @@ def _install_react_release_routes(app: FastAPI) -> None:
 
     def add_alias(old_path: str, destination: str):
         def redirect(request: Request):
-            if destination == "/settings/authorizations":
+            if destination in ("/settings/authorizations", "/settings/api-usage"):
                 from .api.grant_admin import browser_admin
                 browser_admin(request)
             params = request.path_params

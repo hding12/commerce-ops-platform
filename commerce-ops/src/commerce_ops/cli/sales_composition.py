@@ -1,5 +1,6 @@
 """销售只读生产组合；构造不读取凭证或访问平台。"""
 from __future__ import annotations
+from .usage_composition import meter
 
 
 def build_sales_service(runtime, *, credential_resolver=None, transport=None,
@@ -18,8 +19,8 @@ def build_sales_service(runtime, *, credential_resolver=None, transport=None,
     resolver = credential_resolver if credential_resolver is not None else _default_credential_resolver(runtime)
     gateway = MercadoSalesReader(
         token_provider=MercadoStringTokenProvider(resolver),
-        transport=transport if transport is not None else MercadoSalesTransport(),
-        label_transport=label_transport,
+        transport=meter(runtime, transport if transport is not None else MercadoSalesTransport(), "销售与售后"),
+        label_transport=meter(runtime, label_transport if label_transport is not None else MercadoSalesTransport(), "物流面单"),
     )
     kwargs = {} if clock is None else {"clock": clock}
     def reject_standalone_sku_allocation():
@@ -49,7 +50,7 @@ def build_sales_history_service(runtime, *, credential_resolver=None, transport=
 
     resolver = credential_resolver if credential_resolver is not None else _default_credential_resolver(runtime)
     gateway = MercadoSalesReader(token_provider=MercadoStringTokenProvider(resolver),
-                                 transport=transport if transport is not None else MercadoSalesTransport())
+                                 transport=meter(runtime, transport if transport is not None else MercadoSalesTransport(), "销售与售后"))
     kwargs = {} if clock is None else {"clock": clock}
     return SalesHistoryService(accounts=runtime.channel_store, gateway=gateway,
                                orders_store=SQLiteSalesRepository(runtime.database),

@@ -56,6 +56,10 @@ export function workspaceIdentity() {
   return { actor, role, roleLabel: role ? ROLE_LABELS[role] : "身份未确认" };
 }
 
+export function canViewApiUsage() {
+  return workspaceIdentity().role === "admin";
+}
+
 export function canManageGrants() {
   return workspaceIdentity().role === "admin" &&
     document.querySelector<HTMLMetaElement>('meta[name="app-grants-enabled"]')?.content === "1";
@@ -95,6 +99,7 @@ function isCurrentPath(pathname: string, item: WorkspaceLink) {
 export function WorkspaceNavigation({ capabilities = readWorkspaceCapabilities() }: { capabilities?: WorkspaceCapabilities }) {
   const location = useLocation();
   const identity = workspaceIdentity();
+  const settings = location.pathname.startsWith("/settings/");
   const links = visibleWorkspaceLinks(capabilities, identity.role);
   const primaryLinks = links.filter((item) => item.level === "primary");
   const channelChildren = links.filter((item) => item.level === "secondary");
@@ -106,11 +111,16 @@ export function WorkspaceNavigation({ capabilities = readWorkspaceCapabilities()
         {primaryLinks.map((item) => <Link key={item.to} to={item.to} aria-current={isCurrentPath(location.pathname, item) ? "page" : undefined}>{item.label}</Link>)}
       </nav> : <p className="workspace-nav__locked" role="status">身份未确认，业务入口已隐藏。</p>}
       <div className="workspace-identity" aria-label="当前身份">
-        {canManageGrants() && <Link to="/settings/authorizations" aria-current={location.pathname === "/settings/authorizations" ? "page" : undefined}>应用授权</Link>}
+        {canManageGrants() && !settings && <Link to="/settings/authorizations">应用授权</Link>}
+        {canViewApiUsage() && <Link to="/settings/api-usage" aria-current={settings ? "location" : undefined}>系统管理</Link>}
         {identity.actor && <span className="workspace-identity__actor">{identity.actor}</span>}
         <span className="workspace-identity__role">{identity.roleLabel}</span>
       </div>
     </div>
+    {settings && canViewApiUsage() && <nav className="workspace-subnav" aria-label="系统管理">
+      <Link to="/settings/api-usage" aria-current={location.pathname === "/settings/api-usage" ? "page" : undefined}>API 用量</Link>
+      {canManageGrants() && <Link to="/settings/authorizations" aria-current={location.pathname === "/settings/authorizations" ? "page" : undefined}>应用授权</Link>}
+    </nav>}
     {identity.role && capabilities.channel && channelChildren.length > 0 && (location.pathname === "/channel" || location.pathname.startsWith("/channel/")) && <nav className="workspace-subnav" aria-label="渠道工具">
       {channelChildren.map((item) => <Link key={item.to} to={item.to} aria-current={isCurrentPath(location.pathname, item) ? "page" : undefined}>{item.label}</Link>)}
     </nav>}

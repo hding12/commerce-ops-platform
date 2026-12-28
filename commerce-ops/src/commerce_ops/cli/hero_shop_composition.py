@@ -1,4 +1,5 @@
 """Compose image updates without opening files or resolving credentials at construction."""
+from .usage_composition import meter
 def build_hero_shop_service(runtime):
     from commerce_ops.application.channel.accounts import Channel
     from commerce_ops.application.channel.services import ChannelQueryService
@@ -17,7 +18,7 @@ def build_hero_shop_service(runtime):
 
     resolver = _default_credential_resolver(runtime)
     token = MercadoStringTokenProvider(resolver)
-    transport = UrllibJsonTransport()
+    transport = meter(runtime, UrllibJsonTransport(), "商品主图")
     media = build_media_api_services(runtime)
     query = ChannelQueryService(store=runtime.channel_store)
     gateway = HeroShopGateway(mercado=MercadoPublishedContentGateway(token, transport),

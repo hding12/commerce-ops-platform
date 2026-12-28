@@ -1,4 +1,5 @@
 """Weekly MLC observations. Official signals, supply and transactions stay distinct."""
+from commerce_ops.application.api_usage import metered, cached_week
 
 from datetime import timedelta
 from zoneinfo import ZoneInfo
@@ -123,6 +124,7 @@ class MarketMonitor:
         )
         return dict(status="ok")
 
+    @metered("市场趋势", "采集周榜")
     def collect(self, ctx, account, cat, force=False, key=None):
         now = self.clock()
         shop = account.channel_account_key
@@ -131,6 +133,8 @@ class MarketMonitor:
             ctx, shop, cat, week, int(now.timestamp()), force, key
         )
         if not ticket:
+            if ticket is None:
+                cached_week(self.archive,cat,week)
             return dict(status="cached" if ticket is None else "cooldown")
         status = "failed"
         rows, result = [], None

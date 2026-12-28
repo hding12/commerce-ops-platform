@@ -37,6 +37,7 @@
 """
 
 from __future__ import annotations
+from commerce_ops.application.api_usage import metered
 
 from collections.abc import Callable, Mapping
 from datetime import datetime
@@ -570,9 +571,11 @@ class ChannelAdapterBridge:
 
     # -- 平台 ChannelAdapter Port 方法面（输入只读透传） --------------------
 
+    @metered("商品刊登", "校验账号")
     def check_account(self, account: ChannelAccount) -> AccountCheckResult:
         return self._run("check_account", account)
 
+    @metered("商品刊登", "刊登校验")
     def validate_item(self, account: ChannelAccount, document: Mapping[str, Any]) -> Mapping[str, Any]:
         method = getattr(self._adapter, "validate_item", None)
         if not callable(method):
@@ -582,6 +585,7 @@ class ChannelAdapterBridge:
             raise InvalidArgumentError("channel validation returned an invalid result", details={"field": "validation", "reason": "invalid_result"})
         return dict(result)
 
+    @metered("商品刊登", "搜索类目")
     def search_categories(self, account: ChannelAccount, search_term: str) -> CategorySearchResult:
         return self._run("search_categories", account, search_term)
 
@@ -591,12 +595,14 @@ class ChannelAdapterBridge:
             raise _invalid("channel adapter does not implement category tree query", field="adapter", reason="missing_method")
         return self._run("get_category_tree", account, family_id)
 
+    @metered("商品刊登", "类目树")
     def get_mercado_category_tree(self, account: ChannelAccount, category_id: str | None = None) -> MercadoCategoryTreeResult:
         method = getattr(self._adapter, "get_mercado_category_tree", None)
         if not callable(method):
             raise InvalidArgumentError("channel adapter lacks category tree query", details={"field": "adapter", "reason": "missing_method"})
         return self._run("get_mercado_category_tree", account, category_id)
 
+    @metered("商品刊登", "查询属性")
     def get_attribute_schema(self, account: ChannelAccount, category_id: str) -> AttributeSchemaResult:
         return self._run("get_attribute_schema", account, category_id)
 
@@ -614,32 +620,39 @@ class ChannelAdapterBridge:
             return self._run("get_pricing_options", account)
         return self._run("get_pricing_options", account, category_id)
 
+    @metered("商品刊登", "尺码属性")
     def get_size_grid_schema(self, account: ChannelAccount, category_id: str, gender: str | None = None, grid_id: str | None = None) -> SizeGridResult:
         method = getattr(self._adapter, "get_size_grid_schema", None)
         if not callable(method):
             raise _invalid("channel adapter does not implement size grid query", field="adapter", reason="missing_method")
         return self._run("get_size_grid_schema", account, category_id, gender, grid_id)
 
+    @metered("商品刊登", "查询尺码")
     def get_size_grid(self, account: ChannelAccount, category_id: str, gender: str | None = None, grid_id: str | None = None) -> SizeGridResult:
         """短别名，供 Web/Application 尺码行选择器使用。"""
         return self.get_size_grid_schema(account, category_id, gender, grid_id)
 
+    @metered("商品刊登", "刊登预检")
     def preflight(self, account: ChannelAccount, plan: ListingPlan) -> PreflightResult:
         return self._run("preflight", account, plan)
 
+    @metered("商品刊登", "发布商品")
     def publish(
         self, account: ChannelAccount, listing: ChannelListing, payload: FrozenPayload
     ) -> ListingPublishResult:
         return self._run("publish", account, listing, payload)
 
+    @metered("商品刊登", "更新刊登")
     def update(
         self, account: ChannelAccount, listing: ChannelListing, payload: FrozenPayload
     ) -> ListingUpdateResult:
         return self._run("update", account, listing, payload)
 
+    @metered("商品刊登", "同步刊登状态")
     def sync_status(self, account: ChannelAccount, listing: ChannelListing) -> ListingStatusResult:
         return self._run("sync_status", account, listing)
 
+    @metered("商品刊登", "读取刊登")
     def read_listing(self, account: ChannelAccount, listing: ChannelListing) -> ListingStatusResult:
         return self._run("read_listing", account, listing)
 
@@ -650,6 +663,7 @@ class ChannelAdapterBridge:
         """Paris diagnostics-only GET passthrough; result is a sanitized mapping."""
         return self._adapter.search_products_by_seller_sku(seller_sku)
 
+    @metered("商品刊登", "查询图片")
     def public_picture_variants(self, account, listing, picture_id):
         return self._mapping_read("public_picture_variants", account, listing, picture_id)
 
@@ -680,6 +694,7 @@ class ChannelAdapterBridge:
             for name in ("write_description", "read_description")
         )
 
+    @metered("商品刊登", "提交描述")
     def write_description(
         self, account: ChannelAccount, listing: ChannelListing, payload: FrozenPayload
     ) -> DescriptionWriteResult:
@@ -687,6 +702,7 @@ class ChannelAdapterBridge:
         self._require_description_support()
         return self._run("write_description", account, listing, payload)
 
+    @metered("商品刊登", "读取描述")
     def read_description(
         self, account: ChannelAccount, listing: ChannelListing
     ) -> DescriptionStatusResult:

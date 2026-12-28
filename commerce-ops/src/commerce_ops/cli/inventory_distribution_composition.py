@@ -43,7 +43,8 @@ def _dependencies(runtime: object):
                                  details={"field": "runtime", "reason": "dependency_invalid"})
     bundle = runtime.worker_bundle()
     resolver = _default_credential_resolver(bundle)
-    adapters = build_channel_adapters(resolver)
+    from .usage_composition import meter
+    adapters = build_channel_adapters(resolver, mercado_transport=meter(runtime,None,"渠道库存"))
     clock = SystemClock()
     skus = SQLiteSkuRegistryRepository(runtime.database, clock=clock.now,
                                        write_guard=_SkuRegistryAllocationGate(runtime))

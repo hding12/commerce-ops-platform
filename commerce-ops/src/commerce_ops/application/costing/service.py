@@ -1,6 +1,7 @@
 """Admin-managed rules and immutable cost estimate snapshots."""
 
 from __future__ import annotations
+from commerce_ops.application.api_usage import metered
 
 import hashlib
 import json
@@ -114,6 +115,7 @@ class CostingService:
             expected_revision=expected_revision, idempotency_key=idem, fingerprint=fingerprint,
             event=event, occurred_at=now, write_gate=self._write_gate)
 
+    @metered("成本测算", "测算费用")
     def calculate(self, context: ExecutionContext, account_key: object, subject: object,
                   inputs: object, idempotency_key: object) -> dict[str, Any]:
         account = self._account(context, account_key)

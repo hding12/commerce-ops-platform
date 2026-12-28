@@ -1151,7 +1151,10 @@ class Runtime:
             media_services.gallery_query, media_services.hero_query)
         from commerce_ops.application.media.public_publish import PublicPublishMediaService
         public_publish = PublicPublishMediaService(SQLiteChannelStore(self.database), media_services.gallery_query)
+        from .usage_composition import usage_store
+        from commerce_ops.application.api_usage import ApiUsageService
         return WebDependencies(
+            api_usage_service=ApiUsageService(usage_store(self)) if require_all_groups else None,
             resolve_user_role=self._user_resolver,
             csrf_secret=csrf_secret,
             trusted_proxy_hosts=proxy_hosts,
@@ -1219,6 +1222,7 @@ class WebDependencies:
     ads_services: Any | None = None
     promotions_service: Any | None = None
     costing_service: Any | None = None
+    api_usage_service: Any | None = None
     sales_services: Any | None = None
     sales_workbench: Any | None = None
     finance_service: Any | None = None
@@ -1252,6 +1256,7 @@ class WebDependencies:
             "ads_services": self.ads_services,
             "promotions_service": self.promotions_service,
             "costing_service": self.costing_service,
+            **({"api_usage_service": self.api_usage_service} if self.api_usage_service is not None else {}),
             "sales_services": self.sales_services,
             "sales_workbench": self.sales_workbench,
             "finance_service": self.finance_service,

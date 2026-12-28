@@ -11,6 +11,7 @@
 """
 
 from __future__ import annotations
+from commerce_ops.application.api_usage import metered
 
 import re
 from collections.abc import Mapping
@@ -104,6 +105,7 @@ class MercadoChannelAdapterBridge(ChannelAdapterBridge):
             items.append(item)
         return replace(result, items=tuple(items))
 
+    @metered("渠道库存", "组合库存")
     def read_fixed_bundle_inventory_quantity(self, account, listing, member, frozen_mapping):
         from mercado_ops.adapters.v2.inventory import read_fixed_bundle_quantity
         try:
@@ -121,6 +123,7 @@ class MercadoChannelAdapterBridge(ChannelAdapterBridge):
             observed_at=_iso_to_aware(doc.get("observed_at")) or utc_now(), reason=doc.get("reason"),
         )
 
+    @metered("渠道库存", "写入组合库存")
     def write_fixed_bundle_inventory_quantity(self, account, listing, member, frozen_mapping,
                                               quantity: int, *, expected_quantity: int):
         from mercado_ops.adapters.v2.inventory import write_fixed_bundle_quantity
@@ -138,14 +141,17 @@ class MercadoChannelAdapterBridge(ChannelAdapterBridge):
         return InventoryChannelWrite(token, doc.get("external_listing_id"),
                                      doc.get("external_member_id"), doc.get("reason"))
 
+    @metered("商品刊登", "删除被禁刊登")
     def delete_forbidden_listing(self, account, listing, payload) -> ListingUpdateResult:
         """执行受限 forbidden 删除，并重新构造平台冻结结果 DTO。"""
         return self._run_delete_operation("delete_forbidden_listing", account, listing, payload)
 
+    @metered("渠道库存", "查询删除状态")
     def read_listing_deletion(self, account, listing) -> ListingUpdateResult:
         """只读核验受限 listing 的删除状态。"""
         return self._run_delete_operation("read_listing_deletion", account, listing)
 
+    @metered("渠道库存", "读取库存")
     def read_inventory_quantity(self, account, listing, internal_sku):
         """专用库存只读适配；通用 listing.update 仍不承担库存写。"""
         method = getattr(self._adapter, "read_inventory_quantity", None)
@@ -168,6 +174,7 @@ class MercadoChannelAdapterBridge(ChannelAdapterBridge):
             reason=doc.get("reason"),
         )
 
+    @metered("渠道库存", "写入库存")
     def write_inventory_quantity(self, account, listing, internal_sku, quantity, *, expected_quantity):
         """专用绝对库存写入 DTO；返回值只表示 accepted/rejected/unknown，随后必须 GET 核实。"""
         method = getattr(self._adapter, "write_inventory_quantity", None)

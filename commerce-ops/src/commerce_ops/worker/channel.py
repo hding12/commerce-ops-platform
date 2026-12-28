@@ -45,6 +45,7 @@ Adapter 失败接缝（Worker ↔ Adapter 的执行契约，本模块为唯一�
 """
 
 from __future__ import annotations
+from commerce_ops.application.api_usage import metered, mark_failure
 
 import json
 from collections.abc import Callable, Mapping, Sequence
@@ -1000,6 +1001,7 @@ class ChannelWorker:
 
     # ------------------------------------------------------------ 发送执行
 
+    @metered("商品刊登", "执行刊登任务")
     def _execute_send_job(
         self, job: Job, ctx: ExecutionContext, *, at: datetime
     ) -> None:
@@ -1564,6 +1566,7 @@ class ChannelWorker:
                 note=decision.note,
             )
             final_submission = submission.mark_unknown(attempt)
+            mark_failure(unknown=True)
             final_job = job.mark_unknown(at=finished_at)
             effects = build_occupancy_effects(
                 submission, plan, OccupancyEffectKind.MARK_UNKNOWN, listing
@@ -1580,6 +1583,7 @@ class ChannelWorker:
             note=decision.note,
         )
         final_submission = submission.fail(attempt)
+        mark_failure(unknown=False)
         final_job = job.fail(at=finished_at)
         failed_effect = (
             OccupancyEffectKind.RELEASE_NO_SIDE_EFFECT
@@ -1624,6 +1628,7 @@ class ChannelWorker:
 
     # ------------------------------------------------------------ 只读对账
 
+    @metered("商品刊登", "刊登对账")
     def _execute_reconcile_job(
         self, job: Job, ctx: ExecutionContext, *, at: datetime
     ) -> None:
@@ -1730,6 +1735,7 @@ class ChannelWorker:
                 error=error,
             )
             final_submission = submission.reconcile_failed(attempt)
+            mark_failure(unknown=False)
             final_job = job.fail(at=at)
             self._store.finalize_execution(submission=final_submission, job=final_job)
             return
@@ -2042,6 +2048,7 @@ class ChannelWorker:
                 error=error,
             )
             final_submission = submission.reconcile_failed(attempt)
+            mark_failure(unknown=False)
             final_job = job.fail(at=at)
             self._store.finalize_execution(submission=final_submission, job=final_job)
             return
@@ -2079,6 +2086,7 @@ class ChannelWorker:
                 error=decision.error, note=decision.note,
             )
             final_submission = submission.reconcile_failed(attempt)
+            mark_failure(unknown=False)
             final_job = job.fail(at=at)
             self._store.finalize_execution(submission=final_submission, job=final_job)
             return
@@ -2098,6 +2106,7 @@ class ChannelWorker:
         final_submission = submission.needs_review(
             reason=_needs_review_unresolved_label(), attempt=attempt, at=at
         )
+        mark_failure(unknown=True)
         final_job = job.mark_unknown(at=at)
         self._store.finalize_execution(submission=final_submission, job=final_job)
 
