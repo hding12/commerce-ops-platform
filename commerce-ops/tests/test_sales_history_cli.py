@@ -149,3 +149,25 @@ def test_sync_distinguishes_incomplete_details_from_failed_sweep(monkeypatch, ca
     result = json.loads(capsys.readouterr().out)
     assert code == 0 and result["status"] == "partial"
     assert result["accounts"][0]["status"] == "complete"
+
+
+@pytest.mark.parametrize("order,stage,budget,error,expected", [
+    ("complete", "running", True, "local_quota_deferred", "partial"),
+    ("failed", "running", True, "local_quota_deferred", "failed"),
+    ("complete", "failed", True, "local_quota_deferred", "failed"),
+    ("complete", "running", False, "local_quota_deferred", "failed"),
+    ("complete", "running", True, "upstream_rate_limited", "failed"),
+    ("complete", "running", True, "storage_unavailable", "failed"),
+])
+def test_sales_cli_local_deferral(monkeypatch, capsys, order, stage, budget, error, expected):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    monkeypatch.setattr(sales, "sync_lock", lambda paths: nullcontext())
+    after = {"status": stage, "budget_exhausted": budget, "last_error_code": error, "next_offset": 12}
+    service = SimpleNamespace(accounts=lambda ctx: [{"channel_account_key": "demo"}],
+                              sync_account=lambda ctx, key: {"status": order, "aftersales": after})
+    code = sales.dispatch(Namespace(sales_action="sync", account_key=None), service=service,
+                          authorization=Authorization(), data_paths=object())
+    result = json.loads(capsys.readouterr().out)
+    assert code == int(expected == "failed") and result["status"] == expected
+    assert result["accounts"][0]["aftersales"] == after

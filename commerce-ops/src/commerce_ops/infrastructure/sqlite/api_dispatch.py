@@ -3,11 +3,11 @@
 import json
 from math import ceil
 from random import uniform
-from time import time
+from time import sleep, time
 from types import SimpleNamespace
 from uuid import uuid4
 
-from ...application.contracts import ExecutionContext, Source
+from ...application.contracts import ConfigurationError, ExecutionContext, Source
 from ...application.request_policy import policy, pool
 from .api_usage import UsageStore
 
@@ -105,6 +105,19 @@ class Dispatch(UsageStore):
     def finish(
         self, route, shop, source, level, lease, code, wait_ms, retry, *, now=None
     ):
+        # Retry only the idempotent local lease update, never the network operation.
+        for attempt in range(3):
+            try:
+                return self._finish(
+                    route, shop, source, level, lease, code, wait_ms, retry, now=now
+                )
+            except ConfigurationError as exc:
+                kind = getattr(exc, "failure_kind", "")
+                if attempt == 2 or not kind.startswith(("SQLITE_BUSY", "SQLITE_LOCKED")):
+                    raise
+                sleep(0.05 * (attempt + 1))
+
+    def _finish(self, route, shop, source, level, lease, code, wait_ms, retry, *, now):
         key, p = pool(route), policy(route)
         with self._open(_CTX) as db:
             t = time() if now is None else now

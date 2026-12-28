@@ -491,3 +491,32 @@ def test_singleton_checks_same_identity_as_batch(field, value):
     )
     adapter = MercadoChannelAdapter(transport=fake, token_provider=Tokens())
     assert adapter.read_stock_batch(account(), [listing("1")]) == {}
+
+
+def test_busy_feedback_preserves_429_cooldown(runtime, monkeypatch):
+    from commerce_ops.application.contracts import ConfigurationError
+
+    ctl = Dispatch(usage_store(runtime))
+    lease, _ = ctl.admit(*ARGS, 120, now=T)
+    busy = ConfigurationError("busy")
+    busy.failure_kind = "SQLITE_BUSY"
+    update = ctl._finish
+    feedback = Mock(side_effect=[busy, busy, None])
+    monkeypatch.setattr(ctl, "_finish", lambda *a, **kw: feedback() or update(*a, **kw))
+    ctl.finish(*ARGS, lease, 429, 0, 420, now=T + 1)
+    assert feedback.call_count == 3
+    assert ctl.admit(*ARGS, 120, now=T + 301)[1] == 120
+
+
+@pytest.mark.parametrize("kind,count", [("SQLITE_LOCKED", 3), ("SQLITE_CORRUPT", 1)])
+def test_feedback_stops_on_error(runtime, monkeypatch, kind, count):
+    from commerce_ops.application.contracts import ConfigurationError
+
+    ctl = Dispatch(usage_store(runtime))
+    failure = ConfigurationError("test")
+    failure.failure_kind = kind
+    update = Mock(side_effect=failure)
+    monkeypatch.setattr(ctl, "_finish", update)
+    with pytest.raises(ConfigurationError):
+        ctl.finish(*ARGS, "lease", 429, 0, 420)
+    assert update.call_count == count

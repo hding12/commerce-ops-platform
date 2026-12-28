@@ -206,8 +206,11 @@ def dispatch(args, *, service=None, authorization=None, data_paths=None,
     failed = feedback.get("status") == "failed" or feedback.get("failed", 0) > 0
     for row in results:
         after = row.get("aftersales", {})
+        # A locally deferred claim keeps its cursor. The next timer tick resumes it.
+        deferred = (after.get("status") == "running" and after.get("budget_exhausted") is True
+                    and after.get("last_error_code") == "local_quota_deferred")
         failed |= (row["status"] == "failed" or row.get("history_status") == "failed"
-                   or after.get("status") == "failed" or bool(after.get("last_error_code")))
+                   or after.get("status") == "failed" or (bool(after.get("last_error_code")) and not deferred))
     partial = feedback.get("budget_exhausted") or any(
         row.get("aftersales", {}).get("details_complete") is False or
         row.get("aftersales", {}).get("status") in ("pending", "running", "unknown")
