@@ -4023,6 +4023,7 @@ from .fixed_bundle_binding_batch_migration import FIXED_BUNDLE_BINDING_BATCH_MIG
 
 from .paris_sales_migration import PARIS_SALES_MIGRATION
 from .finance_migration import FINANCE_MIGRATION
+from .stock_refresh import DDL as STOCK_REFRESH_DDL
 from .hero_usage_migration import HERO_USAGE_MIGRATION
 
 from .feedback import FEEDBACK_SQL
@@ -4627,6 +4628,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             PRIMARY KEY(actor,request_key)
         ) STRICT""",
     )),
+    SchemaMigration(version=65, name="stock-refresh", statements=STOCK_REFRESH_DDL),
 )
 
 

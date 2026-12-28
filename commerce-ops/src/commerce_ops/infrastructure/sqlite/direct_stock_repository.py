@@ -188,6 +188,20 @@ class SQLiteDirectChannelStockRepository:
                     return plan
                 if status not in {"SUCCEEDED", "FAILED", "UNKNOWN", "STALE", "BLOCKED"}:
                     raise InvalidArgumentError("Invalid stock row state", details={"reason": "invalid_state"})
+                if (status == "SUCCEEDED" and observed and row["item_id"].startswith("MLC")
+                        and observed.get("observed_at") and type(observed.get("quantity")) is int
+                        and observed.get("listing_status") in ("active","paused")):
+                    conn.execute("""INSERT INTO stock_readback VALUES(?,?,?,?,?,?,?)
+                        ON CONFLICT(shop,item,variant) DO UPDATE SET observed=excluded.observed,
+                        quantity=excluded.quantity,status=excluded.status,reason=excluded.reason
+                        WHERE julianday(excluded.observed)>julianday(stock_readback.observed)""",
+                        (plan["account_key"],row["item_id"],str(row.get("variation_id") or ""),
+                         observed["observed_at"],observed["quantity"],observed["listing_status"],
+                         observed.get("pause_reason") or ""))
+                    for other in set(row.get("affected_item_ids") or ()) - {row["item_id"]}:
+                        conn.execute("""INSERT INTO stock_refresh VALUES(?,?,1,unixepoch())
+                            ON CONFLICT(shop,item) DO UPDATE SET version=version+1""",
+                            (plan["account_key"],other))
                 row.update({"status": status, "reason": reason, "observed": observed, "updated_at": now})
                 plan["version"] += 1; self._aggregate(plan); self._save(conn, plan)
                 if status == "UNKNOWN":

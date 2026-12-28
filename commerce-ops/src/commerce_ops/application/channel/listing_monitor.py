@@ -4,6 +4,7 @@ from datetime import timedelta
 
 from ..contracts import Capability, ExecutionContext, Source
 from ..market_monitor import mlc_account
+from .stock_policy import stock_interval, request_permit, StockBudgetExhausted
 from .permissions import require_channel_read, require_channel_sync
 
 
@@ -37,11 +38,11 @@ def observations(ctx, account, listings, snapshots, now):
                 and values.get("moderation.error_code") == "not_found"
             )
         )
-        interval = 1 if flagged or now - row.created_at < timedelta(days=3) else 8
+        interval = timedelta(hours=1) if flagged else stock_interval(values, row.created_at, now)
         result[key] = {
             "status": status, "alert": flagged, "forbidden": forbidden,
             "observed_at": snap.observed_at.isoformat(),
-            "stale": now - snap.observed_at >= timedelta(hours=interval),
+            "stale": now - snap.observed_at >= interval,
             "reason_stale": bool(values.get("moderation.is_stale")),
             "code": values.get("moderation.0.code"),
             "reason": values.get("moderation.0.reason"),
@@ -50,7 +51,8 @@ def observations(ctx, account, listings, snapshots, now):
 
 
 class ListingMonitor:
-    def __init__(self, query, snapshots, live, clock):
+    def __init__(self, query, snapshots, live, clock, refresh=None):
+        self.refresh = refresh
         self.query, self.snapshots, self.live, self.clock = query, snapshots, live, clock
         self.retry = {}
         self.urgent_streak = 0
@@ -59,12 +61,18 @@ class ListingMonitor:
     def _observe(self, ctx, account, row):
         return self.live.query(account, row)
 
+    @metered("渠道库存", "订单及关联库存变更核实")
+    def _verify_stock(self, ctx, account, row):
+        return self.live.query(account, row)
+
     def tick(self):
         ctx = ExecutionContext("system:listing_monitor", Source.WORKER,
                                frozenset({Capability.READ, Capability.CHANNEL_SYNC}),
                                triggered_by="system:channel_worker")
         now = self.clock()
         self.retry = {k: v for k, v in self.retry.items() if v > now}
+        events = self.refresh.pending(now) if self.refresh else {}
+        cooling = self.refresh.cooling(now) if self.refresh else set()
         urgent, routine = [], []
         for account in self.query.list_accounts(ctx):
             if not mlc_account(account):
@@ -74,10 +82,14 @@ class ListingMonitor:
             states = observations(ctx, account, rows, self.snapshots, now)
             for row in rows:
                 state = states.get(row.listing_key)
-                if state and state["stale"] and (shop, row.listing_key) not in self.retry:
+                target = (shop, row.external_listing_id)
+                event = events.get(target)
+                if not state or state["status"] in ("closed","deleted") or target in cooling:
+                    continue
+                if (event or state["stale"]) and (shop, row.listing_key) not in self.retry:
                     priority = state.get("alert") or now - row.created_at < timedelta(days=3)
-                    queue = urgent if priority else routine
-                    queue.append((state.get("observed_at", ""), account, row))
+                    queue = urgent if event or priority else routine
+                    queue.append(((0, event[0]) if event else (1, state.get("observed_at", "")), account, row))
         expedite = urgent and (not routine or self.urgent_streak < 2)
         due = urgent if expedite else routine
         if not due:
@@ -85,8 +97,26 @@ class ListingMonitor:
         self.urgent_streak = self.urgent_streak + 1 if expedite else 0
         _, account, row = min(due, key=lambda item: item[0])
         key = (account.channel_account_key, row.listing_key)
+        target = account.channel_account_key, row.external_listing_id
+        if self.refresh and not self.refresh.reserve(ctx, target, now):
+            return "waiting"
         self.retry[key] = now + timedelta(minutes=30)
-        result = self._observe(ctx, account, row)
+        token = request_permit.set((lambda: self.refresh.permit(ctx, self.clock())) if self.refresh else None)
+        try:
+            read = self._verify_stock if target in events else self._observe
+            result = read(ctx, account, row)
+        except StockBudgetExhausted:
+            return "waiting"
+        finally:
+            request_permit.reset(token)
+        if self.refresh:
+            failure = getattr(result.failure, "kind", None) if not result.is_current else None
+            error = (result.snapshot.values or {}).get("moderation.error_code") if result.is_current else None
+            self.refresh.finish(ctx, target, events.get(target), self.clock(),
+                success=result.is_current, limited=failure=="rate_limit" or error in ("429","rate_limit","rate_limited"),
+                unavailable=failure=="listing")
+            if result.is_current:
+                self.retry.pop(key, None)
         if not result.is_current:
             if result.failure and result.failure.kind == "listing":
                 self.retry[key] = now + timedelta(hours=8)

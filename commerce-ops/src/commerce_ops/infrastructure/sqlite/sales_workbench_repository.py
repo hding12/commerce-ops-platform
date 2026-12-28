@@ -389,6 +389,15 @@ class SQLiteSalesWorkbenchRepository:
         finally:
             conn.close()
 
+    def stock_readbacks(self, keys):
+        conn = self._database.connect()
+        try:
+            return {(a,i,v):(t,q,status,reason) for a,i,v,t,q,status,reason in conn.execute(
+                "SELECT shop,item,variant,observed,quantity,status,reason FROM stock_readback "
+                "WHERE shop IN (SELECT value FROM json_each(?))", (json.dumps(sorted(keys)),))}
+        finally:
+            conn.close()
+
     def catalog_stock_snapshots(self, keys):
         conn = self._database.connect()
         try:

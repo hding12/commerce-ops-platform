@@ -113,8 +113,9 @@ class SalesWorkbenchService:
                    and str(m["item"]).startswith("MLC")]
         if not members:
             return {}
-        snapshots = self._repo.catalog_stock_snapshots({m["account"] for m in members})
-        return project(members, snapshots, self._clock())
+        keys = {m["account"] for m in members}
+        snapshots = self._repo.catalog_stock_snapshots(keys)
+        return project(members, snapshots, self._clock(), self._repo.stock_readbacks(keys))
 
     def catalog_members(self, context, keys):
         allowed = {a["channel_account_key"] for a in self._accounts_for(context)}

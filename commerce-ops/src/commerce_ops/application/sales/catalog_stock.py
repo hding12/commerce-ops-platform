@@ -1,6 +1,7 @@
 """商品库只读 MLC 库存，按店铺、刊登和外部变体精确匹配。"""
 from collections import defaultdict
 from datetime import datetime, timedelta
+from ..channel.stock_policy import stock_interval
 
 
 def reading(member, snapshot, now):
@@ -9,9 +10,8 @@ def reading(member, snapshot, now):
     observed, created, values = snapshot
     try:
         at = datetime.fromisoformat(observed)
-        recent = now - datetime.fromisoformat(created) < timedelta(days=3)
-        ttl = 1 if recent or values.get("status") == "under_review" else 8
-        if not timedelta(0) <= now - at < timedelta(hours=ttl):
+        ttl = stock_interval(values, datetime.fromisoformat(created), now)
+        if not timedelta(0) <= now - at < ttl:
             return None, "unknown"
     except (TypeError, ValueError):
         return None, "unknown"
@@ -43,13 +43,21 @@ def reading(member, snapshot, now):
     return q, "unknown"
 
 
-def project(members, snapshots, now):
+def project(members, snapshots, now, readbacks=None):
     result = defaultdict(list)
     for row in members:
         key = row["account"], row["link"], row["item"]
         snap = snapshots.get(key)
         if snap is None and not row["link"].startswith("external:"):
             continue
+        variant = str(row["variation"] or "")
+        direct = (readbacks or {}).get((row["account"],row["item"],variant))
+        if direct:
+            at, q, status, reason = direct
+            if not snap or not snap[0] or datetime.fromisoformat(at) > datetime.fromisoformat(snap[0]):
+                prefix = f"variation.{variant}." if variant else ""
+                snap = (at, snap[1] if snap else at, {"status":status, "sub_status":reason,
+                        prefix+"available_quantity":q})
         quantity, state = reading(row, snap, now)
         result[row["product"]].append(dict(store=row["account"], item=row["item"],
             sku=str(row["sku"] or ""), variation=str(row["variation"] or ""),

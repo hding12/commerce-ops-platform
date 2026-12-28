@@ -324,6 +324,7 @@ def build_channel_worker(
     from .costing_composition import build_costing_service
 
     from commerce_ops.application.channel.listing_monitor import ListingMonitor
+    from commerce_ops.infrastructure.sqlite.stock_refresh import StockRefresh
     from commerce_ops.application.channel.services import ChannelQueryService
     from commerce_ops.infrastructure.sqlite import SQLiteObservedSnapshotRepository
     from .channel_composition import _build_read_services
@@ -343,10 +344,10 @@ def build_channel_worker(
                     ChannelQueryService(store=bundle.channel_store),
                     SQLiteObservedSnapshotRepository(bundle.database),
                     _build_read_services(bundle.runtime, reader=None, real_adapters=adapters, clock_now=clock.now),
-                    clock.now,
+                    clock.now, refresh=StockRefresh(bundle.database, bundle.maintenance_gate),
                 )
             outcome = monitor.tick()
-            if outcome != "idle":
+            if outcome not in ("idle", "waiting"):
                 return outcome
         if time.monotonic() < market_due:
             return "waiting"
@@ -356,4 +357,4 @@ def build_channel_worker(
         # 无大盘任务时让出下一轮，两个队列都空才进入空闲退避。
         return "observed" if not listing_turn and outcome == "idle" else outcome
 
-    return ChannelPublishScheduler(worker, market=WeeklyMarket(observe, interval=15))
+    return ChannelPublishScheduler(worker, market=WeeklyMarket(observe, interval=15, idle_delay=60))

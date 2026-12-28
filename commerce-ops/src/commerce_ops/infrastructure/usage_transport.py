@@ -6,6 +6,7 @@ from time import perf_counter, time
 from urllib.parse import urlsplit
 
 from ..application.api_usage import observe
+from ..application.channel.stock_policy import request_permit, StockBudgetExhausted
 
 _ROUTES = [
     "users/me",
@@ -92,6 +93,9 @@ class MeteredTransport:
         self.delegate, self.sink, self.module = delegate, sink, module
 
     def request(self, method, url, **kwargs):
+        permit = request_permit.get()
+        if permit is not None and not permit():
+            raise StockBudgetExhausted()
         started, tick = time(), perf_counter()
         outcome = None
         try:
