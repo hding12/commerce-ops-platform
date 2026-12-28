@@ -64,6 +64,7 @@ def buckets(ts):
 
 
 class UsageStore:
+    schema = _SCHEMA
     def __init__(self, paths, database, gate):
         self.root = Path(paths.real_data_root)
         self.folder = self.root / ".api-usage-v1"
@@ -103,7 +104,7 @@ class UsageStore:
                     return
                 with closing(
                     sqlite3.connect(
-                        self.file.as_uri() + "?mode=ro", uri=True, timeout=0.12
+                        self.file.as_uri() + "?mode=ro", uri=True, timeout=0.45
                     )
                 ) as db:
                     db.execute("PRAGMA trusted_schema=OFF")
@@ -114,20 +115,20 @@ class UsageStore:
                 return
             # The main BEGIN IMMEDIATE fences maintenance transitions. Never hold it across IO to ML.
             with closing(self.database.connect()) as main:
-                main.execute("PRAGMA busy_timeout=100")
+                main.execute("PRAGMA busy_timeout=450")
                 with self.database.transaction(main):
                     self.gate.require_write_allowed_in_transaction(
                         ctx, "api_usage.record", main
                     )
                     self._check(True)
-                    with closing(sqlite3.connect(self.file, timeout=0.12)) as db:
+                    with closing(sqlite3.connect(self.file, timeout=0.45)) as db:
                         db.execute("PRAGMA trusted_schema=OFF")
                         db.execute("PRAGMA foreign_keys=ON")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
                         if version == 0:
                             db.executescript(
                                 "BEGIN IMMEDIATE;"
-                                + _SCHEMA
+                                + self.schema
                                 + "PRAGMA user_version=1;COMMIT;"
                             )
                         elif version != 1:
@@ -135,10 +136,30 @@ class UsageStore:
                         with db:
                             db.execute("BEGIN IMMEDIATE")
                             yield db
-        except (sqlite3.Error, OSError, ValueError):
-            raise ConfigurationError("API 用量库暂不可用") from None
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            failure = ConfigurationError("API 用量库暂不可用")
+            failure.failure_kind = (
+                getattr(exc, "sqlite_errorname", None) or type(exc).__name__
+            )
+            raise failure from None
 
     def record(self, task, events, final, missed):
+        from .api_dispatch import Dispatch
+        from time import sleep
+
+        control = Dispatch(self)
+        for i in range(3):
+            try:
+                control.drain(self, task.id)
+                return self._record(task, events, final, missed)
+            except (ConfigurationError, ValueError) as exc:
+                kind = getattr(exc, "failure_kind", type(exc).__name__)
+                if i == 2:
+                    control.enqueue(task, events, final, missed, kind)
+                    return
+                sleep(0.04 * (i + 1))
+
+    def _record(self, task, events, final, missed):
         now = time()
         ctx = ExecutionContext(
             actor="system:api_usage", source=Source.WORKER, triggered_by="system:meter"
@@ -275,6 +296,11 @@ class UsageStore:
                     (now if removed.rowcount < 1000 else now - 3595,),
                 )
 
+    def analysis(self, span, shop, source):
+        from .usage_analysis import analyze
+
+        return analyze(self, span, shop, source)
+
     def report(
         self,
         *,
@@ -385,7 +411,11 @@ class UsageStore:
                 args += selected
             if group:
                 where += " AND " + (
-                    "EXISTS(SELECT 1 FROM attempt WHERE task_id=task.id AND endpoint=?)"
+                    (
+                        "EXISTS(SELECT 1 FROM attempt WHERE task_id=task.id AND endpoint=? AND code=429)"
+                        if status == "触发 429"
+                        else "EXISTS(SELECT 1 FROM attempt WHERE task_id=task.id AND endpoint=?)"
+                    )
                     if by == "endpoint"
                     else by + "=?"
                 )

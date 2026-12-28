@@ -652,6 +652,19 @@ class ChannelAdapterBridge:
     def sync_status(self, account: ChannelAccount, listing: ChannelListing) -> ListingStatusResult:
         return self._run("sync_status", account, listing)
 
+    def read_stock_batch(self, account, listings):
+        try:
+            rows = self._adapter.read_stock_batch(account, listings)
+        except self._failure_types as exc:
+            raise ChannelBridgeError(_channel_error_from_doc(_doc(exc))) from exc
+        except self._transport_types as exc:
+            raise ChannelBridgeTransportError(
+                _uncertain_reason_from_doc(_doc(exc))
+            ) from exc
+        return {
+            key: _rebuild_listing_status_result(_doc(row)) for key, row in rows.items()
+        }
+
     @metered("商品刊登", "读取刊登")
     def read_listing(self, account: ChannelAccount, listing: ChannelListing) -> ListingStatusResult:
         return self._run("read_listing", account, listing)

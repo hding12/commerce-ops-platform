@@ -58,6 +58,12 @@ class StockRefresh:
             return set(map(tuple,c.execute("SELECT shop,item FROM stock_cooldown WHERE until_at>?",(int(now.timestamp()),))))
 
     def reserve(self, ctx, key, now):
+        return bool(self.reserve_batch(ctx, [key], now))
+
+    def reserve_batch(self, ctx, keys, now):
+        if not 1 <= len(keys) <= 20 or len(set(k[0] for k in keys)) != 1:
+            raise ValueError("invalid stock batch")
+
         t = int(now.timestamp())
         day = now.astimezone(timezone.utc).date().isoformat()
         with closing(self.db.connect()) as c, self.db.transaction(c):
@@ -70,14 +76,26 @@ class StockRefresh:
             if usage and (usage[0] >= 4800 or (usage[1] == t//60 and usage[2] >= 12)):
                 return False
             c.execute("DELETE FROM stock_cooldown WHERE until_at<=?", (t,))
-            if not c.execute("INSERT OR IGNORE INTO stock_cooldown VALUES(?,?,?)", (*key,t+1800)).rowcount:
-                return False
-            c.execute("INSERT OR REPLACE INTO stock_budget VALUES(1,?,?,?)",(day,used+1,t+15))
+            reserved = []
+            for key in keys:
+                if used + len(reserved) >= self.daily:
+                    break
+                if c.execute(
+                    "INSERT OR IGNORE INTO stock_cooldown VALUES(?,?,?)",
+                    (*key, t + 1800),
+                ).rowcount:
+                    reserved.append(key)
+                elif not reserved:
+                    return ()
+            c.execute(
+                "INSERT OR REPLACE INTO stock_budget VALUES(1,?,?,?)",
+                (day, used + len(reserved), t + 15),
+            )
             if used == 0:
                 c.execute("DELETE FROM stock_refresh WHERE queued<? AND NOT EXISTS (SELECT 1 FROM channel_listings l WHERE l.channel_account_key=stock_refresh.shop AND l.external_listing_id=stock_refresh.item AND l.lifecycle_status='active')",(t-86400,))
-            return True
+            return tuple(reserved)
 
-    def finish(self, ctx, key, event, now, *, success, limited, unavailable):
+    def finish(self, ctx, key, event, now, *, success, limited, unavailable, retry_single=False):
         t = int(now.timestamp())
         with closing(self.db.connect()) as c, self.db.transaction(c):
             self.gate.require_write_allowed_in_transaction(ctx, "stock.refresh", c)
@@ -87,5 +105,15 @@ class StockRefresh:
                 if event:
                     c.execute("DELETE FROM stock_refresh WHERE shop=? AND item=? AND queued=? AND version=?",(*key,*event))
                 c.execute("UPDATE stock_cooldown SET until_at=? WHERE shop=? AND item=?",(t+60,*key))
+            elif retry_single:
+                # Keep an existing order event and its version. Retry incomplete members
+                # individually even after the worker restarts.
+                c.execute(
+                    "INSERT OR IGNORE INTO stock_refresh VALUES(?,?,1,?)", (*key, t)
+                )
+                c.execute(
+                    "UPDATE stock_cooldown SET until_at=? WHERE shop=? AND item=?",
+                    (t + 60, *key),
+                )
             elif unavailable:
                 c.execute("UPDATE stock_cooldown SET until_at=? WHERE shop=? AND item=?",(t+28800,*key))

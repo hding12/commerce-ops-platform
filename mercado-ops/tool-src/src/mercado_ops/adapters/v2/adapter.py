@@ -1230,6 +1230,78 @@ class MercadoChannelAdapter:
     # 内部实现
     # ------------------------------------------------------------------
 
+    def read_stock_batch(self, account, listings):
+        """Only verified same-seller rows. Invalid or changed items require a fresh single read."""
+        self._require_mercado_account(account)
+        ids = [self._listing_external_id(row) for row in listings]
+        if not 1 <= len(ids) <= 20 or len(ids) != len(set(ids)):
+            raise ValueError("invalid stock batch")
+        try:
+            user = self._client.get_current_user(credential_ref=account.credential_ref)
+            seller = str(user.get("id"))
+            if not seller.isdigit() or user.get("site_id") != "MLC":
+                return {}
+            if len(ids) == 1:
+                item = self._client.get_item(
+                    ids[0], credential_ref=account.credential_ref
+                )
+                docs = [{"code": 200, "body": item}]
+            else:
+                docs = self._client.get_items(
+                    ids, credential_ref=account.credential_ref
+                )
+        except CredentialFailure as exc:
+            raise self._channel_error_from_credential(exc) from exc
+        except HttpFailure as exc:
+            raise self._channel_error_from_http(exc) from exc
+        except TransportFailure as exc:
+            raise self._uncertain_from_transport(exc) from exc
+        if not isinstance(docs, list):
+            return {}
+        found, seen = {}, set()
+        for doc in docs:
+            if not isinstance(doc, dict) or not isinstance(doc.get("body"), dict):
+                continue
+            body = doc["body"]
+            key = body.get("id")
+            if key not in ids:
+                continue
+            if key in seen:
+                found.pop(key, None)
+                continue
+            seen.add(key)
+            if (
+                doc.get("code") != 200
+                or str(body.get("seller_id")) != seller
+                or body.get("site_id") != "MLC"
+                or body.get("status") != "active"
+                or body.get("sub_status") != []
+                or type(body.get("available_quantity")) is not int
+                or body["available_quantity"] <= 0
+                or not isinstance(body.get("variations"), list)
+            ):
+                continue
+            variants = body["variations"]
+            if any(
+                not isinstance(v, dict)
+                or not str(v.get("id")).isdigit()
+                or type(v.get("available_quantity")) is not int
+                or v["available_quantity"] < 0
+                for v in variants
+            ):
+                continue
+            if len({str(v["id"]) for v in variants}) != len(variants):
+                continue
+            values = rules.observed_item_values(body)
+            values["moderation.query_status"] = "skipped"
+            found[key] = ListingStatusResult(
+                found=True,
+                external_listing_id=key,
+                observed_at=utc_now(),
+                values=values,
+            )
+        return found
+
     def _read_listing_internal(
         self, account: ChannelAccountView, listing: ChannelListingView
     ) -> ListingStatusResult:

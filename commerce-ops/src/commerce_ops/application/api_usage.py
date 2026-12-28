@@ -73,6 +73,7 @@ class Task:
     sink: object = None
     events: list = field(default_factory=list)
     lock: object = field(default_factory=Lock)
+    memo: dict = field(default_factory=dict, repr=False)
 
     def append(self, sink, event):
         with self.lock:
@@ -97,6 +98,22 @@ class Task:
         finally:
             self.batch += 1
             self.events = []
+
+
+def request_context():
+    task = _active.get()
+    return (
+        (task.shop, task.source, task.action)
+        if task
+        else ("未归属", identity(None)[0], "")
+    )
+
+
+def sales_memo():
+    task = _active.get()
+    if task and task.action in ("销售增量同步", "刷新订单", "售后同步"):
+        return task.memo
+    return None
 
 
 def bind_usage(shop, parent=None, initiator=None):
@@ -260,4 +277,10 @@ class ApiUsageService:
 
     def report(self, ctx, **filters):
         require_admin(ctx)
+        if filters.pop("analysis", False):
+            return self.store.analysis(
+                filters.get("span", "今天"),
+                filters.get("shop", ""),
+                filters.get("source", ""),
+            )
         return self.store.report(**filters)

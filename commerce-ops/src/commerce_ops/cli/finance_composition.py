@@ -8,6 +8,7 @@ def build_finance_service(runtime, *, sales_service=None, credential_resolver=No
     from commerce_ops.infrastructure.finance.mercado_reader import MercadoFinanceReader
     from commerce_ops.infrastructure.sqlite.finance_repository import SQLiteFinanceRepository
     from commerce_ops.infrastructure.sales import MercadoSalesTransport
+    from commerce_ops.cli.usage_composition import meter
     from commerce_ops.adapters.channel.credential_injection import MercadoStringTokenProvider
     from .channel_composition import _default_credential_resolver
     from .sales_composition import build_sales_service
@@ -15,7 +16,7 @@ def build_finance_service(runtime, *, sales_service=None, credential_resolver=No
     resolver = credential_resolver if credential_resolver is not None else _default_credential_resolver(runtime)
     from commerce_ops.infrastructure.finance.payments import read_payment
     gateway = MercadoFinanceReader(token_provider=MercadoStringTokenProvider(resolver),
-                                   transport=transport if transport is not None else MercadoSalesTransport(),
+                                   transport=meter(runtime,transport if transport is not None else MercadoSalesTransport(),"财务"),
                                    payment_reader=read_payment if transport is None else None)
     kwargs = {} if clock is None else {"clock": clock}
     from commerce_ops.infrastructure.sqlite.finance_links import FinanceLinks

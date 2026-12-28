@@ -19,4 +19,16 @@ def meter(runtime, transport, module):
     # Unit-level compositions without an assigned data root must never create a ledger.
     if not hasattr(runtime, "data_paths"):
         return transport
-    return MeteredTransport(transport, usage_store(runtime), module)
+    from mercado_ops.adapters.v2.transport import UrllibJsonTransport
+
+    from commerce_ops.infrastructure.sales import MercadoSalesTransport
+    from commerce_ops.infrastructure.sqlite.api_dispatch import Dispatch
+
+    store = usage_store(runtime)
+    # Injected fake transports can explicitly opt into scheduling in integration tests.
+    control = (
+        Dispatch(store)
+        if isinstance(transport, (UrllibJsonTransport, MercadoSalesTransport))
+        else None
+    )
+    return MeteredTransport(transport, store, module, control)

@@ -496,6 +496,27 @@ class ChannelReadServices:
             )
         return self._succeeded_result(result, queried_at, account, listing)
 
+    def stock_batch(self, account, rows):
+        for row in rows:
+            self._require_same_identity(account, row)
+        bridge = self._bridge_for(account.channel)
+        queried_at = self._clock()
+        try:
+            found = bridge.read_stock_batch(account, rows)
+        except ChannelBridgeError as exc:
+            return None if exc.channel_error.kind == "rate_limit" else set()
+        except ChannelBridgeTransportError:
+            return set()
+        done = set()
+        for row in rows:
+            result = found.get(row.external_listing_id)
+            if (
+                result
+                and self._succeeded_result(result, queried_at, account, row).is_current
+            ):
+                done.add(row.external_listing_id)
+        return done
+
     def query(self, account: ChannelAccount, listing: ChannelListing) -> ChannelQueryResult:
         """web ``ChannelListingLiveQueryService`` 结构兼容入口；语义与 ``read_listing``
         相同（成功保存快照 / 失败返回核验后的 stale 历史或 None）。"""
@@ -524,7 +545,7 @@ class ChannelReadServices:
             )
         values = dict(result.values)
         _reject_sensitive_value_keys(values)
-        if values.get("moderation.query_status") == "failed":
+        if values.get("moderation.query_status") in ("failed","skipped"):
             previous = self._snapshot_store.get(
                 account.channel_account_key, listing.listing_key
             )
@@ -545,6 +566,15 @@ class ChannelReadServices:
                         details={"field": "snapshot", "reason": "drift"},
                     )
                 old_values = previous.values
+                if values.get("moderation.query_status") == "skipped":
+                    values.update(
+                        {
+                            k: v
+                            for k, v in old_values.items()
+                            if k.startswith("moderation.")
+                        }
+                    )
+                    values["moderation.is_stale"] = 1
                 old_status = old_values.get("moderation.query_status")
                 retained = old_values.get("moderation.is_stale") == 1
                 has_observation = isinstance(old_values.get("moderation.observed_at"), str)

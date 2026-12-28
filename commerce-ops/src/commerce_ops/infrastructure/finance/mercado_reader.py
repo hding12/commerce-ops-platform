@@ -1,5 +1,6 @@
 """Bounded, seller-scoped, GET-only MLC finance reader."""
 from __future__ import annotations
+from commerce_ops.application.api_usage import metered
 
 import json
 import re
@@ -17,7 +18,7 @@ _PAGE = 1000
 _MAX_PAGES = 100
 _MAX_CALLS = 160
 _MAX_SECONDS = 240.0
-_MIN_BILLING_REQUEST_INTERVAL = 13.0
+_MIN_BILLING_REQUEST_INTERVAL = 15.0
 _SANTIAGO = ZoneInfo("America/Santiago")
 
 
@@ -42,6 +43,7 @@ class MercadoFinanceReader:
         self._last_billing_request_at: float | None = None
         self._payment_reader = payment_reader
 
+    @metered("财务","账单同步")
     def fetch_month(self, account: object, month: str) -> dict[str, Any]:
         run, seller, orders = self._read_orders(account, month)
 
@@ -175,6 +177,7 @@ class MercadoFinanceReader:
 
         return run, seller
 
+    @metered("财务","账单明细")
     def fetch_monthly_bill(self, account, month):
         from commerce_ops.application.finance.monthly import extract
         run, seller = self._verified_session(account, month)
@@ -238,6 +241,7 @@ class MercadoFinanceReader:
 
         return run, seller, orders
 
+    @metered("财务","订单费用")
     def read_order_fees(self, account, ids):
         run,seller=self._verified_session(account)
         result={}
@@ -265,6 +269,7 @@ class MercadoFinanceReader:
             fetch(ids[start:start+12])
         return result
 
+    @metered("财务","订单组")
     def read_pack_members(self, account, pack_ids):
         self._validate_account(account)
         if len(pack_ids)>100 or any(not str(p).isdigit() for p in pack_ids):
@@ -288,6 +293,7 @@ class MercadoFinanceReader:
             result[str(pid)]={"order_ids":ids,"shipment_id":_scalar_id((row.get("shipment") or {}).get("id"))}
         return result
 
+    @metered("财务","回款核对")
     def fetch_release_month(self, account, month):
         run, seller, orders = self._read_orders(account, month)
         issues = []
@@ -419,7 +425,7 @@ class MercadoFinanceReader:
                         and path.endswith(("/summary/details", "/documents"))
                         and (params or {}).get("document_type") in ("BILL", "CREDIT_NOTE")):
                     continue
-                if exc.status == 429 and retry < 2:
+                if exc.status == 429 and retry < 2 and not getattr(exc,"local_deferred",False):
                     delay = 2.0 * (retry + 1)
                     remaining = _MAX_SECONDS - (self._monotonic() - run["started"])
                     if run["calls"] >= _MAX_CALLS or remaining <= delay:

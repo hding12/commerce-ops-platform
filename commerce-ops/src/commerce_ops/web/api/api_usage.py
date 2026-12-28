@@ -13,6 +13,7 @@ def router_for(service):
     @router.get("")
     def report(
         ctx: Annotated[object, Depends(browser_admin)],
+        analysis: bool = False,
         span: Literal["今天", "昨天", "近 7 天"] = "今天",
         shop: str = Query("", max_length=80),
         source: str = Query("", max_length=32),
@@ -29,6 +30,7 @@ def router_for(service):
             service.report(
                 ctx,
                 span=span,
+                analysis=analysis,
                 shop=shop,
                 source=source,
                 by=by,

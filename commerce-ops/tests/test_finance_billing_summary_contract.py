@@ -88,8 +88,8 @@ def test_billing_requests_are_paced_across_calls_and_other_gets_are_not():
     assert fake_time.sleeps == []
     reader._get(run, "/billing/integration/periods/key/2026-10-01/group/ML/details")
     reader._get(run, "/billing/integration/periods/key/2026-10-01/group/ML/details")
-    assert request_times == [0.0, 0.0, 13.0]
-    assert fake_time.sleeps == [13.0]
+    assert request_times == [0.0, 0.0, 15.0]
+    assert fake_time.sleeps == [15.0]
 
 
 def test_billing_429_retry_obeys_throttle_and_minimum_request_interval():
@@ -103,8 +103,8 @@ def test_billing_429_retry_obeys_throttle_and_minimum_request_interval():
     reader = MercadoFinanceReader(SimpleNamespace(token_for=lambda _: "fake"), SimpleNamespace(request=request),
         sleeper=fake_time.sleep, monotonic_clock=fake_time.monotonic)
     assert reader._get({"token":"fake", "started":0.0, "calls":0}, "/billing/integration/periods/key/2026-10-01/group/ML/details") == {"ok":True}
-    assert request_times == [0.0, 13.0]
-    assert fake_time.sleeps == [2.0, 11.0]
+    assert request_times == [0.0, 15.0]
+    assert fake_time.sleeps == [2.0, 13.0]
 
 
 def test_billing_pacing_wait_that_exceeds_budget_does_not_sleep_or_request():

@@ -741,14 +741,25 @@ class SQLiteSalesRepository:
             raise InvalidArgumentError("stale_before is invalid", details={"field": "stale_before", "reason": "invalid_value"})
         conn = self._database.connect()
         try:
-            rows = conn.execute("""SELECT o.shipment_id,COALESCE(s.fetched_at,f.attempted_at,'') AS observed
+            rows = conn.execute(
+                """SELECT o.shipment_id,COALESCE(s.fetched_at,f.attempted_at,'') AS observed
                 FROM sales_orders o LEFT JOIN sales_shipments s ON s.account_key=o.account_key AND s.shipment_id=o.shipment_id
                 LEFT JOIN sales_shipment_refresh_failures f ON f.account_key=o.account_key AND f.shipment_id=o.shipment_id
                 WHERE o.account_key=? AND o.shipment_id IS NOT NULL
                   AND (f.shipment_id IS NULL OR f.retry_at<=?)
-                  AND (s.shipment_id IS NULL OR (s.fetched_at<? AND lower(s.status) NOT IN ('delivered','cancelled','canceled','returned')))
+                  AND (s.shipment_id IS NULL OR (s.fetched_at<? AND (lower(s.status) NOT IN ('shipped','in_transit') OR o.fetched_at>s.fetched_at OR
+                    coalesce(lower(s.substatus),'') NOT IN ('','in_transit','shipped')
+                    OR julianday(s.fetched_at)<julianday(?)-25.0/1440)
+                    AND lower(s.status) NOT IN ('delivered','cancelled','canceled','returned')))
                 GROUP BY o.shipment_id ORDER BY observed ASC,MIN(o.date_created) ASC,o.shipment_id ASC LIMIT ?""",
-                                (account, encode_datetime(datetime.now(timezone.utc)), stale_before, limit)).fetchall()
+                (
+                    account,
+                    encode_datetime(datetime.now(timezone.utc)),
+                    stale_before,
+                    stale_before,
+                    limit,
+                ),
+            ).fetchall()
             return tuple(str(row[0]) for row in rows)
         except sqlite3.Error as exc:
             raise _storage_error() from exc
@@ -759,11 +770,17 @@ class SQLiteSalesRepository:
         account = self._token(account_key, "account_key")
         conn = self._database.connect()
         try:
-            row = conn.execute("""SELECT 1 FROM sales_orders o LEFT JOIN sales_shipments s
+            row = conn.execute(
+                """SELECT 1 FROM sales_orders o LEFT JOIN sales_shipments s
                 ON s.account_key=o.account_key AND s.shipment_id=o.shipment_id
                 WHERE o.account_key=? AND o.shipment_id IS NOT NULL
-                  AND (s.shipment_id IS NULL OR (s.fetched_at<? AND lower(s.status) NOT IN ('delivered','cancelled','canceled','returned')))
-                LIMIT 1""", (account, stale_before)).fetchone()
+                  AND (s.shipment_id IS NULL OR (s.fetched_at<? AND (lower(s.status) NOT IN ('shipped','in_transit') OR o.fetched_at>s.fetched_at OR
+                    coalesce(lower(s.substatus),'') NOT IN ('','in_transit','shipped')
+                    OR julianday(s.fetched_at)<julianday(?)-25.0/1440)
+                    AND lower(s.status) NOT IN ('delivered','cancelled','canceled','returned')))
+                LIMIT 1""",
+                (account, stale_before, stale_before),
+            ).fetchone()
             return row is not None
         except sqlite3.Error as exc:
             raise _storage_error() from exc

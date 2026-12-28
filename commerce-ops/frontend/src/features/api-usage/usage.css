@@ -647,3 +647,67 @@ body:has(.au-drawer[open]) {
     font-size: 10px;
   }
 }
+.au-rates {
+  margin-block: 16px;
+}
+.au-rates small {
+  color: var(--au-sub);
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.au-rates-hint {
+  margin: 14px 0;
+  flex-wrap: wrap;
+}
+.au-rate {
+  border-top: 1px solid var(--line, #d9e0de);
+}
+.au-rate summary {
+  cursor: pointer;
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr));
+  padding: 14px 0;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.au-rate summary span:first-child::before {
+  content: "›";
+  display: inline-block;
+  margin-right: 8px;
+}
+.au-rate[open] summary span:first-child::before {
+  transform: rotate(90deg);
+}
+.au-rate summary span:not(:first-child) {
+  text-align: right;
+}
+.au-rate-body {
+  padding: 12px 16px;
+  margin-bottom: 12px;
+  background: var(--au-track);
+  line-height: 1.9;
+  border-radius: 8px;
+}
+.au-rate-body button {
+  margin-top: 8px;
+}
+.au-hit {
+  color: #ba3c21;
+  font-weight: 650;
+}
+@media (max-width: 680px) {
+  .au-rate summary {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    font-size: 13px;
+  }
+  .au-rate summary span:first-child {
+    grid-column: 1/-1;
+  }
+  .au-rate summary span:not(:first-child) {
+    text-align: left;
+  }
+}

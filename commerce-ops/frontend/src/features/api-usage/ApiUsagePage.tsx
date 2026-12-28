@@ -1,3 +1,4 @@
+import { RateAnalysis } from "./RateAnalysis";
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { apiRequest } from "../../shared/api/client";
@@ -191,6 +192,7 @@ function TaskDetails({ task, close }: { task: Task; close: () => void }) {
 }
 
 export default function ApiUsagePage() {
+  const [version, setVersion] = useState(0);
   const [range, setRange] = useState(ranges[0]!);
   const [shop, setShop] = useState("");
   const [source, setSource] = useState("");
@@ -308,7 +310,10 @@ export default function ApiUsagePage() {
           <button
             className="au-demo"
             disabled={report.isFetching}
-            onClick={() => void report.refetch()}
+            onClick={() => {
+              setVersion((v) => v + 1);
+              void report.refetch();
+            }}
           >
             {report.isFetching ? "更新中…" : "刷新"}
           </button>
@@ -440,6 +445,18 @@ export default function ApiUsagePage() {
           </div>
         </section>
       </div>
+      <RateAnalysis
+        span={range}
+        shop={shop}
+        source={source}
+        version={version}
+        openTasks={(key, hit) => {
+          setPeriod("");
+          setBy("endpoint");
+          setSelection({ by: "endpoint", key });
+          drill(hit ? "触发 429" : "全部任务");
+        }}
+      />
       <section ref={table} className="au-panel au-tasks" aria-label="任务明细">
         <div className="au-line au-tools">
           <div className="au-title">

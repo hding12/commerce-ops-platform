@@ -282,7 +282,7 @@ class MeliClient:
                     )
                     break
                 except HttpFailure as exc:
-                    if exc.status != 429 or retry_attempts >= len(retry_delays):
+                    if exc.status != 429 or getattr(exc,"local_deferred",False) or retry_attempts >= len(retry_delays):
                         return self._validation_http_failure(exc, retry_attempts)
                     delay = retry_delays[retry_attempts] + random.uniform(0.0, 0.25)
                     if delay > retry_wait_budget:
@@ -554,6 +554,22 @@ class MeliClient:
                 endpoint="items/{id}",
             )
         return doc
+
+    def get_items(self, ids, *, credential_ref):
+        import re
+
+        if (
+            not 1 <= len(ids) <= 20
+            or len(ids) != len(set(ids))
+            or not all(re.fullmatch(r"MLC[0-9]+", item) for item in ids)
+        ):
+            raise ValueError("invalid multiget selection")
+        return self._request_json(
+            "GET",
+            "/items/bulk?ids=" + ",".join(ids),
+            auth_required=True,
+            credential_ref=credential_ref,
+        )
 
     def get_item(self, item_id: str, *, credential_ref: str) -> dict[str, Any]:
         doc = self._request_json(

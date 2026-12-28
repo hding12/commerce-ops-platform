@@ -370,7 +370,7 @@ class SalesService:
             hydrated = []
             skipped = 0
             calls_used = 0
-            throttled = False
+            throttled = deferred = False
             for case in claims:
                 index = calls_used
                 if (case["status"] == "closed" and case.get("last_updated")
@@ -455,6 +455,12 @@ class SalesService:
                             stage["endpoint"] = endpoint
                         case.update(fetch_status="failed" if name == "detail" else "partial",
                                     last_error_code=stage["error"])
+                        if stage["error"] == "local_quota_deferred":
+                            # A local reservation failed. Resume this claim at the next tick.
+                            # Do not penalize the account or count a remote failure.
+                            deferred = True
+                            case["fetch_status"] = "partial"
+                            break
                         if stage["error"] == "upstream_rate_limited":
                             from .feedback import _pause_until
                             failures = min(6, int(old.get("failures", 0)))
@@ -474,13 +480,13 @@ class SalesService:
                 case["needs_attention"] = (case.get("fetch_status") in {"failed", "partial"}
                                             and bool(case.get("last_error_code"))) or action == "seller" or return_attention
                 hydrated.append(case)
-                if throttled:
+                if throttled or deferred:
                     break
             self._store.upsert_aftersales_cases(account.channel_account_key, hydrated, now,
                                                 context=context, write_gate=self._write_gate)
             next_offset = offset + skipped + len(hydrated)
             # Retry this claim once after cooldown, then let later claims progress.
-            if throttled and not (limited and len(hydrated) == 1):
+            if deferred or (throttled and not (limited and len(hydrated) == 1)):
                 next_offset -= 1
             all_claims_processed = skipped + len(hydrated) == len(claims)
             page_complete = state.get("window_complete", True) is True and response_complete
@@ -491,6 +497,8 @@ class SalesService:
                      "window_complete": page_complete,
                      "window_total": total, "last_success_at": _utc_text(now) if complete else cursor.get("last_success_at"),
                      "last_error_code": None if complete or not round_finished else "incomplete_search_response"}
+            if deferred:
+                state["last_error_code"] = "local_quota_deferred"
             if throttled:
                 state["last_error_code"] = "upstream_rate_limited"
             if round_finished:
@@ -501,7 +509,7 @@ class SalesService:
                                                    context=context, write_gate=self._write_gate)
             return {"status": state["status"], "claims_seen": len(hydrated), "next_offset": state["next_offset"],
                     **({"last_error_code": state["last_error_code"]} if state["last_error_code"] else {}),
-                    "budget_exhausted": not all_claims_processed}
+                    "budget_exhausted": deferred or not all_claims_processed}
         except PermissionDeniedError:
             raise
         except Exception as exc:

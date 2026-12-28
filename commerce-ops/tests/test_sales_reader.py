@@ -518,19 +518,13 @@ def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_pi
     transport = FakeHttpTransport(responses=[
         response({"id": 7}),
         response({"paging": {"total": 1, "offset": 0}, "results": [api_order]}),
-        response({"id": 7}),
         response(api_order),
-        response({"id": 7}),
         response(api_shipment),
         response([{"status": "ready_to_ship", "substatus": "ready_to_print", "date": "2026-10-09T08:20:00Z"}]),
         response({"expected_date": "2026-10-09T16:00:00Z", "status": "on_time"}),
-        response({"id": 7}),
-        response(api_shipment),
         response([{"item_id": "MLC123", "variation_id": 7, "quantity": 2}]),
-        response({"id": 7}),
         response({"id": "9007199254740993", "seller_id": 7}),
         response(api_discounts),
-        response({"id": 7}),
         response(api_item),
     ])
     reader_ = MercadoSalesReader(Tokens(), transport)
@@ -542,16 +536,17 @@ def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_pi
     sync_result = service.sync_account(worker, "synthetic-shop")
     assert sync_result["status"] == "complete" and sync_result["orders_seen"] == 1
     assert all(call["method"] == "GET" and call["body"] is None for call in transport.calls)
-    assert transport.calls[5]["headers"]["x-format-new"] == "true"
-    assert transport.calls[6]["url"].endswith("/shipments/500/history")
-    assert transport.calls[7]["url"].endswith("/shipments/500/sla")
+    assert transport.calls[3]["headers"]["x-format-new"] == "true"
+    assert transport.calls[4]["url"].endswith("/shipments/500/history")
+    assert transport.calls[5]["url"].endswith("/shipments/500/sla")
     discounts_call = next((i for i, call in enumerate(transport.calls)
                            if call["url"].endswith("/orders/9007199254740993/discounts")), None)
     assert discounts_call is not None, "\n".join(
         call["url"].split("api.mercadolibre.com")[-1] for call in transport.calls)
     assert transport.calls[discounts_call]["method"] == "GET"
-    assert transport.calls[discounts_call + 1]["url"].endswith("/users/me")
-    assert transport.calls[discounts_call + 2]["url"].endswith("/items/MLC123")
+    assert sum(c["url"].endswith("/users/me") for c in transport.calls) == 1
+    assert sum(c["url"].endswith("/shipments/500") for c in transport.calls) == 1
+    assert transport.calls[discounts_call + 1]["url"].endswith("/items/MLC123")
 
     editor = contracts.ExecutionContext("editor", contracts.Source.WEB,
                                         contracts.capabilities_for_role(contracts.Role.EDITOR))
@@ -583,7 +578,7 @@ def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_pi
     assert shipment["history"][0]["substatus"] == "ready_to_print"
     assert shipment["contents_check"]["status"] == "complete"
     assert shipment["contents_check"]["platform_line_count"] == 1
-    assert transport.calls[10]["url"].endswith("/shipments/500/items")
+    assert transport.calls[6]["url"].endswith("/shipments/500/items")
     detail = service.detail(editor, "synthetic-shop", "9007199254740993")
     assert detail["shipment"]["shipment_id"] == "500"
     assert detail["pictures"] == [{"item_id": "MLC123", "variation_id": "7",

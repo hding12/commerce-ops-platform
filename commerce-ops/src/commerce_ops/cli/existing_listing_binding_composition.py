@@ -13,12 +13,13 @@ from commerce_ops.adapters.channel.existing_listing_binding_reader import (
 )
 from commerce_ops.adapters.channel.paris_account_router import ParisAccountRouter
 from commerce_ops.infrastructure.sales import MercadoSalesTransport
+from commerce_ops.cli.usage_composition import meter
 from commerce_ops.infrastructure.sqlite.existing_listing_binding import SQLiteExistingListingBindingRepository
 from commerce_ops.cli.channel_composition import _default_credential_resolver
 
 
 def build_existing_listing_binding_service(runtime, context):
-    reader = MercadoExternalListingReader(MercadoStringTokenProvider(_default_credential_resolver(runtime)), MercadoSalesTransport())
+    reader = MercadoExternalListingReader(MercadoStringTokenProvider(_default_credential_resolver(runtime)), meter(runtime, MercadoSalesTransport(),"刊登关联"))
 
     class Gateway:
         def fetch(self, account, external_id):
@@ -38,7 +39,7 @@ def build_existing_listing_binding_service(runtime, context):
 
 def build_fixed_bundle_binding_batch_service(runtime, context):
     """Build the Admin Application for explicit scalar/fixed-bundle batches."""
-    reader = MercadoExternalListingReader(MercadoStringTokenProvider(_default_credential_resolver(runtime)), MercadoSalesTransport())
+    reader = MercadoExternalListingReader(MercadoStringTokenProvider(_default_credential_resolver(runtime)), meter(runtime, MercadoSalesTransport(),"刊登关联"))
 
     class Gateway:
         def fetch(self, account, external_id):

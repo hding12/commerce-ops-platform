@@ -142,9 +142,12 @@ class UrllibJsonTransport:
                 body = exc.read()
             except Exception:
                 body = b""
-            raise HttpFailure(
+            failure = HttpFailure(
                 status, body, method=method, endpoint=_endpoint_token(url)
-            ) from exc
+            )
+            if status == 429 and exc.headers:
+                failure.retry_after = exc.headers.get("Retry-After")
+            raise failure from exc
         except (TimeoutError, socket.timeout) as exc:
             raise TransportFailure(
                 TransportFailureReason.TIMEOUT,

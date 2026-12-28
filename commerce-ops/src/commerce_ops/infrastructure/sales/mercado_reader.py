@@ -7,7 +7,8 @@ Application sync service; it is stripped before any public result. Safe errors
 never contain response bodies or buyer/contact data.
 """
 from __future__ import annotations
-from commerce_ops.application.api_usage import metered
+from commerce_ops.application.api_usage import metered, sales_memo
+from hashlib import sha256
 
 import json
 import logging
@@ -457,6 +458,13 @@ class MercadoSalesReader:
                     warnings.append("sla_unavailable")
             except MercadoSalesReaderError:
                 warnings.append("sla_unavailable")
+        if (
+            run.get("memo") is not None
+            and status == 200
+            and not _sender_mismatch(raw, seller)
+        ):
+            # One-use ownership proof, never cache a shipment payload or buyer information.
+            run["memo"]["parent"] = (shipment_id, seller, monotonic() + 10)
         raw_snapshot = _raw_snapshot("shipment", shipment_id, account.channel_account_key, raw,
                                      raw.get("last_updated"), source="shipment_detail", complete=status == 200,
                                      auxiliary_responses=auxiliary_responses)
@@ -481,12 +489,16 @@ class MercadoSalesReader:
         shipment_id = _safe_numeric_id(shipment_id)
         run = self._run(account)
         seller = self._seller(run)
-        parent = self._get_complete_json(run, f"/shipments/{shipment_id}")
-        if not isinstance(parent, Mapping) or _scalar_id(parent.get("id")) != shipment_id:
-            raise MercadoSalesReaderError("invalid_shipment_response")
-        if _shipment_owner(parent) != seller or _sender_mismatch(parent, seller):
-            raise MercadoSalesReaderError("shipment_not_owned")
-
+        proof = (run.get("memo") or {}).pop("parent", None)
+        if not proof or proof[:2] != (shipment_id, seller) or proof[2] <= monotonic():
+            parent = self._get_complete_json(run, f"/shipments/{shipment_id}")
+            if (
+                not isinstance(parent, Mapping)
+                or _scalar_id(parent.get("id")) != shipment_id
+            ):
+                raise MercadoSalesReaderError("invalid_shipment_response")
+            if _shipment_owner(parent) != seller or _sender_mismatch(parent, seller):
+                raise MercadoSalesReaderError("shipment_not_owned")
         raw = self._get_complete_json(run, f"/shipments/{shipment_id}/items")
         if isinstance(raw, list):
             rows = raw
@@ -657,15 +669,33 @@ class MercadoSalesReader:
         if not isinstance(token, str) or not token or any(ch.isspace() for ch in token):
             raise MercadoSalesReaderError("credential_unavailable")
         now = monotonic()
-        return {"token": token, "deadline": min(now + _MAX_SECONDS, deadline) if deadline is not None else now + _MAX_SECONDS,
-                "calls": 0, "seller": None}
+        memo = sales_memo()
+        # Task-local only. Re-resolve the credential for every operation, including after rotation.
+        key = (account.channel_account_key, sha256(token.encode()).digest())
+        if memo is not None and memo.get("identity") != key:
+            memo.clear()
+            memo["identity"] = key
+        return {
+            "token": token,
+            "memo": memo,
+            "deadline": min(now + _MAX_SECONDS, deadline)
+            if deadline is not None
+            else now + _MAX_SECONDS,
+            "calls": 0,
+            "seller": None,
+        }
 
     def _seller(self, run: dict[str, Any]) -> str:
-        if run["seller"] is None:
+        memo = run.get("memo")
+        if memo and memo.get("seller") and monotonic() < memo["expires"]:
+            return memo["seller"]
+        if memo is not None or run["seller"] is None:
             me = self._get_json(run, "/users/me")
             if not isinstance(me, dict) or _scalar_id(me.get("id")) is None:
                 raise MercadoSalesReaderError("seller_identity_unavailable")
             run["seller"] = _scalar_id(me.get("id"))
+            if memo is not None:
+                memo.update(seller=run["seller"], expires=monotonic() + 180)
         return run["seller"]
 
     def _resolve_order_shipment(self, run: dict[str, Any], order_id: str, row: dict[str, Any]) -> str | None:
@@ -767,6 +797,9 @@ class MercadoSalesReader:
             response = transport.request("GET", url, headers=headers, body_bytes=None,
                                          timeout_seconds=min(_MAX_REQUEST_SECONDS, remaining))
             status = getattr(response, "status", None)
+            if status in (401, 403) and run.get("memo") is not None:
+                run["memo"].clear()
+                run["seller"] = None
             if status not in (200, 206, 204):
                 raise MercadoSalesReaderError(_http_code(status) if isinstance(status, int) else "upstream_error",
                                               http_status=status if isinstance(status, int) else None)
@@ -776,6 +809,13 @@ class MercadoSalesReader:
                 raise MercadoSalesReaderError("invalid_label_pdf", http_status=status)
             return response
         except HttpFailure as exc:
+            if exc.status in (401, 403) and run.get("memo") is not None:
+                run["memo"].clear()
+                run["seller"] = None
+            if getattr(exc, "local_deferred", False):
+                failure = MercadoSalesReaderError("local_quota_deferred")
+                failure.retry_after = exc.retry_after
+                raise failure from None
             failure = MercadoSalesReaderError(_http_code(exc.status), http_status=exc.status)
             if exc.status == 429:
                 failure.retry_after = getattr(exc, "retry_after", None)

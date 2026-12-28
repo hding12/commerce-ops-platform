@@ -1,6 +1,6 @@
 """MLC 刊登观测。复用详情页快照，绝不写回库存或刊登生命周期。"""
 from commerce_ops.application.api_usage import metered
-from datetime import timedelta
+from datetime import timedelta, datetime
 
 from ..contracts import Capability, ExecutionContext, Source
 from ..market_monitor import mlc_account
@@ -38,9 +38,26 @@ def observations(ctx, account, listings, snapshots, now):
                 and values.get("moderation.error_code") == "not_found"
             )
         )
+        try:
+            check = datetime.fromisoformat(
+                values.get("moderation.queried_at")
+                or values.get("moderation.observed_at")
+            )
+            recent = timedelta(0) <= now - check < timedelta(days=7)
+        except (ValueError, TypeError):
+            recent = False
+        batchable = (
+            recent
+            and status == "active"
+            and not flagged
+            and (
+                values.get("moderation.query_status") == "succeeded"
+                or values.get("moderation.error_code") == "not_found"
+            )
+        )
         interval = timedelta(hours=1) if flagged else stock_interval(values, row.created_at, now)
         result[key] = {
-            "status": status, "alert": flagged, "forbidden": forbidden,
+            "status": status, "batchable": batchable, "alert": flagged, "forbidden": forbidden,
             "observed_at": snap.observed_at.isoformat(),
             "stale": now - snap.observed_at >= interval,
             "reason_stale": bool(values.get("moderation.is_stale")),
@@ -65,6 +82,10 @@ class ListingMonitor:
     def _verify_stock(self, ctx, account, row):
         return self.live.query(account, row)
 
+    @metered("渠道库存", "批量巡检在售库存")
+    def _batch(self, ctx, account, rows):
+        return self.live.stock_batch(account, rows)
+
     def tick(self):
         ctx = ExecutionContext("system:listing_monitor", Source.WORKER,
                                frozenset({Capability.READ, Capability.CHANNEL_SYNC}),
@@ -74,6 +95,7 @@ class ListingMonitor:
         events = self.refresh.pending(now) if self.refresh else {}
         cooling = self.refresh.cooling(now) if self.refresh else set()
         urgent, routine = [], []
+        eligible=set()
         for account in self.query.list_accounts(ctx):
             if not mlc_account(account):
                 continue
@@ -88,6 +110,8 @@ class ListingMonitor:
                     continue
                 if (event or state["stale"]) and (shop, row.listing_key) not in self.retry:
                     priority = state.get("alert") or now - row.created_at < timedelta(days=3)
+                    if state.get("batchable") and not event:
+                        eligible.add(target)
                     queue = urgent if event or priority else routine
                     queue.append(((0, event[0]) if event else (1, state.get("observed_at", "")), account, row))
         expedite = urgent and (not routine or self.urgent_streak < 2)
@@ -98,11 +122,42 @@ class ListingMonitor:
         _, account, row = min(due, key=lambda item: item[0])
         key = (account.channel_account_key, row.listing_key)
         target = account.channel_account_key, row.external_listing_id
-        if self.refresh and not self.refresh.reserve(ctx, target, now):
+        batch = []
+        if self.refresh and target in eligible and hasattr(self.live, "stock_batch"):
+            candidates = {target: row}
+            for _, other, candidate in sorted(due, key=lambda x: x[0]):
+                identity = (target[0], candidate.external_listing_id)
+                if other is account and identity in eligible:
+                    candidates.setdefault(identity, candidate)
+                if len(candidates) >= 20:
+                    break
+            accepted = self.refresh.reserve_batch(ctx, list(candidates), now)
+            if not accepted:
+                return "waiting"
+            batch = [candidates[k] for k in accepted]
+        elif self.refresh and not self.refresh.reserve(ctx, target, now):
             return "waiting"
         self.retry[key] = now + timedelta(minutes=30)
         token = request_permit.set((lambda: self.refresh.permit(ctx, self.clock())) if self.refresh else None)
         try:
+            if batch:
+                done = self._batch(ctx, account, batch)
+                for candidate in batch:
+                    item = candidate.external_listing_id
+                    self.refresh.finish(
+                        ctx,
+                        (target[0], item),
+                        None,
+                        self.clock(),
+                        success=bool(done and item in done),
+                        limited=done is None,
+                        unavailable=False,
+                        retry_single=done is not None and item not in done,
+                    )
+                self.retry.pop(key, None)
+                if done is None:
+                    return "limited"
+                return "observed" if done else "error"
             read = self._verify_stock if target in events else self._observe
             result = read(ctx, account, row)
         except StockBudgetExhausted:
@@ -111,9 +166,8 @@ class ListingMonitor:
             request_permit.reset(token)
         if self.refresh:
             failure = getattr(result.failure, "kind", None) if not result.is_current else None
-            error = (result.snapshot.values or {}).get("moderation.error_code") if result.is_current else None
             self.refresh.finish(ctx, target, events.get(target), self.clock(),
-                success=result.is_current, limited=failure=="rate_limit" or error in ("429","rate_limit","rate_limited"),
+                success=result.is_current, limited=failure=="rate_limit",
                 unavailable=failure=="listing")
             if result.is_current:
                 self.retry.pop(key, None)
