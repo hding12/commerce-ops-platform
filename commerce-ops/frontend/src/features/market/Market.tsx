@@ -10,6 +10,7 @@ import {
   translate,
   wordHint,
   resultLabels,
+  emptyChartHint,
   type Overview,
   type Listing,
 } from "./insights";
@@ -188,7 +189,7 @@ function Board({ shop }: { shop: string }) {
     );
   };
   const refresh = (c: string) =>
-    d.admin && !offset ? (
+    d.admin && !offset && d.last[c]?.status !== "no_public" ? (
       <button
         className="mi-btn"
         disabled={edit.isPending}
@@ -433,6 +434,7 @@ function Board({ shop }: { shop: string }) {
             change,
             button,
             refresh,
+            historical: offset > 0,
             links: links(id),
             status,
             size,
@@ -693,6 +695,7 @@ function Board({ shop }: { shop: string }) {
 }
 
 type DetailProps = {
+  historical: boolean;
   d: Overview;
   id: string;
   shop: string;
@@ -708,6 +711,7 @@ type DetailProps = {
   size: (c: string) => void;
 };
 function Detail({
+  historical,
   d,
   id,
   shop,
@@ -813,12 +817,8 @@ function Detail({
       )}
       {!chart && (
         <p className="mi-alert">
-          所选周暂无记录。
-          {series.filter(Boolean).length
-            ? "可切换历史周查看最近成功的榜单。"
-            : d.admin
-              ? "可手动采集，或关注后等待每周采集。"
-              : "请管理员检查每周采集。"}
+          {emptyChartHint(d.last[id]?.status, historical, d.admin)}
+          {series.some(Boolean) && " 可切换到有记录的周查看历史榜单。"}
         </p>
       )}
       {chart && (

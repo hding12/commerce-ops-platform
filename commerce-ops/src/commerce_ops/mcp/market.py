@@ -45,6 +45,8 @@ def register(server, service, call):
                 data = service.for_grant(ctx, category_id, scopes=state.machine_scopes,
                                          owner=state.grant_owner, owner_admin=state.grant_owner_admin)
             except CostingGatewayError as exc:
+                if str(exc) == "no_public_trends":
+                    raise ToolError("ML 暂无公开榜单，本周不再请求") from None
                 message = {401: "请检查 ML 授权", 403: "ML 拒绝访问该类目",
                            429: "请求频繁，请稍后再试"}.get(getattr(exc, "status", None))
                 raise ToolError(message or "ML 趋势暂不可用，请稍后重试") from None

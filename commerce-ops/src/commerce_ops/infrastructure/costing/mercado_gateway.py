@@ -187,11 +187,22 @@ class MercadoCostingGateway:
                 headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
                 body_bytes=None, timeout_seconds=10.0,
             )
-        except Exception:
-            raise MercadoCostingGatewayError("upstream_unavailable") from None
+        except Exception as exc:
+            # Production transport raises on non-2xx. Normalize only Trends failures.
+            if not path.startswith("/trends/") or not isinstance(getattr(exc, "status", None), int):
+                raise MercadoCostingGatewayError("upstream_unavailable") from None
+            response = exc
         status = getattr(response, "status", None)
         body = getattr(response, "body_bytes", None)
         if status != 200:
+            if (path.startswith("/trends/") and status == 404
+                    and isinstance(body, bytes) and len(body) <= 8192):
+                try:
+                    error = json.loads(body)
+                except (ValueError, RecursionError):
+                    error = None
+                if isinstance(error, dict) and error.get("message") == "Not found public trends.":
+                    raise MercadoCostingGatewayError("no_public_trends", 404)
             raise MercadoCostingGatewayError("upstream_error", status if isinstance(status, int) else None)
         if not isinstance(body, bytes) or len(body) > _MAX_RESPONSE:
             raise MercadoCostingGatewayError("response_invalid")

@@ -137,6 +137,7 @@ export const resultLabels: Record<string, string> = {
   limited: "ML 限流，已暂停",
   auth: "请检查店铺授权",
   missing: "未取得榜单",
+  no_public: "ML 暂无公开榜单",
   cached: "近期已有结果，已复用",
   cooldown: "采集保护中，请稍后再试",
 };
@@ -144,4 +145,15 @@ export function comparableSize(a: number, b: number) {
   if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < 0 || b < 0)
     return null;
   return b > 0 ? a / b : null;
+}
+
+export function emptyChartHint(status: string | undefined, historical: boolean, admin: boolean) {
+  if (status === "no_public")
+    return historical ? "该周 ML 未提供公开榜单。" : "ML 暂未提供公开榜单。本周不再请求，下周可重新采集。";
+  if (historical) return "所选周没有留存榜单，无法补采历史数据。";
+  if (status === "pending") return "正在采集，请稍候。";
+  if (status === "limited") return "ML 请求受限，请等待限流解除。";
+  if (status === "auth") return "请管理员检查店铺授权。";
+  if (status) return admin ? "未取得有效榜单，请稍后重试。" : "未取得有效榜单，请联系管理员。";
+  return admin ? "本周尚未采集，可手动采集。" : "本周尚未采集，请联系管理员。";
 }

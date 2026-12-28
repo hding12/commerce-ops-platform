@@ -214,6 +214,17 @@ class MarketArchive:
                 )
             ]
 
+    def no_public(self, cat, week):
+        with self._open() as db:
+            return bool(db and self._no_public(db, cat, week))
+
+    @staticmethod
+    def _no_public(db, cat, week):
+        return db.execute(
+            "SELECT 1 FROM attempt WHERE category=? AND week=? AND status='no_public' LIMIT 1",
+            (cat, week),
+        ).fetchone() is not None
+
     def current(self, cat, week):
         with self._open() as db:
             row = (
@@ -249,6 +260,11 @@ class MarketArchive:
                 (shop, weeks[-1]),
             ):
                 result["last"][cat] = dict(at=t, status=s)
+            for cat, started in db.execute(
+                "SELECT category,max(started) FROM attempt WHERE week=? AND status='no_public' GROUP BY category",
+                (weeks[-1],),
+            ):
+                result["last"][cat] = dict(at=started, status="no_public")
             for cat, w, p, started in db.execute(
                 """SELECT a.category,a.week,o.payload,a.started FROM attempt a JOIN observation o ON a.snapshot=o.id
                 WHERE a.id IN (SELECT max(id) FROM attempt WHERE week BETWEEN ? AND ?
@@ -263,6 +279,8 @@ class MarketArchive:
 
     @staticmethod
     def _due(db, shop, cat, week, now, force):
+        if MarketArchive._no_public(db, cat, week):
+            return False
         prior = db.execute(
             """SELECT status,started FROM attempt WHERE category=? AND week=?
             AND (shop=? OR status IN ('ok','pending')) ORDER BY id DESC LIMIT 1""",

@@ -144,9 +144,12 @@ class MarketMonitor:
             except CostingGatewayError:
                 pass  # An unavailable category directory never invalidates a good chart.
         except CostingGatewayError as exc:
-            status = {401: "auth", 403: "auth", 404: "missing", 429: "limited"}.get(
-                getattr(exc, "status", None), "failed"
-            )
+            if getattr(exc, "code", None) == "no_public_trends":
+                status = "no_public"
+            else:
+                status = {401: "auth", 403: "auth", 404: "missing", 429: "limited"}.get(
+                    getattr(exc, "status", None), "failed"
+                )
         finally:
             self.archive.finish(
                 ctx, ticket, status, int(self.clock().timestamp()), result, rows

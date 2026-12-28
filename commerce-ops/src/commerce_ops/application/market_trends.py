@@ -70,9 +70,12 @@ class MarketTrends:
     def _lookup(self, account, category):
         if self.archive is not None:
             from .market_monitor import weeks_at
-            cached = self.archive.current(category, weeks_at(self.clock())[-1])
+            week = weeks_at(self.clock())[-1]
+            cached = self.archive.current(category, week)
             if cached:
                 return cached
+            if self.archive.no_public(category, week):
+                raise CostingGatewayError("no_public_trends")
         return interpret(category, self.gateway.trends(account, category))
 
     def read(self, context, account_key, category):

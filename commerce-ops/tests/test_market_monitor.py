@@ -225,3 +225,41 @@ def test_web_guard(case):
     x.access.authorized_ml_account.side_effect = PermissionDeniedError("denied")
     assert client.get("/api/market/overview?account=other").status_code == 403
     assert client.post(path, headers=headers("admin"), json=data).status_code == 403
+
+
+@pytest.mark.parametrize("raises", [True, False])
+def test_no_public_shared_until_next_chile_week(case, raises):
+    from mercado_ops.adapters.v2.transport import HttpFailure
+    from commerce_ops.application.costing.contracts import CostingGatewayError
+    x = case
+    x.account.credential_ref = "test"
+    transport = Mock()
+    x.service.gateway = MercadoCostingGateway(NS(token_for=lambda _: "test"), transport)
+    body = b'{"message":"Not found public trends.","status":404}'
+    transport.request.side_effect = [
+        NS(status=200, body_bytes=b'{"site_id":"MLC","id":1}'),
+        HttpFailure(404, body) if raises else NS(status=404, body_bytes=body),
+    ]
+    assert x.m.collect(x.ctx, x.account, "MLC1")["status"] == "no_public"
+    assert x.m.overview(x.ctx, "shop")["last"]["MLC1"]["status"] == "no_public"
+    x.clock.return_value += timedelta(days=1)
+    assert x.m.modify(x.ctx, "shop", "refresh", "MLC1", "", False, 0, "manual")["status"] == "cached"
+    with pytest.raises(CostingGatewayError, match="no_public_trends"):
+        x.service.read(x.ctx, "shop", "MLC1")
+    assert transport.request.call_count == 2
+    now = int(x.clock().timestamp())
+    assert x.repo.due("other", ["MLC1"], "2026-12-21", now) is None
+    assert x.repo.due("shop", ["MLC1"], "2026-12-28", now + 604800) == "MLC1"
+
+
+@pytest.mark.parametrize(("status", "expected"), [(404, "missing"), (429, "limited"), (403, "auth"), (503, "failed")])
+def test_transport_failure_not_public_absence(case, status, expected):
+    from mercado_ops.adapters.v2.transport import HttpFailure
+    case.account.credential_ref = "test"
+    transport = Mock()
+    case.service.gateway = MercadoCostingGateway(NS(token_for=lambda _: "test"), transport)
+    transport.request.side_effect = [
+        NS(status=200, body_bytes=b'{"site_id":"MLC","id":1}'),
+        HttpFailure(status, b'{"message":"other error"}'),
+    ]
+    assert case.m.collect(case.ctx, case.account, "MLC1")["status"] == expected

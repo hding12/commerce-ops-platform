@@ -39,6 +39,8 @@ def create_trend_router(access):
         try:
             return service.read(context, account, category)
         except CostingGatewayError as exc:
+            if str(exc) == "no_public_trends":
+                raise HTTPException(404, "ML 暂无公开榜单，本周不再请求") from None
             status = getattr(exc, "status", None)
             raise HTTPException(
                 503, "请检查 ML 授权" if status in (401, 403) else "趋势暂时不可用"

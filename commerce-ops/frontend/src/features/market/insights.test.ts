@@ -1,6 +1,7 @@
 import { it, expect } from "vitest";
 import {
   analyze,
+  emptyChartHint,
   comparableSize,
   norm,
   wordHint,
@@ -36,4 +37,11 @@ it("never infers sales from chart ranks or divides by zero", () => {
   expect(comparableSize(0, 4)).toBe(0);
   expect(comparableSize(16, 4)).toBe(4);
   expect(wordHint("mochila para notebook")).toContain("隔层");
+});
+
+it("区分官方无榜、历史缺失与临时失败", () => {
+  expect(emptyChartHint("no_public", false, true)).toContain("本周不再请求");
+  expect(emptyChartHint("no_public", true, true)).not.toContain("下周");
+  expect(emptyChartHint(undefined, true, true)).not.toContain("手动");
+  expect(emptyChartHint("failed", false, true)).toContain("重试");
 });
