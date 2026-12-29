@@ -90,12 +90,12 @@ def _editor(actor: str = "alice", **kw: object) -> ExecutionContext:
 
 
 def _inventory_only(actor: str = "alice", **kw: object) -> ExecutionContext:
-    """只有 product.write（无 pricing.write/read）：库存写可、成本写不可。"""
+    """只有 product.write（无 pricing.write/read）：缺少成本写入权限。"""
     return _context(actor, capabilities=frozenset({Capability.PRODUCT_WRITE}), **kw)
 
 
 def _pricing_only(actor: str = "alice", **kw: object) -> ExecutionContext:
-    """只有 pricing.write（无 product.write/read）：成本写可、库存写不可。"""
+    """只有 pricing.write（无 product.write/read）：仅有定价权限。"""
     return _context(actor, capabilities=frozenset({Capability.PRICING_WRITE}), **kw)
 
 
@@ -504,8 +504,6 @@ class TestQueryService:
 # --------------------------------------------------------------------------
 
 
-
-
 class TestCommandIdentity:
     def test_cost_recorded_by_must_match_context_actor(self, world: SimpleNamespace) -> None:
         record = _cost_record(sku=world.sku_a, recorded_by="mallory")
@@ -522,15 +520,9 @@ class TestCommandIdentity:
 # --------------------------------------------------------------------------
 
 
-
-
-
-
 # --------------------------------------------------------------------------
 # Command Service：单次提交 / 原样返回 / 幂等 / 成本
 # --------------------------------------------------------------------------
-
-
 
 
 class TestCommandCost:

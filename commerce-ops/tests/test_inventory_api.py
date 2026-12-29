@@ -110,8 +110,6 @@ def actions_url(key: str = KEY) -> str:
     return f"{API_PREFIX}{ACTIONS_PATH.format(product_key=key)}"
 
 
-
-
 # ---------------------------------------------------------------------------
 # Fake 状态（内存 store；fake 服务的共享事实）
 # ---------------------------------------------------------------------------
@@ -853,7 +851,7 @@ def test_derive_token_deterministic_domain_isolated_and_hygienic() -> None:
     assert one == two
     assert re_fullmatch_token(one)
     # 域隔离：kind / actor / key 任一变化 → 不同 token。
-    assert one != derive_inventory_token("inventory.issue", actor="bob", idempotency_key="idem-1")
+    assert one != derive_inventory_token("test.other-domain", actor="bob", idempotency_key="idem-1")
     assert one != derive_inventory_token("inventory.cost-record", actor="alice", idempotency_key="idem-1")
     assert one != derive_inventory_token("inventory.cost-record", actor="bob", idempotency_key="idem-2")
     # 不回显原始 key / actor 内容。
@@ -1470,8 +1468,6 @@ def test_movements_missing_identity_is_401() -> None:
 # ===========================================================================
 
 
-
-
 def test_action_record_cost_success_with_and_without_reference() -> None:
     harness = make_harness()
     with harness.client("bob") as c:
@@ -1510,60 +1506,6 @@ def test_action_record_cost_success_with_and_without_reference() -> None:
     assert resp.json()["data"]["receipt_reference"] is None
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ===========================================================================
-# 重分配（POST reallocations）：create 成功 / BLOCKED / UNKNOWN / 输入边界
-# ===========================================================================
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ===========================================================================
 # 敏感/泄漏卫生
 # ===========================================================================
 

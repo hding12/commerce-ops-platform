@@ -90,7 +90,7 @@ def _editor(actor: str = "alice", **kw: object) -> ExecutionContext:
 
 
 def _product_write_only(actor: str = "alice", **kw: object) -> ExecutionContext:
-    """只有 product.write（无 read/其它）：库存写可、查询不可。"""
+    """只有 product.write（无 read/其它）：无法读取历史占用。"""
     return _context(actor, capabilities=frozenset({Capability.PRODUCT_WRITE}), **kw)
 
 
@@ -136,7 +136,7 @@ def _evidence(
         reason=reason,
         actor_id=actor_id,
         occurred_at=_at(0) if occurred_at is None else occurred_at,
-        reference_type="reallocation.plan",
+        reference_type="history.plan",
         reference_id="plan-ref-1",
     )
 
@@ -376,14 +376,6 @@ def world() -> SimpleNamespace:
 # ==========================================================================
 
 
-
-
-
-
-
-
-
-
 # ==========================================================================
 # 查询：可用量 / 占用 / 历史
 # ==========================================================================
@@ -422,7 +414,7 @@ def test_query_unknown_exposure_and_blocked_shortage(world: SimpleNamespace) -> 
     assert snapshot.unknown_exposure == 2
     assert snapshot.remaining_publishable == 1
     assert snapshot.shortage == 0
-    # 缩量/盘点后 on_hand=10 < 14 占用 → BLOCKED（shortage=4、remaining=0）。
+    # 历史余额 on_hand=10 < 14 占用 → BLOCKED（shortage=4、remaining=0）。
     world.ledger.set_balance(world.sku_a, 10)
     blocked_view = world.query.get_sku_availability(world.product_a, world.sku_a, _viewer())
     assert blocked_view.snapshot.blocked is True

@@ -511,9 +511,6 @@ def test_stale_base_commit_conflicts_without_lost_update(allocations, ledger) ->
         )
 
 
-# ------------------------------------------------------------ 重分配计划
-
-
 def test_evidence_append_replay_conflict_and_list_order(db_path, reconciliation) -> None:
     reconciliation.append(_evidence(reconcile_id="rec-b", occurred_at=_at(5)))
     reconciliation.append(_evidence(reconcile_id="rec-a", occurred_at=_at(5)))

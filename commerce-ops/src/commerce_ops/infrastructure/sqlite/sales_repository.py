@@ -554,7 +554,7 @@ class SQLiteSalesRepository:
                     if self._sales_inventory_tables_available(conn):
                         conditions.append("(EXISTS (SELECT 1 FROM sales_inventory_orders ai WHERE ai.account_key=sales_orders.account_key AND ai.order_id=sales_orders.order_id AND ai.status IN ('pending','needs_review')) OR (lower(sales_orders.status) IN ('paid','shipped','delivered') AND NOT EXISTS (SELECT 1 FROM sales_inventory_orders ai WHERE ai.account_key=sales_orders.account_key AND ai.order_id=sales_orders.order_id)))")
                     else:
-                        # Within the approved stock deduction scope, missing ledger evidence is unknown.
+                        # 缺少历史记账证据时保留待核对状态。
                         conditions.append("lower(sales_orders.status) IN ('paid','shipped','delivered')")
                     where.append("(" + " OR ".join(conditions) + ")")
                 clause = " AND ".join(where)

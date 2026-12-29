@@ -259,7 +259,7 @@ class PlanMember:
 
     @property
     def required_base_units(self) -> int:
-        """兼容汇总值；bundle 扣库必须使用 ``required_inventory``。"""
+        """兼容汇总值；组合件数换算必须使用 ``required_inventory``。"""
         return self.publish_quantity * self.units_per_sale
 
     def required_inventory(self) -> dict[str, int]:

@@ -6,7 +6,7 @@
 
 目标商品每个 SKU 的已盘点 500 件是唯一活动可售库存，总量 3000 件。来源每 SKU 30 件保持来源余额，只供 cutover 前成交的迟到订单按旧 1 件映射扣减；它不转入目标、不叠加活动可售库存，也不支持来源继续新建发布。单位换算改变时按远端套数重算每 SKU 占用，并审计转换前后差额，不宣称旧 SKU 总件数守恒。
 
-迁移只改本地对 listing 的有效绑定和本地渠道占用归属，不调用渠道写 API，不改外部 ID、售价、远端可售套数、媒体或已发布内容，不创建替代 listing、不重发。目标 Product、SKU、包装、Gallery、已确认发布计划、listing/member、已归档订单都保留其原身份。来源库存也不转移；归档来源商品后，其 SKU 仍是迟到旧订单的合法历史扣库目标。
+迁移只改本地对 listing 的有效绑定和本地渠道占用归属，不调用渠道写 API，不改外部 ID、售价、远端可售套数、媒体或已发布内容，不创建替代 listing、不重发。目标 Product、SKU、包装、Gallery、已确认发布计划、listing/member、已归档订单都保留其原身份。来源库存也不转移；归档来源商品后，其 SKU 仍是迟到旧订单的历史核算目标。
 
 本合同只覆盖本次同商品卡归并，不开放通用商品合并、跨商品 SKU 重用或自由改写 Listing 的接口。远端读取和权限复用现有受控 Application/Adapter。实施前仍须遵循根合同核实适用的 Mercado Libre 官方文档；本设计不推断远端查询完整性或无副作用。
 
@@ -26,9 +26,9 @@ Application 的最小接口固定为 `preview(context, *, request: BindingMigrat
 
 绑定采用半开时间区间：`effective_at <= sale_time` 时选最新有效绑定；早于生效时间的订单仍从原 listing/member 和原发布冻结快照读取原 SKU、原 `units_per_sale=1`。这同时适用于目标六条旧链接（原为目标 SKU）和来源六条旧链接（原为来源 SKU）。目标链接的渠道内容 3 件、来源链接的渠道内容 5 件只决定 cutover 后的有效绑定。不能用同步时间、当前 Product 状态或当前包装配置决定历史订单映射。
 
-订单首次入库使用现有规范化成交时间（当前实现优先 `date_closed`，其次 `date_created`）。缺失或不带时区的时间不能猜测 cutover 侧，进入 `needs_review`，不得扣库。已经应用的订单保持原有 SKU、换算、成本、mapping fingerprint 和库存流水；新字段只对迁移后的新处理行写入 `binding_version_id` / `binding_effective_at`，不回填或改写历史行。尚未处理的迟到旧订单按成交时间走来源 SKU 和 1 件换算；来源余额不足或占用下限不满足时按既有安全流程待处理并可追溯，不静默丢弃，也不改扣成目标 SKU。
+订单首次入库使用现有规范化成交时间（当前实现优先 `date_closed`，其次 `date_created`）。缺失或不带时区的时间不能猜测 cutover 侧，进入 `needs_review`，不得猜测归属。已经应用的订单保持原有 SKU、换算、成本、mapping fingerprint 和库存流水；新字段只对迁移后的新处理行写入 `binding_version_id` / `binding_effective_at`，不回填或改写历史行。尚未处理的迟到旧订单按成交时间走来源 SKU 和 1 件换算；归属证据冲突时按既有安全流程待处理并可追溯，不静默丢弃，也不改扣成目标 SKU。
 
-新成交的来源外部 listing 在 cutover 后解析到目标 SKU 和目标 5 件包装，购买 Q 套扣目标库存 `Q × 5`；目标原有 listing 在 cutover 后按 3 件绑定，购买 Q 套扣目标库存 `Q × 3`。订单行继续保存原外部商品/variation 身份，并追加被采用的绑定版本 ID 与来源，方便复核为什么一个远端 listing 按目标 SKU 扣库。全量订单归档、去重、付款/取消/物流核验、成本时间点、UNKNOWN 与永久审计沿用销售历史合同。
+新成交的来源外部 listing 在 cutover 后解析到目标 SKU 和目标 5 件包装，购买 Q 套扣目标库存 `Q × 5`；目标原有 listing 在 cutover 后按 3 件绑定，购买 Q 套扣目标库存 `Q × 3`。订单行继续保存原外部商品/variation 身份，并追加被采用的绑定版本 ID 与来源，方便复核为什么一个远端 listing 按目标 SKU 核算。全量订单归档、去重、付款/取消/物流核验、成本时间点、UNKNOWN 与永久审计沿用销售历史合同。
 
 ## 库存占用与渠道作业
 
@@ -55,7 +55,7 @@ Application 的最小接口固定为 `preview(context, *, request: BindingMigrat
 | 商品详情渠道卡、渠道总览与按商品 Listing API | `ChannelQueryService.list_listings_for_product` 返回保留原 Listing 身份的 resolved 投影；目标卡包括目标旧链接的 3 件绑定和来源旧链接的 5 件绑定；来源 Product 只给目标重定向；账号/商品计数按 canonical target 聚合，不能重复显示来源卡。 |
 | 渠道库存/分配/同步 | `ChannelInventoryCatalog`、`InventoryDistributionService`、相关 SQLite read/write helper 以 `(account, listing, member, effective_at)` 取有效 SKU、包装和占用；远端数量仍按 listing 的套数显示，不把 5Q 件写成远端 Q 数量，也不在迁移时发请求。 |
 | 后续发布 | 现有发布只以目标 Product/SKU 创建新计划。目标 3/5 包装各自冻结 `packaging_id/version/units_per_sale`；来源商品停止新建计划。不克隆旧计划、不复用源 SKU、不把迁移绑定当新 Listing，不生成重复远端发布。 |
-| 订单最新同步与历史补查 | `SQLiteSalesInventoryRepository._map_listing_member` 改为读取订单成交时间对应的有效绑定版本；十二条 listing 在成交时间前走原 frozen plan（units=1），之后分别走目标 3/5 件 binding。已归档扣库行不重映射；晚到来源旧订单仍扣来源余额。 |
+| 订单最新同步与历史补查 | `SQLiteSalesInventoryRepository._map_listing_member` 改为读取订单成交时间对应的有效绑定版本；十二条 listing 在成交时间前走原 frozen plan（units=1），之后分别走目标 3/5 件 binding。已归档记账行不重映射；晚到来源旧订单仍按来源身份记账。 |
 | 价格/内容/状态/售后只读操作 | 商品级 Listing 目录按 canonical target 查找，但命令始终带原 account/listing/member 与远端身份；编辑远端数据仍须独立既有确认流程。订单归档、售后原始事实及外部资源身份不随本地归并改写。 |
 | 商品归档与重复商品入口 | 来源商品仅在迁移证明完整后经现有管理 Application 归档；活动列表隐藏归档来源，来源详情给目标入口。历史页仍可访问原 Revision、SKU、Plan、Listing、库存流水。 |
 
@@ -64,11 +64,11 @@ Application 的最小接口固定为 `preview(context, *, request: BindingMigrat
 写任务仍需各自隔离 worktree 和明确测试 allowlist；以下为预估实际改动面，不包含 unrelated 文档/重构。数据库迁移在当前主线后追加新版本，不修改既有迁移定义。
 
 1. **绑定与原子迁移**：`commerce-ops/src/commerce_ops/application/channel/existing_listing_binding.py`（新窄 Application DTO/Port/预览/确认）；`commerce-ops/src/commerce_ops/infrastructure/sqlite/existing_listing_binding.py`（SQLite repository/归档 redirect 查询）；`commerce-ops/src/commerce_ops/infrastructure/sqlite/migrations.py`（只注册新迁移）；`commerce-ops/src/commerce_ops/infrastructure/sqlite/packaging_binding_migration.py`（新绑定及绑定占用/effects表、只读视图与不变触发器）；`commerce-ops/src/commerce_ops/application/inventory/allocation.py`、`commerce-ops/src/commerce_ops/infrastructure/sqlite/allocation_repository.py`（复用现有单 SKU aggregate mutation，增加绑定事务提交辅助）；`commerce-ops/src/commerce_ops/cli/channel_composition.py`、`commerce-ops/src/commerce_ops/cli/bootstrap.py`（composition）。先验证每 SKU 的原子释放/增加、回滚、CAS、幂等和 12 链接全或无。
-2. **有效映射与订单**：`commerce-ops/src/commerce_ops/application/channel/services.py`（只读 resolver Port 与 resolved DTO）；`commerce-ops/src/commerce_ops/infrastructure/sqlite/channel_repository.py`（绑定查询/有效 Link occupancy）；`commerce-ops/src/commerce_ops/application/inventory/distribution.py` 和 `commerce-ops/src/commerce_ops/infrastructure/sqlite/inventory_distribution_store.py`（目标 SKU/package 与新绑定 occupancy 的分配路径）；`commerce-ops/src/commerce_ops/infrastructure/sqlite/packaging_occupancy.py`（共用有效占用校验/效果路由，不重写旧证据）；`commerce-ops/src/commerce_ops/infrastructure/sqlite/sales_inventory_repository.py`、新增迁移给 `sales_inventory_order_items` 追加 nullable binding ID/effective-time columns。必须加入成交时间边界、重复同步、迟到旧单、未知时间、3/5 并存及来源余额不足用例。
-3. **商品与渠道读面/归档**：`commerce-ops/src/commerce_ops/web/api/channel.py`、`commerce-ops/src/commerce_ops/application/channel/published_content_catalog.py`（canonical product listing projection）；`commerce-ops/src/commerce_ops/web/pages/products.py` 和 `commerce-ops/src/commerce_ops/web/templates/product_detail.html`（来源重定向、目标 merged channels）；`commerce-ops/src/commerce_ops/application/product/management.py`（仅接受完整迁移后的来源归档证明）；`commerce-ops/src/commerce_ops/application/inventory/channel_catalog.py`（目标归属与单位投影）；`commerce-ops/src/commerce_ops/web/static/js/product_channels.js`、相关渠道/库存脚本（3/5 区分、套数和基础件数）；`commerce-ops/src/commerce_ops/web/app.py`（若迁移路由需注册）。真实浏览器验证单卡、来源重定向、刷新、分配展示和历史链接。
+2. **有效映射与订单**：`commerce-ops/src/commerce_ops/application/channel/services.py`（只读 resolver Port 与 resolved DTO）；`commerce-ops/src/commerce_ops/infrastructure/sqlite/channel_repository.py`（绑定查询/有效 Link occupancy）；`commerce-ops/src/commerce_ops/infrastructure/sqlite/packaging_occupancy.py`（共用有效占用校验/效果路由，不重写旧证据）；`commerce-ops/src/commerce_ops/infrastructure/sqlite/sales_inventory_repository.py`、新增迁移给 `sales_inventory_order_items` 追加 nullable binding ID/effective-time columns。必须加入成交时间边界、重复同步、迟到旧单、未知时间、3/5 并存及来源余额不足用例。
+3. **商品与渠道读面/归档**：`commerce-ops/src/commerce_ops/web/api/channel.py`、`commerce-ops/src/commerce_ops/application/channel/published_content_catalog.py`（canonical product listing projection）；`commerce-ops/src/commerce_ops/web/pages/products.py` 和 `commerce-ops/src/commerce_ops/web/templates/product_detail.html`（来源重定向、目标 merged channels）；`commerce-ops/src/commerce_ops/application/product/management.py`（仅接受完整迁移后的来源归档证明）；`commerce-ops/src/commerce_ops/application/inventory/channel_catalog.py`（目标归属与单位投影）；`commerce-ops/src/commerce_ops/web/static/js/product_channels.js`、相关渠道/库存脚本（3/5 区分、套数和基础件数）；`commerce-ops/src/commerce_ops/web/app.py`（若迁移路由需注册）。真实浏览器验证单卡、来源重定向、刷新、渠道数量展示和历史链接。
 4. **包装、图片与机机契约**：目标 3 件、5 件包装先调用既有包装保存 Application；图像只按既有 Product Gallery/Hero Application 复制引用并按 SHA 去重，来源 Gallery/媒体不删除。若本次已批准机机客户端没有此专用迁移动作，不新增宽泛 machine scope；首版可用 Admin Web/CLI 明确确认。任何将迁移服务暴露给机器的工作另行补充 scope/界面对照和兼容客户端验收，不从现有 `product.packaging.write` 或 `channel.link.write` 推导迁移权限。
 
-测试写集随实现任务明确冻结：第 1 项新增 `commerce-ops/tests/test_existing_listing_binding.py` 与 `test_packaging_binding_migration.py`；第 2 项扩展 `test_sales_inventory.py`、`test_inventory_distribution.py`、`test_packaging_distribution_race.py`、`test_channel_store_sqlite.py`；第 3 项扩展 `test_channel_web_composition.py`、`test_product_channels.py`、`test_product_management.py`、`test_product_detail_frontend.py`，并用真实浏览器验证合并卡片和来源重定向。测试不得修改正式数据库或调用渠道写 API。
+测试写集随实现任务明确冻结：第 1 项新增 `commerce-ops/tests/test_existing_listing_binding.py` 与 `test_packaging_binding_migration.py`；第 2 项扩展 `test_sales_inventory.py`、`test_channel_store_sqlite.py`；第 3 项扩展 `test_channel_web_composition.py`、`test_product_channels.py`、`test_product_management.py`、`test_product_detail_frontend.py`，并用真实浏览器验证合并卡片和来源重定向。测试不得修改正式数据库或调用渠道写 API。
 
 第 1、2 项共享新表/有效占用接口，先冻结合同后串行实现；第 3 项依赖只读 resolved DTO，可独立实现；第 4 项只复用已有权限能力。集成屏障统一跑受影响 migration/channel/inventory/sales/security suites，不全库重复测试。
 
@@ -80,7 +80,7 @@ Application 的最小接口固定为 `preview(context, *, request: BindingMigrat
 - 两组 listing sale time 在 cutover 前均按各自原 SKU ×1；cutover 后目标旧链接按目标 SKU ×3，来源旧链接按目标 SKU ×5；恰好 cutover 使用新单位；缺失或无时区进入 `needs_review`。
 - 同一旧 listing 的晚到 pre-cutover 订单扣来源 SKU ×1；cutover 后新订单扣目标 SKU ×5；相同订单重复查询/历史重扫只扣一次；已应用历史行无变化；单位/成本来源可追溯到绑定/原 Plan。
 - 交易时来源库存不足或低于 effective occupancy floor 时不部分扣、不扣错 SKU，按既有待处理/审计显示。归档来源后该路径仍可处理合格晚到单。
-- 同账号目标 SKU 容量计算按远端套数分别乘 3/5，写明因换算而产生的占用差额；source 30 不进入目标可售，物理余额不变。分配与 UNKNOWN 恢复只触及明确 binding，旧不可变 `channel_link_occupancy`/effects 证据不变。
+- 同账号目标 SKU 容量计算按远端套数分别乘 3/5，写明因换算而产生的占用差额；source 30 不进入目标可售，物理余额不变。历史占用与 UNKNOWN 恢复只触及明确 binding，旧不可变 `channel_link_occupancy`/effects 证据不变。
 - CAS 变化、重复 key 同/异 fingerprint、并发两次确认、SQLite 中途失败、回放、远端指纹漂移和 pending/running/UNKNOWN 全部按预期拒绝或原结果恢复；不能出现半套六色绑定或双重 aggregate exposure。
 - 归档 guard 只有对完整迁移来源放行；遗漏或未决历史仍阻断。目标卡只出现一次，来源在列表隐藏、直达可重定向；页面与真实浏览器刷新保持一致。
 

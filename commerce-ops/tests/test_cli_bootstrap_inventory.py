@@ -21,7 +21,7 @@ inventory 组）。
   组合实现，陈旧阻塞符号表 ``web_group_blockers`` 已整体删除（不允许空成功），
   缺组错误不再携带/声称“生产实现缺失”的 ``blockers`` 诊断——四组完整性要求
   不放宽（``require_all_groups=True`` 缺组仍稳定 fail-closed）。
-- 维护模式下经真实 Web 安全链的库存写（stocktake）被拒绝（reason
+- 维护模式下经真实 Web 安全链的采购成本写入被拒绝（reason
   ``maintenance_read_only``），只读查询端点可达；``inventory.*`` /
   ``inventory.write`` operation token 均不在维护只读 allowlist。
 - ``create_app`` 用默认依赖时库存页面与四个库存 API Router 完整注册（openapi 路
@@ -312,7 +312,7 @@ def test_inventory_composition_construction_has_zero_side_effects(tmp_path) -> N
 
 
 def test_inventory_write_operation_tokens_are_not_maintenance_allowlisted() -> None:
-    """库存/重分配写 operation token 均不在维护只读 allowlist（契约断言）。"""
+    """采购成本写入 operation token 均不在维护只读 allowlist（契约断言）。"""
     assert MAINTENANCE_READ_ONLY_ALLOWLIST == frozenset(
         {"system.status", "system.doctor", "system.backup"}
     )
@@ -323,7 +323,7 @@ def test_inventory_write_operation_tokens_are_not_maintenance_allowlisted() -> N
 
 
 def test_real_command_services_deny_writes_in_maintenance_mode(tmp_path) -> None:
-    """维护模式下真实命令服务拒绝库存写（门禁先于一切 SKU/账本 IO）。"""
+    """维护模式下真实命令服务拒绝成本写入（门禁先于一切 SKU/账本 IO）。"""
     runtime = _seeded_runtime(tmp_path)
     bundle = build_inventory_api_services(runtime)
     ctx = _command_context()

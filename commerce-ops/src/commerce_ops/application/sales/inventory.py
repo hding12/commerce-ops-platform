@@ -1,4 +1,4 @@
-"""Controlled, idempotent application command for deducting sold SKU units.
+"""销售明细、组成与成本快照的幂等记账。
 
 This command is intentionally internal: only CLI Admin and the dedicated
 ``system:sales_inventory`` Worker may invoke it. It does not expose or persist
@@ -88,7 +88,7 @@ class SalesInventoryRepository(Protocol):
 
 
 class SalesInventoryService:
-    """The only Application entry for automatic Sales inventory deductions."""
+    """销售成本记账与历史查询入口。"""
 
     __slots__ = ("_repository", "_write_gate", "_clock", "_event_id_factory")
 
@@ -121,7 +121,7 @@ class SalesInventoryService:
     def process_order(
         self, context: object, account_key: object, order_id: object
     ) -> SalesInventoryResult:
-        """Evaluate and, where safe, atomically deduct every unique item in an order."""
+        """按订单核对明细，原子保存符合条件的成本快照。"""
         if not isinstance(context, ExecutionContext):
             raise InvalidArgumentError(
                 "context must be an ExecutionContext",
@@ -171,7 +171,7 @@ class SalesInventoryService:
 
         A refresh callback must synchronously refresh order and shipment data and
         raise on any incomplete/failed refresh. It is called once per candidate,
-        before that order's local deduction transaction.
+        before that order's cost snapshot transaction.
         """
         if not isinstance(context, ExecutionContext):
             raise InvalidArgumentError("context must be an ExecutionContext", details={"field": "context", "reason": "invalid_type"})

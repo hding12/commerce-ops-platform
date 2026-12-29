@@ -99,7 +99,7 @@ def _mutation_request(**overrides: object) -> ChannelQuantityChangeRequest:
         "quantity_delta": 5,
         "idempotency_key": "idem-1",
         "occurred_at": _at(0),
-        "reason": "重分配增量",
+        "reason": "历史占用增量",
     }
     defaults.update(overrides)
     return ChannelQuantityChangeRequest(**defaults)  # type: ignore[arg-type]

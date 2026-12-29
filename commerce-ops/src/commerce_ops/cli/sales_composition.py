@@ -59,7 +59,7 @@ def build_sales_history_service(runtime, *, credential_resolver=None, transport=
 
 
 def build_sales_inventory_service(runtime, *, clock=None):
-    """构建独立销售记账服务；不在构造时扣库或访问远端。"""
+    """构建独立销售记账服务；构造时不写入或访问远端。"""
     import uuid
     from commerce_ops.application.contracts.dto import utc_now
     from commerce_ops.application.sales.inventory import SalesInventoryService

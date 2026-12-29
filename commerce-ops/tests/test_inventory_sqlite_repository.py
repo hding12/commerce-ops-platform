@@ -139,7 +139,7 @@ def test_read_key_cleaning_rejects_whitespace_and_control(ledger) -> None:
             ledger.list_movements(bad)  # type: ignore[arg-type]
 
 
-# ------------------------------------------------------------ 批量调整
+# ------------------------------------------------------------ 合成历史记录
 
 
 def _receipt_request(

@@ -258,8 +258,7 @@ def validate_publish_increment(
     若 ``confirmed_allocated + unknown_exposure + increment > on_hand`` 抛
     ``InvalidStateError``（details ``{field: "increment", reason:
     "would_over_allocate"}``，不回显数值）。发布/占用的 Application Service 与
-    Repository 提交（乐观 CAS 复核）共用本函数；**超额的存量事实**（如盘点后
-    总库存下降）由快照进入 BLOCKED，但后续任何增量在本函数处一律拒绝；减量/
+    Repository 提交（乐观 CAS 复核）共用本函数；**超额的存量事实**由快照进入 BLOCKED，但后续任何增量在本函数处一律拒绝；减量/
     释放不经过本函数——走 ``validate_release_quantity``，是 BLOCKED
     的修复入口。
     """
@@ -344,7 +343,7 @@ def occupancy_effect_for_outcome(quantity_delta: object, outcome: object) -> Occ
     - 结果 ``failed``：效应 = ``(0, 0)``——失败保留原占用（零漂移）。
 
     任何结果都不会凭空增加总量：增方向必须命中已释放容量（由
-    ``validate_reallocation_targets`` / ``validate_publish_increment`` 事前静态
+    ``validate_publish_increment`` 事前静态
     校验与 Repository 乐观 CAS 保证）。``quantity_delta == 0`` 属编程错误。
     """
     delta = _require_nonzero_int(quantity_delta, field="quantity_delta")

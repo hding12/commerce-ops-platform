@@ -2,7 +2,7 @@
 
 ## 已批准边界
 
-用户批准两个原子能力：查询与预览、确认关联。仅 Admin，独立 `channel.link.read` / `channel.link.write` scope；旧机器凭证不扩权。库存影响另行提交用户确认，本轮不改实物库存、渠道占用、售价或渠道商品，不触发历史订单补扣。用户补充明确本次为一次性机机操作，不开发页面、表单或额外界面提示；仅保持现有渠道查询能读取结果。
+用户批准两个原子能力：查询与预览、确认关联。仅 Admin，独立 `channel.link.read` / `channel.link.write` scope；旧机器凭证不扩权。库存影响另行提交用户确认，本轮不改实物库存、渠道占用、售价或渠道商品，保留历史订单原记录。用户补充明确本次为一次性机机操作，不开发页面、表单或额外界面提示；仅保持现有渠道查询能读取结果。
 
 ## 数据与服务
 
@@ -36,6 +36,6 @@ Application 接收账号、外部 item ID、本地商品和逐个外部变体到
 3. 逐项建立 `mappings`，每项包含 `external_variation_id`（无变体 item 用 null）和 `internal_sku`。再次预览核对 owner、完整覆盖、重复关联与未决工作；保留返回的商品 Revision 和远端指纹。
 4. 调用 `channel.external_listing_association_confirm`，相同 body 加 `expected_revision_id`、`remote_fingerprint`，并使用该次操作固定的 `--idempotency-key`。账号错误、版本冲突、结构变化或不完整必须先解决；不换 key 盲目重试。
 5. 结果未知时，先读取商品渠道关联；已提交请求保持原 body/key 核对。确认后回读链接与所有 SKU、审计和库存不变，检查商品页显示。
-6. 库存接管、历史补扣与渠道数量修改另行列明每 SKU 影响并向用户确认；本操作不执行这些动作。临时凭证完成后撤销。
+6. 渠道数量修改须按店铺和销售项明确授权。
 
 平台查询依据：[商品读取](https://developers.mercadolibre.com.do/es_ar/publica-productos)、[变体属性读取](https://developers.mercadolibre.com.mx/es_mx/variaciones)。本轮只调用 GET，不发布或修改平台商品。

@@ -11,7 +11,7 @@
    ``InventoryLedgerRepository.get_balance`` 与
    ``ChannelAllocationRepository.get_allocations``；``require_product_skus`` 只消费
    最新 Revision 元数据、指定 Product Revision 与 SKU Registry 的按 SKU 读取面。
-   两种检查都**不调用、不引用任何写方法**（不开户 / 不入库 / 不盘点 / 不占用 /
+   两种检查都**不调用、不引用任何写方法**（不修改余额 / 不占用 /
    不释放 / 不对账），不解析 ``internal_sku`` 字符串，不做任何存储 / 文件 / 网络
    IO。库存依赖构造期做既有 Repository Protocol 形状校验；商品身份依赖需完整注入，
    否则 direct 身份检查 fail-closed。
@@ -21,7 +21,7 @@
    余量中扣除（``max(on_hand - confirmed_allocated - unknown_exposure, 0)``），
    **绝不只做 on_hand - confirmed**。UNKNOWN 暴露是不可发布的安全占用（本地只能
    从 confirmed 释放），发送前检查同样不可把它当可分配库存。超额存量事实
-   （confirmed + unknown > on_hand，如盘点后库存下降）是既有快照的 BLOCKED 状态：
+   （confirmed + unknown > on_hand）是既有快照的 BLOCKED 状态：
    可用量确定性归零，**不抛异常**（事实明确、非未知）。
 3. **未知不得伪装为 0（fail-closed）**：账本无该 SKU 余额行（``get_balance``
    返回 None = SKU **未开户**，尚无可用库存事实）→ 抛既有安全 ``NotFoundError``，
