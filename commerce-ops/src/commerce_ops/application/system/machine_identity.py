@@ -19,7 +19,6 @@ from commerce_ops.application.contracts import (
 from commerce_ops.application.contracts.errors import (
     ConfigurationError,
     InvalidArgumentError,
-    NotFoundError,
     PermissionDeniedError,
 )
 
@@ -30,9 +29,9 @@ MACHINE_SCOPES = frozenset({
     "product.read", "catalog.read", "catalog.classify", "catalog.manage",
     "channel.read", "channel.sync", "channel.ai", "channel.draft",
     "channel.price", "channel.publish", "inventory.read",
-    "inventory.write", "inventory.allocate", "inventory.closed_release", "size_grid.read",
+    "inventory.write",  "inventory.closed_release", "size_grid.read",
     "size_grid.draft", "size_grid.publish", "product.structure.read",
-    "product.sizes.write", "inventory.sync", "sales.read", "sales.export",
+    "product.sizes.write",  "sales.read", "sales.export",
     "product.facts.read", "product.facts.write", "product.dimensions.write",
     "intake.read", "intake.write", "product.structure.write", "product.media.write",
     "product.source.read", "product.source.write", "product.text.write", "product.archive", "inventory.cost.write",
@@ -67,7 +66,11 @@ def validate_reason(value: object) -> str:
     return reason
 
 
-def validate_scopes(values: object, role: Role, *, continuous=False) -> frozenset[str]:
+# 兼容已签发且不可变的授权记录。只在反序列化时认可旧字段，认证结果剔除，不允许新签发。
+RETIRED_SCOPES = frozenset({"inventory.allocate", "inventory.sync"})
+
+
+def validate_scopes(values: object, role: Role, *, continuous=False, stored=False) -> frozenset[str]:
     if isinstance(values, (str, bytes)):
         raise _invalid("invalid_scopes", "machine scopes are invalid")
     try:
@@ -84,6 +87,8 @@ def validate_scopes(values: object, role: Role, *, continuous=False) -> frozense
             extra |= frozenset(MCP_EDITS) | {"product.mcp.media.read", "product.mcp.measurements", "market.trends.read"}
         if role is Role.VIEWER:
             extra -= PRIVILEGED
+    if stored:
+        extra |= RETIRED_SCOPES
     if not scopes or any(not isinstance(scope, str) for scope in scopes) or not scopes <= MACHINE_SCOPES | extra:
         raise _invalid("invalid_scopes", "machine scopes are invalid")
     allowed: dict[Role, frozenset[str]] = {
@@ -96,7 +101,7 @@ def validate_scopes(values: object, role: Role, *, continuous=False) -> frozense
         Role.EDITOR: frozenset({
             "product.facts.read", "product.read", "catalog.read", "catalog.classify", "channel.read", "channel.sync",
             "channel.ai", "channel.draft", "channel.price", "inventory.read",
-            "inventory.write", "inventory.allocate", "size_grid.read", "size_grid.draft",
+            "inventory.write",  "size_grid.read", "size_grid.draft",
             "product.structure.read", "product.sizes.write", "sales.read", "sales.export",
             "product.packaging.read", "product.packaging.write",
             "channel.content.read", "channel.content.draft", "channel.hero.read",
@@ -105,8 +110,8 @@ def validate_scopes(values: object, role: Role, *, continuous=False) -> frozense
         Role.PUBLISHER: frozenset({
             "product.facts.read", "product.read", "catalog.read", "catalog.classify", "channel.read", "channel.sync",
             "channel.ai", "channel.draft", "channel.price", "channel.publish",
-            "inventory.read", "inventory.write", "inventory.allocate", "size_grid.read",
-            "size_grid.draft", "size_grid.publish", "inventory.sync",
+            "inventory.read", "inventory.write",  "size_grid.read",
+            "size_grid.draft", "size_grid.publish",
             "product.structure.read", "product.sizes.write", "sales.read", "sales.export",
             "product.packaging.read", "product.packaging.write",
             "channel.content.read", "channel.content.draft", "channel.content.execute",
@@ -149,7 +154,7 @@ class MachineCredential:
         except InvalidArgumentError:
             raise _invalid("invalid_role", "machine role is invalid") from None
         object.__setattr__(self, "role", role)
-        scopes = validate_scopes(self.scopes, role)
+        scopes = validate_scopes(self.scopes, role, stored=True)
         object.__setattr__(self, "scopes", scopes)
         values = (self.issued_at, self.expires_at)
         if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in values):
@@ -294,7 +299,7 @@ class MachineIdentityService:
             or now >= credential.expires_at
         ):
             return None
-        return MachineIdentity(f"machine:{credential.name}", credential.role, credential.scopes, credential.credential_id)
+        return MachineIdentity(f"machine:{credential.name}", credential.role, credential.scopes - RETIRED_SCOPES, credential.credential_id)
 
 
 __all__ = [

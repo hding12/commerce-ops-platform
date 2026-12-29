@@ -1,4 +1,4 @@
-export type InventoryAction = "receive" | "issue" | "stocktake" | "record_cost";
+export type InventoryAction = "record_cost";
 export type InventoryActionBody = Record<string, string | number | boolean> & {
   action: InventoryAction;
   internal_sku: string;
@@ -25,96 +25,17 @@ export function validateReason(reason: string): string | null {
   return null;
 }
 
-export function safeDistributable(onHand: unknown, availability: unknown): number | null {
-  if (!availability || typeof availability !== "object") return null;
-  const value = availability as Record<string, unknown>;
-  const remaining = value.remaining_publishable;
-  const confirmed = value.confirmed_allocated;
-  const unknown = value.unknown_exposure;
-  if (Number.isInteger(remaining) && Number(remaining) >= 0
-      && Number.isInteger(confirmed) && Number(confirmed) >= 0
-      && Number.isInteger(unknown) && Number(unknown) >= 0) return Number(remaining);
-  if (!Number.isInteger(onHand) || Number(onHand) < 0
-      || !Number.isInteger(confirmed) || Number(confirmed) < 0
-      || !Number.isInteger(unknown) || Number(unknown) < 0) return null;
-  return Math.max(0, Number(onHand) - Number(confirmed) - Number(unknown));
-}
-
-export function stocktakePreview(onHand: unknown, actual: number): { before: number | null; after: number; delta: number | null } {
-  const before = Number.isInteger(onHand) && Number(onHand) >= 0 ? Number(onHand) : null;
-  return { before, after: actual, delta: before === null ? null : actual - before };
-}
-
-export function issueWarning(quantity: number, onHand: unknown, availability: unknown): string | null {
-  if (!Number.isInteger(onHand) || Number(onHand) < 0) return "当前实物库存未知，请刷新后再出库。";
-  if (quantity > Number(onHand)) return "出库数量超过当前实物库存。";
-  if (availability && typeof availability === "object") {
-    const value = availability as Record<string, unknown>;
-    const confirmed = value.confirmed_allocated;
-    const unknown = value.unknown_exposure;
-    if (Number.isInteger(confirmed) && Number(confirmed) >= 0 && Number.isInteger(unknown) && Number(unknown) >= 0
-      && Number(onHand) - quantity < Number(confirmed) + Number(unknown)) {
-      return "出库后实物库存会低于渠道已确认与不确定占用，请先减少占用。";
-    }
-  }
-  return null;
-}
-
-export function reviewReallocation(input: {
-  onHand: unknown;
-  accounts: Array<{ channel_account_key: string; account_label?: string; confirmed_quantity: unknown; unknown_exposure_quantity: unknown }>;
-  targets: Record<string, string>;
-}): { ok: true; steps: Array<{ channel_account_key: string; label: string; current: number; target: number; kind: "decrease" | "increase"; delta: number }>; unknownTotal: number; targetTotal: number; over: boolean } | { ok: false; message: string } {
-  if (!Number.isInteger(input.onHand) || Number(input.onHand) < 0) return { ok: false, message: "实物库存未知，不能安全预览重分配。" };
-  if (input.accounts.length === 0) return { ok: false, message: "没有可调整的渠道账号。" };
-  let unknownTotal = 0;
-  let targetTotal = 0;
-  const decreases: Array<{ channel_account_key: string; label: string; current: number; target: number; kind: "decrease"; delta: number }> = [];
-  const increases: Array<{ channel_account_key: string; label: string; current: number; target: number; kind: "increase"; delta: number }> = [];
-  for (const account of input.accounts) {
-    if (!Number.isInteger(account.confirmed_quantity) || Number(account.confirmed_quantity) < 0
-      || !Number.isInteger(account.unknown_exposure_quantity) || Number(account.unknown_exposure_quantity) < 0) {
-      return { ok: false, message: "已确认或不确定占用缺失，刷新后再预览。" };
-    }
-    const parsed = parseInventoryInteger(input.targets[account.channel_account_key] ?? "");
-    if (!parsed.ok) return { ok: false, message: `${account.account_label || account.channel_account_key}：${parsed.message}` };
-    const current = Number(account.confirmed_quantity);
-    const target = parsed.value;
-    unknownTotal += Number(account.unknown_exposure_quantity);
-    targetTotal += target;
-    if (target < current) decreases.push({ channel_account_key: account.channel_account_key, label: account.account_label || account.channel_account_key, current, target, kind: "decrease", delta: current - target });
-    if (target > current) increases.push({ channel_account_key: account.channel_account_key, label: account.account_label || account.channel_account_key, current, target, kind: "increase", delta: target - current });
-  }
-  const over = targetTotal + unknownTotal > Number(input.onHand);
-  return { ok: true, steps: [...decreases, ...increases], unknownTotal, targetTotal, over };
-}
-
-export function reallocationBody(internalSku: string, reason: string, steps: Array<{ channel_account_key: string; target: number }>): JsonRecordLike {
-  const problem = validateReason(reason);
-  if (problem) throw new Error(problem);
-  if (!SKU_TOKEN.test(internalSku) || !steps.length) throw new Error("重分配目标不完整。");
-  return { action: "create", internal_sku: internalSku, reason: reason.trim(), targets: steps.map((step) => {
-    if (!step.channel_account_key || !Number.isInteger(step.target) || step.target < 0 || step.target > MAX_INT) throw new Error("重分配目标数量无效。");
-    return { channel_account_key: step.channel_account_key, quantity: step.target };
-  }) };
-}
-
-type JsonRecordLike = Record<string, unknown>;
-
 export function entryBody(action: InventoryAction, fields: Record<string, unknown>): InventoryActionBody {
   const allowed: Record<InventoryAction, string[]> = {
-    receive: ["internal_sku", "quantity", "expected_balance_revision", "reason"],
-    issue: ["internal_sku", "quantity", "expected_balance_revision", "reason"],
-    stocktake: ["internal_sku", "actual_quantity", "expected_balance_revision", "reason"],
     record_cost: ["internal_sku", "amount", "currency", "reason", "set_as_current", "receipt_reference"],
   };
-  if (!Object.hasOwn(allowed, action) || Object.keys(fields).some((key) => !allowed[action].includes(key))) throw new Error("库存请求包含不允许的字段。");
+  if (!Object.hasOwn(allowed, action) || Object.keys(fields).some((key) => !allowed[action].includes(key))) throw new Error("成本请求包含不允许的字段。");
   const body: Record<string, unknown> = { action };
   for (const key of allowed[action]) {
     const value = fields[key];
     if (value === undefined || value === null || (key === "receipt_reference" && value === "")) {
       if (key === "receipt_reference") continue;
-      throw new Error("库存请求缺少必需字段。");
+      throw new Error("成本请求缺少必需字段。");
     }
     body[key] = value;
   }
@@ -124,7 +45,7 @@ export function entryBody(action: InventoryAction, fields: Record<string, unknow
 
 export function buildBatchItems(input: {
   skus: Array<Record<string, unknown>>;
-  action: "receive" | "stocktake" | "record_cost";
+  action: "record_cost";
   values: Record<string, string>;
   reason: string;
   makeKey: () => string;
@@ -136,20 +57,9 @@ export function buildBatchItems(input: {
   for (const sku of input.skus) {
     const key = sku.internal_sku;
     if (typeof key !== "string" || !SKU_TOKEN.test(key) || sku.status === "archived") return { ok: false, message: "所选项目包含非活动或无效 SKU，请重新选择。" };
-    const parsed = parseInventoryInteger(input.values[key] ?? "", input.action === "stocktake" ? 0 : 1);
+    const parsed = parseInventoryInteger(input.values[key] ?? "", 1);
     if (!parsed.ok) return { ok: false, message: `SKU ${key}：${parsed.message}` };
-    const revision = (sku.balance as Record<string, unknown> | null)?.revision;
-    if (input.action !== "record_cost" && (!Number.isInteger(revision) || Number(revision) < 0)) {
-      return { ok: false, message: `SKU ${key} 的库存版本未知，请刷新后重新准备。` };
-    }
-    const body = input.action === "record_cost"
-      ? entryBody("record_cost", { internal_sku: key, amount: parsed.value, currency: "CLP", reason: input.reason.trim(), set_as_current: true })
-      : entryBody(input.action, {
-          internal_sku: key,
-          [input.action === "receive" ? "quantity" : "actual_quantity"]: parsed.value,
-          expected_balance_revision: revision,
-          reason: input.reason.trim(),
-        });
+    const body = entryBody("record_cost", { internal_sku: key, amount: parsed.value, currency: "CLP", reason: input.reason.trim(), set_as_current: true })
     items.push({ body, bodyText: JSON.stringify(body), key: input.makeKey(), status: "pending", message: "" });
   }
   return { ok: true, items };
@@ -163,8 +73,7 @@ export function parseBatchDraft(raw: string | null, productKey: string, actor: s
     const items = value.items.map((item): BatchItem => {
       if (!item || typeof item.key !== "string" || !item.key || typeof item.bodyText !== "string") throw new Error("invalid");
       const body = JSON.parse(item.bodyText) as InventoryActionBody;
-      if (!body || !["receive", "issue", "stocktake", "record_cost"].includes(body.action) || typeof body.internal_sku !== "string" || !SKU_TOKEN.test(body.internal_sku)) throw new Error("invalid");
-      if (["receive", "issue", "stocktake"].includes(body.action) && (!Number.isInteger(body.expected_balance_revision) || Number(body.expected_balance_revision) < 0)) throw new Error("invalid revision");
+      if (!body || body.action !== "record_cost" || typeof body.internal_sku !== "string" || !SKU_TOKEN.test(body.internal_sku)) throw new Error("invalid");
       const status = item.status === "succeeded" || item.status === "failed" || item.status === "unknown" ? item.status : "pending";
       return { body, bodyText: item.bodyText, key: item.key, status, message: typeof item.message === "string" ? item.message : "" };
     });
@@ -198,7 +107,7 @@ export async function runBatch(
       const result = await send(item.bodyText, item.key);
       if (!result || typeof result !== "object") throw Object.assign(new Error("响应格式不完整，结果未知。"), { unknown: true });
       const response = result as Record<string, unknown>;
-      const resultSkus = item.body.action === "record_cost" ? [response] : response.skus;
+      const resultSkus = [response];
       if (!Array.isArray(resultSkus) || resultSkus.length !== 1 || resultSkus[0]?.internal_sku !== item.body.internal_sku) throw Object.assign(new Error("服务响应与原 SKU 不一致，结果未知。"), { unknown: true });
       item.status = "succeeded";
       item.message = "已保存";

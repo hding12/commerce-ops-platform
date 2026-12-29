@@ -84,10 +84,6 @@ export async function fetchInventoryWorkspace(productKey: string, options: Inven
   return inventoryRequest<JsonRecord>(`${productPath(productKey)}/inventory-workspace`, options);
 }
 
-export async function fetchChannelSnapshot(productKey: string, options: InventoryQuery = {}): Promise<JsonRecord> {
-  return inventoryRequest<JsonRecord>(`${productPath(productKey)}/inventory/channels`, options);
-}
-
 export async function fetchSkuMovements(productKey: string, internalSku: string, options: InventoryQuery = {}): Promise<unknown[]> {
   return inventoryRequest<unknown[]>(`${productPath(productKey)}/inventory/skus/${encodeURIComponent(internalSku)}/movements`, options);
 }
@@ -121,26 +117,6 @@ export async function prepareCostSession() {
 export async function postInventoryAction(productKey: string, write: InventoryWrite): Promise<JsonRecord> {
   if ((write.body as JsonRecord)?.action==="record_cost") await prepareCostSession();
   return inventoryRequest<JsonRecord>(`${productPath(productKey)}/inventory/actions`, { method: "POST", body: write.body, idempotencyKey: write.key });
-}
-
-export async function createReallocation(productKey: string, write: InventoryWrite): Promise<JsonRecord> {
-  return inventoryRequest<JsonRecord>(`${productPath(productKey)}/inventory/reallocations`, { method: "POST", body: write.body, idempotencyKey: write.key });
-}
-
-export async function previewDistribution(productKey: string, write: InventoryWrite): Promise<JsonRecord> {
-  return inventoryRequest<JsonRecord>(`${productPath(productKey)}/inventory/distributions/preview`, { method: "POST", body: write.body, idempotencyKey: write.key });
-}
-
-export async function fetchDistribution(productKey: string, distributionId: string, options: InventoryQuery = {}): Promise<JsonRecord> {
-  return inventoryRequest<JsonRecord>(`${productPath(productKey)}/inventory/distributions/${encodeURIComponent(distributionId)}`, options);
-}
-
-export async function confirmDistribution(productKey: string, distributionId: string, key: string): Promise<JsonRecord> {
-  return inventoryRequest<JsonRecord>(`${productPath(productKey)}/inventory/distributions/${encodeURIComponent(distributionId)}/confirm`, { method: "POST", body: {}, idempotencyKey: key });
-}
-
-export async function reconcileDistribution(productKey: string, distributionId: string, key: string): Promise<JsonRecord> {
-  return inventoryRequest<JsonRecord>(`${productPath(productKey)}/inventory/distributions/${encodeURIComponent(distributionId)}/reconcile`, { method: "POST", body: {}, idempotencyKey: key });
 }
 
 export function responseData(payload: unknown): JsonRecord {

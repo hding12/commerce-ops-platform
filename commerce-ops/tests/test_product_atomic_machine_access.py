@@ -172,9 +172,7 @@ def test_manual_actions_cost_and_public_action_schemas_are_narrow():
     assert review.scope_for_body({"action": "start_ai_run"}) is None
 
     inventory = get_machine_operation("POST", "/machine/v1/products/{product_key}/inventory/actions")
-    assert inventory.scope_for_body({"action": "receive"}) == (
-        {"inventory.write"}, {Capability.PRODUCT_WRITE},
-    )
+    assert inventory.scope_for_body({"action": "receive"}) is None
     assert inventory.scope_for_body({"action": "record_cost"}) == (
         {"inventory.write", "inventory.cost.write"},
         {Capability.PRODUCT_WRITE, Capability.PRICING_WRITE},
@@ -184,7 +182,7 @@ def test_manual_actions_cost_and_public_action_schemas_are_narrow():
         available_scopes=frozenset({"inventory.write"}),
         capabilities=frozenset({Capability.PRODUCT_WRITE}),
     )
-    assert legacy["body_actions"][1]["available"] is False
+    assert legacy["body_actions"][0]["available"] is False
     assert "RecordCostBody" not in str(legacy["input_schema"])
 
     hero = get_machine_operation("POST", "/machine/v1/products/{product_key}/hero-versions/actions")
@@ -259,8 +257,8 @@ def test_action_schemas_resolve_refs_and_accept_only_representative_allowed_inst
                "expected_balance_revision": 0, "reason": "merge audit"}
     cost = {"action": "record_cost", "internal_sku": "sku-1", "amount": 800,
             "currency": "CLP", "reason": "copy current cost", "set_as_current": True}
-    assert _matches_schema(old_inventory_schema, receive)
-    assert not _matches_schema(old_inventory_schema, cost)
+    assert old_inventory_schema is None
+    assert not _matches_schema(new_inventory_schema, receive)
     assert _matches_schema(new_inventory_schema, cost)
     assert viewer_submission_schema["properties"]["action"]["enum"] == ["reconcile"]
     assert "oneOf" not in viewer_submission_schema

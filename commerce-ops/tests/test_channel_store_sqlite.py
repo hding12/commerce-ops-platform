@@ -33,6 +33,8 @@ root / workspace / state / secrets / 日志 / 网络。
 
 from __future__ import annotations
 
+from fixtures.history_seed import HistoryLine, HistorySample, seed_history
+
 import dataclasses
 import datetime as dt
 import itertools
@@ -70,8 +72,6 @@ from commerce_ops.application.contracts.errors import (
     InvalidStateError,
 )
 from commerce_ops.application.inventory import (
-    InventoryAdjustmentLine,
-    InventoryAdjustmentRequest,
     MovementType,
 )
 from commerce_ops.infrastructure.sqlite import (
@@ -264,15 +264,15 @@ def set_on_hand(db: SQLiteDatabase, sku: str, value: int, suffix: str) -> None:
     delta = value - balance.on_hand
     if delta == 0:
         return
-    ledger.commit_adjustment(
-        InventoryAdjustmentRequest(
+    seed_history(ledger,
+        HistorySample(
             operation_id=f"op-onhand-{suffix}",
             actor_id="alice",
             reason="fixture sets on hand",
             idempotency_key=f"idem-onhand-{suffix}",
             occurred_at=t(1),
             lines=(
-                InventoryAdjustmentLine(
+                HistoryLine(
                     internal_sku=sku,
                     movement_type=MovementType.MANUAL_ADJUSTMENT,
                     quantity_delta=delta,

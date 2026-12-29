@@ -30,7 +30,7 @@ class InventoryAvailability:
     """某 ``internal_sku`` 当前可分配基础件数（**只读查询结果**；非业务事实）。
 
     - ``available_base_units``：可用于渠道发布占用的基础库存件数（非负整数；
-      渠道可售份数 = ``floor(可分配基础库存 / units_per_sale)``，库存分配与安全
+      渠道可售份数 = ``floor(可分配基础库存 / units_per_sale)``，历史占用与安全
       校验使用**基础件数**，V2 7.5）。
     - ``checked_at``：查询时间（tz-aware）。可用性可能因并发变化——门禁只把它当作
       发送前检查依据，最终占用在渠道成功后才由库存侧确认。

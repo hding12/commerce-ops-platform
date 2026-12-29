@@ -29,8 +29,8 @@ GROUPS = {
            for action, verb in (("read", "查看"), ("draft", "准备"), ("execute", "执行"))},
     },
     "库存": {
-        "inventory.read": "库存工作区（含成本）", "inventory.write": "修改库存", "inventory.allocate": "分配库存",
-        "inventory.sync": "同步库存", "inventory.closed_release": "释放关闭刊登占用",
+        "inventory.read": "库存工作区（含成本）", "inventory.write": "采购成本写入基础权限",
+        "inventory.closed_release": "释放关闭刊登占用",
         "inventory.cost.write": "修改成本", "channel.stock.read": "查询渠道库存",
         "channel.stock.draft": "准备渠道库存调整", "channel.stock.execute": "执行渠道库存调整",
     },

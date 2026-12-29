@@ -9516,7 +9516,7 @@ async function initPlanPage() {
     if (productKey) {
       $("plan-step3-note").append(el("p", { class: "hint" }, [
         el("span", { text: isFixedBundle()
-          ? "销售套数不会增加实物库存；请确认每套组成对应的实物库存："
+          ? "请核对每套的 SKU 和件数"
           : "商品入库仅创建商品与 SKU；发布数量不会增加实际库存。发布前请录入实际库存：" }),
         el("a", { href: `/products/${encodeURIComponent(productKey)}/inventory`,
           target: "_blank", rel: "noopener", text: "打开库存与成本（新窗口）" }),

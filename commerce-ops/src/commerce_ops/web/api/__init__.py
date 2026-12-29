@@ -29,8 +29,7 @@ Inventory（``web.api.inventory``；S5-03C 显式整组组合面）：
 - ``InventoryApiServices``：frozen 注入包（定义于本包根，字段类型为
   ``web.api.inventory`` 各注入 Protocol 的 runtime 类型标注）。
   ``create_app`` 在 FastAPI 构造前对整组做纯校验，缺省 ``None`` → 库存与成本
-  页面 router 与全部库存 API（workspace / movements / actions /
-  reallocations）**整组不注册**；合法注入 → 页面与 API **同时**注册（同一整组
+  页面 router 与全部库存 API（workspace / movements / actions）**整组不注册**；合法注入 → 页面与 API **同时**注册（同一整组
   开关，杜绝半启用）。
 - ``web.api.inventory`` 模块自身的公开面（五个注入 Protocol / 常量 /
   ``create_inventory_router`` 工厂）保持不变：本包根**不**复制、不经根导出
@@ -86,7 +85,6 @@ if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
         PlanPayloadComposer,
     )
     from .inventory import (
-        AllocationCommandProtocol,
         AllocationQueryProtocol,
         InventoryClockProtocol,
         InventoryCommandProtocol,
@@ -190,10 +188,8 @@ class InventoryApiServices:
     inventory_query: InventoryQueryProtocol
     inventory_commands: InventoryCommandProtocol
     allocation_query: AllocationQueryProtocol
-    allocation_commands: AllocationCommandProtocol
     product_workspace_query: ProductWorkspaceQueryProtocol
     clock: InventoryClockProtocol | None = None
-    distributions: object | None = None
     channel_stock_catalog: object | None = None
     channel_stock: object | None = None
 

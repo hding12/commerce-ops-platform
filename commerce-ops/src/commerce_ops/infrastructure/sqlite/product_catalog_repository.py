@@ -13,7 +13,7 @@
   同一商品同一序号唯一），结果按 ``product_key`` 升序稳定返回；空库返回空元组。
 - 只读：不写文件、不建目录、不改 schema、不读时钟、不读环境变量/路径。
 - 行解析复用 ``repositories`` 模块的行 ↔ DTO 解码与 schema 门禁 helper（同一包内
-  模块级复用，与 ``reallocation_store`` 复用 ``allocation_repository`` helper 同一
+  模块级复用，与 ``occupancy_reader`` 复用 ``allocation_repository`` helper 同一
   纪律）；损坏行 fail-closed（稳定 ``internal_error``，不回显 SQL/SQLite 文本）。
 
 本模块只使用 Python 标准库 ``sqlite3`` 与既有 Application 合同；不含业务规则、

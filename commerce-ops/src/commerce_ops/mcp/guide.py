@@ -40,7 +40,7 @@ RULES = {
         "dimensions 指定 variant_id，dimensions 可含 color、size。保留 SKU，重复维度或需要图片重新分组时拒绝。",
         "source 的 value 为多语原文，null 清空。预览仅显示是否填写，确认时展示用户提交的原文。",
         "type 指定 target_key、target_version，仅未分类商品转结构兼容类型。不能任意切换已分类商品。",
-        "status 的 archive 保留渠道引用及库存分配检查；restore 回到 stopped；resume 经完整校验后回到 active。",
+        "status 的 archive 保留渠道引用及历史占用检查；restore 回到 stopped；resume 经完整校验后回到 active。",
         "名称、文本、正式事实和补充事实可在同一商品的一次提交中组合1至20项。状态、类型、变体、来源备注分别单独提交。",
         "预览返回 differences 和 confirmation_id，有效5分钟，仅当前进程有效，最多缓存512项。确认绑定授权身份和完整原始提案。",
         "人工确认由客户端落实。提交时 proposal 必须与预览一致，同级传 confirmation_id。成功返回 revision_id、replayed，应回读核对。",
@@ -75,7 +75,7 @@ RULES = {
         "shop_update_confirm 传原 proposal 全部字段、shop、confirmation_id 和 confirm=true。结果不明用 shop_update_status 查计划，必要时 reconcile=true。"],
     "inventory": [
         "shop_stock_read 实时查询，售完、手动暂停、未知分别处理。shop_stock_preview 传当前 expected_quantity 和目标绝对数量 quantity，手动暂停须明确 resume 或 keep_paused。核对后 shop_update_confirm，断线查 shop_update_status。",
-        "sku_movements 仅查历史流水。实物账写入和跨店分配停用。listing_release_closed 仅核销符合条件的关闭链接占用，不改变远端库存。"],
+        "sku_movements 仅查历史流水。listing_release_closed 仅核销符合条件的关闭链接占用，不改变远端库存。"],
     "costing": [
         "sku_cost_record 按实物 SKU 追加共享采购成本，核对 CLP 金额和 set_as_current。不会重算历史订单。",
         "costing_calculate 确认后请求报价并保存试算，costing_history 查历史。costing_rules 不传 rules 查规则，修改传完整列表和 expected_revision，空列表清空。"],

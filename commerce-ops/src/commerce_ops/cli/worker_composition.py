@@ -304,12 +304,6 @@ def build_channel_worker(
     )
     from commerce_ops.cli.bootstrap import SystemClock
     clock = SystemClock()
-    from commerce_ops.cli.inventory_distribution_composition import (
-        build_inventory_distribution_worker,
-    )
-    inventory_worker = build_inventory_distribution_worker(
-        bundle, adapters=adapters, clock=clock
-    )
     availability = _build_availability(bundle)
     worker = ChannelWorker(
         store=bundle.channel_store,
@@ -318,7 +312,6 @@ def build_channel_worker(
         sku_eligibility=availability,
         write_gate=bundle.maintenance_gate,
         clock=clock.now,
-        inventory_distribution_worker=inventory_worker,
     )
     from commerce_ops.worker.market import WeeklyMarket
     from .costing_composition import build_costing_service

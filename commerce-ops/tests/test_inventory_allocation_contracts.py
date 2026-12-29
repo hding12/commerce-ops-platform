@@ -1,31 +1,4 @@
-"""S5-02A 渠道库存占用与安全重分配纯 Application 合同测试。
-
-覆盖（代表性正反例，不做 fuzz/万级随机输入）：
-
-- 固定 token：``ChannelMutationOutcome`` / ``OccupancyChangeStatus`` /
-  ``ReallocationStatus`` 只含首版成员、parse 精确匹配（trim/大小写/未知一律拒绝）。
-- ``ChannelAllocation``：以 internal_sku + channel_account_key 为身份；confirmed 与
-  unknown 均非负整数；bool 冒充整数拒绝；不可变。
-- ``AvailabilitySnapshot``：确定性给出 on_hand / confirmed_allocated /
-  unknown_exposure / remaining_publishable / shortage / blocked；超额进入 BLOCKED
-  缺口而余量归零；允许空占用；行 SKU 不一致/渠道重复拒绝。
-- 硬约束：``validate_publish_increment`` 拒绝把 confirmed+unknown 推过总库存；
-  边界（合计 == 总库存）允许。
-- UNKNOWN 安全占用：增方向 UNKNOWN 只加 unknown_exposure；减方向 UNKNOWN 本地
-  confirmed 不变；FAILED 零效应；UNKNOWN 不是可释放库存
-  （``validate_release_quantity`` unknown_not_releasable）。
-- 占用变更计划：DRAFT/CONFIRMED/QUEUED 不占用、取消未发送不产生占用；只有平台
-  确认成功后改变本地 confirmed；结果/对账必须走专用函数；UNKNOWN 无自动重发边。
-- 显式对账：UNKNOWN 只能经 reconcile 进入 SUCCEEDED（确定结果）或 NEEDS_REVIEW；
-  行不足 exposure/confirmed 时 fail-closed。
-- ``ReallocationPlan``：限同一 internal_sku、共享 operation_id、步骤渠道唯一且
-  **先减后增**、目标合计不超过总库存、允许保留未分配库存；状态严格主链 + 分支，
-  非法迁移一律拒绝。
-- 步骤执行：先减后增串行推进；只有渠道确认后才改变本地 confirmed；减量 UNKNOWN
-  立即停止（其余步骤不执行）；失败零漂移/保留原占用；增量不凭空产生。
-- 严格整数/bool/时区：naive datetime 属编程错误抛 ValueError；输入值不回显。
-- Repository/ChannelMutation Port：runtime_checkable 窄面结构检查。
-"""
+"""渠道占用及核对合同。"""
 
 from __future__ import annotations
 
@@ -49,9 +22,6 @@ from commerce_ops.application.inventory.allocation import (
     OccupancyChange,
     OccupancyChangeStatus,
     OccupancyEffect,
-    ReallocationPlan,
-    ReallocationStatus,
-    ReallocationStep,
     ReconcileEvidence,
     ReconciliationRepository,
     apply_occupancy_effect,
@@ -60,14 +30,9 @@ from commerce_ops.application.inventory.allocation import (
     derive_availability_snapshot,
     occupancy_effect_for_outcome,
     reconcile_change,
-    reconcile_reallocation_step,
-    record_reallocation_step_outcome,
     transition_change,
-    transition_reallocation,
     validate_occupancy_change_transition,
     validate_publish_increment,
-    validate_reallocation_targets,
-    validate_reallocation_transition,
     validate_release_quantity,
 )
 
@@ -107,26 +72,6 @@ def _change(
         channel_account_key=channel,
         quantity_delta=delta,
         status=status,
-    )
-
-
-def _step(channel: str, delta: int) -> ReallocationStep:
-    return ReallocationStep(channel_account_key=channel, quantity_delta=delta)
-
-
-def _plan(
-    *steps: ReallocationStep,
-    sku: str = _SKU,
-    status: ReallocationStatus = ReallocationStatus.DRAFT,
-    step_index: int = 0,
-) -> ReallocationPlan:
-    return ReallocationPlan(
-        plan_id="plan-0001",
-        operation_id="op-realloc",
-        internal_sku=sku,
-        steps=steps,
-        status=status,
-        step_index=step_index,
     )
 
 
@@ -196,7 +141,7 @@ def test_mutation_outcome_parse_rejects_trimming_and_unknown_without_echo() -> N
         _assert_details(exc.value, "invalid_type", "outcome")
 
 
-def test_change_and_reallocation_status_frozen_sets() -> None:
+def test_change_status_frozen_sets() -> None:
     assert [member.value for member in OccupancyChangeStatus] == [
         "draft",
         "confirmed",
@@ -209,27 +154,12 @@ def test_change_and_reallocation_status_frozen_sets() -> None:
         "needs_review",
         "released_no_side_effect",
     ]
-    assert [member.value for member in ReallocationStatus] == [
-        "draft",
-        "approved",
-        "decreasing",
-        "increasing",
-        "succeeded",
-        "unknown",
-        "failed",
-        "needs_review",
-    ]
-
 
 def test_status_parse_rejects_unknown_and_whitespace() -> None:
     with pytest.raises(InvalidArgumentError):
         OccupancyChangeStatus.parse("sent")
     with pytest.raises(InvalidArgumentError):
         OccupancyChangeStatus.parse(" queued")
-    with pytest.raises(InvalidArgumentError):
-        ReallocationStatus.parse("queued")
-    with pytest.raises(InvalidArgumentError):
-        ReallocationStatus.parse(True)
 
 
 # --------------------------------------------------------------------------
@@ -634,346 +564,6 @@ def test_reconcile_unresolved_goes_to_needs_review_without_touching_row() -> Non
 
 
 # --------------------------------------------------------------------------
-# ReallocationPlan：结构、目标校验、状态机
-# --------------------------------------------------------------------------
-
-
-def test_plan_requires_steps_and_shared_identity() -> None:
-    with pytest.raises(InvalidArgumentError) as exc:
-        ReallocationPlan(plan_id="p", operation_id="op", internal_sku=_SKU, steps=())
-    _assert_details(exc.value, "empty", "steps")
-    plan = _plan(_step(_CHANNEL_A, -3), _step(_CHANNEL_B, 3))
-    assert plan.internal_sku == _SKU
-    assert plan.operation_id == "op-realloc"  # 全部步骤共享同一 operation_id
-    assert plan.status is ReallocationStatus.DRAFT
-    assert plan.step_index == 0
-
-
-def test_plan_steps_must_be_ordered_decrease_first() -> None:
-    # 先增后减（负 delta 出现在正 delta 之后）→ 拒绝
-    with pytest.raises(InvalidArgumentError) as exc:
-        _plan(_step(_CHANNEL_A, 3), _step(_CHANNEL_B, -3))
-    _assert_details(exc.value, "not_decrease_first", "steps")
-    # 多减一增（顺序合法）
-    _plan(_step(_CHANNEL_A, -3), _step(_CHANNEL_B, -5), _step("ml-account-3", 8))
-
-
-def test_plan_step_channel_must_be_unique_and_delta_nonzero() -> None:
-    with pytest.raises(InvalidArgumentError) as exc:
-        _plan(_step(_CHANNEL_A, -3), _step(_CHANNEL_A, -1), _step(_CHANNEL_B, 4))
-    _assert_details(exc.value, "duplicate_channel", "steps")
-    with pytest.raises(InvalidArgumentError) as exc:
-        ReallocationStep(channel_account_key=_CHANNEL_A, quantity_delta=0)
-    _assert_details(exc.value, "zero_delta", "quantity_delta")
-
-
-def test_plan_status_step_index_must_be_self_consistent() -> None:
-    with pytest.raises(InvalidArgumentError) as exc:
-        _plan(_step(_CHANNEL_A, -3), _step(_CHANNEL_B, 3), status=ReallocationStatus.SUCCEEDED)
-    _assert_details(exc.value, "succeeded_requires_all_steps", "step_index")
-    with pytest.raises(InvalidArgumentError) as exc:
-        # DECREASING 不能停在增量步骤上
-        _plan(_step(_CHANNEL_A, -3), _step(_CHANNEL_B, 3), status=ReallocationStatus.DECREASING, step_index=1)
-    _assert_details(exc.value, "phase_step_mismatch", "step_index")
-    restored = _plan(_step(_CHANNEL_A, -3), _step(_CHANNEL_B, 3), status=ReallocationStatus.INCREASING, step_index=1)
-    assert restored.status is ReallocationStatus.INCREASING
-    succeeded = _plan(_step(_CHANNEL_A, -3), _step(_CHANNEL_B, 3), status=ReallocationStatus.SUCCEEDED, step_index=2)
-    assert succeeded.status is ReallocationStatus.SUCCEEDED
-    with pytest.raises(InvalidArgumentError) as exc:
-        _plan(_step(_CHANNEL_A, 3), status=ReallocationStatus.DECREASING, step_index=0)
-    _assert_details(exc.value, "phase_step_mismatch", "step_index")
-
-
-def test_reallocation_status_machine_is_strict() -> None:
-    # 主链与分支全表
-    validate_reallocation_transition(ReallocationStatus.DRAFT, ReallocationStatus.APPROVED)
-    validate_reallocation_transition(ReallocationStatus.APPROVED, ReallocationStatus.DECREASING)
-    validate_reallocation_transition(ReallocationStatus.DECREASING, ReallocationStatus.INCREASING)
-    validate_reallocation_transition(ReallocationStatus.INCREASING, ReallocationStatus.SUCCEEDED)
-    validate_reallocation_transition(ReallocationStatus.DECREASING, ReallocationStatus.UNKNOWN)
-    validate_reallocation_transition(ReallocationStatus.INCREASING, ReallocationStatus.FAILED)
-    validate_reallocation_transition(ReallocationStatus.UNKNOWN, ReallocationStatus.NEEDS_REVIEW)
-    # 非法迁移
-    with pytest.raises(InvalidStateError) as exc:
-        validate_reallocation_transition(ReallocationStatus.DRAFT, ReallocationStatus.DECREASING)
-    _assert_details(exc.value, "invalid_transition", "status")
-    with pytest.raises(InvalidStateError):
-        validate_reallocation_transition(ReallocationStatus.APPROVED, ReallocationStatus.SUCCEEDED)
-    with pytest.raises(InvalidStateError):
-        validate_reallocation_transition(ReallocationStatus.DRAFT, ReallocationStatus.UNKNOWN)
-    with pytest.raises(InvalidStateError):
-        validate_reallocation_transition(ReallocationStatus.SUCCEEDED, ReallocationStatus.APPROVED)
-    for terminal in (ReallocationStatus.SUCCEEDED, ReallocationStatus.FAILED, ReallocationStatus.NEEDS_REVIEW):
-        for target in ReallocationStatus:
-            with pytest.raises(InvalidStateError):
-                validate_reallocation_transition(terminal, target)
-
-
-def test_transition_reallocation_approve_and_start() -> None:
-    plan = _plan(_step(_CHANNEL_A, -3), _step(_CHANNEL_B, 3))
-    approved = transition_reallocation(plan, ReallocationStatus.APPROVED)
-    assert approved.status is ReallocationStatus.APPROVED
-    executing = transition_reallocation(approved, ReallocationStatus.DECREASING)
-    assert executing.status is ReallocationStatus.DECREASING
-    assert executing.step_index == 0
-    # 纯增量计划从 APPROVED 直接进入 INCREASING
-    inc_only = _plan(_step(_CHANNEL_B, 3))
-    assert transition_reallocation(transition_reallocation(inc_only, ReallocationStatus.APPROVED), ReallocationStatus.INCREASING).status is ReallocationStatus.INCREASING
-
-
-def test_transition_reallocation_rejects_illegal_and_step_context_edges() -> None:
-    plan = _plan(_step(_CHANNEL_A, -3), _step(_CHANNEL_B, 3))
-    with pytest.raises(InvalidStateError) as exc:
-        transition_reallocation(plan, ReallocationStatus.DECREASING)  # DRAFT 直跳执行
-    _assert_details(exc.value, "invalid_transition", "status")
-    approved = transition_reallocation(plan, ReallocationStatus.APPROVED)
-    with pytest.raises(InvalidStateError):
-        transition_reallocation(approved, ReallocationStatus.INCREASING)  # 首步是减量
-    executing = transition_reallocation(approved, ReallocationStatus.DECREASING)
-    with pytest.raises(InvalidStateError) as exc:
-        transition_reallocation(executing, ReallocationStatus.INCREASING)  # 必须经步骤函数
-    _assert_details(exc.value, "step_transition_required", "status")
-    with pytest.raises(InvalidStateError):
-        transition_reallocation(executing, ReallocationStatus.SUCCEEDED)
-
-
-def test_reallocation_targets_respect_total_inventory_and_allow_unallocated() -> None:
-    rows = (_allocation(channel=_CHANNEL_A, confirmed=10), _allocation(channel=_CHANNEL_B, confirmed=5))
-    # 平衡重分配：目标合计 == 当前合计 == 15 ≤ 20，余 5 未分配
-    validate_reallocation_targets(_plan(_step(_CHANNEL_A, -3), _step(_CHANNEL_B, 3)), rows, 20)
-    # 净释放：目标合计小于总库存 → 允许保留未分配库存
-    validate_reallocation_targets(_plan(_step(_CHANNEL_A, -4)), rows, 20)
-    # 用足全部可用：当前 15 + 净 +1 = 16 ≤ 20
-    validate_reallocation_targets(_plan(_step(_CHANNEL_A, -3), _step(_CHANNEL_B, 4)), rows, 20)
-
-
-def test_reallocation_targets_reject_exceeding_on_hand() -> None:
-    rows = (_allocation(channel=_CHANNEL_A, confirmed=10), _allocation(channel=_CHANNEL_B, confirmed=5))
-    with pytest.raises(InvalidStateError) as exc:
-        # 当前 15，净增 6 → 21 > 20
-        validate_reallocation_targets(_plan(_step(_CHANNEL_A, -3), _step(_CHANNEL_B, 9)), rows, 20)
-    _assert_details(exc.value, "targets_exceed_on_hand", "steps")
-
-
-def test_reallocation_allowed_on_blocked_state_when_final_within_on_hand() -> None:
-    # 盘点/缩量后当前占用 20 > on_hand 15（BLOCKED）：渠道减量重分配是修复入口。
-    rows = (_allocation(channel=_CHANNEL_A, confirmed=10, unknown=8), _allocation(channel=_CHANNEL_B, confirmed=2))
-    # 例一：纯减量（净 -6）→ 最终 14 ≤ 15，可通过。
-    validate_reallocation_targets(_plan(_step(_CHANNEL_A, -6)), rows, 15)
-    # 例二：先减后增（A -8 已确认恢复容量后再 B +3）→ 净 -5，最终 15 ≤ 15，可通过；
-    # 减量只来自 A 的 confirmed（10 ≥ 8），UNKNOWN(8) 未被触碰。
-    validate_reallocation_targets(_plan(_step(_CHANNEL_A, -8), _step(_CHANNEL_B, 3)), rows, 15)
-    # 例三：减量全部来自 confirmed（A 全量释放 10，不碰 UNKNOWN(8)），
-    # 再在剩余容量内增量 B +4 → 净 -6，最终 14 ≤ 15，可通过。
-    validate_reallocation_targets(_plan(_step(_CHANNEL_A, -10), _step(_CHANNEL_B, 4)), rows, 15)
-
-
-def test_reallocation_rejected_when_final_target_still_exceeds_on_hand() -> None:
-    rows = (_allocation(channel=_CHANNEL_A, confirmed=10, unknown=8), _allocation(channel=_CHANNEL_B, confirmed=2))
-    # 当前 20 > on_hand 15（BLOCKED），净减量不足：最终 20-3=17 仍 > 15 → 拒绝。
-    with pytest.raises(InvalidStateError) as exc:
-        validate_reallocation_targets(_plan(_step(_CHANNEL_A, -3)), rows, 15)
-    _assert_details(exc.value, "targets_exceed_on_hand", "steps")
-    # 先减后增但净增（-5+6=+1）→ 最终 21 仍 > 15 → 拒绝。
-    with pytest.raises(InvalidStateError) as exc:
-        validate_reallocation_targets(_plan(_step(_CHANNEL_A, -5), _step(_CHANNEL_B, 6)), rows, 15)
-    _assert_details(exc.value, "targets_exceed_on_hand", "steps")
-    # 纯增量计划在 BLOCKED 下必然仍 > on_hand → 拒绝。
-    with pytest.raises(InvalidStateError):
-        validate_reallocation_targets(_plan(_step(_CHANNEL_B, 4)), rows, 15)
-
-
-def test_reallocation_decrease_may_not_reach_into_unknown() -> None:
-    rows = (_allocation(channel=_CHANNEL_A, confirmed=10, unknown=4), _allocation(channel=_CHANNEL_B, confirmed=3))
-    with pytest.raises(InvalidStateError) as exc:
-        validate_reallocation_targets(_plan(_step(_CHANNEL_A, -12), _step(_CHANNEL_B, 3)), rows, 17)
-    _assert_details(exc.value, "unknown_not_releasable", "release_quantity")
-    with pytest.raises(InvalidStateError) as exc:
-        validate_reallocation_targets(_plan(_step(_CHANNEL_A, -20)), rows, 20)
-    _assert_details(exc.value, "release_exceeds_allocation", "release_quantity")
-
-
-def test_reallocation_targets_require_existing_channel_rows() -> None:
-    rows = (_allocation(channel=_CHANNEL_A, confirmed=10),)
-    with pytest.raises(InvalidStateError) as exc:
-        validate_reallocation_targets(_plan(_step(_CHANNEL_A, -3), _step(_CHANNEL_B, 3)), rows, 10)
-    _assert_details(exc.value, "channel_not_allocated", "steps")
-
-
-def test_reallocation_targets_reject_wrong_sku_rows() -> None:
-    rows = (_allocation(sku="OTHER-SKU", channel=_CHANNEL_A, confirmed=10),)
-    with pytest.raises(InvalidArgumentError) as exc:
-        validate_reallocation_targets(_plan(_step(_CHANNEL_A, -3)), rows, 10)
-    _assert_details(exc.value, "sku_mismatch", "allocations")
-
-
-# --------------------------------------------------------------------------
-# 步骤执行：先减后增、UNKNOWN 立即停止、失败零漂移
-# --------------------------------------------------------------------------
-
-
-def _executing_plan() -> tuple[ReallocationPlan, Sequence[ChannelAllocation]]:
-    rows = [_allocation(channel=_CHANNEL_A, confirmed=10), _allocation(channel=_CHANNEL_B, confirmed=5)]
-    plan = _plan(_step(_CHANNEL_A, -3), _step(_CHANNEL_B, 3))
-    approved = transition_reallocation(plan, ReallocationStatus.APPROVED)
-    executing = transition_reallocation(approved, ReallocationStatus.DECREASING)
-    return executing, rows
-
-
-def test_confirmed_decrease_then_increase_succeeds_in_order() -> None:
-    plan, rows = _executing_plan()
-    row_a = rows[0]
-    # 第一步：减量确认 → 本地 confirmed 只在渠道确认后改变。
-    plan, row_a = record_reallocation_step_outcome(plan, row_a, ChannelMutationOutcome.CONFIRMED)
-    assert row_a.confirmed_quantity == 7
-    assert plan.status is ReallocationStatus.INCREASING  # 进入增量阶段
-    assert plan.step_index == 1
-    # 第二步：增量确认 → 计划成功，总量 15 = 启动时总量（无凭空增加）。
-    plan, row_b = record_reallocation_step_outcome(plan, rows[1], ChannelMutationOutcome.CONFIRMED)
-    assert row_b.confirmed_quantity == 8
-    assert plan.status is ReallocationStatus.SUCCEEDED
-    assert plan.step_index == 2
-    assert (7 + 8) == 15
-
-
-def test_plan_cannot_skip_steps_or_run_parallel_out_of_phase() -> None:
-    plan, rows = _executing_plan()
-    # 还在 DECREASING 阶段就试图执行增量步骤（跳过减量）→ 身份不匹配被拒
-    with pytest.raises(InvalidStateError) as exc:
-        record_reallocation_step_outcome(plan, rows[1], ChannelMutationOutcome.CONFIRMED)
-    _assert_details(exc.value, "row_identity_mismatch", "allocation")
-    # 执行完成后再记录步骤 → 无待执行步骤
-    plan, row_a = record_reallocation_step_outcome(plan, rows[0], ChannelMutationOutcome.CONFIRMED)
-    plan, row_b = record_reallocation_step_outcome(plan, rows[1], ChannelMutationOutcome.CONFIRMED)
-    with pytest.raises(InvalidStateError) as exc:
-        record_reallocation_step_outcome(plan, row_a, ChannelMutationOutcome.CONFIRMED)
-    _assert_details(exc.value, "not_in_execution", "status")
-
-
-def test_decrease_unknown_stops_plan_immediately() -> None:
-    plan, rows = _executing_plan()
-    plan, row_a = record_reallocation_step_outcome(plan, rows[0], ChannelMutationOutcome.UNKNOWN)
-    assert plan.status is ReallocationStatus.UNKNOWN  # 减量 UNKNOWN 立即停止
-    assert plan.step_index == 0  # 停在当前步骤，其余步骤不执行
-    assert row_a.confirmed_quantity == 10  # 本地不变（未知释放绝不自动释放）
-    # 停止后任何继续执行/结果记录都被拒绝（UNKNOWN 只能 reconcile）。
-    with pytest.raises(InvalidStateError) as exc:
-        record_reallocation_step_outcome(plan, rows[1], ChannelMutationOutcome.CONFIRMED)
-    _assert_details(exc.value, "not_in_execution", "status")
-
-
-def test_reconcile_confirmed_decrease_continues_plan() -> None:
-    plan, rows = _executing_plan()
-    plan, row_a = record_reallocation_step_outcome(plan, rows[0], ChannelMutationOutcome.UNKNOWN)
-    plan, row_a = reconcile_reallocation_step(plan, row_a, ChannelMutationOutcome.CONFIRMED)
-    assert plan.status is ReallocationStatus.INCREASING
-    assert row_a.confirmed_quantity == 7
-    plan, row_b = record_reallocation_step_outcome(plan, rows[1], ChannelMutationOutcome.CONFIRMED)
-    assert plan.status is ReallocationStatus.SUCCEEDED
-    assert row_b.confirmed_quantity == 8
-
-
-def test_increase_unknown_stops_plan_and_reconcile_moves_exposure() -> None:
-    plan, rows = _executing_plan()
-    plan, row_a = record_reallocation_step_outcome(plan, rows[0], ChannelMutationOutcome.CONFIRMED)
-    plan, row_b = record_reallocation_step_outcome(plan, rows[1], ChannelMutationOutcome.UNKNOWN)
-    assert plan.status is ReallocationStatus.UNKNOWN
-    assert row_b.unknown_exposure_quantity == 3  # 安全占用
-    assert row_b.confirmed_quantity == 5
-    plan, row_b = reconcile_reallocation_step(plan, row_b, ChannelMutationOutcome.CONFIRMED)
-    assert plan.status is ReallocationStatus.SUCCEEDED
-    assert (row_b.confirmed_quantity, row_b.unknown_exposure_quantity) == (8, 0)
-    assert row_a.confirmed_quantity == 7
-    assert (7 + 8) == 15  # 总量守恒
-
-
-def test_failed_single_step_preserves_original_occupancy_zero_drift() -> None:
-    plan, rows = _executing_plan()
-    row_a_before = rows[0]
-    plan, row_a = record_reallocation_step_outcome(plan, rows[0], ChannelMutationOutcome.FAILED)
-    assert plan.status is ReallocationStatus.FAILED
-    assert row_a == row_a_before  # 失败保留原占用（零漂移）
-    assert (row_a.confirmed_quantity + rows[1].confirmed_quantity) == 15
-
-
-def test_failed_increase_never_creates_phantom_capacity() -> None:
-    plan, rows = _executing_plan()
-    # 减量已确认（真实释放 3），随后增量失败 → 增量渠道不变，总量只降不升。
-    plan, row_a = record_reallocation_step_outcome(plan, rows[0], ChannelMutationOutcome.CONFIRMED)
-    row_b_before = rows[1]
-    plan, row_b = record_reallocation_step_outcome(plan, rows[1], ChannelMutationOutcome.FAILED)
-    assert plan.status is ReallocationStatus.FAILED
-    assert row_b == row_b_before  # 失败步骤自身零占用变化
-    assert row_a.confirmed_quantity == 7
-    assert (row_a.confirmed_quantity + row_b.confirmed_quantity) < 15  # 无凭空增量
-
-
-def test_unresolved_reconcile_goes_to_needs_review() -> None:
-    for outcome in (ChannelMutationOutcome.UNKNOWN, ChannelMutationOutcome.FAILED):
-        plan, rows = _executing_plan()
-        plan, _ = record_reallocation_step_outcome(plan, rows[0], ChannelMutationOutcome.UNKNOWN)
-        plan, row_a = reconcile_reallocation_step(plan, rows[0], outcome)
-        assert plan.status is ReallocationStatus.NEEDS_REVIEW
-        assert row_a.confirmed_quantity == 10  # 占用保守保留，等待人工
-
-
-def test_reconcile_requires_unknown_plan_and_matching_row() -> None:
-    plan, rows = _executing_plan()
-    with pytest.raises(InvalidStateError) as exc:
-        reconcile_reallocation_step(plan, rows[0], ChannelMutationOutcome.CONFIRMED)
-    _assert_details(exc.value, "reconcile_requires_unknown", "status")
-    plan, _ = record_reallocation_step_outcome(plan, rows[0], ChannelMutationOutcome.UNKNOWN)
-    with pytest.raises(InvalidStateError) as exc:
-        reconcile_reallocation_step(plan, rows[1], ChannelMutationOutcome.CONFIRMED)
-    _assert_details(exc.value, "row_identity_mismatch", "allocation")
-
-
-def test_reconcile_cannot_confirm_beyond_recorded_exposure() -> None:
-    plan, rows = _executing_plan()
-    plan, row_a = record_reallocation_step_outcome(plan, rows[0], ChannelMutationOutcome.CONFIRMED)
-    plan, row_b = record_reallocation_step_outcome(plan, rows[1], ChannelMutationOutcome.UNKNOWN)
-    # 篡改行（曝光不足）→ fail-closed
-    tampered = ChannelAllocation(_SKU, _CHANNEL_B, confirmed_quantity=5, unknown_exposure_quantity=1)
-    with pytest.raises(InvalidStateError) as exc:
-        reconcile_reallocation_step(plan, tampered, ChannelMutationOutcome.CONFIRMED)
-    _assert_details(exc.value, "exposure_mismatch", "unknown_exposure_quantity")
-
-
-def test_decrease_only_plan_succeeds_and_leaves_unallocated() -> None:
-    plan = _plan(_step(_CHANNEL_A, -4))
-    plan = transition_reallocation(plan, ReallocationStatus.APPROVED)
-    plan = transition_reallocation(plan, ReallocationStatus.DECREASING)
-    row = _allocation(channel=_CHANNEL_A, confirmed=10)
-    plan, row = record_reallocation_step_outcome(plan, row, ChannelMutationOutcome.CONFIRMED)
-    assert plan.status is ReallocationStatus.SUCCEEDED
-    assert row.confirmed_quantity == 6
-    # 释放出的 4 回到未分配池（不占用任何渠道）
-
-
-def test_increase_only_plan_needs_available_capacity() -> None:
-    plan = _plan(_step(_CHANNEL_B, 3))
-    rows = (_allocation(channel=_CHANNEL_A, confirmed=7), _allocation(channel=_CHANNEL_B, confirmed=5))
-    validate_reallocation_targets(plan, rows, 15)  # 当前 12 + 3 == 15 恰好
-    with pytest.raises(InvalidStateError):
-        validate_reallocation_targets(plan, rows, 14)  # 12 + 3 > 14
-
-
-def test_no_automatic_resend_from_plan_unknown() -> None:
-    plan, rows = _executing_plan()
-    plan, _ = record_reallocation_step_outcome(plan, rows[0], ChannelMutationOutcome.UNKNOWN)
-    # 没有从 UNKNOWN 自动回到执行的边：只能经 reconcile。
-    with pytest.raises(InvalidStateError) as exc:
-        transition_reallocation(plan, ReallocationStatus.DECREASING)
-    _assert_details(exc.value, "step_transition_required", "status")
-    with pytest.raises(InvalidStateError):
-        validate_reallocation_transition(ReallocationStatus.UNKNOWN, ReallocationStatus.APPROVED)
-
-
-# --------------------------------------------------------------------------
-# 渠道请求 / 结果 / 对账证据 DTO 与严格时区/bool
-# --------------------------------------------------------------------------
-
-
 def test_mutation_request_and_result_strict_and_aware() -> None:
     request = _mutation_request()
     assert request.channel_reference == "ml-item-42"
@@ -1026,8 +616,6 @@ def test_reconcile_evidence_validation_and_reference_pair() -> None:
 
 
 def test_dto_immutability_across_module() -> None:
-    with pytest.raises(FrozenInstanceError):
-        _plan(_step(_CHANNEL_A, -1)).status = ReallocationStatus.APPROVED  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
         _change().status = OccupancyChangeStatus.QUEUED  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
@@ -1101,14 +689,11 @@ def test_allocation_public_surface_is_complete_and_stable() -> None:
         # 固定 token
         "ChannelMutationOutcome",
         "OccupancyChangeStatus",
-        "ReallocationStatus",
         # DTO
         "ChannelAllocation",
         "AvailabilitySnapshot",
         "OccupancyEffect",
         "OccupancyChange",
-        "ReallocationStep",
-        "ReallocationPlan",
         "ChannelQuantityChangeRequest",
         "ChannelQuantityChangeResult",
         "ReconcileEvidence",
@@ -1123,11 +708,6 @@ def test_allocation_public_surface_is_complete_and_stable() -> None:
         "cancel_change",
         "apply_outcome",
         "reconcile_change",
-        "validate_reallocation_transition",
-        "transition_reallocation",
-        "validate_reallocation_targets",
-        "record_reallocation_step_outcome",
-        "reconcile_reallocation_step",
         # Port
         "ChannelAllocationRepository",
         "ReconciliationRepository",

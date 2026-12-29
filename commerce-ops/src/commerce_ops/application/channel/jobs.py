@@ -1,7 +1,7 @@
 """Worker Job 合同（S6-01，V2 13.5）。
 
 Browser/CLI 只创建 SQLite 持久化 Job；由单 Worker 进程执行发布、更新、重提、对账、
-库存重分配；FastAPI 与 CLI **不直接等待**渠道请求。SQLite 侧用原子领取、租约、
+渠道任务；FastAPI 与 CLI **不直接等待**渠道请求。SQLite 侧用原子领取、租约、
 心跳避免重复执行（S6-04 Infrastructure 实现，本模块只冻结 Job 状态机与 DTO）。
 
 状态集（只增不改；字符串值为稳定机器码）：

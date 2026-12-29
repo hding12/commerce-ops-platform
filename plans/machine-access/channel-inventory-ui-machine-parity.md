@@ -23,10 +23,10 @@
 | 对账 | POST channel/submissions/{submission_id}/actions 的 reconcile | channel.sync | 只读渠道核查 UNKNOWN；不能由此获得重新提交能力 |
 | 重新提交/取消任务 | 同上 resubmit/requeue/cancel | channel.sync + channel.publish | 原有状态机和显式动作，禁止超时自动重试 |
 | 库存/流水 | GET products/{product_key}/inventory-workspace、inventory/skus/{internal_sku}/movements | inventory.read | 商品/SKU 归属、流水有界、余额/占用/版本信息 |
-| 入库/出库/盘点 | POST products/{product_key}/inventory/actions | inventory.write | receive/issue 正整数；stocktake 实盘数非负；理由必需；expected_balance_revision 与事务内校验 |
-| 分配计划 | POST products/{product_key}/inventory/reallocations | inventory.allocate | 绝对目标数量，先减后增、安全占用；返回 DRAFT 不表示已执行完成 |
+| 采购成本 | POST products/{product_key}/inventory/actions | inventory.write + inventory.cost.write | 仅 record_cost，按 SKU 记录 CLP |
+| 渠道可售量 | shop_stock_read、shop_stock_preview 与确认 | 授权店铺的 MCP 运营权限 | 核对链接、当前数量、目标数量和暂停意图 |
 
-采购成本写入、商品结构编辑、SKU 创建、主图改绑、原始描述编辑、凭证管理、订单/买家均未开放。库存动作不能借共用端点提交 record_cost。
+授权和参数见 [MCP 刊登维护与核算](mlc-operations-mcp.md)。
 
 ## 原有 UI 行为的等价要求
 
@@ -35,10 +35,9 @@
 - SKU 建议按 internal_sku/variant 身份对应；主图只代表绑定变体。非空人工值不被模型覆盖；必填、只读、枚举、自定义和变体维度限制均需核对。
 - 保存前先等待当前上下文的辅助完成；更换商品、Revision、类目或主图后，不得采用旧结果。
 - 列表全局属性与逐 SKU 属性必须区分；同色多尺码合法，不能只按颜色误判重复；本批需要尺码处理的商品暂缓。
-- 库存修改必须先展示原值、动作、目标/差额和占用影响，用户明确数量后提交；不能使用其它商品历史的数量。版本冲突重新读取并确认，不能自动用新版本覆盖旧请求。
+- 可售量以各店铺渠道库存为准。写入前核实账号、刊登、变体、原数量与目标绝对数量，写后回读。结果不确定时只对账，禁止自动重发。
 - 同一逻辑请求必须保存原 body 和幂等 key；结果未知先读回。API 幂等不等于可用新 key 任意重复发布。
 - 审核原因只读能力见 [2026-10-08 方案](../2026-10-08-channel-moderation-reasons.md)。机器无需新增 scope；原始原因、平台办法、命中证据及独立查询时间均只作观测。空结果不能解释为审核通过，失败不得自动改品牌/类目或重提发布。
-- 库存减量与盘点在同一事务内检查各渠道 confirmed + UNKNOWN 占用总和，低于占用时整次拒绝；正向入库允许修复既有异常。旧页面余额版本不能覆盖新库存，旧批次不自动补新版本。
 - 草稿创建/编辑、克隆、售价的幂等记录必须与业务提交原子落库；原请求重放返回原结果，不重复追加，也不回退之后的草稿或价格。该保护由共用 Application 实现，不能只依赖客户端传键。
 
 ## 验收记录要求
@@ -49,18 +48,8 @@
 
 受控替换暂仅提供真实 OS 身份授权的 Admin CLI：预览、明确确认、创建 Worker 删除任务、确认删除后释放旧占用，再复用现有发布。界面与机器的普通发布、对账权限不因此增加；旧凭证不能调用替换或通用删除。未来开放界面/机器替换须单独补入口、scope 与交互验收。见 [受控替换方案](../2026-10-08-forbidden-listing-replacement.md)。
 
-## 2026-10-08 库存与分配扩展
+## 包装与刊登
 
-新增实时库存对照、分配预览、Publisher 确认与 Worker 回读/显式核对，详见[合同](../2026-10-08-inventory-distribution.md)。原 `inventory.reallocations` 仅创建本地草稿，不等于渠道同步。新同步权限 `inventory.sync` 不自动授予旧凭证。
-
-## 2026-10-11 固定组合整套调量（实施中）
-
-复用库存分配的查询、预览、确认、执行与对账，不增设透传接口。界面按钮“调整组合可售套数”和机器预览的 `target_kind=fixed_bundle` 使用同一 Application。调用方只提交已有账号、链接、成员身份与非负目标套数；服务器从该链接已冻结的销售组成解析全部实物 SKU，不接受客户端更换组成。
-
-- 实时查询要求 `inventory.read`、`channel.read`、`channel.sync`；预览另需 Editor 及以上与 `inventory.allocate`；确认和核对要求 Publisher/Admin，以及 `inventory.sync`、`inventory.read`、`channel.read`、`channel.sync`。读取已保存计划要求 `inventory.read` 与 `channel.read`。旧凭证不扩权，具体操作名以客户端 `discover` 为准。
-- 每个组件在同一事务中校验余额版本与全部渠道安全占用。增加先整体预占；减少回读确认后才整体释放。最多可售套数以受约束最多可售的组件为准，只回收本链接自身已核实占用。
-- 一个组合链接仅执行一次远端套数修改；普通单 SKU 调量入口继续拒绝组合链接。目标 0 合法。调整套数不产生实物出入库，售出后按订单冻结组成独立幂等扣除。
-- 超时、断线或回读不一致保留安全占用并标记待核对；刷新按原分配 ID 恢复，不重新提交成功步骤。界面与机器不能用新幂等键跳过未决操作。
 - 包装发布数按可查看的店铺账号去重统计；暂停另标记，删除链接不计入发布数。包装身份来自发布时冻结记录，无法核实的归属显示未知，不用标题或件数猜测。
 
 验收与部署状态见本轮证据；本节描述合同，不代表已上线。

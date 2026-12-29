@@ -73,7 +73,7 @@ def test_structure_size_scope_allowlist_role_grants_and_legacy_credentials():
         "path": "/machine/v1/products/p/inventory/actions",
         "raw_path": b"/machine/v1/products/p/inventory/actions",
     }
-    denied, error = gate.inspect(inventory_scope, body={"action": "receive"})
+    denied, error = gate.inspect(inventory_scope, body={"action": "record_cost"})
     assert denied is None and error is not None and error.reason == "machine_scope_denied"
 
 

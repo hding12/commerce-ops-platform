@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fixtures.history_seed import HistoryLine, HistorySample, seed_history
+
 import datetime as dt
 import hashlib
 import json
@@ -20,7 +22,7 @@ from commerce_ops.application.channel.existing_listing_binding import (
     SkuMapping,
     TargetPackagingVersion,
 )
-from commerce_ops.application.inventory import InventoryAdjustmentLine, InventoryAdjustmentRequest, MovementType
+from commerce_ops.application.inventory import MovementType
 from commerce_ops.application.sales.inventory import SalesInventoryService
 from commerce_ops.infrastructure.sqlite import (
     SQLiteChannelStore,
@@ -205,11 +207,11 @@ def _seed(path, *, channel="mercado_libre", items=None, units=2, units_by_plan=N
     # Seed an authoritative opening receipt using the existing inventory ledger API.
     ledger = SQLiteInventoryLedgerRepository(db)
     if on_hand:
-        ledger.commit_adjustment(InventoryAdjustmentRequest(
+        seed_history(ledger, HistorySample(
             operation_id="seed-receipt", actor_id="test", reason="synthetic seed",
             idempotency_key="seed-receipt-key", occurred_at=NOW,
-            lines=(InventoryAdjustmentLine(internal_sku="SKU-1", movement_type=MovementType.RECEIPT,
-                                           quantity_delta=on_hand, expected_balance_revision=1),)))
+            lines=(HistoryLine(internal_sku="SKU-1", movement_type=MovementType.RECEIPT,
+                                           quantity_delta=on_hand),)))
     return db
 
 
@@ -219,10 +221,10 @@ def _context(*, source=Source.CLI, actor="operator"):
     return ExecutionContext(actor=actor, source=source, capabilities=capabilities_for_role(Role.ADMIN))
 
 
-def _service(db, gate=None, clock=lambda: NOW, binding_resolver=None, track_local_stock=True):
+def _service(db, gate=None, clock=lambda: NOW, binding_resolver=None):
     counter = iter(range(1, 1000))
     return SalesInventoryService(repository=SQLiteSalesInventoryRepository(
-                                     db, binding_resolver=binding_resolver, track_local_stock=track_local_stock), write_gate=gate or AllowGate(),
+                                     db, binding_resolver=binding_resolver), write_gate=gate or AllowGate(),
                                  clock=clock, event_id_factory=lambda: f"event-{next(counter)}")
 
 
@@ -252,22 +254,22 @@ def _add_second_order(db):
     _add_order(db, "order-2")
 
 
-def test_two_distinct_listings_same_sku_deduct_multiples_and_replay_is_idempotent(tmp_path):
+def test_two_distinct_listings_same_sku_record_cost_and_replay_is_idempotent(tmp_path):
     db = _seed(str(tmp_path / "sales.sqlite"), units=2)
     service = _service(db)
     first = service.process_order(_context(), "acct-1", "order-1")
     second = service.process_order(_context(), "acct-1", "order-1")
     assert (first.status, first.applied_items, first.pending_items) == ("applied", 2, 0)
     assert second == first
-    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
     conn = db.connect()
     try:
-        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 2
+        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM audit_events WHERE action='sales.inventory.process'").fetchone()[0] == 1
         saved = conn.execute("SELECT packaging_id,units_per_sale,issue_quantity,cost_record_id,unit_cost_amount,line_cost_amount,cost_status FROM sales_inventory_order_items ORDER BY item_id").fetchall()
         assert [tuple(row) for row in saved] == [
-            ("pack-1", 2, 2, None, None, None, "unknown"),
-            ("pack-2", 2, 2, None, None, None, "unknown"),
+            ("pack-1", 2, None, None, None, None, "unknown"),
+            ("pack-2", 2, None, None, None, None, "unknown"),
         ]
     finally:
         conn.close()
@@ -398,10 +400,10 @@ def test_order_cutover_uses_member_binding_units_and_keeps_replay_idempotent(tmp
                 )
     finally:
         conn.close()
-    SQLiteInventoryLedgerRepository(db).commit_adjustment(InventoryAdjustmentRequest(
+    seed_history(SQLiteInventoryLedgerRepository(db), HistorySample(
         operation_id="target-opening-stock", actor_id="test", reason="synthetic target balance",
         idempotency_key="target-opening-stock", occurred_at=NOW,
-        lines=(InventoryAdjustmentLine("SKU-2", MovementType.RECEIPT, 20),),
+        lines=(HistoryLine("SKU-2", MovementType.RECEIPT, 20),),
     ))
 
     def remote_facts(_request, members):
@@ -483,7 +485,7 @@ def test_order_before_cutover_uses_frozen_legacy_units(tmp_path):
     conn = db.connect()
     try:
         saved = conn.execute("SELECT units_per_sale,issue_quantity FROM sales_inventory_order_items ORDER BY item_id").fetchall()
-        assert [tuple(row) for row in saved] == [(1, 1), (1, 1)]
+        assert [tuple(row) for row in saved] == [(1, None), (1, None)]
     finally:
         conn.close()
 
@@ -509,7 +511,7 @@ def test_missing_binding_resolver_preserves_existing_frozen_packaging_behavior(t
     conn = db.connect()
     try:
         saved = conn.execute("SELECT units_per_sale,issue_quantity FROM sales_inventory_order_items ORDER BY item_id").fetchall()
-        assert [tuple(row) for row in saved] == [(3, 3), (1, 1)]
+        assert [tuple(row) for row in saved] == [(3, None), (1, None)]
     finally:
         conn.close()
 
@@ -530,7 +532,7 @@ def test_order_detail_and_shipment_items_project_exact_packaging_inventory_facts
     assert detail is not None
     assert [(row["item_id"], row["units_per_sale"], row["issue_quantity"])
             for row in detail["inventory_status"]["items"]] == [
-                ("EXT-1", 3, 6), ("EXT-2", 1, 1),
+                ("EXT-1", 3, None), ("EXT-2", 1, None),
             ]
 
     shipment = sales.query_shipments(
@@ -539,7 +541,7 @@ def test_order_detail_and_shipment_items_project_exact_packaging_inventory_facts
     )["items"][0]
     assert [(row["item_id"], row["order_id"], row["inventory_item"]["units_per_sale"],
              row["inventory_item"]["issue_quantity"]) for row in shipment["item_rows"]] == [
-                 ("EXT-1", "order-1", 3, 6), ("EXT-2", "order-1", 1, 1),
+                 ("EXT-1", "order-1", 3, None), ("EXT-2", "order-1", 1, None),
              ]
     assert all(row["inventory_item"]["cost_status"] == "unknown"
                and row["inventory_item"]["unit_cost_amount"] is None
@@ -587,7 +589,7 @@ def test_sale_cost_uses_effective_history_and_freezes_missing_or_known_result(tm
         conn.close()
 
 
-def test_concurrent_replays_commit_one_deduction_per_item(tmp_path):
+def test_concurrent_replays_commit_one_cost_per_item(tmp_path):
     db = _seed(str(tmp_path / "sales.sqlite"))
     service = _service(db)
     results = []
@@ -608,7 +610,7 @@ def test_concurrent_replays_commit_one_deduction_per_item(tmp_path):
         thread.join(timeout=10)
     assert not errors
     assert len(results) == 2 and all(result.applied_items == 2 for result in results)
-    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
 
 
 def test_missing_fresh_detail_blocks_and_occupancy_is_never_released(tmp_path):
@@ -637,11 +639,11 @@ def test_two_packaging_links_for_same_sku_use_distinct_confirmed_units(tmp_path)
     db = _seed(str(tmp_path / "sales.sqlite"), units_by_plan=(1, 3), on_hand=20)
     result = _service(db).process_order(_context(), "acct-1", "order-1")
     assert (result.status, result.applied_items) == ("applied", 2)
-    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
     conn = db.connect()
     try:
         rows = conn.execute("SELECT packaging_id,units_per_sale,issue_quantity FROM sales_inventory_order_items ORDER BY item_id").fetchall()
-        assert [tuple(row) for row in rows] == [("pack-1", 1, 1), ("pack-2", 3, 3)]
+        assert [tuple(row) for row in rows] == [("pack-1", 1, None), ("pack-2", 3, None)]
     finally:
         conn.close()
 
@@ -651,11 +653,11 @@ def test_legacy_confirmed_snapshot_without_packaging_id_keeps_frozen_units(tmp_p
     db = _seed(str(tmp_path / f"legacy-{units}.sqlite"), units=units, legacy_packaging=True)
     result = _service(db).process_order(_context(), "acct-1", "order-1")
     assert (result.status, result.applied_items) == ("applied", 2)
-    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20 - 2 * units
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
     conn = db.connect()
     try:
         rows = conn.execute("SELECT packaging_id,units_per_sale,issue_quantity,cost_status FROM sales_inventory_order_items").fetchall()
-        assert {tuple(row) for row in rows} == {(None, units, units, "unknown")}
+        assert {tuple(row) for row in rows} == {(None, units, None, "unknown")}
     finally:
         conn.close()
 
@@ -684,40 +686,24 @@ def test_unrelated_order_text_is_not_scanned_for_refund_keywords(tmp_path):
     db = _seed(str(tmp_path / "sales.sqlite"), buyer_note="buyer wrote returned yesterday")
     result = _service(db).process_order(_context(), "acct-1", "order-1")
     assert result.status == "applied"
-    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
 
 
-def test_fresh_detail_but_occupancy_floor_blocks_without_movement(tmp_path):
+def test_fresh_detail_keeps_cost_without_local_movement(tmp_path):
     db = _seed(str(tmp_path / "sales.sqlite"), occupancy=18)
     result = _service(db).process_order(_context(), "acct-1", "order-1")
-    assert (result.applied_items, result.pending_items) == (1, 1)
-    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 18
+    assert (result.applied_items, result.pending_items) == (2, 0)
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
 
 
-def test_pending_item_retries_after_stock_is_replenished(tmp_path):
-    db = _seed(str(tmp_path / "sales.sqlite"), occupancy=18)
-    service = _service(db)
-    first = service.process_order(_context(), "acct-1", "order-1")
-    assert (first.applied_items, first.pending_items) == (1, 1)
-    ledger = SQLiteInventoryLedgerRepository(db)
-    ledger.commit_adjustment(InventoryAdjustmentRequest(
-        operation_id="seed-receipt-retry", actor_id="test", reason="synthetic replenish",
-        idempotency_key="seed-receipt-retry-key", occurred_at=NOW,
-        lines=(InventoryAdjustmentLine(internal_sku="SKU-1", movement_type=MovementType.RECEIPT,
-                                       quantity_delta=2, expected_balance_revision=3),)))
-    second = service.process_order(_context(), "acct-1", "order-1")
-    assert (second.status, second.applied_items, second.pending_items) == ("applied", 2, 0)
-    assert ledger.get_balance("SKU-1").on_hand == 18
-
-
-def test_unknown_channel_job_blocks_deduction_for_affected_sku(tmp_path):
+def test_unknown_channel_job_does_not_change_local_stock(tmp_path):
     db = _seed(str(tmp_path / "sales.sqlite"), unresolved_job=True)
     result = _service(db).process_order(_context(), "acct-1", "order-1")
-    assert result.pending_items == 2
+    assert result.pending_items == 0 and result.applied_items == 2
     conn = db.connect()
     try:
         reasons = {row[0] for row in conn.execute("SELECT reason_code FROM sales_inventory_order_items")}
-        assert reasons == {"channel_job_unresolved"}
+        assert reasons == {"cost_recorded"}
         assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 0
     finally:
         conn.close()
@@ -853,7 +839,7 @@ def test_order_proof_diagnostic_distinguishes_search_and_detail_timestamp_eviden
     replay = service.process_order(_context(), "acct-1", "order-1")
     assert (first.status, first.applied_items) == ("applied", 2)
     assert replay == first
-    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
 
 
 @pytest.mark.parametrize("conflict", ["status", "quantity", "payments"])
@@ -1058,6 +1044,8 @@ def test_immutable_applied_facts_cannot_be_nulled(tmp_path):
     try:
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("UPDATE sales_inventory_order_items SET operation_id=NULL WHERE order_id='order-1'")
+        # 用合成的旧扣减记录验证历史实物件数一旦写入就不可清空。
+        conn.execute("UPDATE sales_inventory_order_items SET issue_quantity=1 WHERE order_id='order-1'")
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("UPDATE sales_inventory_order_items SET issue_quantity=NULL WHERE order_id='order-1'")
     finally:
@@ -1098,19 +1086,19 @@ def test_applied_order_refund_becomes_review_without_automatic_return(tmp_path):
         conn.close()
     result = service.process_order(_context(), "acct-1", "order-1")
     assert (result.status, result.applied_items, result.review_items) == ("needs_review", 2, 2)
-    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
     conn = db.connect()
     try:
-        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 2
+        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 0
     finally:
         conn.close()
     result = service.process_order(_context(), "acct-1", "order-1")
     assert result.status == "needs_review"
     assert result.applied_items == 2
-    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
     conn = db.connect()
     try:
-        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 2
+        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 0
     finally:
         conn.close()
 
@@ -1160,7 +1148,7 @@ def test_nullable_payment_detail_matches_safe_order_projection(tmp_path, raw_det
     assert replay.applied_items == 2
     conn = db.connect()
     try:
-        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 2
+        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 0
     finally:
         conn.close()
 
@@ -1175,7 +1163,7 @@ def test_channel_stock_mode_records_cost_without_local_balance_or_movements(tmp_
         before = tuple(conn.execute("SELECT on_hand,revision FROM inventory_balances WHERE internal_sku='SKU-1'").fetchone())
     finally:
         conn.close()
-    service = _service(db, track_local_stock=False)
+    service = _service(db)
     first = service.process_order(_context(), "acct-1", "order-1")
     assert first.applied_items == 2 and first.pending_items == 0
     assert service.process_order(_context(), "acct-1", "order-1") == first
@@ -1191,8 +1179,8 @@ def test_channel_stock_mode_records_cost_without_local_balance_or_movements(tmp_
         conn.close()
 
 
-def test_channel_stock_mode_preserves_legacy_deductions(tmp_path):
+def test_channel_stock_mode_keeps_balances_unchanged(tmp_path):
     db = _seed(str(tmp_path / "sales.sqlite"), units=2)
     first = _service(db).process_order(_context(), "acct-1", "order-1")
-    assert _service(db, track_local_stock=False).process_order(_context(), "acct-1", "order-1") == first
-    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16
+    assert _service(db).process_order(_context(), "acct-1", "order-1") == first
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20

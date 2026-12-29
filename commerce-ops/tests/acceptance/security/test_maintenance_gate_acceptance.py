@@ -70,13 +70,8 @@ _VIEWER = make_context("alice.viewer", Role.VIEWER, idempotency_key="req-0001")
 #: allocation×1、channel×1、product apply×1）。断言它们全部被维护门禁拒绝，
 #: 结构上保证「维护只读 = 任何业务写被拒」的跨模块一致性。
 from commerce_ops.application.channel.services import CHANNEL_WRITE_OPERATION
-from commerce_ops.application.inventory.allocation_service import ALLOCATION_WRITE_OPERATION
 from commerce_ops.application.inventory.service import (  # noqa: E402
     INVENTORY_COST_RECORD_OPERATION,
-    INVENTORY_ISSUE_OPERATION,
-    INVENTORY_RECEIVE_OPERATION,
-    INVENTORY_RECLASSIFY_OPERATION,
-    INVENTORY_STOCKTAKE_OPERATION,
 )
 from commerce_ops.application.media.detail_service import DETAIL_MEDIA_OPERATION
 from commerce_ops.application.media.hero_service import HERO_MUTATION_OPERATION
@@ -86,12 +81,7 @@ BUSINESS_WRITE_OPERATIONS = (
     HERO_MUTATION_OPERATION,
     DETAIL_MEDIA_OPERATION,
     GALLERY_REGISTER_OPERATION,
-    INVENTORY_RECEIVE_OPERATION,
-    INVENTORY_ISSUE_OPERATION,
-    INVENTORY_STOCKTAKE_OPERATION,
-    INVENTORY_RECLASSIFY_OPERATION,
     INVENTORY_COST_RECORD_OPERATION,
-    ALLOCATION_WRITE_OPERATION,
     CHANNEL_WRITE_OPERATION,
     PRODUCT_APPLY_OPERATION,
 )

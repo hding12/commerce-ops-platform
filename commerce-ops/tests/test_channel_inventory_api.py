@@ -1,6 +1,5 @@
 """新店铺库存入口使用现有 Web 安全边界，不扩大机器凭证。"""
 import pytest
-from dataclasses import replace
 from fastapi.testclient import TestClient
 from commerce_ops.web.api import InventoryApiServices
 from commerce_ops.web.app import create_app
@@ -48,7 +47,7 @@ def api():
     h = make_harness()
     service = Service()
     bundle = InventoryApiServices(h.queries, h.commands, h.alloc_query,
-                                 h.alloc_commands, h.media_query, h.clock,
+                                  h.media_query, h.clock,
                                  channel_stock_catalog=service, channel_stock=service)
     app = create_app(resolve_user_role=FixedUserAccessResolver({**USERS, "dana": Role.ADMIN}),
                      csrf_secret=SECRET, trusted_proxy_hosts={"testclient"},

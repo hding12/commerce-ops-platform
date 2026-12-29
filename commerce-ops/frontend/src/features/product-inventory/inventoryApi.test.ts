@@ -1,16 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { confirmDistribution, fetchChannelSnapshot, inventoryRequest, postInventoryAction } from "./inventoryApi";
+import { fetchInventoryWorkspace, inventoryRequest, postInventoryAction } from "./inventoryApi";
 
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
 
 describe("inventory API contracts", () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-  it("uses the frozen workspace channel route and unwraps the data envelope without dropping unknown fields", async () => {
+  it("uses the frozen workspace route and unwraps the data envelope without dropping unknown fields", async () => {
     const fetch = vi.fn().mockResolvedValue(json({ data: { accounts: [], capabilities: { preview: true, confirm: false }, future: "kept" } }));
     vi.stubGlobal("fetch", fetch);
-    await expect(fetchChannelSnapshot("product/1")).resolves.toMatchObject({ future: "kept" });
-    expect(String(fetch.mock.calls[0]?.[0])).toBe("/api/v1/products/product%2F1/inventory/channels");
+    await expect(fetchInventoryWorkspace("product/1")).resolves.toMatchObject({ future: "kept" });
+    expect(String(fetch.mock.calls[0]?.[0])).toBe("/api/v1/products/product%2F1/inventory-workspace");
     expect(fetch.mock.calls[0]?.[1]).toMatchObject({ method: "GET" });
   });
 
@@ -18,7 +18,7 @@ describe("inventory API contracts", () => {
     const fetch = vi.fn().mockResolvedValue(json({ data: { internal_sku: "SKU-1", balance: { on_hand: 4, revision: 8 } } }));
     vi.stubGlobal("fetch", fetch);
     vi.spyOn(document, "querySelector").mockReturnValue({ content: "csrf-fixture" } as HTMLMetaElement);
-    const body = { action: "stocktake", internal_sku: "SKU-1", actual_quantity: 4, expected_balance_revision: 8, reason: "count" };
+    const body = { action: "record_cost", internal_sku: "SKU-1", amount: 4, currency: "CLP", set_as_current: true, reason: "test" };
     await expect(postInventoryAction("p", { body, key: "same-request-key" })).resolves.toMatchObject({ internal_sku: "SKU-1" });
     expect(String(fetch.mock.calls[0]?.[0])).toBe("/api/v1/products/p/inventory/actions");
     const init = fetch.mock.calls[0]?.[1] as RequestInit;
@@ -56,15 +56,6 @@ describe("inventory API contracts", () => {
     await expect(inventoryRequest("/write", { method: "POST", body: {}, idempotencyKey: "k" })).rejects.toMatchObject({ unknown: true });
   });
 
-  it("keeps distribution confirmation empty-body and per-plan", async () => {
-    const fetch = vi.fn().mockResolvedValue(json({ data: { distribution_id: "dist-1", status: "QUEUED" } }));
-    vi.stubGlobal("fetch", fetch);
-    vi.spyOn(document, "querySelector").mockReturnValue({ content: "csrf-fixture" } as HTMLMetaElement);
-    await expect(confirmDistribution("p", "dist/1", "confirm-key")).resolves.toMatchObject({ status: "QUEUED" });
-    expect(String(fetch.mock.calls[0]?.[0])).toBe("/api/v1/products/p/inventory/distributions/dist%2F1/confirm");
-    expect(fetch.mock.calls[0]?.[1]).toMatchObject({ method: "POST", body: "{}" });
-    expect(new Headers((fetch.mock.calls[0]?.[1] as RequestInit).headers).get("Idempotency-Key")).toBe("confirm-key");
-  });
 });
 
 describe("cost session safety",()=>{

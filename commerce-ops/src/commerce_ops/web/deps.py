@@ -53,7 +53,6 @@ def web_execution_context(request: Request) -> ExecutionContext:
             "channel.stock.draft": frozenset({Capability.PRODUCT_WRITE}),
             "channel.stock.execute": frozenset({Capability.CHANNEL_PUBLISH}),
             "inventory.write": frozenset({Capability.PRODUCT_WRITE}),
-            "inventory.allocate": frozenset({Capability.PRODUCT_WRITE}),
             "size_grid.read": frozenset({Capability.READ}),
             "size_grid.draft": frozenset({Capability.READ, Capability.PRODUCT_WRITE}),
             "size_grid.publish": frozenset({Capability.READ, Capability.CHANNEL_PUBLISH}),

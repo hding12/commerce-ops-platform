@@ -77,9 +77,9 @@ function salesPackagingDisplay(orderItem, projection) {
   const issued = Number.isInteger(projection.issue_quantity) && projection.issue_quantity >= 0
     ? projection.issue_quantity : null;
   if (projection.bundle_facts) {
-    return `固定组合 · ${sold == null ? "购买套数未知" : `购买 ${sold} 套`} · ${salesBundleDebitText(projection.status || projection.bundle_debit_status, expectedIssue)}`;
+    return `固定组合 · ${sold == null ? "购买套数未知" : `购买 ${sold} 套`} · ${salesBundleDebitText(projection.bundle_debit_status || projection.status, expectedIssue)}`;
   }
-  return `${sold == null ? "购买套数未知" : `购买 ${sold} 套`} × 每套 ${projection.units_per_sale} 件 · 应配 ${expectedIssue == null ? "件数未知" : `${expectedIssue} 件`}${issued == null ? "" : ` · 库存扣账 ${issued} 件`}`;
+  return `${sold == null ? "购买套数未知" : `购买 ${sold} 套`} × 每套 ${projection.units_per_sale} 件 · 应配 ${expectedIssue == null ? "件数未知" : `${expectedIssue} 件`}${issued == null ? "" : ` · 记账数量 ${issued} 件`}`;
 }
 
 function hasShipmentPackagingProjection(itemRows) {
@@ -157,9 +157,11 @@ function salesAttentionCount(response, requireComplete = false) {
 
 function salesBundleDebitText(status, issueQuantity) {
   const planned = Number.isInteger(issueQuantity) && issueQuantity >= 0 ? `${issueQuantity} 件` : "件数未知";
-  if (status === "applied" || status === "debited") return `已扣库 ${planned}`;
-  if (status === "needs_review" || status === "not_debited_review") return `待复核，未扣库 · 应配 ${planned}`;
-  return `未扣库 · 应配 ${planned}`;
+  if (status === "cost_recorded") return `已记成本 · 应配 ${planned}`;
+  if (status === "applied") return `已记账 · 应配 ${planned}`;
+  if (status === "debited") return `历史已扣库 ${planned}`;
+  if (status === "needs_review" || status === "not_debited_review") return `待复核 · 应配 ${planned}`;
+  return `待核对 · 应配 ${planned}`;
 }
 
 function salesBundleCostText(item) {
@@ -639,7 +641,7 @@ if (root) {
       line.className = "sales-subline";
       const units = item.units_per_sale;
       const issued = Number.isInteger(item.issue_quantity) && item.issue_quantity >= 0 ? item.issue_quantity : null;
-      const physicalText = issued != null ? `库存扣账 ${issued} 件` : "库存扣账件数未知";
+      const physicalText = issued != null ? `记账数量 ${issued} 件` : "记账数量件数未知";
       const unitCost = item.unit_cost_amount;
       const cost = item.cost_status === "unknown" || unitCost == null || item.line_cost_amount == null
         ? "成本未知" : `单件成本 ${text(unitCost)} · 行成本 ${text(item.line_cost_amount)}`;
@@ -661,7 +663,7 @@ if (root) {
       section.append(heading);
       const summary = document.createElement("p");
       summary.className = "sales-subline";
-      const debit = salesBundleDebitText(item.status || item.bundle_debit_status, item.issue_quantity);
+      const debit = salesBundleDebitText(item.bundle_debit_status || item.status, item.issue_quantity);
       const cost = salesBundleCostText(item);
       summary.textContent = text(facts.name, "固定组合") + " · 购买 " + text(facts.sold_quantity)
         + " 套 · " + debit + " · " + cost;
@@ -1130,27 +1132,27 @@ if (root) {
       }
       const inventory = order.inventory_status;
       if (inventory) {
-        const statusLabel = ({applied: "销售库存已扣", pending: "销售库存待处理", needs_review: "销售库存需复核"})[inventory.status] || "销售库存待核对";
+        const statusLabel = ({applied: "销售已记账", pending: "销售记账待处理", needs_review: "销售记账需复核"})[inventory.status] || "销售记账待核对";
         identity.append(badge(statusLabel, inventory.status === "applied" ? "success" : "warning"));
         const progress = document.createElement("span");
         progress.className = "sales-subline";
-        progress.textContent = `已扣 ${inventory.applied_items} 项 · 待处理 ${inventory.pending_items} 项 · 需复核 ${inventory.review_items} 项`;
+        progress.textContent = `已处理 ${inventory.applied_items} 项 · 待处理 ${inventory.pending_items} 项 · 需复核 ${inventory.review_items} 项`;
         identity.append(progress);
         if (inventory.issues?.length) {
           const details = document.createElement("details");
           const summary = document.createElement("summary");
-          summary.textContent = "查看库存待处理原因";
+          summary.textContent = "查看待处理原因";
           details.append(summary);
           const hints = {
-            insufficient_stock: "实物库存不足，请先核对盘点数量",
-            inventory_not_initialized: "尚未录入实物库存，请先盘点",
-            occupancy_floor: "扣库后将低于渠道占用，请先核对库存与分配",
+            insufficient_stock: "历史余额不足",
+            inventory_not_initialized: "历史余额缺失",
+            occupancy_floor: "历史占用超过余额",
             listing_unmapped: "渠道商品尚未匹配本地 SKU",
             member_unmapped: "渠道变体尚未匹配本地 SKU",
             listing_ambiguous: "渠道商品匹配不唯一，请核对关联",
             member_ambiguous: "渠道变体匹配不唯一，请核对关联",
             cancel_refund_or_return_signal: "有取消、退款或退货信息，请核对实物去向，不自动回库",
-            source_changed: "订单商品信息发生变化，请核对原扣库记录",
+            source_changed: "订单商品信息发生变化，请核对原记账记录",
             full_warehouse_excluded: "平台仓配订单，需要核对仓库归属",
             payment_not_approved: "等待付款确认",
             inventory_sync_unresolved: "库存同步结果尚未明确，请先核对渠道结果",
@@ -1161,14 +1163,14 @@ if (root) {
             const line = document.createElement("p");
             line.className = "sales-subline";
             const code = issue.reason_code || "";
-            const hint = hints[code] || (code.includes("proof") || code.includes("projection_mismatch") ? "订单或物流详情待重新核验" : "请联系管理员核对该商品的销售库存记录");
+            const hint = hints[code] || (code.includes("proof") || code.includes("projection_mismatch") ? "订单或物流详情待重新核验" : "请联系管理员核对该商品的销售记账记录");
             line.textContent = `${issue.internal_sku || issue.item_id}：${hint}`;
             details.append(line);
           }
           identity.append(details);
         }
       } else {
-        identity.append(badge("尚未核对销售扣库", "neutral"));
+        identity.append(badge("尚未核对销售成本", "neutral"));
       }
       row.append(identity);
       const paymentStatuses = [...new Set((order.payments || []).map((payment) => payment.status).filter(Boolean))];

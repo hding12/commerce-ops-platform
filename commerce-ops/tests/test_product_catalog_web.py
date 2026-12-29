@@ -799,7 +799,7 @@ def test_web_dependencies_injects_real_catalog_query_service(tmp_path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_media_and_inventory_pages_cross_link_detail_and_each_other(tmp_path) -> None:
+def test_media_links_to_channel_inventory_redirect(tmp_path) -> None:
     """图片页 / 库存页：返回商品列表与详情、互通互链，且无占位项。"""
     runtime = _seeded_runtime(tmp_path)
     seeder = _RevisionSeeder(runtime)
@@ -811,10 +811,11 @@ def test_media_and_inventory_pages_cross_link_detail_and_each_other(tmp_path) ->
     )
     with _client(runtime) as client:
         media_page = client.get("/products/cal-0001/media/gallery")
-        inventory_page = client.get("/products/cal-0001/inventory")
+        inventory_page = client.get("/products/cal-0001/inventory", follow_redirects=False)
     assert media_page.status_code == 200
-    assert inventory_page.status_code == 200
-    for text in (media_page.text, inventory_page.text):
+    assert inventory_page.status_code == 307
+    assert inventory_page.headers["location"] == "/channel/inventory"
+    for text in (media_page.text,):
         # 返回商品列表 + 返回商品资料（含款式与变体锚点）。
         assert 'href="/products"' in text
         assert 'href="/products/cal-0001"' in text
@@ -823,9 +824,6 @@ def test_media_and_inventory_pages_cross_link_detail_and_each_other(tmp_path) ->
         assert "后续开放" not in text
     # 图片页 → 库存。
     assert 'href="/products/cal-0001/inventory"' in media_page.text
-    # 库存页 → 图片四区。
-    for section in ("gallery", "detail", "hero", "diagnostics"):
-        assert f'href="/products/cal-0001/media/{section}"' in inventory_page.text
 
 
 def test_product_profile_styles_and_channels_are_independent_pages(tmp_path) -> None:
@@ -985,7 +983,10 @@ def test_browser_fixture_click_paths_open_with_real_media(tmp_path, monkeypatch)
     runtime, app = build_fixture_runtime(port=8880, data_root=str(tmp_path / "fixture"))
     with TestClient(app, headers={X_AUTHENTICATED_USER: "bob"}) as client:
         for label, path in PRODUCT_PATHS.items():
-            assert client.get(path).status_code == 200, label
+            if label == "inventory":
+                assert client.get(path, follow_redirects=False).headers["location"] == "/channel/inventory"
+            else:
+                assert client.get(path).status_code == 200, label
         listing = client.get(PRODUCT_PATHS["list"]).text
         assert "Calzas deportivas rojas" in listing
         assert "Buzo gris con capucha" in listing

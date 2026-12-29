@@ -19,7 +19,7 @@
 | 2 | 商品模型 | Product/Style/Variant/SKU/Product Type 与迁移器 | 36% |
 | 3 | 商品入库 | Web 随机投递、远端 AI Proposal/Review/Apply | 50% |
 | 4 | 图片管理 | Gallery、Variant 详情图、不可变主图版本 | 62% |
-| 5 | 库存与成本 | 总库存、采购成本、渠道分配和缩略图 UI | 72% |
+| 5 | 库存与成本 | 渠道可售量、采购成本和缩略图 UI | 72% |
 | 6 | 渠道运营 | Channel Account、售价、计划、提交、快照、双渠道适配 | 90% |
 | 7 | 上线验收 | 部署、全量迁移、只读切换、故障注入、整版验收 | 100% |
 
@@ -292,36 +292,14 @@ Gallery 只浏览素材；详情图和主图版本分别编辑。每个 Variant 
 - 真实浏览器连续拖拽与替换验收；API 幂等、并发 revision conflict、路径越权测试通过。
 - Barrier：旧 Task 13 能力在新页面完整可用且旧媒体不变量全绿。
 
-## 8. Stage 5：总库存、采购成本与渠道分配（旧 Task 12）
+## 8. Stage 5：渠道库存与采购成本（旧 Task 12）
 
 ### 8.1 目标与合同
 
-建立 SKU 级总库存流水、采购成本历史和 Channel Account 分配/占用；售价不在商品层。冻结 Inventory Ledger、Cost Record、Allocation、Transfer Saga 与余额不变量。
 
-**S5-01 库存/成本领域（DeepSeek high，串行）**
+历史流水与占用保留查询，采购成本按 SKU 追加。渠道可售数量按店铺、刊登及变体核验，执行授权、预览、幂等、回读和 UNKNOWN 对账。
 
-- 写入：`commerce-ops/src/commerce_ops/application/inventory/`、SQLite repository、tests。
-- 适配复用 `product-core/tool-src/src/core/inventory/`，SQLite 流水成为新权威；CLP 整数、成本 NULL 语义、不可覆盖历史。
-
-冻结后并行：
-
-**S5-02 渠道分配与错误重分配（DeepSeek high）**
-
-- 写入：`.../application/inventory/allocation.py`、tests。
-- 允许第一店铺误占全部库存后，由用户创建重分配：先减后增、共享操作号、可对账、UNKNOWN/NEEDS_REVIEW，不允许凭空增加总量。
-
-**S5-03 API/UI（Pi + DeepSeek；档位按根 AGENTS.md）**
-
-- 写入：`.../web/api/inventory.py`、pages/templates/static、tests。
-- 中文“库存与成本”页按 SKU 展示图片缩略图、总量、可分配、各账号分配/占用、成本历史；BLOCKED 时显示剩余库存和修复入口。
-
-### 8.2 验收
-
-- 任意流水后余额重算一致；并发不得超分配；负数、非整数 CLP、跨 SKU 错配被拒绝。
-- 故障注入验证成对重分类和渠道重分配无静默半完成。
-- 真实浏览器验证缩略图、录入、调整、历史、错误重分配和 BLOCKED 提示。
-- 回滚：关闭新写入口；只追加流水不做反向删除，纠错使用补偿流水。
-- Barrier：旧 Task 12 在 V2 数据模型上完成，库存不变量全绿。
+验收须覆盖冻结占用保护、成本快照、拒绝越权及旧入口不可达。见 [渠道库存](2026-12-08-channel-stock-primary.md)。
 
 ## 9. Stage 6：渠道运营与 Mercado/Paris 适配
 
@@ -412,7 +390,7 @@ Gallery 只浏览素材；详情图和主图版本分别编辑。每个 Variant 
 | 商品 | Product Type、Revision、SKU、生命周期不变量 |
 | AI | Schema、证据、人工审核；禁止决定价格/库存/成本/发布 |
 | 图片 | Gallery/详情图/主图版本及拖拽替换真实可用 |
-| 库存 | 流水守恒、成本历史、渠道分配与错误重分配 |
+| 库存 | 流水守恒、成本历史、渠道数量核验 |
 | 渠道 | 双 Adapter、冻结计划、显式发布、UNKNOWN 对账 |
 | 安全 | Basic Auth 信任边界、CSRF、Capability、secret 隔离 |
 | 部署 | 公网 HTTP 风险记录；s-ui 80/443 不受影响；OAuth 独立 HTTPS |
@@ -432,7 +410,7 @@ Stage 7 Barrier 即 V2 最终验收：任何一项不通过，不执行 `enable-
 - Product Type、SKU Repository、Product Adapter 可在共同 schema 冻结后并行。
 - Intake AI Provider 与确定性 ingest 可并行；Proposal Apply 集成后置。
 - 媒体 API 与 UI 仅在媒体状态合同冻结后并行，写集必须分为 Python 与 template/static。
-- 库存核心与 UI 不并行起步；核心冻结后 API/UI 可与渠道分配测试并行。
+- 库存核心与 UI 不并行起步；核心冻结后 API/UI 可与渠道数量核对测试并行。
 - Mercado 与 Paris Adapter 在 Channel Port 冻结后并行；Worker/Submission 集成为共享屏障。
 - 部署包、验收测试和迁移器可在接口冻结后并行；正式数据迁移只能串行且需用户授权。
 

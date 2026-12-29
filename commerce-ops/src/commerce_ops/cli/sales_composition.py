@@ -69,6 +69,6 @@ def build_sales_inventory_service(runtime, *, clock=None):
 
     return SalesInventoryService(repository=SQLiteSalesInventoryRepository(
                                      runtime.database, binding_resolver=SQLiteExistingListingBindingRepository(runtime.database),
-                                     track_local_stock=False),
+                                 ),
                                  write_gate=runtime.maintenance_gate, clock=clock or utc_now,
                                  event_id_factory=lambda: str(uuid.uuid4()))

@@ -22,7 +22,7 @@
   （fake provider 只回搜索词文本）。payload 编译器为 fixture 专用确定性实现且
   **不从 variant_key 猜测颜色/尺码/图片**；生产默认装配不引用它。
 - **seed 走真实面**：商品/Revision/SKU/库存台账经权威目录插入与真实 ledger
-  ``commit_adjustment`` 建立；账号经 ``store.save_account``、售价经真实命令服务、
+  合成历史记录建立；账号经 ``store.save_account``、售价经真实命令服务、
   计划/Listing/Submission/Job 全部由真实 ``ChannelCommandService`` 确认 +
   真实 ``ChannelWorker`` 执行产生（SUCCEEDED / FAILED / UNKNOWN / BLOCKED 历史
   都是真实执行结果，浏览器刷新读回同一 SQLite 证明持久化）。
@@ -51,6 +51,8 @@ dana admin）；非回环不做注入、走安全门禁 fail-closed。临时数�
 """
 
 from __future__ import annotations
+
+from fixtures.history_seed import HistoryLine, HistorySample, seed_history
 
 import argparse
 import atexit
@@ -144,8 +146,6 @@ from commerce_ops.application.contracts import (  # noqa: E402
 from commerce_ops.application.contracts.capabilities import capabilities_for_role  # noqa: E402
 from commerce_ops.application.product.size_measurements import SizeMeasurementsCommand  # noqa: E402
 from commerce_ops.application.inventory.contracts import (  # noqa: E402
-    InventoryAdjustmentLine,
-    InventoryAdjustmentRequest,
     MovementType,
 )
 from commerce_ops.application.media.hero import HeroVersionStatus  # noqa: E402
@@ -1495,7 +1495,7 @@ def _seed_catalog_graph(db: SQLiteDatabase) -> None:
 
 
 def _set_on_hand(db: SQLiteDatabase, sku: str, value: int, suffix: str) -> None:
-    """把 SKU 余额设到目标值（真实 ledger ``commit_adjustment``；0 差额跳过）。"""
+    """把 SKU 余额设到目标值（合成历史流水；0 差额跳过）。"""
     ledger = SQLiteInventoryLedgerRepository(db)
     balance = ledger.get_balance(sku)
     if balance is None:
@@ -1503,15 +1503,15 @@ def _set_on_hand(db: SQLiteDatabase, sku: str, value: int, suffix: str) -> None:
     delta = value - balance.on_hand
     if delta == 0:
         return
-    ledger.commit_adjustment(
-        InventoryAdjustmentRequest(
+    seed_history(ledger,
+        HistorySample(
             operation_id=f"op-onhand-{suffix}",
             actor_id="bob",
             reason="fixture sets on hand",
             idempotency_key=f"idem-onhand-{suffix}",
             occurred_at=t(1),
             lines=(
-                InventoryAdjustmentLine(
+                HistoryLine(
                     internal_sku=sku,
                     movement_type=MovementType.MANUAL_ADJUSTMENT,
                     quantity_delta=delta,

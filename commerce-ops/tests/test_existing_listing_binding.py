@@ -1,12 +1,13 @@
 """Synthetic tests for immutable listing-binding inputs and occupancy proof."""
 from __future__ import annotations
 
+from fixtures.history_seed import HistoryLine, HistorySample, seed_history
+
 import pytest
 import sqlite3
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from uuid import uuid4
 
 from commerce_ops.application.channel.existing_listing_binding import (
     AllocationFact, BatchBindingLocalFacts, BatchRemoteLinkFact, BatchSkuTarget,
@@ -23,18 +24,71 @@ from commerce_ops.application.channel.existing_listing_binding import (
 from commerce_ops.application.contracts.errors import InvalidArgumentError
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
 from commerce_ops.application.contracts.errors import ConflictError, InvalidStateError
-from commerce_ops.infrastructure.sqlite import SQLiteChannelStore, SQLiteDatabase, SQLiteInventoryLedgerRepository
+from commerce_ops.infrastructure.sqlite import SQLiteChannelStore, SQLiteInventoryLedgerRepository
 from commerce_ops.infrastructure.sqlite.existing_listing_binding import (
     SQLiteExistingListingBindingRepository,
     append_binding_occupancy_effect_locked,
     get_effective_link_occupancy,
 )
 from test_channel_store_sqlite import build_env, make_account, t
-from test_inventory_distribution import _persist_channel_listing_fixture
+import hashlib
+from commerce_ops.infrastructure.sqlite._time import encode_datetime
+from datetime import datetime, timezone
+from dataclasses import replace
+def _persist_channel_listing_fixture(runtime, account, listing, *, units=1):
+    """Persist the account, a confirmed source snapshot, and listing member via real stores."""
+    runtime.channel_store.save_account(account)
+    conn = runtime.database.connect()
+    try:
+        revision_id = listing.source_revision_id
+        mutation_id = f"mutation-{revision_id}"
+        stamp = encode_datetime(datetime(2026,10,8,tzinfo=timezone.utc))
+        conn.execute(
+            "INSERT OR IGNORE INTO mutation_journal(mutation_id,operation,status,idempotency_key,payload_ref,created_at,updated_at,completed_at,needs_review_reason) "
+            "VALUES(?, 'test_fixture', 'completed', ?, NULL, ?, ?, ?, NULL)",
+            (mutation_id, mutation_id, stamp, stamp, stamp),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO product_revisions(revision_id,product_key,revision_number,parent_revision_id,product_sha256,media_manifest_sha256,mutation_id,changed_by,change_reason,restored_from_revision_id,created_at) "
+            "VALUES(?,?,1,NULL,?,?,?,'test_fixture','confirmed listing fixture',NULL,?)",
+            (revision_id, listing.product_key, "a" * 64, "b" * 64, mutation_id, stamp),
+        )
+        conn.execute(
+            "INSERT INTO listing_plans(plan_id,channel,channel_account_key,product_key,source_revision_id,listing_mode,adapter_version,rules_version,schema_version,created_by,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (listing.created_from_plan_id, listing.channel.value, listing.channel_account_key,
+             listing.product_key, listing.source_revision_id, listing.listing_mode.value,
+             "fixture-adapter", "fixture-rules", "fixture-schema", "test_fixture", stamp),
+        )
+        snapshot_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(listing_plan_snapshots)")}
+        columns = ["plan_id", "snapshot_seq", "status", "stale", "stale_reasons_json",
+                   "content_json", "account_config_json", "hero_version_refs_json", "validation_json",
+                   "updated_at", "frozen_payload_bytes", "frozen_payload_sha256", "payload_schema_version",
+                   "payload_frozen_at", "confirmed_by", "confirmed_at"]
+        values = [listing.created_from_plan_id, 1, "confirmed", 0, "[]", "{}", "{}", "[]", "[]",
+                  stamp, b"{}", hashlib.sha256(b"{}").hexdigest(), "fixture-schema", stamp,
+                  "test_fixture", stamp]
+        for name in ("packaging_id", "packaging_version"):
+            if name in snapshot_columns:
+                columns.append(name)
+                values.append(None)
+        conn.execute(f"INSERT INTO listing_plan_snapshots({','.join(columns)}) VALUES({','.join('?' for _ in values)})", values)
+        for ordinal, member in enumerate(listing.members, 1):
+            conn.execute(
+                "INSERT INTO listing_plan_members(plan_id,snapshot_seq,member_ordinal,internal_sku,variant_key,price_clp,publish_quantity,units_per_sale,seller_sku) "
+                "VALUES(?,1,?,?,?,1000,1,?,?)",
+                (listing.created_from_plan_id, ordinal, member.internal_sku, member.variant_key, units, member.seller_sku),
+            )
+    finally:
+        conn.close()
+    # External IDs can only be backfilled after listing creation.
+    runtime.channel_store.save_listing(replace(listing, external_listing_id=None))
+    if listing.external_listing_id is not None:
+        runtime.channel_store.save_listing(listing)
 from commerce_ops.application.channel.listings import ChannelListing, ListingMember
 from commerce_ops.application.channel import Channel
 from commerce_ops.application.channel.plans import ListingMode
-from commerce_ops.application.inventory import InventoryAdjustmentLine, InventoryAdjustmentRequest, MovementType
+from commerce_ops.application.inventory import MovementType
 
 
 def test_request_fingerprint_is_deterministic_and_binds_user_choices():
@@ -273,9 +327,9 @@ def _binding_test_env(tmp_path, *, package_skus=("sku-3",), proven_units=1):
     finally:
         conn.close()
     ledger = SQLiteInventoryLedgerRepository(db)
-    ledger.commit_adjustment(InventoryAdjustmentRequest(
+    seed_history(ledger, HistorySample(
         operation_id="stock-target", actor_id="alice", reason="synthetic balance", idempotency_key="stock-target",
-        occurred_at=t(3), lines=(InventoryAdjustmentLine("sku-3", MovementType.MANUAL_ADJUSTMENT, 500),),
+        occurred_at=t(3), lines=(HistoryLine("sku-3", MovementType.MANUAL_ADJUSTMENT, 500),),
     ))
     runtime = SimpleNamespace(database=db, channel_store=channel_store)
     account = make_account()
@@ -581,9 +635,9 @@ def test_batch_transaction_fixed_components_replay_and_rollback(tmp_path):
         conn.execute("UPDATE fixed_bundle_identities SET current_version=1 WHERE bundle_id='bundle-3'")
     conn.close()
     ledger = SQLiteInventoryLedgerRepository(db)
-    ledger.commit_adjustment(InventoryAdjustmentRequest(operation_id='stock-components', actor_id='alice',
+    seed_history(ledger, HistorySample(operation_id='stock-components', actor_id='alice',
         reason='synthetic stock', idempotency_key='stock-components', occurred_at=t(3),
-        lines=tuple(InventoryAdjustmentLine(f'sku-{n}', MovementType.MANUAL_ADJUSTMENT, 130) for n in (4,5))))
+        lines=tuple(HistoryLine(f'sku-{n}', MovementType.MANUAL_ADJUSTMENT, 130) for n in (4,5))))
     calls = []
     def reader(request, members):
         calls.append(True)

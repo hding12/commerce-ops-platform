@@ -1,11 +1,13 @@
 """颜色×尺码配置的真实持久化验收；全部使用自建临时商品。"""
+
+from fixtures.history_seed import HistoryLine, HistorySample, seed_history
 from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
 
 from commerce_ops.application.contracts.errors import CommerceOpsError, InvalidStateError
-from commerce_ops.application.inventory import InventoryAdjustmentLine, InventoryAdjustmentRequest, MovementType
+from commerce_ops.application.inventory import MovementType
 from commerce_ops.application.product.structure import SizeConfigurationCommand, SizeVariantsCommand
 from commerce_ops.application.product.variant_dimensions import VariantDimensionsCommand
 from commerce_ops.cli.product_fact_mutations_composition import build_product_fact_mutation_services
@@ -242,11 +244,11 @@ def test_alias_target_reuses_explicit_existing_source_without_archive_or_revisio
     from commerce_ops.application.inventory.allocation import ChannelMutationOutcome
     from commerce_ops.infrastructure.sqlite.allocation_repository import SQLiteChannelAllocationRepository
     from test_inventory_allocation_sqlite import _apply_and_commit, _change, _to_queued
-    runtime.inventory_ledger.commit_adjustment(InventoryAdjustmentRequest(
+    seed_history(runtime.inventory_ledger, HistorySample(
         operation_id="alias-existing-inventory", actor_id="test",
         reason="synthetic occupied alias SKU", idempotency_key="alias-existing-inventory",
         occurred_at=datetime.now(timezone.utc),
-        lines=(InventoryAdjustmentLine(internal_sku=occupied_sku,
+        lines=(HistoryLine(internal_sku=occupied_sku,
                                        movement_type=MovementType.MANUAL_ADJUSTMENT,
                                        quantity_delta=2),),
     ))
@@ -381,18 +383,6 @@ def test_explicit_old_size_retirement_uses_real_sqlite_channel_guard(tmp_path, m
     change = _to_queued(repository, _change("size-reconcile-channel-change", "size-reconcile-channel-operation",
                                              "synthetic-channel", 1, sku=old_sku))
     _apply_and_commit(repository, change, ChannelMutationOutcome.CONFIRMED)
-    # 新库存下限必须拒绝把已确认渠道占用对应的库存清零。
-    with pytest.raises(CommerceOpsError) as caught:
-        runtime.inventory_ledger.commit_adjustment(InventoryAdjustmentRequest(
-            operation_id="size-reconcile-channel-clear", actor_id="test", reason="synthetic channel guard",
-            idempotency_key="size-reconcile-channel-clear", occurred_at=datetime.now(timezone.utc),
-            lines=(InventoryAdjustmentLine(
-                internal_sku=old_sku,
-                movement_type=MovementType.MANUAL_ADJUSTMENT,
-                quantity_delta=-1,
-            ),),
-        ))
-    assert caught.value.details["reason"] == "inventory_below_channel_occupancy"
     persisted_balance = runtime.inventory_ledger.get_balance(old_sku)
     assert persisted_balance is not None and persisted_balance.on_hand == 1
 

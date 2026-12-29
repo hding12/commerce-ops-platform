@@ -7,7 +7,7 @@ import math
 import secrets
 import sqlite3
 
-from commerce_ops.application.contracts import Role, parse_role
+from commerce_ops.application.contracts import parse_role
 from commerce_ops.application.contracts.errors import (
     ConfigurationError,
     ConflictError,
@@ -56,7 +56,7 @@ def _decode(row: sqlite3.Row) -> MachineCredential:
         scopes_value = json.loads(scopes_raw)
         if not isinstance(scopes_value, list) or scopes_value != sorted(set(scopes_value)):
             raise ValueError
-        scopes = validate_scopes(scopes_value, role)
+        scopes = validate_scopes(scopes_value, role, stored=True)
         issued_at, expires_at, revoked_at = row["issued_at"], row["expires_at"], row["revoked_at"]
         if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in (issued_at, expires_at)):
             raise ValueError

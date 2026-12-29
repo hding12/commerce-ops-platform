@@ -118,19 +118,18 @@ commerce-ops ops --base-url http://127.0.0.1:18081 --token-file /secure-private-
 
 完整范围见 [界面/机器对照](channel-inventory-ui-machine-parity.md)。命令仅接受注册的操作名，路径参数、查询参数和请求体均为 JSON 文件；不接受任意 URL。先运行 `discover` 获取当前凭证的操作、参数 schema 和分支权限。读取商品、主图和库存后，查询官方类目/属性，等待 AI 返回并核对，再保存草稿；图片准备、确认发布和结果查询是独立步骤。
 
-管理员按需选择最少 scope。Viewer 可获 `channel.read`、`channel.sync`、`inventory.read`；Editor 另可获 `channel.ai`、`channel.draft`、`channel.price`、`inventory.write`、`inventory.allocate`；Publisher 另可获 `channel.publish`。角色和 scope 同时校验；克隆还需要 draft，重新提交还需要 sync。保持旧分类凭证不变，单独签发新凭证。
+管理员按需选择最少 scope。Viewer 可获 `channel.read`、`channel.sync`、`inventory.read`；Editor 另可获 `channel.ai`、`channel.draft`、`channel.price`；Publisher 另可获 `channel.publish`。角色和 scope 同时校验；克隆还需要 draft，重新提交还需要 sync。保持旧分类凭证不变，单独签发新凭证。
 
 以下文件名及商品均为合成示例。`product-params.json` 内容为 `{"product_key":"synthetic-bag"}`；写请求须先按最新 schema 生成文件并经事实核对。
 
 ```sh
 commerce-ops ops --token-file /secure-private-dir/channel.token invoke inventory.workspace --params /private/tmp/product-params.json
-commerce-ops ops --token-file /secure-private-dir/channel.token invoke inventory.actions --params /private/tmp/product-params.json --input /private/tmp/confirmed-inventory.json --idempotency-key inventory-review-01
 commerce-ops ops --token-file /secure-private-dir/channel.token invoke channel.ai_optional_attributes --input /private/tmp/reviewed-ai-input.json --idempotency-key attribute-review-01
 ```
 
 AI 默认最多等待 180 秒，其他操作默认 20 秒，可通过 `--timeout` 设置 1–600 秒。客户端不自动重试。超时、截断或无法解析的写响应视为结果未知：保留原 body/key，先查询结果，不能换 key 盲目重发。媒体读取使用 `media.gallery_read --params <JSON文件> --output <新文件>`，只保存该商品授权读取的 JPEG/PNG/WebP，拒绝覆盖已有文件。
 
-库存 receive/issue 是增量，stocktake 是实盘总数；三者必须携带读取时的 `expected_balance_revision`。余额变化则刷新、重新核对后再确认；原成功请求的相同 body/key 可以核对重放。出库或盘点不得低于各渠道 confirmed 与 UNKNOWN 占用总和，先处理渠道占用。分配接口仅创建 DRAFT，不能当作分配执行完成。内部重分类库存操作尚未开放。
+可售量以各店铺渠道库存为准。写入前核实账号、刊登、变体、原数量与目标绝对数量，写后回读。结果不确定时只对账，禁止自动重发。授权和参数见 [MCP 刊登维护与核算](mlc-operations-mcp.md)。
 
 模型建议不能自动覆盖人工属性，原始描述短证据须明确选中；未选证据默认不发送。更换商品 Revision、类目或主图后重新获取辅助。上传渠道图片可能产生外部写入；确认发布前核对商品、店铺、SKU、价格、数量和媒体 READY。UNKNOWN 只读对账后再决策，不能自动重新发布。
 
@@ -144,8 +143,8 @@ AI 默认最多等待 180 秒，其他操作默认 20 秒，可通过 `--timeout
 ~/.local/share/commerce-ops/machine-access/product-ops discover
 ```
 
-- `ops`：Publisher，商品分类查询/归类、渠道查询/同步/辅助/草稿/售价/发布、库存查询/盘点/分配/同步、尺码结构读取/配置和尺码表管理。
-- `product-ops`：受限 Admin scopes，商品事实/内部来源读取、手工入库、结构/媒体维护、归档、成本/库存维护、类目管理及已有渠道链接预览/关联。Admin 角色不等于拥有全部 API，凭证不能签发凭证或管理系统。
+- `ops`：Publisher，商品分类查询/归类、渠道查询/同步/辅助/草稿/售价/发布、库存查询、尺码结构读取/配置和尺码表管理。
+- `product-ops`：受限 Admin scopes，商品事实/内部来源读取、手工入库、结构/媒体维护、归档、成本维护、渠道库存、类目管理及已有渠道链接预览/关联。Admin 角色不等于拥有全部 API，凭证不能签发凭证或管理系统。
 - 兼容入口 `catalog-ops`、`channel-ops`、`product-sizes-ops` 现在指向新的 ops 配置；旧凭证本身未扩权。商品维护使用独立新凭证。
 - 未开放销售个人信息等无关权限。每项操作仍检查角色、scope、账号范围、业务门禁、CAS、幂等及审计。凭证授权不代替商品/数量/价格等业务事实授权。
 

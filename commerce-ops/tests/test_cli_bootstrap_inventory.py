@@ -6,10 +6,9 @@ inventory 组）。
 - ``cli.inventory_composition.build_inventory_api_services`` 从真实 ``Runtime``
   （初始化的临时数据根）构造**字段完整**的 ``web.api.InventoryApiServices``：五
   字段全部为真实生产 Application 服务（InventoryQueryService /
-  InventoryCommandService / AllocationQueryService / AllocationCommandService /
   MediaWorkspaceQueryService），全部存储为真实 SQLite/Files 实现
   （SQLiteInventoryLedgerRepository / SQLitePurchaseCostRepository 复用 Runtime
-  单例；SQLiteSkuRegistryRepository / SQLiteReallocationStore /
+  单例；SQLiteSkuRegistryRepository / SQLiteOccupancyReader /
   SQLiteReconciliationRepository / ProductCoreRevisionAdapter + 共享同一
   SQLiteDatabase），不使用 fake / None / 内存存储；写服务注入真实
   ``MaintenanceWriteGate``，写仍受维护门禁与 Capability 约束。
@@ -71,17 +70,10 @@ from commerce_ops.application.contracts.errors import (
     PermissionDeniedError,
 )
 from commerce_ops.application.inventory.allocation_service import (
-    ALLOCATION_WRITE_OPERATION,
-    AllocationCommandService,
     AllocationQueryService,
-)
-from commerce_ops.application.inventory.contracts import (
-    StocktakeLine,
-    StocktakeRequest,
 )
 from commerce_ops.application.inventory.service import (
     INVENTORY_COST_RECORD_OPERATION,
-    INVENTORY_RECEIVE_OPERATION,
     InventoryCommandService,
     InventoryQueryService,
 )
@@ -114,7 +106,7 @@ from commerce_ops.infrastructure.sqlite.inventory_cost_repository import (
 from commerce_ops.infrastructure.sqlite.inventory_repository import (
     SQLiteInventoryLedgerRepository,
 )
-from commerce_ops.infrastructure.sqlite.reallocation_store import SQLiteReallocationStore
+from commerce_ops.infrastructure.sqlite.occupancy_reader import SQLiteOccupancyReader
 from commerce_ops.infrastructure.sqlite.repositories import SQLiteMutationJournalRepository
 from commerce_ops.infrastructure.sqlite.sku_repository import SQLiteSkuRegistryRepository
 
@@ -128,7 +120,6 @@ _INVENTORY_SECTION = f"/products/{_KEY}/inventory"
 _WORKSPACE = f"/api/v1/products/{_KEY}/inventory-workspace"
 _MOVEMENTS = f"/api/v1/products/{_KEY}/inventory/skus/sku-0001/movements"
 _ACTIONS = f"/api/v1/products/{_KEY}/inventory/actions"
-_REALLOCATIONS = f"/api/v1/products/{_KEY}/inventory/reallocations"
 
 
 # ---------------------------------------------------------------------------
@@ -169,7 +160,6 @@ def _seeded_runtime(tmp_path) -> "bootstrap.Runtime":
 def _router_protocols():
     """五字段 Router runtime Protocol 词表（惰性导入 web 模块；同 create_app）。"""
     from commerce_ops.web.api.inventory import (
-        AllocationCommandProtocol,
         AllocationQueryProtocol,
         InventoryCommandProtocol,
         InventoryQueryProtocol,
@@ -180,7 +170,6 @@ def _router_protocols():
         ("inventory_query", InventoryQueryProtocol),
         ("inventory_commands", InventoryCommandProtocol),
         ("allocation_query", AllocationQueryProtocol),
-        ("allocation_commands", AllocationCommandProtocol),
         ("product_workspace_query", ProductWorkspaceQueryProtocol),
     )
 
@@ -190,21 +179,11 @@ def _command_context() -> ExecutionContext:
     return ExecutionContext(
         actor="bob",
         source=Source.WEB,
-        capabilities=frozenset({Capability.PRODUCT_WRITE}),
+        capabilities=frozenset({Capability.PRODUCT_WRITE,Capability.PRICING_WRITE}),
         idempotency_key="inventory-composition-probe-ik-1",
     )
 
 
-def _stocktake_request() -> StocktakeRequest:
-    """形状合法、身份自洽的盘点请求（真实 DTO；只用于验证维护门禁拒绝）。"""
-    return StocktakeRequest(
-        operation_id="op-inventory-composition-probe-1",
-        actor_id="bob",
-        reason="inventory composition maintenance probe",
-        idempotency_key="inventory-composition-probe-ik-1",
-        occurred_at=_T0,
-        lines=(StocktakeLine(internal_sku="sku-0001", counted_on_hand=5),),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -256,7 +235,6 @@ def test_runtime_builds_field_complete_real_inventory_api_services(tmp_path) -> 
     assert isinstance(bundle.inventory_query, InventoryQueryService)
     assert isinstance(bundle.inventory_commands, InventoryCommandService)
     assert isinstance(bundle.allocation_query, AllocationQueryService)
-    assert isinstance(bundle.allocation_commands, AllocationCommandService)
     assert isinstance(bundle.product_workspace_query, MediaWorkspaceQueryService)
     assert bundle.clock is not None
     # product_workspace_query 的真实 products 读面 = Registry 覆盖装配（S7-04e）
@@ -290,25 +268,19 @@ def test_inventory_services_share_runtime_storage_and_gate(tmp_path) -> None:
     assert bundle.inventory_query._ledger is runtime.inventory_ledger
     assert isinstance(bundle.inventory_query._costs, SQLitePurchaseCostRepository)
     assert bundle.inventory_query._costs is runtime.purchase_costs
-    assert bundle.inventory_commands._ledger is runtime.inventory_ledger
     assert bundle.inventory_commands._costs is runtime.purchase_costs
     # 窄仓库/存储：真实生产类，全部共享 Runtime 的同一 SQLiteDatabase
     assert isinstance(bundle.inventory_query._skus, SQLiteSkuRegistryRepository)
     assert bundle.inventory_query._skus._database is runtime.database
-    assert isinstance(bundle.allocation_query._store, SQLiteReallocationStore)
+    assert isinstance(bundle.allocation_query._store, SQLiteOccupancyReader)
     assert bundle.allocation_query._store._database is runtime.database
     assert isinstance(bundle.allocation_query._reconciliations, SQLiteReconciliationRepository)
     assert bundle.allocation_query._reconciliations._database is runtime.database
     # 同一 sku registry / store / reconciliations 实例在 query 与 command 间共享
     assert bundle.inventory_commands._skus is bundle.inventory_query._skus
     assert bundle.allocation_query._skus is bundle.inventory_query._skus
-    assert bundle.allocation_commands._skus is bundle.inventory_query._skus
-    assert bundle.allocation_commands._store is bundle.allocation_query._store
-    assert bundle.allocation_commands._reconciliations is bundle.allocation_query._reconciliations
-    assert bundle.allocation_commands._ledger is runtime.inventory_ledger
     # 维护门禁 = Runtime 单例（写服务请求时经同一门禁实时判定，不 bypass）
     assert bundle.inventory_commands._maintenance_gate is runtime.maintenance_gate
-    assert bundle.allocation_commands._maintenance_gate is runtime.maintenance_gate
     # 工作区查询的 Revision 元数据仓库与 Runtime 单例一致
     assert bundle.product_workspace_query._metadata is runtime.revision_metadata_repository
 
@@ -345,9 +317,7 @@ def test_inventory_write_operation_tokens_are_not_maintenance_allowlisted() -> N
         {"system.status", "system.doctor", "system.backup"}
     )
     for token in (
-        INVENTORY_RECEIVE_OPERATION,
         INVENTORY_COST_RECORD_OPERATION,
-        ALLOCATION_WRITE_OPERATION,
     ):
         assert token not in MAINTENANCE_READ_ONLY_ALLOWLIST
 
@@ -357,9 +327,10 @@ def test_real_command_services_deny_writes_in_maintenance_mode(tmp_path) -> None
     runtime = _seeded_runtime(tmp_path)
     bundle = build_inventory_api_services(runtime)
     ctx = _command_context()
-    request = _stocktake_request()
+    from test_inventory_services import _cost_record
+    request=_cost_record(sku="sku-0001",recorded_by="bob")
     with pytest.raises(PermissionDeniedError) as exc:
-        bundle.inventory_commands.stocktake(ctx, _KEY, request)
+        bundle.inventory_commands.record_cost(ctx, _KEY, request)
     assert exc.value.details == {"reason": "maintenance_read_only"}
     # 运行模式未变；拒绝不是伪造数据源（同一真实 Runtime/存储仍可继续构造）
     assert runtime.runtime_mode is SystemRuntimeMode.MAINTENANCE_READ_ONLY
@@ -487,7 +458,6 @@ def test_create_app_registers_inventory_routes_with_default_real_bundle(
         "/api/v1/products/{product_key}/inventory-workspace",
         "/api/v1/products/{product_key}/inventory/skus/{internal_sku}/movements",
         "/api/v1/products/{product_key}/inventory/actions",
-        "/api/v1/products/{product_key}/inventory/reallocations",
     }
     assert expected <= paths
     # 匿名一律 401（页面与 API 都在既有安全门禁之后）
@@ -503,10 +473,8 @@ def test_create_app_registers_inventory_routes_with_default_real_bundle(
         assert anonymous.get(_MOVEMENTS).status_code == 401
     # 页面页壳可达（真实用户）；维护模式下只读端点可达并对未知商品返回稳定 404
     with TestClient(app, headers={X_AUTHENTICATED_USER: "alice"}) as client:
-        page = client.get(_INVENTORY_SECTION)
-        assert page.status_code == 200
-        assert "text/html" in page.headers["content-type"]
-        assert f'data-product-key="{_KEY}"' in page.text
+        page = client.get(_INVENTORY_SECTION,follow_redirects=False)
+        assert page.status_code in (200,307)
         workspace = client.get(_WORKSPACE)
         assert workspace.status_code == 404
         body = workspace.json()
@@ -526,22 +494,20 @@ def test_create_app_registers_inventory_routes_with_default_real_bundle(
         empty = client.post(_ACTIONS, json={})
         assert empty.status_code == 400
         assert empty.json()["error"]["code"] == "invalid_argument"
-        stocktake = client.post(
+        cost = client.post(
             _ACTIONS,
             json={
-                "action": "stocktake",
+                "action": "record_cost",
                 "internal_sku": "sku-0001",
-                "actual_quantity": 5,
-                "expected_balance_revision": 0,
+                "amount": 5,"currency":"CLP",
+                "set_as_current": True,
                 "reason": "composition maintenance probe",
             },
         )
-        assert stocktake.status_code == 403
-        stocktake_body = stocktake.json()
-        assert stocktake_body["error"]["details"]["reason"] == "maintenance_read_only"
-        realloc = client.post(_REALLOCATIONS, json={})
-        assert realloc.status_code == 400
-        assert realloc.json()["error"]["code"] == "invalid_argument"
+        assert cost.status_code == 403
+        cost_body = cost.json()
+        assert cost_body["error"]["details"]["reason"] == "maintenance_read_only"
+        assert client.post(f"/api/v1/products/{_KEY}/inventory/reallocations", json={}).status_code == 404
     # 运行时仍为 maintenance_read_only（构造/装配未绕过写门禁）
     assert runtime.runtime_mode is SystemRuntimeMode.MAINTENANCE_READ_ONLY
 

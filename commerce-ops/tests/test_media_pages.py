@@ -296,7 +296,7 @@ def test_media_zh_ia_groups_real_links_and_no_placeholders() -> None:
         assert nav.count(f'href="/products/{KEY}"') == 1
         assert nav.count(f'href="/products/{KEY}/styles"') == 1
         assert nav.count(f'href="/products/{KEY}/inventory"') == 1
-        assert "商品资料" in nav and "款式与变体" in nav and "库存与分配" in nav
+        assert "商品资料" in nav and "款式与变体" in nav and "渠道库存" in nav
         assert nav.count(f'href="/products/{KEY}/sales-packaging"') == 1
         assert "销售包装" in nav
         # 无功能的占位项已移除：不渲染后续开放 / 禁用占位

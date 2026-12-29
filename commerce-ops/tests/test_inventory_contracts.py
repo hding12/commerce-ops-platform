@@ -1,22 +1,4 @@
-"""S5-01A 统一库存流水与采购成本纯 Application 合同测试。
-
-覆盖（代表性正反例，不做 fuzz/万级随机输入）：
-
-- 固定 token：``MovementType`` 首版六值与扩展边界、``Currency`` 只允许 CLP。
-- CLP 金额：正整数合法；0/负数/bool/float/字符串/非 CLP 币种拒绝；缺失成本由
-  None/无记录表示而非 0（构造层拒绝 0 哨兵）。
-- 库存身份：``internal_sku`` 当不透明键清洗；拒绝空白/控制字符/空；公开错误与
-  details 不回显输入值；bool 冒充整数一律拒绝。
-- 流水静态规则：INITIAL 差额/余额必须为 0；RECEIPT>0；MANUAL_ADJUSTMENT≠0；
-  RECLASSIFY_OUT<0；RECLASSIFY_IN>0；STOCKTAKE 允许任意（含 0）；余额不得为负。
-- 余额迁移（``validate_balance_transition``）：前后余额公式、INITIAL 仅允许从无
-  余额开启为 0、普通变化必须有前余额、不得产生负库存。
-- 结果交叉校验：批量调整/盘点/重分类结果的 SKU/类型/差额/参考/操作身份/余额一致
-  性；盘点 resulting == 实盘数；重分类成对不变量（不同 SKU、同 operation、数量
-  相等 >0、先出后入、禁止普通请求单条绕过）。
-- 幂等键身份清洗与结果一致性；时间必须带时区；DTO 不可变性（frozen+slots）；
-  Repository Port 的 runtime_checkable 结构检查。
-"""
+"""历史流水、余额及成本合同。"""
 
 from __future__ import annotations
 
@@ -33,20 +15,12 @@ import commerce_ops.application.inventory as inventory
 from commerce_ops.application.contracts.errors import ConflictError, InvalidArgumentError, InvalidStateError
 from commerce_ops.application.inventory import (
     Currency,
-    InventoryAdjustmentLine,
-    InventoryAdjustmentRequest,
-    InventoryAdjustmentResult,
     InventoryBalance,
     InventoryLedgerRepository,
     InventoryMovement,
     MovementType,
     PurchaseCostRecord,
     PurchaseCostRepository,
-    SkuReclassifyRequest,
-    SkuReclassifyResult,
-    StocktakeLine,
-    StocktakeRequest,
-    StocktakeResult,
     validate_balance_transition,
 )
 
@@ -84,44 +58,6 @@ def _balance(sku: str = _SKU_A, on_hand: int = 10, revision: int = 1, updated_at
         revision=revision,
         updated_at=_at(0) if updated_at is None else updated_at,
     )
-
-
-def _adjustment_request(**overrides: object) -> InventoryAdjustmentRequest:
-    defaults: dict[str, object] = {
-        "operation_id": "op-0001",
-        "actor_id": "alice",
-        "reason": "入库收货 GRN-1",
-        "idempotency_key": "idem-op-0001",
-        "occurred_at": _at(0),
-        "lines": (
-            InventoryAdjustmentLine(
-                internal_sku=_SKU_A,
-                movement_type=MovementType.RECEIPT,
-                quantity_delta=10,
-            ),
-        ),
-    }
-    defaults.update(overrides)
-    return InventoryAdjustmentRequest(**defaults)  # type: ignore[arg-type]
-
-
-def _adjustment_result(request: InventoryAdjustmentRequest) -> InventoryAdjustmentResult:
-    line = request.lines[0]
-    movement = _movement(
-        internal_sku=line.internal_sku,
-        movement_type=line.movement_type,
-        quantity_delta=line.quantity_delta,
-        reference_type=line.reference_type,
-        reference_id=line.reference_id,
-        resulting_balance=line.quantity_delta,
-    )
-    balance = _balance(sku=line.internal_sku, on_hand=movement.resulting_balance, revision=1)
-    return InventoryAdjustmentResult(request, [movement], [balance])
-
-
-# --------------------------------------------------------------------------
-# 固定 token 与扩展边界
-# --------------------------------------------------------------------------
 
 
 def test_movement_type_frozen_to_six_enabled_values() -> None:
@@ -482,524 +418,6 @@ def test_balance_cache_documents_ledger_authority_relationship() -> None:
 
 
 # --------------------------------------------------------------------------
-# 批量库存调整：请求与结果交叉校验
-# --------------------------------------------------------------------------
-
-
-def test_adjustment_request_rejects_empty_and_duplicate_lines() -> None:
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        _adjustment_request(lines=())
-    assert excinfo.value.details == {"field": "lines", "reason": "empty"}
-    duplicate = (
-        InventoryAdjustmentLine(internal_sku=_SKU_A, movement_type=MovementType.RECEIPT, quantity_delta=1),
-        InventoryAdjustmentLine(internal_sku=_SKU_A, movement_type=MovementType.MANUAL_ADJUSTMENT, quantity_delta=-1),
-    )
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        _adjustment_request(lines=duplicate)
-    assert excinfo.value.details == {"field": "lines", "reason": "duplicate_sku"}
-    with pytest.raises(InvalidArgumentError):
-        _adjustment_request(lines="not-lines")  # type: ignore[arg-type]
-
-
-def test_adjustment_line_accepts_exactly_the_three_direct_types() -> None:
-    # 白名单：INITIAL（差额 0）/ RECEIPT（正差额）/ MANUAL_ADJUSTMENT（非 0 差额）
-    # 可直接经批量调整请求提交。
-    InventoryAdjustmentLine(internal_sku=_SKU_A, movement_type=MovementType.INITIAL, quantity_delta=0)
-    InventoryAdjustmentLine(internal_sku=_SKU_A, movement_type=MovementType.RECEIPT, quantity_delta=5)
-    InventoryAdjustmentLine(internal_sku=_SKU_A, movement_type=MovementType.MANUAL_ADJUSTMENT, quantity_delta=-2)
-
-
-def test_expected_balance_revision_is_optional_legacy_input_or_nonnegative_strict_integer() -> None:
-    assert InventoryAdjustmentLine(
-        internal_sku=_SKU_A,
-        movement_type=MovementType.RECEIPT,
-        quantity_delta=1,
-    ).expected_balance_revision is None
-    assert InventoryAdjustmentLine(
-        internal_sku=_SKU_A,
-        movement_type=MovementType.RECEIPT,
-        quantity_delta=1,
-        expected_balance_revision=0,
-    ).expected_balance_revision == 0
-    assert StocktakeLine(
-        internal_sku=_SKU_A,
-        counted_on_hand=0,
-        expected_balance_revision=1,
-    ).expected_balance_revision == 1
-    for invalid in (-1, True, 1.0, "1"):
-        with pytest.raises(InvalidArgumentError):
-            InventoryAdjustmentLine(
-                internal_sku=_SKU_A,
-                movement_type=MovementType.RECEIPT,
-                quantity_delta=1,
-                expected_balance_revision=invalid,  # type: ignore[arg-type]
-            )
-        with pytest.raises(InvalidArgumentError):
-            StocktakeLine(
-                internal_sku=_SKU_A,
-                counted_on_hand=0,
-                expected_balance_revision=invalid,  # type: ignore[arg-type]
-            )
-
-
-@pytest.mark.parametrize("delta", [0, -2, 5])
-def test_adjustment_line_rejects_stocktake_type_regardless_of_delta(delta: int) -> None:
-    # 盘点不能绕过 StocktakeRequest 经普通调整请求单条提交。
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        InventoryAdjustmentLine(
-            internal_sku=_SKU_A, movement_type=MovementType.STOCKTAKE_ADJUSTMENT, quantity_delta=delta
-        )
-    assert excinfo.value.details == {
-        "field": "movement_type",
-        "reason": "stocktake_request_required",
-    }
-
-
-def test_adjustment_line_rejects_reclassify_types_so_pair_contract_cannot_be_bypassed() -> None:
-    # 禁止单条重分类被普通请求绕过成对约束。
-    for movement_type in (MovementType.SKU_RECLASSIFY_OUT, MovementType.SKU_RECLASSIFY_IN):
-        with pytest.raises(InvalidArgumentError) as excinfo:
-            InventoryAdjustmentLine(
-                internal_sku=_SKU_A, movement_type=movement_type, quantity_delta=5
-            )
-        assert excinfo.value.details == {
-            "field": "movement_type",
-            "reason": "reclassify_pair_required",
-        }
-
-
-def test_adjustment_line_initial_delta_must_be_zero() -> None:
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        InventoryAdjustmentLine(
-            internal_sku=_SKU_A, movement_type=MovementType.INITIAL, quantity_delta=5
-        )
-    assert excinfo.value.details["reason"] == "initial_requires_zero_delta"
-    line = InventoryAdjustmentLine(internal_sku=_SKU_A, movement_type=MovementType.INITIAL, quantity_delta=0)
-    assert line.quantity_delta == 0
-
-
-def test_adjustment_request_reason_and_identity_are_required() -> None:
-    with pytest.raises(InvalidArgumentError):
-        _adjustment_request(reason="")  # type: ignore[arg-type]
-    with pytest.raises(InvalidArgumentError):
-        _adjustment_request(actor_id=None)  # type: ignore[arg-type]
-    with pytest.raises(InvalidArgumentError):
-        _adjustment_request(idempotency_key="idem op 1")  # 内部空白
-    with pytest.raises(InvalidArgumentError):
-        _adjustment_request(operation_id="op\u0007")  # 控制字符
-
-
-def test_adjustment_result_accepts_consistent_result() -> None:
-    request = _adjustment_request()
-    result = _adjustment_result(request)
-    assert result.operation_id == "op-0001"
-    assert len(result.movements) == 1 and len(result.balances) == 1
-    assert result.balances[0].on_hand == result.movements[0].resulting_balance == 10
-
-
-def test_adjustment_result_requires_one_movement_per_line() -> None:
-    request = _adjustment_request()
-    movement = _movement()
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        InventoryAdjustmentResult(request, [], [_balance()])
-    assert excinfo.value.details["reason"] == "count_mismatch"
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        InventoryAdjustmentResult(request, [movement, _movement(movement_id="mv-0002")], [_balance(), _balance(on_hand=20, revision=2)])
-    assert excinfo.value.details["reason"] == "count_mismatch"
-
-
-def test_adjustment_result_rejects_mismatched_lines() -> None:
-    request = _adjustment_request()
-    # delta 与请求行不一致
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        InventoryAdjustmentResult(request, [_movement(quantity_delta=7, resulting_balance=7)], [_balance(on_hand=7)])
-    assert excinfo.value.details["reason"] == "delta_mismatch"
-    # 类型不一致
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        InventoryAdjustmentResult(
-            request,
-            [_movement(movement_type=MovementType.MANUAL_ADJUSTMENT, quantity_delta=10, resulting_balance=10)],
-            [_balance()],
-        )
-    assert excinfo.value.details["reason"] == "type_mismatch"
-    # SKU 不一致
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        InventoryAdjustmentResult(request, [_movement(internal_sku=_SKU_B)], [_balance(sku=_SKU_B)])
-    assert excinfo.value.details["reason"] == "sku_mismatch"
-
-
-def test_adjustment_result_rejects_inconsistent_balance_cache() -> None:
-    request = _adjustment_request()
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        InventoryAdjustmentResult(request, [_movement()], [_balance(on_hand=99)])
-    assert excinfo.value.details["reason"] == "on_hand_mismatch"
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        InventoryAdjustmentResult(request, [_movement()], [_balance(updated_at=_at(99))])
-    assert excinfo.value.details["reason"] == "updated_at_mismatch"
-
-
-def test_adjustment_result_rejects_operation_identity_drift() -> None:
-    request = _adjustment_request()
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        InventoryAdjustmentResult(request, [_movement(actor_id="bob")], [_balance()])
-    assert excinfo.value.details["reason"] == "actor_mismatch"
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        InventoryAdjustmentResult(request, [_movement(idempotency_key="other-key")], [_balance()])
-    assert excinfo.value.details["reason"] == "idempotency_mismatch"
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        InventoryAdjustmentResult(request, [_movement(operation_id="op-9999")], [_balance()])
-    assert excinfo.value.details["reason"] == "operation_mismatch"
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        InventoryAdjustmentResult(request, [_movement(reason="别的理由")], [_balance()])
-    assert excinfo.value.details["reason"] == "reason_mismatch"
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        InventoryAdjustmentResult(request, [_movement(occurred_at=_at(50))], [_balance()])
-    assert excinfo.value.details["reason"] == "occurred_at_mismatch"
-
-
-def test_adjustment_result_rejects_duplicate_movement_ids() -> None:
-    request = InventoryAdjustmentRequest(
-        operation_id="op-0001",
-        actor_id="alice",
-        reason="双 SKU 收货",
-        idempotency_key="idem-op-0001",
-        occurred_at=_at(0),
-        lines=(
-            InventoryAdjustmentLine(internal_sku=_SKU_A, movement_type=MovementType.RECEIPT, quantity_delta=10),
-            InventoryAdjustmentLine(internal_sku=_SKU_B, movement_type=MovementType.RECEIPT, quantity_delta=5),
-        ),
-    )
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        InventoryAdjustmentResult(
-            request,
-            [
-                _movement(movement_id="mv-same", internal_sku=_SKU_A, resulting_balance=10),
-                _movement(movement_id="mv-same", internal_sku=_SKU_B, quantity_delta=5, resulting_balance=5),
-            ],
-            [_balance(), _balance(sku=_SKU_B, on_hand=5)],
-        )
-    assert excinfo.value.details["reason"] == "duplicate_movement_id"
-
-
-# --------------------------------------------------------------------------
-# 盘点：确定性差额、resulting == 实盘数
-# --------------------------------------------------------------------------
-
-
-def test_stocktake_request_validation() -> None:
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        StocktakeLine(internal_sku=_SKU_A, counted_on_hand=-1)
-    assert excinfo.value.details["reason"] == "out_of_range"
-    with pytest.raises(InvalidArgumentError):
-        StocktakeLine(internal_sku=_SKU_A, counted_on_hand=True)  # type: ignore[arg-type]
-    with pytest.raises(InvalidArgumentError):
-        StocktakeRequest(
-            operation_id="op-st",
-            actor_id="alice",
-            reason="月度盘点",
-            idempotency_key="idem-st",
-            occurred_at=_at(0),
-            lines=(),
-        )
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        StocktakeRequest(
-            operation_id="op-st",
-            actor_id="alice",
-            reason="月度盘点",
-            idempotency_key="idem-st",
-            occurred_at=_at(0),
-            lines=(
-                StocktakeLine(internal_sku=_SKU_A, counted_on_hand=3),
-                StocktakeLine(internal_sku=_SKU_A, counted_on_hand=4),
-            ),
-        )
-    assert excinfo.value.details["reason"] == "duplicate_sku"
-
-
-def test_stocktake_result_records_deterministic_delta_and_counted_balance() -> None:
-    # 前余额 5、实盘 3 → 确定性差额 -2、resulting == counted == 3。
-    request = StocktakeRequest(
-        operation_id="op-st-1",
-        actor_id="alice",
-        reason="月度盘点",
-        idempotency_key="idem-st-1",
-        occurred_at=_at(10),
-        lines=(StocktakeLine(internal_sku=_SKU_A, counted_on_hand=3),),
-    )
-    movement = _movement(
-        movement_id="mv-st-1",
-        operation_id="op-st-1",
-        movement_type=MovementType.STOCKTAKE_ADJUSTMENT,
-        quantity_delta=-2,
-        resulting_balance=3,
-        reason="月度盘点",
-        idempotency_key="idem-st-1",
-        occurred_at=_at(10),
-    )
-    validate_balance_transition(MovementType.STOCKTAKE_ADJUSTMENT, 5, -2, 3)
-    result = StocktakeResult(request, [movement], [_balance(on_hand=3, revision=2, updated_at=_at(10))])
-    assert result.movements[0].quantity_delta == -2
-    assert result.balances[0].on_hand == 3
-
-
-def test_stocktake_result_requires_resulting_equals_counted() -> None:
-    request = StocktakeRequest(
-        operation_id="op-st-1",
-        actor_id="alice",
-        reason="月度盘点",
-        idempotency_key="idem-st-1",
-        occurred_at=_at(10),
-        lines=(StocktakeLine(internal_sku=_SKU_A, counted_on_hand=3),),
-    )
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        StocktakeResult(
-            request,
-            [
-                _movement(
-                    movement_id="mv-st-1",
-                    operation_id="op-st-1",
-                    movement_type=MovementType.STOCKTAKE_ADJUSTMENT,
-                    quantity_delta=2,
-                    resulting_balance=5,  # != counted 3
-                    reason="月度盘点",
-                    idempotency_key="idem-st-1",
-                    occurred_at=_at(10),
-                )
-            ],
-            [_balance(on_hand=5, revision=2, updated_at=_at(10))],
-        )
-    assert excinfo.value.details["reason"] == "counted_mismatch"
-
-
-def test_stocktake_zero_delta_confirming_row_is_allowed() -> None:
-    # 实盘与账存一致：差额 0 的确认行同样落流水（审计可追溯）。
-    request = StocktakeRequest(
-        operation_id="op-st-2",
-        actor_id="alice",
-        reason="月度盘点",
-        idempotency_key="idem-st-2",
-        occurred_at=_at(20),
-        lines=(StocktakeLine(internal_sku=_SKU_A, counted_on_hand=10),),
-    )
-    movement = _movement(
-        movement_id="mv-st-2",
-        operation_id="op-st-2",
-        movement_type=MovementType.STOCKTAKE_ADJUSTMENT,
-        quantity_delta=0,
-        resulting_balance=10,
-        reason="月度盘点",
-        idempotency_key="idem-st-2",
-        occurred_at=_at(20),
-    )
-    validate_balance_transition(MovementType.STOCKTAKE_ADJUSTMENT, 10, 0, 10)
-    result = StocktakeResult(request, [movement], [_balance(on_hand=10, revision=2, updated_at=_at(20))])
-    assert result.movements[0].quantity_delta == 0
-
-
-# --------------------------------------------------------------------------
-# 重分类成对合同：不同 SKU、同 operation、数量相等 >0、先出后入
-# --------------------------------------------------------------------------
-
-
-def _reclassify_request(**overrides: object) -> SkuReclassifyRequest:
-    defaults: dict[str, object] = {
-        "operation_id": "op-re-1",
-        "actor_id": "alice",
-        "reason": "条码重分类",
-        "idempotency_key": "idem-re-1",
-        "occurred_at": _at(30),
-        "source_internal_sku": _SKU_A,
-        "destination_internal_sku": _SKU_B,
-        "quantity": 3,
-    }
-    defaults.update(overrides)
-    return SkuReclassifyRequest(**defaults)  # type: ignore[arg-type]
-
-
-def test_reclassify_request_pair_validation() -> None:
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        _reclassify_request(destination_internal_sku=_SKU_A)
-    assert excinfo.value.details == {"field": "destination_internal_sku", "reason": "same_sku"}
-    for quantity in (0, -1, True):
-        with pytest.raises(InvalidArgumentError):
-            _reclassify_request(quantity=quantity)  # type: ignore[arg-type]
-    with pytest.raises(InvalidArgumentError):
-        _reclassify_request(source_internal_sku="")  # type: ignore[arg-type]
-    for field in (
-        "expected_source_balance_revision",
-        "expected_destination_balance_revision",
-    ):
-        for invalid in (-1, True, "1"):
-            with pytest.raises(InvalidArgumentError):
-                _reclassify_request(**{field: invalid})
-    assert _reclassify_request(
-        expected_source_balance_revision=0,
-        expected_destination_balance_revision=2,
-    ).expected_destination_balance_revision == 2
-
-
-def _reclassify_result_pair(request: SkuReclassifyRequest) -> SkuReclassifyResult:
-    """构造与 request 一致的成对结果（source 前余额 7、destination 前余额 2）。"""
-    out_movement = _movement(
-        movement_id="mv-re-out",
-        operation_id=request.operation_id,
-        internal_sku=request.source_internal_sku,
-        movement_type=MovementType.SKU_RECLASSIFY_OUT,
-        quantity_delta=-request.quantity,
-        resulting_balance=7 - request.quantity,
-        reason=request.reason,
-        idempotency_key=request.idempotency_key,
-        occurred_at=request.occurred_at,
-    )
-    in_movement = _movement(
-        movement_id="mv-re-in",
-        operation_id=request.operation_id,
-        internal_sku=request.destination_internal_sku,
-        movement_type=MovementType.SKU_RECLASSIFY_IN,
-        quantity_delta=request.quantity,
-        resulting_balance=2 + request.quantity,
-        reason=request.reason,
-        idempotency_key=request.idempotency_key,
-        occurred_at=request.occurred_at,
-    )
-    balances = (
-        _balance(sku=request.source_internal_sku, on_hand=out_movement.resulting_balance, revision=2, updated_at=request.occurred_at),
-        _balance(sku=request.destination_internal_sku, on_hand=in_movement.resulting_balance, revision=2, updated_at=request.occurred_at),
-    )
-    return SkuReclassifyResult(request, out_movement, in_movement, balances)
-
-
-def test_reclassify_result_accepts_consistent_pair() -> None:
-    request = _reclassify_request()
-    validate_balance_transition(MovementType.SKU_RECLASSIFY_OUT, 7, -3, 4)
-    validate_balance_transition(MovementType.SKU_RECLASSIFY_IN, 2, 3, 5)
-    result = _reclassify_result_pair(request)
-    assert result.out_movement.movement_type is MovementType.SKU_RECLASSIFY_OUT
-    assert result.in_movement.movement_type is MovementType.SKU_RECLASSIFY_IN
-    assert result.out_movement.operation_id == result.in_movement.operation_id == "op-re-1"
-    assert result.out_movement.quantity_delta == -result.in_movement.quantity_delta
-    assert result.balances[0].internal_sku == _SKU_A
-    assert result.balances[1].internal_sku == _SKU_B
-
-
-def test_reclassify_result_requires_out_then_in_pair_semantics() -> None:
-    request = _reclassify_request()
-    # 方向互换（出变成了 IN、入变成了 OUT）→ 成对“先出后入”语义被破坏，结果构造拒绝。
-    wrong_out = _movement(
-        movement_id="mv-x",
-        operation_id="op-re-1",
-        internal_sku=_SKU_A,
-        movement_type=MovementType.SKU_RECLASSIFY_IN,
-        quantity_delta=3,
-        resulting_balance=5,
-        reason="条码重分类",
-        idempotency_key="idem-re-1",
-        occurred_at=_at(30),
-    )
-    wrong_in = _movement(
-        movement_id="mv-y",
-        operation_id="op-re-1",
-        internal_sku=_SKU_B,
-        movement_type=MovementType.SKU_RECLASSIFY_OUT,
-        quantity_delta=-3,
-        resulting_balance=4,
-        reason="条码重分类",
-        idempotency_key="idem-re-1",
-        occurred_at=_at(30),
-    )
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        SkuReclassifyResult(
-            request,
-            wrong_out,
-            wrong_in,
-            (
-                _balance(sku=_SKU_A, on_hand=5, revision=2, updated_at=_at(30)),
-                _balance(sku=_SKU_B, on_hand=4, revision=2, updated_at=_at(30)),
-            ),
-        )
-    assert excinfo.value.details["reason"] == "out_type_mismatch"
-
-
-def test_reclassify_result_rejects_duplicate_movement_ids() -> None:
-    request = _reclassify_request()
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        SkuReclassifyResult(
-            request,
-            _movement(
-                movement_id="mv-same",
-                operation_id="op-re-1",
-                internal_sku=_SKU_A,
-                movement_type=MovementType.SKU_RECLASSIFY_OUT,
-                quantity_delta=-3,
-                resulting_balance=4,
-                reason="条码重分类",
-                idempotency_key="idem-re-1",
-                occurred_at=_at(30),
-            ),
-            _movement(
-                movement_id="mv-same",
-                operation_id="op-re-1",
-                internal_sku=_SKU_B,
-                movement_type=MovementType.SKU_RECLASSIFY_IN,
-                quantity_delta=3,
-                resulting_balance=5,
-                reason="条码重分类",
-                idempotency_key="idem-re-1",
-                occurred_at=_at(30),
-            ),
-            (
-                _balance(sku=_SKU_A, on_hand=4, revision=2, updated_at=_at(30)),
-                _balance(sku=_SKU_B, on_hand=5, revision=2, updated_at=_at(30)),
-            ),
-        )
-    assert excinfo.value.details["reason"] == "duplicate_movement_id"
-
-
-def test_reclassify_result_rejects_unequal_quantities() -> None:
-    request = _reclassify_request()
-    result = _reclassify_result_pair(request)
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        SkuReclassifyResult(
-            request,
-            _movement(
-                movement_id="mv-a",
-                operation_id="op-re-1",
-                internal_sku=_SKU_A,
-                movement_type=MovementType.SKU_RECLASSIFY_OUT,
-                quantity_delta=-2,  # != -quantity
-                resulting_balance=5,
-                reason="条码重分类",
-                idempotency_key="idem-re-1",
-                occurred_at=_at(30),
-            ),
-            result.in_movement,
-            (
-                _balance(sku=_SKU_A, on_hand=5, revision=2, updated_at=_at(30)),
-                _balance(sku=_SKU_B, on_hand=5, revision=2, updated_at=_at(30)),
-            ),
-        )
-    assert excinfo.value.details["reason"] == "delta_mismatch"
-
-
-def test_reclassify_destination_must_already_be_tracked() -> None:
-    # destination 未开户（无前余额）→ 拒绝；先经 INITIAL 开户。
-    with pytest.raises(InvalidStateError) as excinfo:
-        validate_balance_transition(MovementType.SKU_RECLASSIFY_IN, None, 3, 3)
-    assert excinfo.value.details["reason"] == "prior_balance_required"
-
-
-def test_reclassify_out_must_not_drive_source_negative() -> None:
-    # source 前余额 2、重分类 3 件 → 出库后 -1 → 拒绝。
-    with pytest.raises(InvalidStateError) as excinfo:
-        validate_balance_transition(MovementType.SKU_RECLASSIFY_OUT, 2, -3, -1)
-    assert excinfo.value.details["reason"] == "negative_balance"
-
-
-# --------------------------------------------------------------------------
-# 幂等身份
-# --------------------------------------------------------------------------
-
-
 def test_idempotency_key_identity_cleaning_and_replay_identity() -> None:
     # 幂等键清洗：空白/控制字符/空一律拒绝；键值不回显。
     for key in ("", "  ", "idem key", "idem\u0001key", None):
@@ -1007,11 +425,6 @@ def test_idempotency_key_identity_cleaning_and_replay_identity() -> None:
             _movement(idempotency_key=key)  # type: ignore[arg-type]
         assert excinfo.value.details["field"] == "idempotency_key"
         assert "idem key" not in str(excinfo.value)
-    # 同一原子操作的多条流水共享同一幂等键（重放按操作整体去重）。
-    request = _adjustment_request()
-    result = _adjustment_result(request)
-    assert {m.idempotency_key for m in result.movements} == {"idem-op-0001"}
-
 
 # --------------------------------------------------------------------------
 # 时间必须带时区
@@ -1061,24 +474,6 @@ def test_movement_is_frozen_with_slots() -> None:
     assert movement.resulting_balance == 10
 
 
-def test_request_is_frozen_and_defensively_copies_lines() -> None:
-    mutable_lines = [
-        InventoryAdjustmentLine(internal_sku=_SKU_A, movement_type=MovementType.RECEIPT, quantity_delta=10)
-    ]
-    request = InventoryAdjustmentRequest(
-        operation_id="op-0001",
-        actor_id="alice",
-        reason="入库收货",
-        idempotency_key="idem-1",
-        occurred_at=_at(0),
-        lines=mutable_lines,
-    )
-    mutable_lines.clear()
-    assert len(request.lines) == 1
-    with pytest.raises(FrozenInstanceError):
-        request.lines = ()  # type: ignore[misc]
-
-
 def test_balance_and_cost_record_are_frozen() -> None:
     balance = _balance()
     with pytest.raises(FrozenInstanceError):
@@ -1111,44 +506,6 @@ class _FullLedgerRepository:
     def list_movements_by_idempotency_key(self, idempotency_key: str) -> Sequence[InventoryMovement]:
         return []
 
-    def commit_adjustment(self, request: InventoryAdjustmentRequest) -> InventoryAdjustmentResult:
-        raise NotImplementedError
-
-    def commit_stocktake(self, request: StocktakeRequest) -> StocktakeResult:
-        raise NotImplementedError
-
-    def commit_reclassify(self, request: SkuReclassifyRequest) -> SkuReclassifyResult:
-        raise NotImplementedError
-
-    def commit_reclassify_batch(
-        self, requests: Sequence[SkuReclassifyRequest]
-    ) -> Sequence[SkuReclassifyResult]:
-        raise NotImplementedError
-
-
-class _MissingCommitStocktakeRepository:
-    def get_balance(self, internal_sku: str) -> InventoryBalance | None:
-        return None
-
-    def get_balances(self, internal_skus: Sequence[str]) -> Sequence[InventoryBalance | None]:
-        return []
-
-    def list_movements(self, internal_sku: str, *, limit: int | None = None) -> Sequence[InventoryMovement]:
-        return []
-
-    def list_movements_by_operation(self, operation_id: str) -> Sequence[InventoryMovement]:
-        return []
-
-    def list_movements_by_idempotency_key(self, idempotency_key: str) -> Sequence[InventoryMovement]:
-        return []
-
-    def commit_adjustment(self, request: InventoryAdjustmentRequest) -> InventoryAdjustmentResult:
-        raise NotImplementedError
-
-    def commit_reclassify(self, request: SkuReclassifyRequest) -> SkuReclassifyResult:
-        raise NotImplementedError
-
-
 class _EmptyCostRepository:
     """无任何实现语义的成本仓库桩：current 无记录返回 None（缺失成本）。"""
 
@@ -1165,7 +522,6 @@ class _EmptyCostRepository:
 def test_ledger_repository_runtime_checkable() -> None:
     assert isinstance(_FullLedgerRepository(), InventoryLedgerRepository)
     # 缺少任一必需方法 → runtime check 失败。
-    assert not isinstance(_MissingCommitStocktakeRepository(), InventoryLedgerRepository)
     assert not isinstance(object(), InventoryLedgerRepository)
 
 
@@ -1174,9 +530,7 @@ def test_ledger_repository_port_does_not_expose_mutation_methods() -> None:
     public_methods = {
         name for name in dir(InventoryLedgerRepository) if not name.startswith("_")
     }
-    assert {"get_balance", "get_balances", "list_movements", "list_movements_by_operation",
-            "list_movements_by_idempotency_key", "commit_adjustment", "commit_stocktake",
-            "commit_reclassify", "commit_reclassify_batch"} <= public_methods
+    assert {"get_balance","get_balances","list_movements","list_movements_by_operation","list_movements_by_idempotency_key"} == public_methods
     assert not public_methods & {"update", "delete", "overwrite", "parse"}
 
 
@@ -1282,14 +636,6 @@ def test_inventory_public_surface_is_explicit_and_narrow() -> None:
         "InventoryMovement",
         "InventoryBalance",
         "validate_balance_transition",
-        "InventoryAdjustmentLine",
-        "InventoryAdjustmentRequest",
-        "InventoryAdjustmentResult",
-        "StocktakeLine",
-        "StocktakeRequest",
-        "StocktakeResult",
-        "SkuReclassifyRequest",
-        "SkuReclassifyResult",
         "PurchaseCostRecord",
         "InventoryLedgerRepository",
         "PurchaseCostRepository",

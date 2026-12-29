@@ -227,6 +227,8 @@ class MachineOperation:
             if isinstance(definitions, dict):
                 public_schema["$defs"] = {key: value for key, value in definitions.items()
                                            if "ClonePlanBody" not in key}
+        elif self.name == "inventory.actions" and "record_cost" not in available_action_values:
+            public_schema = None
         elif public_schema is not None and self.body_actions:
             public_schema = _filter_action_schema(public_schema, available_action_values)
         return {
@@ -355,20 +357,8 @@ MACHINE_OPERATIONS: tuple[MachineOperation, ...] = (
     _op("inventory.workspace", "GET", "/products/{product_key}/inventory-workspace", "inventory:workspace", "inventory.read", Capability.READ),
     _op("inventory.sku_movements", "GET", "/products/{product_key}/inventory/skus/{internal_sku}/movements", "inventory:sku_movements", "inventory.read", Capability.READ, query_fields=("limit",)),
     _op("inventory.actions", "POST", "/products/{product_key}/inventory/actions", "inventory:actions", "inventory.write", Capability.PRODUCT_WRITE,
-        actions=(BodyActionRule("action", ("receive", "issue", "stocktake")),
-                 BodyActionRule("action", ("record_cost",), frozenset({"inventory.cost.write"}),
-                                frozenset({Capability.PRICING_WRITE})),), effect="inventory_write"),
-    _op("inventory.reallocations", "POST", "/products/{product_key}/inventory/reallocations", "inventory:reallocations", "inventory.allocate", Capability.PRODUCT_WRITE, effect="allocation_write"),
-    MachineOperation("inventory.channels", "GET", "/machine/v1/products/{product_key}/inventory/channels", "inventory:channels",
-                     frozenset({"inventory.read", "channel.read", "channel.sync"}), Capability.READ, ("product_key",), effect="external_read"),
-    MachineOperation("inventory.distribution_preview", "POST", "/machine/v1/products/{product_key}/inventory/distributions/preview", "inventory:distribution_preview",
-                     frozenset({"inventory.allocate", "inventory.read", "channel.read", "channel.sync"}), Capability.PRODUCT_WRITE, ("product_key",), effect="allocation_draft"),
-    MachineOperation("inventory.distribution_get", "GET", "/machine/v1/products/{product_key}/inventory/distributions/{distribution_id}", "inventory:distribution_get",
-                     frozenset({"inventory.read", "channel.read"}), Capability.READ, ("product_key", "distribution_id")),
-    MachineOperation("inventory.distribution_confirm", "POST", "/machine/v1/products/{product_key}/inventory/distributions/{distribution_id}/confirm", "inventory:distribution_confirm",
-                     frozenset({"inventory.sync", "inventory.read", "channel.read", "channel.sync"}), Capability.CHANNEL_PUBLISH, ("product_key", "distribution_id"), effect="external_inventory_queue"),
-    MachineOperation("inventory.distribution_reconcile", "POST", "/machine/v1/products/{product_key}/inventory/distributions/{distribution_id}/reconcile", "inventory:distribution_reconcile",
-                     frozenset({"inventory.sync", "inventory.read", "channel.read", "channel.sync"}), Capability.CHANNEL_PUBLISH, ("product_key", "distribution_id"), effect="inventory_reconcile_queue"),
+        actions=(BodyActionRule("action", ("record_cost",), frozenset({"inventory.cost.write"}),
+                                frozenset({Capability.PRICING_WRITE})),), effect="cost_write"),
     _op("media.workspace", "GET", "/products/{product_key}/media-workspace", "media-workspace:query", "channel.read", Capability.READ),
     _op("media.gallery_list", "GET", "/products/{product_key}/gallery", "gallery:list", "channel.read", Capability.READ),
     _op("media.gallery_read", "GET", "/products/{product_key}/gallery/{sha256}", "gallery:read", "channel.read", Capability.READ,

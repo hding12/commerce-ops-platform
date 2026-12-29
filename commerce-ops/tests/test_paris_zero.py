@@ -176,7 +176,7 @@ def test_http(service):
         h.queries,
         h.commands,
         h.alloc_query,
-        h.alloc_commands,
+
         h.media_query,
         h.clock,
         channel_stock=z.s,

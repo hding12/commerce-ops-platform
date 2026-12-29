@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fixtures.history_seed import HistoryLine, HistorySample, seed_history
+
 import dataclasses
 import datetime as dt
 import json
@@ -21,10 +23,10 @@ from commerce_ops.infrastructure.sqlite import (
 )
 from commerce_ops.infrastructure.sqlite import migrations as migrations_module
 from commerce_ops.infrastructure.sqlite.channel_repository import resolve_confirmed_bundle_mapping
-from commerce_ops.application.channel.adapter import ListingPublishResult, ListingStatusResult, ListingUpdateResult
+from commerce_ops.application.channel.adapter import ListingPublishResult, ListingStatusResult
 from commerce_ops.application.channel.inventory_port import InventoryAvailability
 from commerce_ops.application.inventory.contracts import (
-    InventoryAdjustmentLine, InventoryAdjustmentRequest, MovementType,
+    MovementType,
 )
 from commerce_ops.infrastructure.sqlite.inventory_repository import SQLiteInventoryLedgerRepository
 from commerce_ops.worker import ChannelWorker
@@ -351,10 +353,10 @@ def _queued_bundle_worker(
     ledger = SQLiteInventoryLedgerRepository(database)
     stock_by_sku = stock_by_sku or {"SKU-A": 10, "SKU-B": 10}
     for index, sku in enumerate(("SKU-A", "SKU-B")):
-        ledger.commit_adjustment(InventoryAdjustmentRequest(
+        seed_history(ledger, HistorySample(
             operation_id=f"receipt-{sku}", actor_id="test", reason="synthetic stock",
             idempotency_key=f"receipt-key-{sku}", occurred_at=t(4 + index), lines=(
-                InventoryAdjustmentLine(sku, MovementType.RECEIPT, stock_by_sku[sku]),
+                HistoryLine(sku, MovementType.RECEIPT, stock_by_sku[sku]),
             ),
         ))
     store = SQLiteChannelStore(database)
@@ -652,7 +654,6 @@ class _ProvenNoSideEffectFailure(RuntimeError):
 def test_proven_no_side_effect_release_allows_explicit_resubmission(tmp_path):
     from commerce_ops.application.channel.submissions import Submission, SubmissionOperation, SubmissionStatus
     from commerce_ops.application.channel.jobs import Job
-    from commerce_ops.infrastructure.sqlite import SQLiteChannelStore
 
     database, store, worker, adapter = _queued_bundle_worker(
         tmp_path, publish_result=_ProvenNoSideEffectFailure(),

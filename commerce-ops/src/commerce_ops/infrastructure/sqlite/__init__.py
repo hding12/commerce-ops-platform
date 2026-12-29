@@ -60,10 +60,7 @@
   ``create-inventory-ledger-and-purchase-cost``）：``application.inventory``
   ``InventoryLedgerRepository`` Protocol 的实现——在 ``inventory_operations`` /
   ``inventory_movements`` / ``inventory_balances`` 之上实现 SKU 流水（**权威事实**）
-  与余额缓存（**可重算缓存**）的读写：三类原子提交（adjustment/stocktake/reclassify）
-  各自在单个 ``SQLiteDatabase.transaction``（BEGIN IMMEDIATE）内「operation 身份行
-  + 全部流水追加 + revision CAS 余额更新」，全有或全无；重放按 operation_id +
-  idempotency_key + 稳定请求指纹返回既有结果，内容漂移/幂等键占用返回稳定冲突；
+  与余额缓存的只读查询。
   读回逐字段复核（余额必须与最新流水一致、revision 必须等于该 SKU 流水数、流水
   必须与其 operation 身份一致），损坏/篡改/未知枚举 fail-closed。SKU 开户由
   migration 11 为存量 sku_assignments backfill + ``AFTER INSERT`` trigger 在未来
@@ -87,34 +84,9 @@
   来自 migration 11 ``inventory_balances`` 严格读 + SKU 全部渠道行合计，并发竞争
   最后库存时最多一个成功）。读回逐行复核 writer 指向的历史快照一致，损坏/篡改/
   未知枚举/负数量 fail-closed（``corrupt_stored_record``）。
-- ``SQLiteReallocationRepository``（S5-02B）：重分配计划持久化——计划静态内容
-  （operation/sku/有序步骤）建档后不可变；每次推进（中性状态推进或步骤结果/对账）
-  在同一事务内「追加 (plan_id, status, step_index) 推进历史 + 更新计划缓存 + 同步
-  步骤渠道占用行」，以冻结纯函数（``record_reallocation_step_outcome`` /
-  ``reconcile_reallocation_step``）按存储态重算并与调用方计划比对；断点恢复从已
-  提交状态继续，不重复已确认步骤，减量 FAILED/UNKNOWN 后不执行增量；终态不可再
-  推进。读侧复核缓存与最新推进历史一致、步骤有序、静态指纹一致，损坏 fail-closed。
 - ``SQLiteReconciliationRepository``（S5-02B）：``ReconciliationRepository`` Protocol
   的实现——``reconcile_evidence`` 纯追加式；同 ``reconcile_id`` 同内容重放幂等、
   异内容稳定 ``ConflictError``；``list`` 按 occurred_at/reconcile_id 升序返回。
-- ``SQLiteReallocationStore``（S5-02C，migration 12）：
-  ``application.inventory.allocation_service.ReallocationStore`` Protocol 的统一
-  SQLite 实现（Web/CLI/Worker 重分配编排的**唯一存储写面**）——九个方法各自在单
-  个 ``SQLiteDatabase.transaction``（BEGIN IMMEDIATE）内原子更新所需计划（追加
-  reallocation_plan_history + 更新缓存）、步骤命令（追加 occupancy_change_history）
-  与占用行（channel_allocations，plan-writer 指向推进历史）；直接复用
-  ``allocation_repository`` 模块级 helper（严格读、指纹、不超分配乐观 CAS），不
-  实例化任何自提交 Repository，无半状态。计划按 (plan_id, operation_id/内容) 幂等、
-  命令按 (change_id, status)+指纹幂等；身份/内容漂移与并发陈旧基行稳定
-  ``ConflictError``；增方向结果经乐观 CAS 复核总库存（越界 ``would_over_allocate``）；
-  UNKNOWN 只能经显式 reconcile 离开、FAILED/终态不再推进，冻结语义保持。discard_plan
-  先执行冻结守卫（只丢弃未启动且无命令的计划；缺失幂等；已启动/终止拒绝），再在单
-  事务内按 FK 安全顺序删除计划行；当前 schema（迁移 12 三张 plan 表均无条件
-  append-only trigger）对**已持久化**计划的删除被数据库拒绝 → 稳定
-  ``ConfigurationError``（``plan_records_immutable``，fail-closed，不假装成功），
-  删除逻辑待 guarded-delete 迁移放开后即真实生效。读回逐行复核 writer 历史/缓存/
-  静态指纹一致，损坏/篡改/未知 token/负数量 fail-closed
-  （``corrupt_stored_record``）。
 - ``SQLiteChannelAccountRepository`` / ``SQLiteChannelPriceRepository`` /
   ``SQLiteListingPlanRepository`` / ``SQLiteChannelListingRepository`` /
   ``SQLiteSubmissionRepository`` / ``SQLiteChannelJobRepository`` /
@@ -202,10 +174,9 @@ from .inventory_repository import SQLiteInventoryLedgerRepository
 from .inventory_cost_repository import SQLitePurchaseCostRepository
 from .allocation_repository import (
     SQLiteChannelAllocationRepository,
-    SQLiteReallocationRepository,
     SQLiteReconciliationRepository,
 )
-from .reallocation_store import SQLiteReallocationStore
+from .occupancy_reader import SQLiteOccupancyReader
 from .channel_repository import (
     SQLiteChannelAccountRepository,
     SQLiteChannelJobRepository,
@@ -240,9 +211,8 @@ __all__ = [
     "SQLiteInventoryLedgerRepository",
     "SQLitePurchaseCostRepository",
     "SQLiteChannelAllocationRepository",
-    "SQLiteReallocationRepository",
     "SQLiteReconciliationRepository",
-    "SQLiteReallocationStore",
+    "SQLiteOccupancyReader",
     "SQLiteSkuRegistryRepository",
     "SQLiteUserRepository",
     "SQLiteUserTransaction",

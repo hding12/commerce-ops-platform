@@ -1,58 +1,4 @@
-"""S7-01 生产 Inventory Web 服务组合（``commerce_ops.cli.inventory_composition``）。
-
-定位与边界（本文件即 Inventory 组组合面，与 ``cli.media_composition`` 同一纪律）：
-
-- 从**已打开**的真实 ``bootstrap.Runtime``（单一 SQLiteDatabase / DataPaths /
-  全局锁 / Journal / UoW / 审计 / 维护门禁与领域仓库单例）构造字段完整的真实
-  ``web.api.InventoryApiServices``（inventory_query / inventory_commands /
-  allocation_query / allocation_commands / product_workspace_query 五字段 +
-  ``clock``），供 ``bootstrap.Runtime.web_dependencies`` 在调用方未显式注入
-  ``inventory_services`` 时默认装配；显式合法注入仍优先并被窄校验。本模块**不注
-  册任何 CLI 命令**、不实现进程生命周期、不启动线程/网络。
-- **全真实装配，无 fake / None / 内存存储**：query/command 服务与分配服务的全部
-  存储与仓库都来自真实生产实现——``SQLiteInventoryLedgerRepository`` /
-  ``SQLitePurchaseCostRepository``（复用 ``Runtime`` 既有单例）、
-  ``SQLiteSkuRegistryRepository``（``SkuRegistryPort``）、
-  ``SQLiteReallocationStore``（schema 12 表之上的窄 ``ReallocationStore``
-  Port；schema 15 guarded-delete 后 ``discard_plan`` 真实可用）与
-  ``SQLiteReconciliationRepository``，全部共享同一 ``Runtime.database``；
-  ``product_workspace_query`` 为 ``MediaWorkspaceQueryService``（其 products 读
-  面在 ``ProductCoreRevisionAdapter``——复用 ``Runtime`` 的 Revision 元数据仓库
-  与 ``RevisionFileRepository``——之上叠加 ``_InventoryWorkspaceSkuOverlay`` 库存
-  页专用覆盖装配，规则见下条；普通/媒体组 Revision 读面不受影响）。写面仍受真
-  实 ``MaintenanceWriteGate``（每个写服务请求时实时判定，operation token 为
-  ``inventory.*`` / ``inventory.write``，均不在维护只读 allowlist）与既有
-  Capability 约束。
-- **S7-04e 库存工作区 SKU 覆盖（Application/组合边界；fail-closed）**：媒体工作
-  区视图的 variant ``internal_sku`` 来自 Product Revision（``core.v2``
-  ``variant.sku``）；S7-04 迁移 Apply 的 product_v1 转换合同**明确不把
-  internal_sku 写入 Product Revision**（SKU 由迁移 Apply 后独立 Registry
-  ``allocate_batch`` 分配），而 Inventory Router 要求媒体工作区 variant SKU 集与
-  Registry SKU 集**严格同集**（任一漂移抛稳定 ``invalid_state``，reason
-  ``service_result_invalid``；本模块不放宽该校验）。因此本组合为**库存页专用**
-  workspace 查询注入 ``_InventoryWorkspaceSkuOverlay``：以同一 Product 的 Registry
-  整批分配（``get_product_allocation``）为准，**只按稳定 variant_id** 把 Registry
-  internal_sku 安全覆盖到 Revision variant —— 无自带 sku 的 variant 挂接 Registry
-  分配，自带 sku 的 variant 必须与 Registry 对该 variant_id 的分配完全一致。覆盖只
-  发生在返回给库存 workspace 读面的内存 Product 副本上，**绝不回写** Revision 文
-  件/迁移文档/Registry，Product Revision 不生成 SKU 的合同原样保留。映射违约一律
-  fail-closed（稳定 ``InvalidStateError``，reason ``service_result_invalid``，不回
-  显值）：Registry 分配含 Revision 中不存在的 variant_id（额外/跨 Revision
-  assignment）、自带 sku 的 variant 缺 Registry 分配、同 variant_id 的 sku 冲突（身
-  份漂移）或分配内 variant_id 重复。Registry 尚无分配（未分配商品）时原样返回
-  Revision 视图，由库存服务既有未分配语义决定结果，不猜测、不注入。
-- **零副作用纪律**：构造只做对象装配与 runtime Protocol 窄校验，不读取
-  secrets_root / 环境变量 / 正式数据、不创建目录或文件、不启动网络、不调用任何
-  Repository 写方法、不 bypass ``MAINTENANCE_READ_ONLY``。SKU Registry 的写面
-  （``allocate_batch``，商品首次 Apply 用）不由本 bundle 的任何服务调用；其构造
-  必需的 ``write_guard`` 注入真实 fail-closed 适配（实时读同一持久运行模式，非
-  ``WRITE_ENABLED`` 一律拒绝，见 ``_SkuRegistryAllocationGate``）。公开错误不回
-  显路径/凭据。
-- **导入纪律**：模块顶层**零第三方/平台依赖**（只 import 标准库与 typing）；
-  web/FastAPI 与全部装配类在 ``build_inventory_api_services`` 内惰性导入——导入
-  本模块（以及经 ``bootstrap`` 间接导入本模块）不拉入 fastapi/starlette/httpx。
-"""
-
+"""组合采购成本、历史流水查询以及渠道库存服务。"""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
@@ -279,7 +225,7 @@ def build_inventory_api_services(runtime: "Runtime") -> "InventoryApiServices":
     - 五字段全部为真实生产服务；构造过程零 IO/环境/secrets/网络副作用；装配类只
       复用 ``Runtime`` 已持有的单例数据库/仓库/门禁，并按窄 Port 需要新建无连接
       /无文件的对象（``SQLiteSkuRegistryRepository`` /
-      ``SQLiteReallocationStore`` / ``SQLiteReconciliationRepository`` /
+      ``SQLiteOccupancyReader`` / ``SQLiteReconciliationRepository`` /
       ``ProductCoreRevisionAdapter``），全部共享同一 ``SQLiteDatabase``；库存页
       workspace 的 products 读面由 ``_InventoryWorkspaceSkuOverlay``（Registry 覆
       盖装配，S7-04e）包在 Revision 适配器之上，规则见模块 docstring。
@@ -304,8 +250,8 @@ def build_inventory_api_services(runtime: "Runtime") -> "InventoryApiServices":
     from commerce_ops.infrastructure.sqlite.allocation_repository import (
         SQLiteReconciliationRepository,
     )
-    from commerce_ops.infrastructure.sqlite.reallocation_store import (
-        SQLiteReallocationStore,
+    from commerce_ops.infrastructure.sqlite.occupancy_reader import (
+        SQLiteOccupancyReader,
     )
     from commerce_ops.infrastructure.sqlite.sku_repository import (
         SQLiteSkuRegistryRepository,
@@ -317,7 +263,7 @@ def build_inventory_api_services(runtime: "Runtime") -> "InventoryApiServices":
         clock=clock.now,
         write_guard=_SkuRegistryAllocationGate(runtime),
     )
-    reallocation_store = SQLiteReallocationStore(runtime.database)
+    occupancy_reader = SQLiteOccupancyReader(runtime.database)
     reconciliations = SQLiteReconciliationRepository(runtime.database)
 
     # ---- 适配器 / 商品工作区只读查询（与既有媒体组合同一对象族） ------------
@@ -343,7 +289,6 @@ def build_inventory_api_services(runtime: "Runtime") -> "InventoryApiServices":
 
     # ---- 应用服务（全部最小注入 Port；复用 Runtime 单例 ledger/costs/门禁） --
     from commerce_ops.application.inventory.allocation_service import (
-        AllocationCommandService,
         AllocationQueryService,
     )
     from commerce_ops.application.inventory.service import (
@@ -357,29 +302,18 @@ def build_inventory_api_services(runtime: "Runtime") -> "InventoryApiServices":
         costs=runtime.purchase_costs,
     )
     inventory_commands = InventoryCommandService(
-        ledger=runtime.inventory_ledger,
         costs=runtime.purchase_costs,
         skus=sku_registry,
         maintenance_gate=runtime.maintenance_gate,
-        local_stock_enabled=False,
     )
     allocation_query = AllocationQueryService(
         skus=sku_registry,
         ledger=runtime.inventory_ledger,
-        store=reallocation_store,
+        store=occupancy_reader,
         reconciliations=reconciliations,
-    )
-    allocation_commands = AllocationCommandService(
-        store=reallocation_store,
-        reconciliations=reconciliations,
-        skus=sku_registry,
-        ledger=runtime.inventory_ledger,
-        maintenance_gate=runtime.maintenance_gate,
-        allow_new_allocations=False,
     )
 
     # ---- 组装 bundle 并逐字段窄校验（Router runtime Protocol 词表） ----------
-    from .inventory_distribution_composition import build_inventory_distribution_service
     from .channel_inventory_composition import (
         build_channel_inventory_catalog_service, build_direct_channel_stock_service,
     )
@@ -388,10 +322,8 @@ def build_inventory_api_services(runtime: "Runtime") -> "InventoryApiServices":
         inventory_query=inventory_query,
         inventory_commands=inventory_commands,
         allocation_query=allocation_query,
-        allocation_commands=allocation_commands,
         product_workspace_query=workspace_query,
         clock=clock,
-        distributions=build_inventory_distribution_service(runtime),
         channel_stock_catalog=build_channel_inventory_catalog_service(runtime),
         channel_stock=build_direct_channel_stock_service(runtime),
     )
@@ -410,7 +342,6 @@ def _validate_bundle(bundle: "InventoryApiServices") -> None:
     """
     from commerce_ops.application.contracts.errors import ConfigurationError
     from commerce_ops.web.api.inventory import (
-        AllocationCommandProtocol,
         AllocationQueryProtocol,
         InventoryClockProtocol,
         InventoryCommandProtocol,
@@ -422,7 +353,6 @@ def _validate_bundle(bundle: "InventoryApiServices") -> None:
         ("inventory_query", InventoryQueryProtocol),
         ("inventory_commands", InventoryCommandProtocol),
         ("allocation_query", AllocationQueryProtocol),
-        ("allocation_commands", AllocationCommandProtocol),
         ("product_workspace_query", ProductWorkspaceQueryProtocol),
     )
     for field, protocol in fields:

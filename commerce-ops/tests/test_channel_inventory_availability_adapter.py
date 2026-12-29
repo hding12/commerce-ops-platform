@@ -167,23 +167,6 @@ class FakeLedger:
         self.calls.append(("list_movements_by_idempotency_key", (idempotency_key,)))
         raise AssertionError("unexpected ledger read: list_movements_by_idempotency_key")
 
-    def commit_adjustment(self, request: Any) -> Any:
-        self.calls.append(("commit_adjustment", (request,)))
-        raise AssertionError("inventory write must not be called: commit_adjustment")
-
-    def commit_stocktake(self, request: Any) -> Any:
-        self.calls.append(("commit_stocktake", (request,)))
-        raise AssertionError("inventory write must not be called: commit_stocktake")
-
-    def commit_reclassify(self, request: Any) -> Any:
-        self.calls.append(("commit_reclassify", (request,)))
-        raise AssertionError("inventory write must not be called: commit_reclassify")
-
-    def commit_reclassify_batch(self, requests: Any) -> Any:
-        self.calls.append(("commit_reclassify_batch", (requests,)))
-        raise AssertionError("inventory write must not be called: commit_reclassify_batch")
-
-
 class FakeAllocations:
     """内存 ``ChannelAllocationRepository`` fake（只读；写/未用方法调用即失败）。
 

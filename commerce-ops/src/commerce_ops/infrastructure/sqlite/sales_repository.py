@@ -662,7 +662,7 @@ class SQLiteSalesRepository:
                 fact["bundle_source_revision_id"] = str(source[0]) if source is not None else None
                 fact["bundle_media_sha256s"] = ([hero_hash] if hero_hash else []) + detail_hashes
                 fact["bundle_debit_status"] = (
-                    "debited" if fact.get("status") == "applied"
+                    "cost_recorded" if fact.get("reason_code") == "cost_recorded" else "debited" if fact.get("status") == "applied"
                     else "not_debited_review" if fact.get("status") == "needs_review"
                     else "not_debited"
                 )

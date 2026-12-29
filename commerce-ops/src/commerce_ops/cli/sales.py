@@ -1,7 +1,6 @@
 """受控销售同步与机器账号授权 CLI；帮助路径零 I/O。"""
 from __future__ import annotations
 
-import argparse
 import json
 from contextlib import contextmanager
 from pathlib import Path
@@ -33,7 +32,7 @@ def configure(parser):
         if action == "history-run":
             history.add_argument("--task-id", required=True)
     for action in ("inventory-reconcile", "inventory-status"):
-        inventory = actions.add_parser(action, help="核对销售扣库或查看永久扣库记录")
+        inventory = actions.add_parser(action, help="核对销售成本或查看历史记账记录")
         inventory.add_argument("--account-key", required=True)
         inventory.add_argument("--order-id", required=True)
     listing = actions.add_parser("access-list", help="查看销售机器账号授权与版本")

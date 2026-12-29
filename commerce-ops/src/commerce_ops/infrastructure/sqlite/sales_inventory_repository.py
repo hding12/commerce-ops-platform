@@ -6,7 +6,6 @@ import hashlib
 import json
 import re
 import sqlite3
-import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
@@ -17,18 +16,12 @@ from commerce_ops.application.audit import AuditEvent
 from commerce_ops.application.contracts import (
     ConfigurationError,
     ConflictError,
-    IdempotencyConflictError,
     InvalidArgumentError,
     InvalidStateError,
     NotFoundError,
     PermissionDeniedError,
 )
 from commerce_ops.application.contracts import ExecutionContext
-from commerce_ops.application.inventory.contracts import (
-    InventoryAdjustmentLine,
-    InventoryAdjustmentRequest,
-    MovementType,
-)
 from commerce_ops.application.sales.inventory import (
     SalesInventoryResult,
     SalesOrderProofDiagnostic,
@@ -37,20 +30,11 @@ from commerce_ops.application.sales.inventory import (
 )
 from commerce_ops.application.sales.bundle_facts import SalesBundleFacts
 from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
-from commerce_ops.infrastructure.sqlite._time import decode_datetime, encode_datetime
+from commerce_ops.infrastructure.sqlite._time import encode_datetime
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
 from commerce_ops.infrastructure.sqlite.inventory_repository import (
-    _KIND_ADJUSTMENT,
-    _derive_balance_movement,
-    _insert_movement,
-    _insert_operation,
-    _operation_fingerprint,
-    _read_strict_balance,
     _require_schema as _require_inventory_schema,
-    _upsert_balance,
-    SQLiteInventoryLedgerRepository,
 )
-from commerce_ops.infrastructure.sqlite.allocation_repository import _allocation_rows_for_sku
 from commerce_ops.infrastructure.sqlite.channel_repository import resolve_confirmed_bundle_mapping
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
@@ -134,17 +118,13 @@ class SQLiteSalesInventoryRepository:
     """Commits stock movement, fulfilment ledger, and audit in one IMMEDIATE tx."""
 
     def __init__(self, database: SQLiteDatabase, audit_repository: SQLiteAuditEventRepository | None = None,
-                 binding_resolver: object | None = None, *, track_local_stock: bool = True):
+                 binding_resolver: object | None = None):
         if not isinstance(database, SQLiteDatabase):
             raise InvalidArgumentError("Sales inventory repository requires SQLiteDatabase", details={"reason": "invalid_type"})
         if binding_resolver is not None and not callable(getattr(binding_resolver, "resolve_member", None)):
             raise InvalidArgumentError("Sales listing binding resolver is invalid", details={"reason": "dependency_invalid"})
-        if not isinstance(track_local_stock, bool):
-            raise InvalidArgumentError("track_local_stock must be boolean")
-        self._track_local_stock = track_local_stock
         self._database = database
         self._audit = audit_repository or SQLiteAuditEventRepository(database)
-        self._ledger_identity = SQLiteInventoryLedgerRepository(database)
         self._binding_resolver = binding_resolver
 
     def process_order(
@@ -331,65 +311,18 @@ class SQLiteSalesInventoryRepository:
                                              **pending_mapping_kwargs)
                         continue
                     issue_quantity = item["quantity"] * units_per_sale
-                    if not self._track_local_stock:
-                        # Keep immutable sales composition and historical cost evidence,
-                        # without treating retired local balances as channel availability.
-                        cost_snapshot = _sale_cost(conn, sku, sale_occurred_at, issue_quantity)
-                        self._upsert_pending(
-                            conn, identity, prior_item, item["quantity"], fact, sku, units_per_sale,
-                            ("applied", "cost_recorded"), updated_at,
-                            operation_id=f"sales_cost_{_hash_doc(list(identity))}",
-                            applied_at=updated_at, packaging=mapping,
-                            sale_occurred_at=sale_occurred_at, cost=cost_snapshot,
-                            mapping_fingerprint=mapping_fingerprint,
-                        )
-                        continue
-                    blocker = _inventory_sync_blocker(conn, sku)
-                    if blocker:
-                        self._upsert_pending(conn, identity, prior_item, item["quantity"],
-                                             fact, sku, units_per_sale,
-                                             ("pending", blocker), updated_at,
-                                             **pending_mapping_kwargs)
-                        continue
-                    balance = _read_strict_balance(conn, sku)
-                    if balance is None:
-                        self._upsert_pending(conn, identity, prior_item, item["quantity"],
-                                             fact, sku, units_per_sale,
-                                             ("pending", "inventory_not_initialized"), updated_at,
-                                             **pending_mapping_kwargs)
-                        continue
-                    if issue_quantity > balance.on_hand:
-                        self._upsert_pending(conn, identity, prior_item, item["quantity"],
-                                             fact, sku, units_per_sale,
-                                             ("pending", "insufficient_stock"), updated_at,
-                                             **pending_mapping_kwargs)
-                        continue
-                    occupied = sum(row.total_exposure_quantity for row in _allocation_rows_for_sku(conn, sku))
-                    resulting_on_hand = balance.on_hand - issue_quantity
-                    if resulting_on_hand < occupied:
-                        self._upsert_pending(conn, identity, prior_item, item["quantity"],
-                                             fact, sku, units_per_sale,
-                                             ("pending", "occupancy_floor"), updated_at,
-                                             **pending_mapping_kwargs)
-                        continue
+                    # Keep immutable sales composition and historical cost evidence,
+                    # without treating retired local balances as channel availability.
                     cost_snapshot = _sale_cost(conn, sku, sale_occurred_at, issue_quantity)
-                    self._apply_item_movement(
-                        conn, context=context, account=account, order=order,
-                        item_id=item["item_id"], variation_id=item["variation_id"],
-                        quantity=item["quantity"], sku=sku, units_per_sale=units_per_sale,
-                        occurred_at=now,
-                        expected_revision=balance.revision,
+                    self._upsert_pending(
+                        conn, identity, prior_item, item["quantity"], fact, sku, units_per_sale,
+                        ("applied", "cost_recorded"), updated_at,
+                        operation_id=f"sales_cost_{_hash_doc(list(identity))}",
+                        applied_at=updated_at, packaging=mapping,
+                        sale_occurred_at=sale_occurred_at, cost=cost_snapshot,
+                        mapping_fingerprint=mapping_fingerprint,
                     )
-                    self._upsert_pending(conn, identity, prior_item, item["quantity"],
-                                         fact, sku, units_per_sale,
-                                         ("applied", "deducted"), updated_at,
-                                         issue_quantity=issue_quantity,
-                                         operation_id=f"sales_sale_{_hash_doc(list(identity))}",
-                                         applied_at=updated_at,
-                                         packaging=mapping,
-                                         sale_occurred_at=sale_occurred_at,
-                                         cost=cost_snapshot,
-                                         mapping_fingerprint=mapping_fingerprint)
+                    continue
 
                 counts = self._state_counts(conn, account, order)
                 order_status = _overall_status(counts)
@@ -490,56 +423,13 @@ class SQLiteSalesInventoryRepository:
             _insert_bundle_fact_row(conn, identity, facts, mapping, quantity, updated_at)
         else:
             assert mapping is not None
-        if not self._track_local_stock:
-            _upsert_pending_bundle(
-                self._upsert_pending, conn, identity, _fetch_inventory_item(conn, identity), quantity,
-                ("applied", "cost_recorded"), updated_at, mapping=mapping, facts=facts,
-                sale_time=sale_time, operation_id=f"sales_bundle_cost_{_hash_doc(list(identity))}",
-                applied_at=updated_at,
-            )
-            return True
-        required = facts.required_inventory
-        balances: dict[str, Any] = {}
-        failure: str | None = None
-        for sku, issue_quantity in sorted(required.items()):
-            blocker = _inventory_sync_blocker(conn, sku)
-            if blocker is not None:
-                failure = blocker
-                break
-            balance = _read_strict_balance(conn, sku)
-            if balance is None:
-                failure = "inventory_not_initialized"
-                break
-            occupied = sum(row.total_exposure_quantity for row in _allocation_rows_for_sku(conn, sku))
-            if issue_quantity > balance.on_hand:
-                failure = "insufficient_stock"
-                break
-            if balance.on_hand - issue_quantity < occupied:
-                failure = "occupancy_floor"
-                break
-            balances[sku] = balance
-        if failure is not None:
-            _upsert_pending_bundle(self._upsert_pending, conn, identity, _fetch_inventory_item(conn, identity), quantity,
-                                   ("pending", failure), updated_at, mapping=mapping,
-                                   facts=facts, sale_time=sale_time)
-            return True
-
-        for sku, issue_quantity in sorted(required.items()):
-            self._apply_bundle_component_movement(
-                conn, account=account, order=order, item_id=item["item_id"],
-                variation_id=item["variation_id"], sku=sku,
-                issue_quantity=issue_quantity, occurred_at=now,
-                expected_revision=balances[sku].revision,
-            )
         _upsert_pending_bundle(
             self._upsert_pending, conn, identity, _fetch_inventory_item(conn, identity), quantity,
-            ("applied", "deducted"), updated_at, mapping=mapping, facts=facts,
-            sale_time=sale_time,
-            operation_id=f"sales_bundle_sale_{_hash_doc(list(identity))}",
+            ("applied", "cost_recorded"), updated_at, mapping=mapping, facts=facts,
+            sale_time=sale_time, operation_id=f"sales_bundle_cost_{_hash_doc(list(identity))}",
             applied_at=updated_at,
         )
         return True
-
     @staticmethod
     def _create_bundle_facts(
         conn: sqlite3.Connection,
@@ -574,55 +464,6 @@ class SQLiteSalesInventoryRepository:
         except (KeyError, TypeError, ValueError) as exc:
             raise InvalidStateError("Confirmed fixed-bundle mapping cannot be safely evaluated",
                                     details={"reason": "invalid_bundle_mapping"}) from exc
-
-    def _apply_bundle_component_movement(
-        self,
-        conn: sqlite3.Connection,
-        *,
-        account: str,
-        order: str,
-        item_id: str,
-        variation_id: str,
-        sku: str,
-        issue_quantity: int,
-        occurred_at: datetime,
-        expected_revision: int,
-    ) -> None:
-        component_digest = _hash_doc([account, order, item_id, variation_id, sku])
-        operation_id = f"sales_bundle_{component_digest}"
-        request = InventoryAdjustmentRequest(
-            operation_id=operation_id,
-            actor_id="system:sales_inventory",
-            reason="销售固定组合订单扣库",
-            idempotency_key=operation_id,
-            occurred_at=occurred_at,
-            lines=(InventoryAdjustmentLine(
-                internal_sku=sku,
-                movement_type=MovementType.MANUAL_ADJUSTMENT,
-                quantity_delta=-issue_quantity,
-                reference_type="sales_order_bundle_component",
-                reference_id=component_digest,
-                expected_balance_revision=expected_revision,
-            ),),
-        )
-        fingerprint = _operation_fingerprint(_KIND_ADJUSTMENT, request)
-        prior = self._ledger_identity._resolve_operation_identity(
-            conn, kind=_KIND_ADJUSTMENT, request=request, fingerprint=fingerprint
-        )
-        if prior is not None:
-            raise ConfigurationError("Sales inventory ledger is inconsistent",
-                                      details={"reason": "orphan_inventory_operation"})
-        balance = _read_strict_balance(conn, sku)
-        if balance is None:
-            raise InvalidStateError("Inventory balance is unavailable",
-                                    details={"reason": "inventory_not_initialized"})
-        movement = _derive_balance_movement(
-            conn, line=request.lines[0], request=request, prior=balance,
-            movement_id=uuid.uuid4().hex,
-        )
-        _insert_operation(conn, kind=_KIND_ADJUSTMENT, request=request, fingerprint=fingerprint)
-        _insert_movement(conn, movement)
-        _upsert_balance(conn, balance, movement)
 
     def get_order_result(self, context: ExecutionContext, account_key: str,
                          order_id: str) -> SalesInventoryResult | None:
@@ -743,46 +584,6 @@ class SQLiteSalesInventoryRepository:
             raise _storage_error() from exc
         finally:
             conn.close()
-
-    def _apply_item_movement(self, conn: sqlite3.Connection, *, context: ExecutionContext,
-                             account: str, order: str, item_id: str, variation_id: str,
-                             quantity: int, sku: str, units_per_sale: int,
-                             occurred_at: datetime, expected_revision: int) -> None:
-        digest = _hash_doc([account, order, item_id, variation_id])
-        operation_id = f"sales_sale_{digest}"
-        idempotency_key = f"sales_sale_{digest}"
-        reference_id = digest
-        request = InventoryAdjustmentRequest(
-            operation_id=operation_id,
-            actor_id="system:sales_inventory",
-            reason="销售订单扣库",
-            idempotency_key=idempotency_key,
-            occurred_at=occurred_at,
-            lines=(InventoryAdjustmentLine(
-                internal_sku=sku,
-                movement_type=MovementType.MANUAL_ADJUSTMENT,
-                quantity_delta=-(quantity * units_per_sale),
-                reference_type="sales_order_item",
-                reference_id=reference_id,
-                expected_balance_revision=expected_revision,
-            ),),
-        )
-        fingerprint = _operation_fingerprint(_KIND_ADJUSTMENT, request)
-        prior = self._ledger_identity._resolve_operation_identity(
-            conn, kind=_KIND_ADJUSTMENT, request=request, fingerprint=fingerprint
-        )
-        if prior is not None:
-            raise ConfigurationError("Sales inventory ledger is inconsistent", details={"reason": "orphan_inventory_operation"})
-        line = request.lines[0]
-        balance = _read_strict_balance(conn, sku)
-        if balance is None:
-            raise InvalidStateError("Inventory balance is unavailable", details={"reason": "inventory_not_initialized"})
-        movement = _derive_balance_movement(
-            conn, line=line, request=request, prior=balance, movement_id=uuid.uuid4().hex
-        )
-        _insert_operation(conn, kind=_KIND_ADJUSTMENT, request=request, fingerprint=fingerprint)
-        _insert_movement(conn, movement)
-        _upsert_balance(conn, balance, movement)
 
     @staticmethod
     def _upsert_pending(conn: sqlite3.Connection, identity: tuple[str, str, str, str],
@@ -1694,38 +1495,6 @@ def _sale_cost(conn: sqlite3.Connection, sku: str, sale_time: str | None,
     return {"cost_record_id": str(row[0]), "unit_cost_amount": amount,
             "cost_effective_at": str(row[2]), "line_cost_amount": total,
             "cost_status": "known"}
-
-
-def _inventory_sync_blocker(conn: sqlite3.Connection, sku: str) -> str | None:
-    try:
-        rows = conn.execute(
-            "SELECT document_json FROM inventory_distributions WHERE status IN ('QUEUED','RUNNING','UNKNOWN')"
-        ).fetchall()
-        for row in rows:
-            document = _strict_json(row[0])
-            if not isinstance(document, dict) or not isinstance(document.get("items"), list):
-                return "inventory_sync_unresolved"
-            for item in document["items"]:
-                if not isinstance(item, dict):
-                    return "inventory_sync_unresolved"
-                if item.get("internal_sku") == sku and item.get("status") in {"QUEUED", "RUNNING", "UNKNOWN"}:
-                    return "inventory_sync_unresolved"
-    except (sqlite3.Error, ValueError, TypeError):
-        return "inventory_sync_unresolved"
-    try:
-        unresolved_job = conn.execute(
-            "SELECT 1 FROM channel_jobs j JOIN submissions s ON s.submission_id=j.submission_id "
-            "JOIN channel_listing_members m ON m.channel_account_key=s.channel_account_key "
-            "AND m.listing_key=s.listing_key WHERE m.internal_sku=? "
-            "AND j.status IN ('pending','running','unknown') LIMIT 1", (sku,)
-        ).fetchone()
-    except sqlite3.Error:
-        return "channel_job_unresolved"
-    if unresolved_job is not None:
-        return "channel_job_unresolved"
-    if any(row.unknown_exposure_quantity for row in _allocation_rows_for_sku(conn, sku)):
-        return "unknown_channel_occupancy"
-    return None
 
 
 def _overall_status(counts: Mapping[str, int]) -> str:

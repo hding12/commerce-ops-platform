@@ -31,7 +31,7 @@ assert.equal(exactSalesPackagingProjection({ item_id: "ITEM-A", seller_sku: "SKU
   "missing variation identity cannot wildcard-match a known variation");
 assert.equal(exactSalesPackagingProjection({ item_id: "ITEM-A", variation_id: 17, inventory_item: packageProjection }, []), packageProjection,
   "shipment's exact per-line inventory projection is preferred");
-assert.equal(salesPackagingDisplay({ quantity: 2 }, packageProjection), "购买 2 套 × 每套 3 件 · 应配 6 件 · 库存扣账 6 件");
+assert.equal(salesPackagingDisplay({ quantity: 2 }, packageProjection), "购买 2 套 × 每套 3 件 · 应配 6 件 · 记账数量 6 件");
 assert.equal(salesPackagingDisplay({ quantity: 2 }, { ...packageProjection, issue_quantity: null }), "购买 2 套 × 每套 3 件 · 应配 6 件",
   "print and screen derive required physical quantity from confirmed N without claiming warehouse completion");
 assert.equal(salesPackagingDisplay({ quantity: 2 }, { units_per_sale: 3, issue_quantity: null }), "购买 2 套 × 每套 3 件 · 应配 6 件",

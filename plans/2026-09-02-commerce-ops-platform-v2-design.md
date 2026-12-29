@@ -47,7 +47,7 @@
 
 - 商品身份与主数据：Product / Style / Variant / Media / Content、Product Type 字段系统、语义 SKU、Product Revision、Proposal。
 - 商品入库与 AI：无结构投递 → AI Proposal → 人工 Review → Apply；AI Service / Model Provider、任务 Profile、评估激活门禁。
-- 库存与成本：SKU 库存流水、入库/出库/盘点、渠道库存占用与重分配、采购成本历史。
+- 库存与成本涵盖渠道可售数量、SKU 历史流水与采购成本。
 - 渠道运营：Channel Account、渠道售价、Listing Plan、Channel Listing / Members、Submission、Observed Snapshot、状态差异与修复。
 - 首版发布闭环：Mercado Libre 与 Paris 的商品发布、更新、状态同步、审核失败修复、重提/更新。
 - 平台基础：Reverse Proxy Basic Auth、角色/Capability 授权、审计、Worker/Job、统一 `commerce-ops` CLI、Doctor、备份/恢复、SQLite+文件统一迁移、Git 安全基线、非破坏式数据迁移与上线门禁。
@@ -297,14 +297,14 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 - 每个 Listing Plan 的 SKU 明细中记录 `units_per_sale`，默认 `1`、用户确定性填写；AI 不得填写/修改。
 - N 件装不创建新包装 SKU；冻结进已确认计划与最终请求载荷；修改包装数量必须克隆为新草稿。
 - 2026-10-10 批准商品销售包装配置：同商品同件数唯一、适用实物 SKU 明确、独立绑定已有主图版本；一次计划一种包装，冻结配置身份/版本。售价按账号、实物 SKU、包装隔离且发布时手填，不复用另一包装价格。库存账号汇总保留基础件数，链接明细携带包装换算；订单保存确认时组成与成交有效单件成本，不改历史。
-- 页面同时显示“销售份数”与“占用基础库存件数”；渠道可售份数 = `floor(可分配基础库存 / units_per_sale)`；库存分配与安全校验使用基础件数。
+- 按链接显示渠道可售份数，按 units_per_sale 换算成交件数，区分计量单位。
 
 ### 7.7 商品生命周期（停售 / 归档）
 
 - 状态集：`ACTIVE / STOPPING / STOPPED / ARCHIVED`。
 - 停售：列出所有 Channel Account 在线 Listing，用户确认后创建下架计划与异步 Submission；处理中为 `STOPPING`；任一失败或 UNKNOWN 时保持 `STOPPING` 并明确展示仍可能在线 Listing；全部确认下架后为 `STOPPED`，禁止新建上架计划。商品级停售必须覆盖所有已知在线 Listing；仅停某店铺在 Channel Listing 详情执行“下架该 Listing”，Product 保持 `ACTIVE`。
 - 归档：仅允许已停售商品；从默认列表移入历史区；不调用渠道 API、不删除商品/SKU/库存/历史；可取消归档回到 `STOPPED`。
-- 停售/归档不改变库存；允许入库/出库/盘点，但禁止新的渠道分配与发布；禁止为完成归档自动生成清零流水。
+- 停售、归档不改库存，禁止新发布和自动生成清零流水。
 - 恢复销售：只将 Product 改回 `ACTIVE`，不自动重新发布、不恢复旧 Listing/旧分配/旧载荷；用户须基于最新 Revision、价格、库存与主图版本创建新 Listing Plan。
 - 归档商品的历史区浏览入口属于页面实施细节，在页面规格阶段落地；归档不等于删除、不占默认商品列表（见第 20 章延期说明）。
 
@@ -451,41 +451,15 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 
 ## 11. 库存与采购成本
 
-### 11.1 SKU 库存流水
+### 11.1 渠道库存与历史账本
 
-- SKU 级库存流水账；当前总库存由流水汇总计算并缓存。
-- `inventory_movements` 至少含：`movement_id`、`internal_sku`、`movement_type`、`quantity_delta`、`resulting_balance`（盘点等场景）、`reference_type`、`reference_id`、`reason`、`actor_id`、`occurred_at`。
-- 首版流水类型至少包括：`INITIAL`、`RECEIPT`、`MANUAL_ADJUSTMENT`、`STOCKTAKE_ADJUSTMENT`（实际 − 当前差额并记录 `resulting_balance`）、`SKU_RECLASSIFY_OUT` / `SKU_RECLASSIFY_IN`（成对库存重分类，数量相等、共享操作号）。
-- 界面“商品入库 / 商品出库 / 库存盘点”分别映射为确定性的正/负数量流水与盘点差额流水；底层流水类型以正式实现映射为准，界面不暴露流水术语。
-- 销售扣减、退货、渠道预占/释放等类型预留扩展，首版不启用。
-- 总库存不得低于“已确认渠道占用 + UNKNOWN 安全占用”。
+可售量以各店铺渠道库存为准。写入前核实账号、刊登、变体、原数量与目标绝对数量，写后回读。结果不确定时只对账，禁止自动重发。 历史流水和占用只读可追溯，旧冻结计划与 UNKNOWN 保留原保护。详见 [渠道库存](2026-12-08-channel-stock-primary.md)。
 
-### 11.2 页面交互（中文界面）
-
-- 不暴露 `quantity_delta`、movement 等内部术语；按钮使用“商品入库 / 商品出库 / 库存盘点”。
-- 盘点表单显示“当前系统库存／实际盘点库存／系统将减少／调整后库存／调整原因[必填]”，提供实时预览与确认页。
-- 库存历史用“入库、出库、盘点调整”中文名，显示前后数量、原因、操作者、时间。
-- 同 Product 下多个 SKU 可批量填写、一次确认后原子提交；任一 SKU 校验失败整批不写入；允许只填一个。
-- 概览与每个变体行显示缩略图；缩略图不隐式等同“当前主图版本”。
-- 按后续用户批准的库存保护合同，盘点/出库后总库存不得低于已确认渠道占用与 UNKNOWN 安全占用之和；同事务拒绝旧版本或越界请求，显示差额并引导先处理渠道占用。2026-10-08 的[库存与分配界面](2026-10-08-inventory-distribution.md)沿用该限制。
-
-### 11.3 渠道库存占用与重分配
-
-- 用户在 Listing Plan 中逐 SKU 明确填写发布数量；生成、确认、执行前分别校验总库存，不足则阻止。
-- 不自动把全部总库存发布到各账号；库存变化不必然让计划立即 STALE，执行时满足计划数量即可。
-- 硬约束：同一 SKU 所有待提交与有效 Listing 的合计占用 ≤ 总库存；首版只记录“渠道库存占用”，修改/下架后释放。
-- 独立“库存重新分配”操作：不修改 Product Revision、不重建 Listing；处理“第一家店铺误配了全部库存”的修正场景。
-- 重分配流程：填写目标分配 → 校验合计 ≤ 总库存 → 生成可审核 Reallocation Plan → 先减后增（不得并行）→ 渠道确认减量成功后执行增量 → 更新本地占用与审计。
-- 减量结果 UNKNOWN 立即停止，不执行增量；减量失败保留原占用；渠道确认成功后才更新“已确认数量”；总库存不变；允许保留未分配库存。
-- 目标账号未发布时第二阶段创建 Listing 或启用库存。
-- 交互 A：用户审核目标分配后只确认一次，系统自动安全执行全部步骤；全程记录独立操作 ID、步骤状态、请求结果、操作者。
-- 状态机：`DRAFT → APPROVED → DECREASING → INCREASING → SUCCEEDED`，分支 `UNKNOWN / FAILED / NEEDS_REVIEW`。
-
-### 11.4 采购成本
+### 11.2 采购成本
 
 - 每个基础 SKU 记录“当前参考单位成本”与历史版本，币种 CLP；金额为整数。
 - `purchase_cost_records` 至少含：`cost_record_id`、`internal_sku`、`amount`、`currency`、`effective_at`、`recorded_by`、`reason`、`created_at`、是否来自某次入库、是否设为新的当前参考成本。
-- 入库时可填本批单位成本并选择是否设为当前参考成本。
+- 采购成本按 SKU 追加，保留历史和当前参考值。成交按冻结组成和件数记录成本快照，不改本地数量。
 - 不计算 FIFO、移动加权平均或会计库存价值；无汇率换算与利润计算。
 - 历史不可覆盖；当前参考成本取最新生效记录；成本历史独立于 Product Revision，不回滚。
 - 成本缺失不阻断业务（Apply、入库、渠道发布均可继续）；页面显示“尚未录入参考成本”警告；用 `NULL/未设置` 表达，不用 0 代替；AI 不得生成或修改成本。
@@ -561,7 +535,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 - 本次查询成功：状态 = 实时数据，显示查询时间；本次查询失败：错误提示置顶可见，标注“历史记录不代表当前渠道状态”，显示历史记录时间；从未成功查询过只显示失败信息，不展示空历史。
 - 每次进入渠道状态页都执行一次新查询，不复用缓存作为本次结果；有加载态；明确网络超时但不自动重试；刷新/重进都会发起新查询。
 - 实时观测与本地期望不一致时显示差异，并在“待处理”创建/更新渠道状态异常；不自动修改本地数据；按 Channel Account + Listing + 字段合并同一未解决异常，反复查看只更新最近观测值与发生时间。
-- 修复为双向显式操作，均进入正式审核与审计：恢复为本地期望值（价格→Update Plan→确认→Submission；库存→重分配；状态→渠道操作计划）；接受渠道当前值（价格→新增价格记录并审计确认；库存→校验后更新本地占用；状态→更新本地期望状态并保留审计）。查询页面不得静默改值。
+- 修复为双向显式操作，均进入正式审核与审计：恢复为本地期望值（价格→Update Plan→确认→Submission；库存→渠道库存；状态→渠道操作计划）；接受渠道当前值（价格→新增价格记录并审计确认；库存→校验后更新本地占用；状态→更新本地期望状态并保留审计）。查询页面不得静默改值。
 
 ## 13. 发布冻结、幂等、UNKNOWN、取消与库存占用
 
@@ -593,7 +567,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 
 ### 13.5 Worker 执行与失败范围
 
-- Browser/CLI 只创建 SQLite 持久化 Job；由单 Worker 进程执行发布、更新、重提、对账、库存重分配；FastAPI 与 CLI 不直接等待渠道请求。
+- Browser/CLI 只创建 SQLite 持久化 Job；由单 Worker 进程执行发布、更新、重提、对账；FastAPI 与 CLI 不直接等待渠道请求。
 - SQLite 用原子领取、租约、心跳避免重复执行；首版只运行一个 Worker。
 - 失败范围：SKU/Listing 特有错误只停止当前项；账号认证、限流、渠道不可用等全局错误停止该计划全部未发送项；错误范围由适配器确定性分类，无法分类时按全局风险处理。
 - 系统不自动重试；被停止项保持 `BLOCKED`，由用户明确继续或取消。
@@ -650,7 +624,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 
 - “商品资料”默认只读，显式进入编辑，保存前显示变更摘要，确认后一次创建新 Revision。
 - “款式与变体”独立成页：结构生命周期与 SKU 查看；“商品属性”只负责事实字段。
-- “库存与成本”：总库存/渠道占用/剩余库存、入库/出库/盘点流水、SKU 采购成本历史（不含渠道售价）。
+- 商品详情展示渠道库存与独立的 SKU 采购成本历史。
 - “渠道上架”：展示相关账号售价摘要与 Listing Plan/Listing 入口；售价主入口在渠道层（Channel Account“渠道售价”页）。
 - “版本记录”：Product Revision 列表；回滚以“复制旧快照为新 Revision”执行并记录 `restored_from_revision_id`。
 - “诊断”：Doctor 绝对只读，只发现问题、解释影响、给出修复路径；输出问题代码、严重程度、影响对象、当前事实、可能原因、建议修复入口、检查时间；不生成/执行数据修改。
@@ -794,7 +768,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 ## 19. 旧 Task 12 / 13 / 14 归并
 
 - 旧 Task 12/13/14 不能原样执行，按 V2 边界重写并并入分阶段实施。
-- Task 12 → V2“库存与成本”页面：实盘数量、入库/出库、成本历史、渠道分配/占用、缩略图。
+- Task 12 对应渠道库存、SKU 成本历史与商品缩略图。
 - Task 13 → 素材库、详情图、不可变主图版本、Product Type 属性与只读诊断；去除旧“激活主图版本 / 重命名已建版本”语义。
 - Task 14 → V2 整版验收：Git 安全基线、数据迁移、故障注入、Files/SQLite 一致性、只读上线门禁、全量回归与真实浏览器验收。
 - 两旧任务作为 V2 新架构上的页面/能力实施，不补在旧页面结构上。
@@ -847,7 +821,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 - Listing Plan 草稿：源数据变化 → `STALE`；确认后不可变；确认后价格变化 → `BLOCKED_PRICE_CHANGED`；多 Submission 部分取消 → `PARTIALLY_CANCELED`；被停止项 → `BLOCKED`。
 - 主图版本：`DRAFT → READY → ARCHIVED`；READY 不可变，改动克隆新版本。
 - 商品生命周期：`ACTIVE / STOPPING / STOPPED / ARCHIVED`。
-- 库存重分配：`DRAFT → APPROVED → DECREASING → INCREASING → SUCCEEDED`，分支 `UNKNOWN / FAILED / NEEDS_REVIEW`。
+- 渠道数量不确定时先核对远端结果。
 - 待处理：`OPEN / RESOLVED / DISMISSED`（阻断性错误不可 DISMISSED）。
 
 ### 21.3 本文档自检
@@ -864,9 +838,9 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 
 ## 2026-10-09 销售完整归档与库存联动授权补充
 
-用户批准保存实际 API 返回的完整订单与物流信息（包括个人信息）及历史版本，并授权历史订单和后续销售自动安全扣库；用户确认当前库存未扣过历史订单。此补充替代销售只读首版中“不保存买家信息、不联动库存”的范围限制，不改变既有账号权限、机器凭证、数据根或生产门禁。实现与验收边界见 [方案](2026-10-09-sales-history-inventory.md)。未完成验收前不得声称正式扣库已启用。
+订单与物流原始信息（含个人信息）及变化版本永久归档，原始内容不得进入 AI、普通日志或旧机器接口。保留访问审计，禁止按历史销量释放渠道占用。采购成本按 SKU 追加，保留历史和当前参考值。成交按冻结组成和件数记录成本快照，不改本地数量。
 
 
 ## 2026-12-08 渠道库存优先
 
-用户批准商品详情直接按款式、颜色、尺码并列各店铺实时可售库存，明确保存后由应用完成校验、提交及回读，不要求额外预览确认。新发布不再受本地余额限制或新增本地占用；旧冻结计划及 UNKNOWN 保留原策略。停止新本地数量维护与分配，保留历史只读、旧未决任务对账、采购成本与订单成本快照。授权、账号、CAS、幂等、审计和生产门禁不变。实施与兼容边界见 [方案](2026-12-08-channel-stock-primary.md)。
+可售量以各店铺渠道库存为准。写入前核实账号、刊登、变体、原数量与目标绝对数量，写后回读。结果不确定时只对账，禁止自动重发。 商品详情按款式、颜色、尺码显示各店铺可售量。保存后校验、提交及回读。旧冻结计划及 UNKNOWN 保持原策略。见 [方案](2026-12-08-channel-stock-primary.md)。

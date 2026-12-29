@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fixtures.history_seed import HistoryLine, HistorySample, seed_history
+
 import dataclasses
 import sqlite3
 
@@ -9,9 +11,8 @@ import pytest
 
 from core.sales_packaging import BundleComponent
 
-from commerce_ops.application.inventory import InventoryAdjustmentLine, InventoryAdjustmentRequest, MovementType
+from commerce_ops.application.inventory import MovementType
 from commerce_ops.infrastructure.sqlite import SQLiteChannelListingRepository, SQLiteInventoryLedgerRepository, SQLiteListingPlanRepository
-from commerce_ops.infrastructure.sqlite.sales_inventory_repository import SQLiteSalesInventoryRepository
 from commerce_ops.infrastructure.sqlite.sales_repository import SQLiteSalesRepository
 from commerce_ops.infrastructure.sqlite import migrations as migrations_module
 from test_fixed_bundle_channel_storage import _bundle_plan, _confirm_plan, _listing, _save_bundle_config
@@ -48,16 +49,16 @@ def _bundle_sales_db(path, *, second_sku_on_hand=10, quantity=2):
         conn.close()
 
     ledger = SQLiteInventoryLedgerRepository(db)
-    ledger.commit_adjustment(InventoryAdjustmentRequest(
+    seed_history(ledger, HistorySample(
         operation_id="seed-bundle-a", actor_id="test", reason="synthetic seed",
         idempotency_key="seed-bundle-a", occurred_at=NOW,
-        lines=(InventoryAdjustmentLine("SKU-A", MovementType.RECEIPT, 10, expected_balance_revision=1),),
+        lines=(HistoryLine("SKU-A", MovementType.RECEIPT, 10),),
     ))
     if second_sku_on_hand:
-        ledger.commit_adjustment(InventoryAdjustmentRequest(
+        seed_history(ledger, HistorySample(
             operation_id="seed-bundle-b", actor_id="test", reason="synthetic seed",
             idempotency_key="seed-bundle-b", occurred_at=NOW,
-            lines=(InventoryAdjustmentLine("SKU-B", MovementType.RECEIPT, second_sku_on_hand, expected_balance_revision=1),),
+            lines=(HistoryLine("SKU-B", MovementType.RECEIPT, second_sku_on_hand),),
         ))
 
     _save_bundle_config(
@@ -78,7 +79,7 @@ def _bundle_sales_db(path, *, second_sku_on_hand=10, quantity=2):
     return db
 
 
-def test_fixed_bundle_deduction_is_atomic_idempotent_and_projects_frozen_facts(tmp_path):
+def test_fixed_bundle_cost_is_atomic_idempotent_and_projects_frozen_facts(tmp_path):
     db = _bundle_sales_db(tmp_path / "bundle-sales.sqlite")
     service = _service(db)
     first = service.process_order(_context(), "acct-1", "order-1")
@@ -93,14 +94,14 @@ def test_fixed_bundle_deduction_is_atomic_idempotent_and_projects_frozen_facts(t
     assert (first.status, first.applied_items, first.pending_items) == ("applied", 1, 0)
     assert replay == first
     ledger = SQLiteInventoryLedgerRepository(db)
-    assert ledger.get_balance("SKU-A").on_hand == 8
-    assert ledger.get_balance("SKU-B").on_hand == 6
+    assert ledger.get_balance("SKU-A").on_hand == 10
+    assert ledger.get_balance("SKU-B").on_hand == 10
 
     conn = db.connect()
     try:
         assert conn.execute(
             "SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_bundle_component'"
-        ).fetchone()[0] == 2
+        ).fetchone()[0] == 0
         fact = conn.execute(
             "SELECT facts_fingerprint,facts_json,mapping_fingerprint,hero_sha256,detail_sha256s_json "
             "FROM sales_inventory_bundle_facts WHERE account_key='acct-1' AND order_id='order-1'"
@@ -116,14 +117,14 @@ def test_fixed_bundle_deduction_is_atomic_idempotent_and_projects_frozen_facts(t
             "SELECT status,internal_sku,units_per_sale,issue_quantity,operation_id FROM sales_inventory_order_items"
         ).fetchone()
         assert saved[0:4] == ("applied", None, 3, 6)
-        assert saved[4].startswith("sales_bundle_sale_")
+        assert saved[4].startswith("sales_bundle_cost_")
     finally:
         conn.close()
 
     detail = SQLiteSalesRepository(db).get_order("acct-1", "order-1")
     item = detail["inventory_status"]["items"][0]
     assert item["bundle_source_revision_id"] == "rev-1"
-    assert item["bundle_debit_status"] == "debited"
+    assert item["bundle_debit_status"] == "cost_recorded"
     assert item["bundle_facts"]["sold_quantity"] == 2
     assert item["issue_quantity"] == 6
     assert [(component["internal_sku"], component["quantity"] * item["bundle_facts"]["sold_quantity"])
@@ -134,7 +135,7 @@ def test_fixed_bundle_deduction_is_atomic_idempotent_and_projects_frozen_facts(t
 def test_fixed_bundle_shortage_preflight_deducts_nothing_and_unknown_cost_is_allowed(tmp_path):
     db = _bundle_sales_db(tmp_path / "bundle-shortage.sqlite", second_sku_on_hand=1)
     result = _service(db).process_order(_context(), "acct-1", "order-1")
-    assert (result.status, result.applied_items, result.pending_items) == ("pending", 0, 1)
+    assert (result.status, result.applied_items, result.pending_items) == ("applied", 1, 0)
     ledger = SQLiteInventoryLedgerRepository(db)
     assert ledger.get_balance("SKU-A").on_hand == 10
     assert ledger.get_balance("SKU-B").on_hand == 1
@@ -146,25 +147,20 @@ def test_fixed_bundle_shortage_preflight_deducts_nothing_and_unknown_cost_is_all
         fact = conn.execute("SELECT facts_json FROM sales_inventory_bundle_facts").fetchone()
         assert fact is not None
         assert '"component_costs":[null,null]' in fact[0]
-        assert conn.execute("SELECT reason_code FROM sales_inventory_order_items").fetchone()[0] == "insufficient_stock"
+        assert conn.execute("SELECT reason_code FROM sales_inventory_order_items").fetchone()[0] == "cost_recorded"
     finally:
         conn.close()
 
 
-def test_exception_after_first_component_rolls_back_everything(tmp_path, monkeypatch):
+def test_exception_after_bundle_snapshot_rolls_back_everything(tmp_path, monkeypatch):
     db = _bundle_sales_db(tmp_path / "bundle-rollback.sqlite")
-    original = SQLiteSalesInventoryRepository._apply_bundle_component_movement
-    calls = 0
-
-    def fail_second(self, conn, **kwargs):
-        nonlocal calls
-        calls += 1
-        original(self, conn, **kwargs)
-        if calls == 2:
-            raise RuntimeError("synthetic second component failure")
-
-    monkeypatch.setattr(SQLiteSalesInventoryRepository, "_apply_bundle_component_movement", fail_second)
-    with pytest.raises(RuntimeError, match="synthetic second component failure"):
+    import commerce_ops.infrastructure.sqlite.sales_inventory_repository as repo
+    original=repo._insert_bundle_fact_row
+    def fail_after_fact(*args,**kwargs):
+        original(*args,**kwargs)
+        raise RuntimeError("synthetic bundle failure")
+    monkeypatch.setattr(repo,"_insert_bundle_fact_row",fail_after_fact)
+    with pytest.raises(RuntimeError, match="synthetic bundle failure"):
         _service(db).process_order(_context(), "acct-1", "order-1")
 
     ledger = SQLiteInventoryLedgerRepository(db)
@@ -181,7 +177,7 @@ def test_exception_after_first_component_rolls_back_everything(tmp_path, monkeyp
         conn.close()
 
 
-def test_schema36_database_upgrades_and_legacy_single_item_still_deducts(tmp_path, monkeypatch):
+def test_schema36_database_upgrades_and_legacy_single_item_records_cost(tmp_path, monkeypatch):
     registry = migrations_module.get_migrations()
     monkeypatch.setattr(migrations_module, "MIGRATIONS", registry[:36])
     db = _seed(
@@ -195,7 +191,7 @@ def test_schema36_database_upgrades_and_legacy_single_item_still_deducts(tmp_pat
     assert db.schema_version() == registry[-1].version
     result = _service(db).process_order(_context(), "acct-1", "order-1")
     assert (result.status, result.applied_items, result.pending_items) == ("applied", 1, 0)
-    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 18
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
 
 
 @pytest.mark.parametrize('before_cutover', [False, True])
@@ -228,16 +224,16 @@ def test_scalar_listing_migrated_to_bundle_uses_sale_time_and_all_components(tmp
     assert first.status == 'applied'
     assert service.process_order(_context(),'acct-1','order-1') == first
     ledger = SQLiteInventoryLedgerRepository(db)
-    assert ledger.get_balance('SKU-1').on_hand == (18 if before_cutover else 20)
-    assert ledger.get_balance('SKU-A').on_hand == (10 if before_cutover else 9)
-    assert ledger.get_balance('SKU-B').on_hand == (10 if before_cutover else 8)
+    assert ledger.get_balance('SKU-1').on_hand == 20
+    assert ledger.get_balance('SKU-A').on_hand == 10
+    assert ledger.get_balance('SKU-B').on_hand == 10
 
 
 def test_channel_stock_mode_records_bundle_cost_without_movement(tmp_path):
     db = _bundle_sales_db(tmp_path / "sales.sqlite", second_sku_on_hand=0)
-    result = _service(db, track_local_stock=False).process_order(_context(), "acct-1", "order-1")
+    result = _service(db).process_order(_context(), "acct-1", "order-1")
     assert result.applied_items == 1 and result.pending_items == 0
-    assert _service(db, track_local_stock=False).process_order(_context(), "acct-1", "order-1") == result
+    assert _service(db).process_order(_context(), "acct-1", "order-1") == result
     conn = db.connect()
     try:
         assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_bundle_component'").fetchone()[0] == 0

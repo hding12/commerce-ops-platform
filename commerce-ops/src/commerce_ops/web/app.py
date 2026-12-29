@@ -39,7 +39,7 @@ Media（S4-02G1/02H1 + S4-03C 页面整组）：
 Inventory（S5-03C 页面整组）：
 - ``inventory_services``（``InventoryApiServices``，定义于 ``web.api`` 根）
   缺省为 None → 库存与成本**页面 router 与全部库存 API Router**（inventory
-  workspace / movements / actions / reallocations）**整组不注册**，既有 Web
+  workspace / movements / actions）**整组不注册**，既有 Web
   行为不变。
 - ``inventory_services`` 合法注入 → **同时**注册库存页面 router
   （``pages.inventory``）与 ``create_inventory_router(...)`` 四个端点（杜绝
@@ -116,7 +116,6 @@ from .ui_release import UI_RELEASE_TYPE
 # ``web.api.inventory`` 具体模块导入（供组合装配与构造期校验使用），不经
 # ``web.api`` 根公开（与 Media 组合同一纪律）。
 from .api.inventory import (
-    AllocationCommandProtocol,
     AllocationQueryProtocol,
     InventoryClockProtocol,
     InventoryCommandProtocol,
@@ -311,13 +310,12 @@ def _validate_channel_composition(
         )
 
 
-#: Inventory 组合包五字段 → ``web.api.inventory`` 各注入 Protocol 的校验映射。
+#: Inventory 组合包四字段 → ``web.api.inventory`` 各注入 Protocol 的校验映射。
 #: ``clock`` 可选（None → ``create_inventory_router`` 回退系统时钟），单独校验。
 _INVENTORY_FIELD_PROTOCOLS: tuple[tuple[str, type], ...] = (
     ("inventory_query", InventoryQueryProtocol),
     ("inventory_commands", InventoryCommandProtocol),
     ("allocation_query", AllocationQueryProtocol),
-    ("allocation_commands", AllocationCommandProtocol),
     ("product_workspace_query", ProductWorkspaceQueryProtocol),
 )
 
@@ -347,11 +345,6 @@ def _validate_inventory_composition(
                 f"inventory_services.{field} must satisfy {protocol.__name__}",
                 details={"field": f"inventory_services.{field}", "reason": "dependency_invalid"},
             )
-    if inventory_services.distributions is not None:
-        from .api.inventory_distributions import InventoryDistributionProtocol
-        if not isinstance(inventory_services.distributions, InventoryDistributionProtocol):
-            raise ConfigurationError("inventory distributions are not configured",
-                                     details={"reason": "dependency_invalid"})
     if inventory_services.channel_stock is not None or inventory_services.channel_stock_catalog is not None:
         from .api.channel_inventory import ChannelStockProtocol, ChannelStockCatalogProtocol
         if (not isinstance(inventory_services.channel_stock, ChannelStockProtocol)
@@ -715,7 +708,7 @@ def create_app(
     ``web.api`` 根）：
 
     - 缺省 → 库存与成本页面与全部库存 Router（workspace / movements /
-      actions / reallocations）整组不注册（既有 Web 行为不变）。
+      actions）整组不注册（既有 Web 行为不变）。
     - 合法注入 → **同时**注册库存与成本页面 router 与
       ``create_inventory_router`` 四个端点；五个服务字段非
       ``InventoryApiServices`` / 任一缺失或不满足 ``web.api.inventory`` 相应
@@ -996,7 +989,7 @@ def create_app(
 
     # -- S5-03C：Inventory 显式整组组合装配（校验已在 FastAPI 构造前完成）---
     # 进入本段即代表组合合法：库存与成本页面 router 与全部库存 API Router 同时
-    # 注册（页面 → workspace → movements → actions → reallocations；不半启用），
+    # 注册（页面 → workspace → movements → actions；不半启用），
     # 端点统一经过既有 SecurityMiddleware。
     if inventory_services is not None:
         if UI_RELEASE_TYPE == "legacy":
@@ -1006,15 +999,11 @@ def create_app(
                 inventory_query=inventory_services.inventory_query,
                 inventory_commands=inventory_services.inventory_commands,
                 allocation_query=inventory_services.allocation_query,
-                allocation_commands=inventory_services.allocation_commands,
                 product_workspace_query=inventory_services.product_workspace_query,
                 clock=inventory_services.clock,
             )
         )
 
-    if inventory_services is not None and inventory_services.distributions is not None:
-        from .api.inventory_distributions import create_inventory_distribution_router
-        app.include_router(create_inventory_distribution_router(inventory_services.distributions))
 
     if inventory_services is not None and inventory_services.channel_stock is not None:
         from .api.channel_inventory import create_channel_inventory_router

@@ -272,7 +272,7 @@ describe("ProductProfilePage", () => {
     expect(screen.getByRole("region", { name: "商品已合并" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "打开合并后的商品" })).toHaveAttribute("href", "/products/p-target");
     expect(screen.getByText(/此商品已合并，仅保留历史查看/)).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "库存与分配" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "渠道库存" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "恢复到停售" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "添加尺码记录" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "编辑原始描述" })).toBeDisabled();

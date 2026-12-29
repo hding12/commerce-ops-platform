@@ -9,7 +9,7 @@ import secrets
 from commerce_ops.application.contracts import ExecutionContext, Role, Source, parse_role
 from commerce_ops.application.contracts.capabilities import capabilities_for_role
 from commerce_ops.application.contracts.errors import ConfigurationError, InvalidArgumentError
-from .machine_identity import MachineIdentity, validate_name, validate_scopes
+from .machine_identity import RETIRED_SCOPES, MachineIdentity, validate_name, validate_scopes
 
 from .product_access import MCP_EDITS, READ_V2, check_bundle
 
@@ -50,7 +50,7 @@ class Grant:
         return "machine:grant:" + self.grant_id
 
     def allowed(self, owner_role):
-        validate_scopes(self.scopes, self.role, continuous=True)
+        validate_scopes(self.scopes, self.role, continuous=True, stored=True)
         check_bundle(self.scopes)
         return capabilities_for_role(self.role) <= capabilities_for_role(owner_role)
 
@@ -129,7 +129,7 @@ class GrantService:
         grant = key and self.store.access(key, _hash(token), self._now)
         if grant:
             effective = grant.scopes | {"product.read"} if READ_V2 in grant.scopes or grant.scopes.intersection(MCP_EDITS) else grant.scopes
-            return MachineIdentity(grant.actor, grant.role, effective, grant.grant_id, grant.owner, grant.owner_admin)
+            return MachineIdentity(grant.actor, grant.role, effective - RETIRED_SCOPES, grant.grant_id, grant.owner, grant.owner_admin)
         return None
 
     def external_identity(self, grant_id):
@@ -140,7 +140,7 @@ class GrantService:
         if grant is None:
             return None
         effective = grant.scopes | {"product.read"} if READ_V2 in grant.scopes or grant.scopes.intersection(MCP_EDITS) else grant.scopes
-        return MachineIdentity(grant.actor, grant.role, effective, grant.grant_id, grant.owner, grant.owner_admin)
+        return MachineIdentity(grant.actor, grant.role, effective - RETIRED_SCOPES, grant.grant_id, grant.owner, grant.owner_admin)
 
     def refresh(self, token):
         key = _key("r2", token)

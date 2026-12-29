@@ -138,10 +138,10 @@ commerce-ops web serve [--host 127.0.0.1] [--port 8000]
 commerce-ops worker run [--poll-seconds N] [--once]   # --once 供定向测试
 ```
 
-- 冻结语义：单 Worker 长驻进程。复用既有 S6-04B 渠道执行环（Submission/Update/Sync/Reconcile 与库存重分配类 Job，按现有 Job 类型清单核对，§7 核对项 4），本阶段只做**进程化入口与生命周期封装**，不重写执行环、不改变幂等/租约/心跳/UNKNOWN 语义。
+- 冻结语义：单 Worker 长驻进程。复用既有 S6-04B 渠道执行环（Submission/Update/Sync/Reconcile 等 Job，按现有 Job 类型清单核对，§7 核对项 4），本阶段只做**进程化入口与生命周期封装**，不重写执行环、不改变幂等/租约/心跳/UNKNOWN 语义。
 - 约束：
   - **同一数据根只允许一个 Worker**：启动时经数据根下既有跨进程锁/租约机制领取单实例；第二个 `worker run` 拒绝启动退出 1（防双 Worker 违反设计 §13.5 单 Worker）。
-  - `MAINTENANCE_READ_ONLY` 下**不领取/执行任何渠道写类 Job**（发布/更新/重提/重分配），只做心跳与状态上报，避免"只读期伪成功"；只读查询类（sync 只读对账）行为按既有执行环分类执行。
+  - `MAINTENANCE_READ_ONLY` 下**不领取/执行任何渠道写类 Job**（发布/更新/重提），只做心跳与状态上报，避免"只读期伪成功"；只读查询类（sync 只读对账）行为按既有执行环分类执行。
   - 崩溃/重启对未确认发送 fail-safe 为 `UNKNOWN`（沿用既有执行环），**绝不重放不确定写**；不自动重试。
   - 停止：SIGTERM 停止领取新 Job、完成当前项后退出 0；SIGTERM 恰逢 SENDING 时按既有 fail-safe 语义落 UNKNOWN。
   - 心跳/租约默认值对齐既有实现常量；如实现缺进程级默认，冻结：poll 2s、心跳 5s、租约 30s（实现须在正式树核对后把最终值写入本表对应注释并由 Codex 复核，避免双份常量）。
@@ -211,7 +211,7 @@ commerce-ops user disable <username>
 ### 3.6 AI 决定权边界（价格/库存/发布不得交给 AI）
 
 - 冻结：CLI 全命令面（web serve/worker run/system/user/deploy）**不包含任何 AI 调用**；Worker 只执行已冻结的 payload，不重编译、不咨询模型。
-- 平台内 AI 仅限既有白名单场景：intake Proposal、翻译/解释/诊断说明、渠道**类目搜索词**建议（`ChannelAiSuggestionService`，复用统一 AiService）；AI 永不直接修改/生成采购成本、售价、库存、units_per_sale，永不执行 Publish/Resubmit/Update/重分配决定（设计 §18.2、实施计划 §1.3；S3-02 确定性过滤与 S6-01 冻结延续）。
+- 平台内 AI 仅限既有白名单场景：intake Proposal、翻译/解释/诊断说明、渠道**类目搜索词**建议（`ChannelAiSuggestionService`，复用统一 AiService）；AI 永不直接修改/生成采购成本、售价、库存、units_per_sale，永不执行 Publish/Resubmit/Update决定（设计 §18.2、实施计划 §1.3；S3-02 确定性过滤与 S6-01 冻结延续）。
 - 实现必须保持该边界不被新入口放宽；S7-03 验收矩阵将断言"任何可改变价格/库存/发布状态的代码路径不含 AI 调用"（引用本小节）。
 
 ## 4. 一键部署包与生命周期

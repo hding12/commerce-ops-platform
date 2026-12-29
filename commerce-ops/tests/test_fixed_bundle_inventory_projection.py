@@ -5,8 +5,6 @@ from commerce_ops.adapters.channel.inventory_source import ChannelInventorySourc
 from commerce_ops.application.channel.fixed_bundle import PACKAGING_KIND_FIXED_BUNDLE
 from commerce_ops.application.channel.inventory_adapter import InventoryChannelRead
 from commerce_ops.application.channel.listings import ListingLifecycleStatus
-from commerce_ops.application.inventory.allocation import ChannelAllocation
-from commerce_ops.application.inventory.distribution import InventoryDistributionService
 
 
 NOW = datetime(2026, 10, 11, tzinfo=timezone.utc)
@@ -107,43 +105,3 @@ def test_bundle_source_write_path_refuses_before_calling_adapter():
     assert result.outcome == "unsupported"
     assert result.reason == "fixed_bundle_inventory_read_only"
     assert adapter.writes == 0
-
-
-def test_bundle_projection_uses_exact_mapping_and_nested_occupancy_identity():
-    account, listing, member, mapping, occupancy = _bundle_fixture()
-    service = object.__new__(InventoryDistributionService)
-    service._source = _Source(mapping, occupancy)
-    service._clock = _Clock()
-    row = service._fixed_bundle_channel_row(
-        account, listing, member, "SKU-RED-M", ChannelAllocation("SKU-RED-M", "acct-1", 14, 0), True,
-    )
-    assert row["packaging_kind"] == "fixed_bundle"
-    assert row["packaging_name"] == "红M蓝L组合"
-    assert row["component_quantity_per_set"] == 2
-    assert row["quantity"] == 7
-    assert row["confirmed_base_units"] == 14
-    assert row["unknown_base_units"] == 0
-    assert row["bundle_components"] == mapping["components"]
-    assert row["can_sync"] is False
-    assert row["can_adjust_bundle"] is False
-    assert row["reason"] == "fixed_bundle_inventory_read_only"
-
-    archived_row = service._fixed_bundle_channel_row(
-        account, listing, member, "SKU-RED-M", ChannelAllocation("SKU-RED-M", "acct-1", 14, 0), False,
-    )
-    assert archived_row["can_adjust_bundle"] is False
-    assert archived_row["reason"] == "product_or_variant_archived"
-
-
-def test_bundle_projection_fails_closed_when_four_key_identity_differs():
-    account, listing, member, mapping, occupancy = _bundle_fixture()
-    occupancy["identity"]["member_key"] = "different-member"
-    service = object.__new__(InventoryDistributionService)
-    service._source = _Source(mapping, occupancy)
-    service._clock = _Clock()
-    row = service._fixed_bundle_channel_row(
-        account, listing, member, "SKU-RED-M", ChannelAllocation("SKU-RED-M", "acct-1", 14, 0), True,
-    )
-    assert row["confirmed_base_units"] is None
-    assert row["unknown_base_units"] is None
-    assert row["can_sync"] is False

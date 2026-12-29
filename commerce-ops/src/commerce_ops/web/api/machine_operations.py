@@ -1,11 +1,11 @@
 """安装受限机器别名，并复用已装配的浏览器 APIRoute handler。"""
 from __future__ import annotations
 
-from typing import Annotated, Any, Union
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
-from pydantic import Field, TypeAdapter
+from pydantic import TypeAdapter
 from commerce_ops.application.contracts import ConfigurationError
 
 from commerce_ops.application.system.machine_operations import (
@@ -214,10 +214,7 @@ def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | N
         "channel.paris_content_reconcile": ("_Empty",),
         "inventory.closed_release_preview": ("_Preview",),
         "inventory.closed_release_confirm": ("_Confirm",),
-        "inventory.reallocations": ("_REALLOC_ADAPTER",),
-        "inventory.distribution_preview": ("_DistributionPreviewBody",),
-        "inventory.distribution_confirm": ("_DistributionEmptyBody",),
-        "inventory.distribution_reconcile": ("_DistributionEmptyBody",),
+        "inventory.actions": ("_RecordCostBody",),
         "intake.review": ("_ReviewBody",),
         "intake.validate": ("_ExpectedVersionBody",),
         "intake.apply": ("_ApplyBody",),
@@ -241,15 +238,6 @@ def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | N
             except (TypeError, ValueError):
                 return None
         return _merge_schemas(*schemas)
-    if operation.name == "inventory.actions":
-        try:
-            return TypeAdapter(Annotated[
-                Union[module_globals["_ReceiveBody"], module_globals["_IssueBody"], module_globals["_StocktakeBody"],
-                      module_globals["_RecordCostBody"]],
-                Field(discriminator="action"),
-            ]).json_schema()
-        except (KeyError, TypeError, ValueError):
-            return None
     if route.body_field is not None:
         try:
             body_type = getattr(route.body_field, "type_", None) or getattr(route.body_field, "outer_type_", None)
