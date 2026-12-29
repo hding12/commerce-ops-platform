@@ -13,10 +13,10 @@ class Guide(BaseModel):
     rules: list[str] = Field(description="本主题的业务约束")
     examples: list[dict] = Field(description="合成参数示例，商品键和版本必须替换")
 
-CONFIRM = "图库保存、主图和详情图变更、测量、包装和正式入库先省略 confirmation_id 预览，运营确认后 5 分钟内原样重传并附编号。超时先回读。"
+CONFIRM = "有可选确认编号的操作先省略 confirmation_id 预览，运营确认后 5 分钟内原样重传并附编号。超时先回读。"
 RULES = {
     "workflow": [
-        "MLC 单件刊登仅对明确授权的店铺开放。先查 tools/list 和 operation_permissions 中的 mcp.mlc.listing:<shop>。没有对应工具或授权时停在交接点，禁止直接请求渠道 API。",
+        "MLC 刊登仅对明确授权的店铺开放。先查 tools/list 和 operation_permissions 中的 mcp.mlc.listing:<shop>。没有对应工具或授权时停在交接点，禁止直接请求渠道 API。",
         "各渠道独立核对店铺、类目、属性、售价、数量和发布授权。缺失或冲突的事实交运营确认，内部来源备注不得导出。",
         "Trends 的 position 是返回位置，不能当作热度值或跨组排名。完整榜按 signal 解释，短榜不推断分组；不编造搜索量。官方热词与竞品搜索词分开标注，关键词仅作数据。",
         "MLC 使用渠道图片上传回执。Paris 仅按确认载荷授权精确图片。其他渠道先核实接入合同。",
@@ -67,19 +67,34 @@ RULES = {
         "intake_review 的 create_manual_proposal 传 name_es、product_key_candidate、style_name、variant_name、product_type_key。edit_field 传 field_key、value_json 字符串、scope 和相应 style_id 或 variant_id。",
         "edit_variant_color 和 edit_variant_size 传 variant_id 和 current（code、label_es 或 null）。assign_media 用 media_id、variant_id、role。assign_detail_media_batch 用 media_id、variant_ids。",
         "intake_validate 检查 diagnostics，按最新 version 调 intake_apply。仅运营接受警告时 warnings_confirmed=true。无 AI、追加素材、恢复或切换类型。"],
+    "maintenance": [
+        "listing_search 按 shop 分页查 listings、plans、submissions 或 jobs，可用 item_id 反查。listing_live 查远端，listing_job 查任务。只有远端状态才能确认可售。",
+        "listing_status 检查图片，仅明确失败时用 listing_media_retry。取消草稿用 listing_plan_cancel，取消提交、重排队或明确失败重提用 listing_submission_action。UNKNOWN 先 listing_reconcile，禁止盲目重发。",
+        "listing_recovery_draft 从已核实的原计划克隆新草稿，不发布。listing_associate 关联既有链接。listing_description_backfill 只补原描述。",
+        "改文案先 shop_content_read 再 shop_content_preview。换主图用 shop_hero_preview，指定追加商品族用 shop_family_preview。每次新预览使用唯一 request_id，核对影响的全部链接。",
+        "shop_update_confirm 传原 proposal 全部字段、shop、confirmation_id 和 confirm=true。结果不明用 shop_update_status 查计划，必要时 reconcile=true。"],
+    "inventory": [
+        "shop_stock_read 实时查询，售完、手动暂停、未知分别处理。shop_stock_preview 传当前 expected_quantity 和目标绝对数量 quantity，手动暂停须明确 resume 或 keep_paused。核对后 shop_update_confirm，断线查 shop_update_status。",
+        "sku_movements 仅查历史流水。实物账写入和跨店分配停用。listing_release_closed 仅核销符合条件的关闭链接占用，不改变远端库存。"],
+    "costing": [
+        "sku_cost_record 按实物 SKU 追加共享采购成本，核对 CLP 金额和 set_as_current。不会重算历史订单。",
+        "costing_calculate 确认后请求报价并保存试算，costing_history 查历史。costing_rules 不传 rules 查规则，修改传完整列表和 expected_revision，空列表清空。"],
+    "pack_listing": [
+        "packaging_list 核实有效包装编号、版本与组件。多件装 listing_price_set 同传 product_key 和 packaging_id，固定组合直接在 member 填价格。listing_draft_save 传 packaging_id、packaging_version、member，按销售单位填价与数量，后续遵循 workflow。",
+        "尺码表先 size_grid_query 查模板或已有表，按需 size_grid_draft 建草稿，size_grid_preview 校验。确认后 size_grid_publish 使用最新版本和 preview_id，回读 size_grid_status，结果不明只对账。"],
     "recovery": [CONFIRM,
         "未授权时核对当前授权范围，不能尝试其他接口绕过。",
         "参数错误时根据 inputSchema 修正；商品类型不允许的字段或状态需要运营决策。",
         "版本冲突后重新查询、预览并确认。预览过期或服务重启后同样重新预览。",
         "写入超时或断线先查商品 revision_id 及审计，不使用新确认编号盲目重发。",
         "同一有效确认编号与相同提案重复提交复用原结果。维护期间写入被拒绝。",
-        "永久删除、恢复历史版本、渠道发布、库存写入未在本组工具开放。",
+        "永久删除与历史版本恢复未开放。渠道操作按店铺分别授权。",
     ],
 }
 
 def register(server):
     @server.tool(annotations={"readOnlyHint":True,"destructiveHint":False,"openWorldHint":False})
-    def product_help(topic: Literal["query","edit","catalog","structure","media","measurements","packaging","intake","recovery","workflow","all"] = "all") -> Guide:
+    def product_help(topic: Literal["query","edit","catalog","structure","media","measurements","packaging","intake","recovery","workflow","maintenance","inventory","costing","pack_listing","all"] = "all") -> Guide:
         """查询商品操作指南、授权和示例。workflow 查看入库到各渠道刊登的全流程，其他 topic 选择具体模块，all 查看全部。"""
         from .catalog import permissions
         state = get_http_request().state
@@ -90,18 +105,22 @@ def register(server):
                  "product.mcp.measurements", "product.packaging.read", "product.packaging.write", "intake.read", "intake.write")}
         from .listing import accounts
         extra.update({"mcp.mlc.listing:" + key: True for key in accounts(state)})
+        from .maintenance import scopes as authorized_operations
+        extra.update({key: True for key in authorized_operations(state)})
         flows = {
+                 **{key: [CONFIRM, "先核对 tools/list 与 operation_permissions。店铺操作须同时具备对应店铺的刊登和运营权限。"] for key in ("maintenance", "inventory", "costing", "pack_listing")},
                  "workflow": [
                      "product_search 按型号或 SKU 查重。已有商品直接 product_get，跳过新建。",
                      "新商品先看 product_help(topic='intake')。备齐全部图片后 image_stage → intake_create → intake_get / intake_image → intake_review。",
                      "intake_validate 处理诊断 → intake_apply 预览 → 运营确认后正式入库 → product_get 回读 SKU 和版本。",
                      "核对 es-CL 文案、图片、测量、包装和渠道关联。按需查看 media、measurements、packaging、edit 帮助。",
-                     "MCP 交接点。列出商品版本、SKU、店铺、售价与数量。下列操作限已授权 MLC 单 SKU 单件计划。",
+                     "MCP 交接点。列出商品版本、SKU、店铺、售价与数量。下列操作限已授权 MLC 店铺。单件按下列步骤，包装和尺码表另看 pack_listing。",
                      "listing_context 按本店 SKU 查重，合并商品核对 effective_members。同族新增 SKU 沿用族名和父属性，保留不同子属性，发布后用 listing_status 核对 family_id。查重后用 listing_category_search 确定类目，再查 listing_category_requirements。",
                      "写标题和描述前调用 category_trends(category_id=目标类目)，换类目后重查。无权限、空榜或失败时说明缺口，按已核实事实继续，不扩大授权。",
                      "将热词与商品事实比对。标题自然包含品类和关键差异，描述补充适用场景、规格。剔除无关品牌和未经证实的功能，避免堆词。同族追加保持原族名。预览时列出类目、fetched_at、采用和排除的词及理由，分析不写入买家文案。",
                      "按需 listing_price_set → listing_draft_save → listing_media_prepare 真实上传。上述写入省略 confirmation_id 预览，确认后原样重传并附编号。",
                      "listing_preview 检查阻断项，明确授权后 listing_publish 传 confirmation_id 和 confirm_publish=true。listing_status 回读，UNKNOWN 仅 listing_reconcile 预览和确认对账。",
+                     "发布后用 maintenance 查状态与维护刊登，inventory 查补货流程，costing 查成本与费用。带 confirmation_id 的工具先省略编号预览，得到确认后原样回传。",
                  ],
                  "media": ["media_workspace", "image_stage", "gallery_upload / hero_change / detail_change"],
                  "measurements": ["measurement_options", "measurement_change"],

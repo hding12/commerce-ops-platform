@@ -20,7 +20,7 @@ METADATA_PATH = "/.well-known/oauth-protected-resource" + MCP_PATH
 
 
 class NativeOAuth:
-    def __init__(self, *, issuer: str, resource: str, bindings: dict[str, str], verifier=None):
+    def __init__(self, *, issuer: str, resource: str, bindings: dict[str, str], verifier=None, supplements=None):
         issuer_url, resource_url = urlsplit(issuer), urlsplit(resource)
         for url in (issuer_url, resource_url):
             if (url.scheme != "https" or not url.hostname or url.username or url.password
@@ -35,6 +35,15 @@ class NativeOAuth:
                or not isinstance(grant, str) or not re.fullmatch(r"mg_[a-f0-9]{32}", grant)
                for sub, grant in bindings.items()):
             raise ConfigurationError("OAuth 身份绑定无效")
+        if supplements is None:
+            supplements = {}
+        if not isinstance(supplements, dict) or any(
+            key not in bindings.values() or not isinstance(value, str) or
+            not re.fullmatch(r"mg_[a-f0-9]{32}", value) or value in bindings.values()
+            for key, value in supplements.items()
+        ):
+            raise ConfigurationError("OAuth 附加授权无效")
+        self.supplements = dict(supplements)
         self.issuer, self.resource, self.bindings = issuer, resource, dict(bindings)
         self.origin = f"{resource_url.scheme}://{resource_url.netloc}"
         self.verifier = verifier or JWTVerifier(jwks_uri=issuer + ".well-known/jwks.json",
@@ -67,6 +76,25 @@ class NativeOAuth:
         return self.bindings.get(subject, "")
 
 
+def _protected_json(source):
+    for parent in (source, *source.parents):
+        if stat.S_ISLNK(os.lstat(parent).st_mode):
+            raise ValueError()
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) not in (0o600, 0o640)
+                or info.st_uid not in (0, os.geteuid())):
+            raise ValueError()
+        raw = os.read(fd, 65537)
+    finally:
+        os.close(fd)
+    if len(raw) > 65536:
+        raise ValueError()
+    data = json.loads(raw)
+    return data
+
+
 def load_native_oauth(path: str | None):
     if path is None:
         return None
@@ -74,23 +102,17 @@ def load_native_oauth(path: str | None):
         source = Path(path)
         if not source.is_absolute():
             raise ValueError()
-        for parent in (source, *source.parents):
-            if stat.S_ISLNK(os.lstat(parent).st_mode):
-                raise ValueError()
-        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
-        try:
-            info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) not in (0o600, 0o640)
-                    or info.st_uid not in (0, os.geteuid())):
-                raise ValueError()
-            raw = os.read(fd, 65537)
-        finally:
-            os.close(fd)
-        if len(raw) > 65536:
-            raise ValueError()
-        data = json.loads(raw)
+        data = _protected_json(source)
         if not isinstance(data, dict) or set(data) != {"issuer", "resource", "bindings"}:
             raise ValueError()
-        return NativeOAuth(**data)
+        # 独立文件仅保存授权编号映射，撤销任一授权后下次请求立即生效。
+        extra = source.with_name(source.name + ".supplements")
+        try:
+            supplements = _protected_json(extra)
+        except FileNotFoundError:
+            supplements = {}
+        if not isinstance(supplements, dict):
+            raise ValueError()
+        return NativeOAuth(**data, supplements=supplements)
     except Exception:
         raise ConfigurationError("OAuth 配置无效或文件权限不安全") from None

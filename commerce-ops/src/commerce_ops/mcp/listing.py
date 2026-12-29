@@ -47,6 +47,33 @@ class Draft(Strict):
                                                      "attributes", "catalog_snapshot_hash"}))
 
 
+class PackDraft(Strict):
+    product_key: Key
+    source_revision_id: Key
+    packaging_id: Key
+    packaging_version: Amount
+    member: api._MemberRow
+    category_id: Category
+    title: Key
+    description: str
+    attributes: dict[str, str]
+    hero_version_refs: list[Key]
+    catalog_snapshot_hash: str | None = None
+
+    def payload(self,shop):
+        return dict(channel_account_key=shop,product_key=self.product_key,
+                    source_revision_id=self.source_revision_id,listing_mode="one_listing_per_sku",
+                    packaging_id=self.packaging_id,packaging_version=self.packaging_version,
+                    members=[self.member.model_dump()],hero_version_refs=self.hero_version_refs,
+                    content=self.model_dump(include={"category_id","title","description","attributes","catalog_snapshot_hash"}))
+
+
+def require_pack(shop):
+    from .maintenance import scopes
+    if "mcp.mlc.p1:"+shop not in scopes(get_http_request().state):
+        raise ToolError("该店未授权包装刊登")
+
+
 def accounts(state):
     if (state.role is Role.ADMIN and state.grant_owner_admin and state.grant_owner
             and state.actor.startswith("machine:grant:")):
@@ -65,7 +92,7 @@ def data(response):
 def public_plan(plan):
     row = api._project_plan(plan)
     return {k: row[k] for k in ("plan_id", "channel_account_key", "product_key", "members",
-        "source_revision_id", "status", "stale", "hero_version_refs", "content", "updated_at")}
+        "packaging_id", "packaging_version", "source_revision_id", "status", "stale", "hero_version_refs", "content", "updated_at")}
 
 
 def _known_listings(rows, shop):
@@ -143,9 +170,11 @@ def register(server, services, call):
         p = q.get_plan(ctx, plan_id)
         if (p.channel_account_key != shop or p.plan_id != plan_id or
                 p.channel.value != "mercado_libre" or p.created_by != ctx.actor or
-                len(p.members) != 1 or p.members[0].units_per_sale != 1 or
-                p.packaging_id is not None or p.listing_mode.value != "one_listing_per_sku"):
+                len(p.members) != 1 or (not p.packaging_id and p.members[0].units_per_sale != 1) or
+                p.listing_mode.value != "one_listing_per_sku"):
             raise ToolError("仅能操作当前授权创建的本店单件计划")
+        if p.packaging_id:
+            require_pack(shop)
         if draft and (p.stale or p.status.value != "draft"):
             raise ToolError("请先回读计划，只有有效草稿可操作")
         return p
@@ -164,7 +193,7 @@ def register(server, services, call):
     def context(ctx, shop, product):
         result = data(api._execute_product_listings(q, product_key=product,
             ctx=ctx, association_service=services.external_listing_associations))
-        plans = [dict(plan_id=p.plan_id, status=p.status.value, own=p.created_by == ctx.actor,
+        plans = [dict(plan_id=p.plan_id, status=p.status.value, own=p.created_by == ctx.actor, packaging_id=p.packaging_id,
                       skus=list(dict.fromkeys(k for m in p.members for k in (m.internal_sku, m.effective_seller_sku))))
                  for p in q.list_plans_for_account(ctx, shop)
                  if p.channel_account_key == shop and p.product_key == product]
@@ -189,19 +218,27 @@ def register(server, services, call):
 
     @server.tool(**write)
     def listing_price_set(shop: Key, internal_sku: Key, amount_clp: Amount,
-                          confirmation_id: Code | None = None) -> dict:
-        """设置单件 SKU 店铺售价。省略编号预览，确认后原样重传。可能使已有计划失效。"""
+                          confirmation_id: Code | None = None, product_key: Key | None=None,
+                          packaging_id: Key | None=None) -> dict:
+        """设置单件 SKU 店铺售价。多件装同时提供 product_key 与 packaging_id，固定组合在草稿直接填价。省略编号预览，确认后原样重传。可能使已有计划失效。"""
         def action(c):
             payload = dict(channel_account_key=shop, internal_sku=internal_sku, amount=amount_clp)
+            if packaging_id or product_key:
+                require_pack(shop)
+                if not packaging_id or not product_key:
+                    raise ToolError("包装价需要商品和包装编号")
+                payload.update(product_key=product_key,packaging_id=packaging_id)
             return confirm(c, "price", shop, payload, confirmation_id, lambda checked:
                 data(api._execute_set_price(q, commands, payload=payload, ctx=checked)))
         return run("listing_price_set", shop, action)
 
     @server.tool(**write)
-    def listing_draft_save(shop: Key, draft: Draft, plan_id: Key | None = None,
+    def listing_draft_save(shop: Key, draft: Draft | PackDraft, plan_id: Key | None = None,
                            confirmation_id: Code | None = None) -> dict:
-        """单 SKU es-CL 草稿。按 product_help 的 workflow 先分析类目 Trends，保持同族名称一致。新建省略 plan_id，编辑传原 ID。省略确认编号预览，确认后原样重传。"""
+        """单销售项 es-CL 草稿。包装需 P1，传包装编号、版本和 member。按 product_help 的 workflow 先分析类目 Trends，保持同族名称一致。新建省略 plan_id，编辑传原 ID。省略确认编号预览，确认后原样重传。"""
         def action(c):
+            if isinstance(draft,PackDraft):
+                require_pack(shop)
             payload = draft.payload(shop)
             api._PlanDraftBody.model_validate(payload)
             prior = bound(c, shop, plan_id, draft=True) if plan_id else None
@@ -232,9 +269,22 @@ def register(server, services, call):
         member = p.members[0]
         prices = [r.amount for r in q.list_prices_for_account(c, shop)
                   if r.channel_account_key == shop and r.internal_sku == member.internal_sku
-                  and r.packaging_id is None]
+                  and r.packaging_id == p.packaging_id] if member.packaging_kind != "fixed_bundle" else [member.price_clp]
         blockers = []
-        if _conflict(known, member):
+        if p.packaging_id:
+            # 同实物 SKU 的不同销售包装可共存，但同一销售身份、未知归属仍须阻断。
+            identity = member.effective_seller_sku
+            conflict = any(not row.get("packaging_known") or
+                (row.get("packaging_id")==p.packaging_id and (member.packaging_kind=="fixed_bundle"
+                 or _conflict({"listings":[row],"plans":[]},member))) or
+                any(m.get("seller_sku")==identity for m in row.get("members",[]))
+                for row in known["listings"]) or any(
+                row["status"] not in ("canceled","draft") and (identity in row["skus"] or
+                row["packaging_id"]==p.packaging_id and member.internal_sku in row["skus"])
+                for row in known["plans"])
+        else:
+            conflict = _conflict(known, member)
+        if conflict:
             blockers.append("本店已有同 SKU 刊登或已提交计划，或关联身份不完整，请核查")
         if not media or not media["overall_ready"]:
             blockers.append("渠道图片未就绪")

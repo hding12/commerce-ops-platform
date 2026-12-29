@@ -90,3 +90,7 @@ await download(session, "original.png", product_key=key, digest=sha256_from_gall
 ## S2.1 MLC 单 SKU 新刊登
 
 先调用 `product_help(topic="workflow")`。查看[完整流程](product-to-listing.md)与[刊登调用合同](mlc-listing-mcp.md)。按获授权店铺传入 shop，刊登数量使用 publish_quantity，价格单位 CLP。缺工具、未授权或渠道结果不明时禁止直接请求平台或重建计划。
+
+## 刊登维护与核算
+
+用 `product_help` 的 maintenance、inventory、costing、pack_listing 查看已授权店铺和操作步骤。参见[工具与确认规则](mlc-operations-mcp.md)。客户端缓存工具时请重新连接。

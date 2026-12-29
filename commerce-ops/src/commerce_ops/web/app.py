@@ -963,6 +963,8 @@ def create_app(
             app.state.product_query_enabled = True
             from commerce_ops.mcp.server import install
             install(app, machine_gate, query, business, media=media_services, intake=intake_services, channels=channel_services,
+                    inventory=inventory_services, hero=hero_shop_service, content=published_content_service,
+                    family=family_append_service, release=closed_listing_release_service, costing=costing_service,
                     trends=costing_service.market_trends() if callable(getattr(costing_service, "market_trends", None)) else None)
     app.mount("/static", FrontendStaticFiles(directory=str(STATIC_DIR), check_dir=False), name="static")
 

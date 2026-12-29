@@ -63,3 +63,35 @@ def listing_accounts(scopes):
     return {s[len(LISTING_PREFIX):] for s in scopes if isinstance(s, str)
             and s.startswith(LISTING_PREFIX) and shop_scope(SHOP + s[len(LISTING_PREFIX):])
             and SHOP + s[len(LISTING_PREFIX):] in scopes}
+
+
+OPS_LEVELS = ("mcp.mlc.p0:", "mcp.mlc.p1:")
+COST_WRITE = "mcp.sku.cost"
+MOVEMENTS = "mcp.sku.movements"
+
+
+def operations_scopes(scopes):
+    return {s for s in scopes if isinstance(s, str) and (
+        s in (COST_WRITE, MOVEMENTS) or any(
+            s.startswith(prefix) and shop_scope(SHOP + s[len(prefix):]) for prefix in OPS_LEVELS
+        )
+    )}
+
+
+def supplement_identity(base, extra):
+    """OAuth 专属附加授权。只接纳同一有效管理员的运营范围，不能借此增加店铺。"""
+    from dataclasses import replace
+    from ..contracts import Role
+    if (not extra or not base.owner or base.owner != extra.owner
+            or not base.owner_admin or not extra.owner_admin
+            or base.role is not Role.ADMIN or extra.role is not Role.ADMIN
+            or operations_scopes(extra.scopes) != extra.scopes):
+        return base
+    allowed = {p + shop for p in OPS_LEVELS for shop in listing_accounts(base.scopes)}
+    return replace(base, scopes=base.scopes | (extra.scopes & (allowed | {COST_WRITE, MOVEMENTS})))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CostingGrantContext(ExecutionContext):
+    """仅由 MCP 确认账号与操作后构造，审计保留机器身份。"""
+    account_key: str

@@ -111,6 +111,10 @@ class MachineSecurityGate:
                 identity = self.service.grants.external_identity(oauth_grant)
                 if identity is None:
                     return reject(403, "oauth_identity_not_authorized")
+                link = getattr(self.native_oauth, "supplements", {}).get(oauth_grant)
+                if link:
+                    from ...application.system.product_access import supplement_identity
+                    identity = supplement_identity(identity, self.service.grants.external_identity(link))
             else:
                 identity = self.service.authenticate(auth[7:]) if self.service is not None else None
         except Exception:

@@ -293,6 +293,9 @@ class CostingService:
 
     def _account(self, context: ExecutionContext, account_key: object) -> Any:
         self._interactive(context)
+        from ..system.product_access import CostingGrantContext
+        if isinstance(context, CostingGrantContext) and context.account_key != account_key:
+            raise PermissionDeniedError("Costing account access denied")
         key = _token(account_key, "channel_account_key")
         account = self._accounts.get_account(key)
         if account is None or getattr(account, "channel", None) != Channel.MERCADO_LIBRE or getattr(account, "status", None) != ChannelAccountStatus.ENABLED:
@@ -309,6 +312,10 @@ class CostingService:
 
     @staticmethod
     def _interactive(context: ExecutionContext) -> None:
+        from ..system.product_access import CostingGrantContext
+        if (isinstance(context, CostingGrantContext) and context.source == Source.WEB
+                and context.actor.startswith("machine:grant:mg_") and context.has_capability(Capability.ADMIN)):
+            return
         if not isinstance(context, ExecutionContext) or context.source not in (Source.WEB, Source.CLI) or context.actor.startswith("machine:"):
             raise PermissionDeniedError("Costing is unavailable to machine identities", details={"reason": "machine_identity_forbidden"})
 
